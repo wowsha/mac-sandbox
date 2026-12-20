@@ -13,6 +13,7 @@
 
 use std::fmt;
 
+pub mod dyld_cache;
 pub mod exports;
 pub mod fat;
 pub mod fixups;
