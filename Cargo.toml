@@ -9,6 +9,7 @@ members = [
     "crates/fixture",
     "crates/vfs",
     "crates/launcher",
+    "crates/acquisition",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ macsandbox-runtime = { path = "crates/runtime" }
 macsandbox-vfs = { path = "crates/vfs" }
 macsandbox-fixture = { path = "crates/fixture" }
 macsandbox-launcher = { path = "crates/launcher" }
+macsandbox-acquisition = { path = "crates/acquisition" }
 
 [profile.dev]
 debug = "line-tables-only"
