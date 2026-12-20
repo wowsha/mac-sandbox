@@ -1,0 +1,38 @@
+[package]
+name = "macsandbox-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "GUI-first launcher and setup wizard for macsandbox"
+
+[lib]
+name = "macsandbox_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "macsandbox-launcher"
+path = "src/main.rs"
+
+[features]
+default = ["native-dialog"]
+# Native "Browse..." folder picker (rfd). Disable with --no-default-features to
+# build without it; the setup wizard's path text field keeps working.
+native-dialog = ["dep:rfd"]
+
+[dependencies]
+dirs = "7.0"
+eframe = { version = "0.38.1", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+rfd = { version = "0.18", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk", "system"] }
+toml = "1.2"
+
+[dev-dependencies]
+tempfile = "3"
