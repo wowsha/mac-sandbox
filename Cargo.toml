@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/arch",
+    "crates/loader",
+    "crates/kernel",
+    "crates/runtime",
+    "crates/cli",
+    "crates/fixture",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.98"
+
+[workspace.dependencies]
+macsandbox-arch = { path = "crates/arch" }
+macsandbox-loader = { path = "crates/loader" }
+macsandbox-kernel = { path = "crates/kernel" }
+macsandbox-runtime = { path = "crates/runtime" }
+macsandbox-fixture = { path = "crates/fixture" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

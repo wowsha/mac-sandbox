@@ -1,0 +1,474 @@
+//! Guest address-space bookkeeping and host mappings.
+//!
+//! M1 maps guest virtual addresses one-to-one into the sandbox process, so a
+//! guest pointer is also a host pointer. Every guest access made by the kernel
+//! layer is validated against the recorded regions first.
+
+use std::fmt;
+
+/// A mapped range of guest memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Region {
+    start: u64,
+    len: u64,
+}
+
+/// Why a memory operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryError {
+    OutOfMemory {
+        size: usize,
+        detail: String,
+    },
+    FixedMappingUnavailable {
+        addr: u64,
+        size: usize,
+        detail: String,
+    },
+    InvalidRange {
+        addr: u64,
+        size: usize,
+    },
+    ProtectFailed {
+        addr: u64,
+        size: usize,
+        detail: String,
+    },
+}
+
+impl fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MemoryError::OutOfMemory { size, detail } => {
+                write!(
+                    f,
+                    "could not allocate {size} bytes of guest memory: {detail}"
+                )
+            }
+            MemoryError::FixedMappingUnavailable { addr, size, detail } => write!(
+                f,
+                "could not map {size} bytes at guest address {addr:#x}: {detail}"
+            ),
+            MemoryError::InvalidRange { addr, size } => {
+                write!(f, "invalid guest memory range {addr:#x}+{size:#x}")
+            }
+            MemoryError::ProtectFailed { addr, size, detail } => {
+                write!(
+                    f,
+                    "could not change protection of {addr:#x}+{size:#x}: {detail}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MemoryError {}
+
+/// Tracks mapped guest memory regions.
+pub struct GuestMemory {
+    regions: Vec<Region>,
+}
+
+impl Default for GuestMemory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GuestMemory {
+    pub fn new() -> Self {
+        Self {
+            regions: Vec::new(),
+        }
+    }
+
+    /// Maps `size` bytes at exactly `addr` and copies `data` into the start.
+    ///
+    /// `writable` selects read-write or read-only host protection.
+    pub fn map_fixed(
+        &mut self,
+        addr: u64,
+        size: usize,
+        data: &[u8],
+        writable: bool,
+    ) -> Result<(), MemoryError> {
+        let size = page_align(size);
+        if size == 0 || data.len() > size {
+            return Err(MemoryError::InvalidRange {
+                addr,
+                size: data.len(),
+            });
+        }
+        if self.overlaps(addr, size as u64) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        let ptr = platform::map_fixed(addr, size, writable)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
+        self.regions.push(Region {
+            start: addr,
+            len: size as u64,
+        });
+        Ok(())
+    }
+
+    /// Maps anonymous zeroed memory, preferring `hint` when it is non-zero.
+    ///
+    /// Returns the guest address of the mapping.
+    pub fn map_anon(&mut self, size: usize, hint: u64) -> Result<u64, MemoryError> {
+        let size = page_align(size);
+        if size == 0 {
+            return Err(MemoryError::InvalidRange { addr: hint, size });
+        }
+        let (addr, _ptr) = platform::map_anon(size, hint, &self.regions)?;
+        self.regions.push(Region {
+            start: addr,
+            len: size as u64,
+        });
+        Ok(addr)
+    }
+
+    /// Removes a mapping. M1 unmaps the whole region containing `addr`.
+    pub fn unmap(&mut self, addr: u64, size: usize) -> Result<(), MemoryError> {
+        let Some(index) = self.regions.iter().position(|r| r.start == addr) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        let region = self.regions.remove(index);
+        platform::unmap(region.start, region.len as usize);
+        Ok(())
+    }
+
+    /// Changes host protection for the region starting at `addr`.
+    ///
+    /// `prot` uses Darwin VM_PROT bits: read=1, write=2, execute=4.
+    pub fn protect(&mut self, addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
+        let Some(index) = self.regions.iter().position(|r| r.start == addr) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        let region = self.regions[index];
+        platform::protect(region.start, region.len as usize, prot)
+    }
+
+    fn overlaps(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else {
+            return true;
+        };
+        self.regions.iter().any(|r| {
+            let r_end = r.start + r.len;
+            addr < r_end && r.start < end
+        })
+    }
+
+    fn region_index(&self, addr: u64, len: usize) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let end = addr.checked_add(len as u64)?;
+        self.regions
+            .iter()
+            .position(|r| addr >= r.start && end <= r.start + r.len)
+    }
+
+    /// Returns a read-only view of guest memory, or `None` if any byte is unmapped.
+    pub fn read_bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        let index = self.region_index(addr, len)?;
+        let _ = index;
+        // SAFETY: `region_index` proved the whole range lies in a live mapping.
+        Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
+    }
+
+    /// Returns a mutable view of guest memory, or `None` if any byte is unmapped.
+    pub fn read_bytes_mut(&mut self, addr: u64, len: usize) -> Option<&mut [u8]> {
+        let index = self.region_index(addr, len)?;
+        let _ = index;
+        // SAFETY: `region_index` proved the whole range lies in a live mapping.
+        Some(unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) })
+    }
+
+    /// Reads a little-endian instruction word from guest memory.
+    pub fn read_u32(&self, addr: u64) -> Option<u32> {
+        let bytes = self.read_bytes(addr, 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// True if `[addr, addr + len)` is fully mapped.
+    pub fn is_mapped(&self, addr: u64, len: usize) -> bool {
+        self.region_index(addr, len).is_some()
+    }
+}
+
+impl Drop for GuestMemory {
+    fn drop(&mut self) {
+        for region in self.regions.drain(..) {
+            platform::unmap(region.start, region.len as usize);
+        }
+    }
+}
+
+fn page_align(n: usize) -> usize {
+    const PAGE: usize = 4096;
+    (n + PAGE - 1) & !(PAGE - 1)
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use core::ffi::c_void;
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(
+            lp_address: *mut c_void,
+            size: usize,
+            allocation_type: u32,
+            protect: u32,
+        ) -> *mut c_void;
+        fn VirtualProtect(
+            lp_address: *mut c_void,
+            size: usize,
+            new_protect: u32,
+            old_protect: *mut u32,
+        ) -> i32;
+        fn VirtualFree(lp_address: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    pub(super) fn map_fixed(
+        addr: u64,
+        size: usize,
+        _writable: bool,
+    ) -> Result<*mut u8, MemoryError> {
+        let p = unsafe {
+            VirtualAlloc(
+                addr as *mut c_void,
+                size,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if p.is_null() {
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(p.cast::<u8>())
+    }
+
+    pub(super) fn map_anon(
+        size: usize,
+        hint: u64,
+        regions: &[Region],
+    ) -> Result<(u64, *mut u8), MemoryError> {
+        let attempt = |at: u64| -> *mut c_void {
+            unsafe {
+                VirtualAlloc(
+                    at as *mut c_void,
+                    size,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            }
+        };
+        if hint != 0 {
+            let wanted = hint & !0xFFFF; // allocation granularity
+            let overlaps = regions.iter().any(|r| {
+                let r_end = r.start + r.len;
+                wanted < r_end && r.start < wanted + size as u64
+            });
+            if !overlaps {
+                let p = attempt(wanted);
+                if !p.is_null() {
+                    return Ok((p as u64, p.cast::<u8>()));
+                }
+            }
+        }
+        let p = attempt(0);
+        if p.is_null() {
+            return Err(MemoryError::OutOfMemory {
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok((p as u64, p.cast::<u8>()))
+    }
+
+    pub(super) fn unmap(addr: u64, _size: usize) {
+        unsafe {
+            VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
+        let page_prot = match (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0) {
+            (false, _, _) => PAGE_NOACCESS,
+            (true, true, true) => PAGE_EXECUTE_READWRITE,
+            (true, false, true) => PAGE_EXECUTE_READ,
+            (true, true, false) => PAGE_READWRITE,
+            (true, false, false) => PAGE_READONLY,
+        };
+        let mut old = 0u32;
+        let ok = unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) };
+        if ok == 0 {
+            return Err(MemoryError::ProtectFailed {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+mod platform {
+    use super::*;
+    use core::ffi::c_void;
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const PROT_EXEC: i32 = 4;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    pub(super) fn map_fixed(
+        addr: u64,
+        size: usize,
+        _writable: bool,
+    ) -> Result<*mut u8, MemoryError> {
+        let p = unsafe {
+            mmap(
+                addr as *mut c_void,
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if p == MAP_FAILED {
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(p.cast::<u8>())
+    }
+
+    pub(super) fn map_anon(
+        size: usize,
+        hint: u64,
+        _regions: &[Region],
+    ) -> Result<(u64, *mut u8), MemoryError> {
+        let p = unsafe {
+            mmap(
+                hint as *mut c_void,
+                size,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == MAP_FAILED {
+            return Err(MemoryError::OutOfMemory {
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok((p as u64, p.cast::<u8>()))
+    }
+
+    pub(super) fn unmap(addr: u64, size: usize) {
+        unsafe {
+            munmap(addr as *mut c_void, size);
+        }
+    }
+
+    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
+        let mut p = PROT_NONE;
+        if prot & 1 != 0 {
+            p |= PROT_READ;
+        }
+        if prot & 2 != 0 {
+            p |= PROT_WRITE;
+        }
+        if prot & 4 != 0 {
+            p |= PROT_EXEC;
+        }
+        let rc = unsafe { mprotect(addr as *mut c_void, size, p) };
+        if rc != 0 {
+            return Err(MemoryError::ProtectFailed {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, all(unix, target_arch = "x86_64"))))]
+compile_error!("guest memory is implemented for Windows and Unix x86-64 hosts only");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anonymous_mapping_is_readable_and_writable() {
+        let mut memory = GuestMemory::new();
+        let addr = memory.map_anon(0x2000, 0).expect("map");
+        assert!(memory.is_mapped(addr, 0x2000));
+        assert_eq!(memory.read_bytes(addr, 8).unwrap(), &[0u8; 8]);
+
+        memory
+            .read_bytes_mut(addr + 0x100, 4)
+            .unwrap()
+            .copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(memory.read_u32(addr + 0x100), Some(0x0403_0201));
+        assert!(memory.read_bytes(addr + 0x2000, 1).is_none());
+
+        memory.protect(addr, 0x2000, 1).expect("protect read-only");
+        memory.unmap(addr, 0x2000).expect("unmap");
+        assert!(!memory.is_mapped(addr, 1));
+    }
+
+    #[test]
+    fn read_u32_reads_instruction_bytes() {
+        let mut memory = GuestMemory::new();
+        let addr = memory.map_anon(0x1000, 0).expect("map");
+        memory
+            .read_bytes_mut(addr, 4)
+            .unwrap()
+            .copy_from_slice(&0xD280_0020u32.to_le_bytes());
+        assert_eq!(memory.read_u32(addr), Some(0xD280_0020));
+    }
+}

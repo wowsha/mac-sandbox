@@ -1,0 +1,10 @@
+[package]
+name = "macsandbox-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+macsandbox-fixture = { workspace = true }

@@ -1,0 +1,13 @@
+[package]
+name = "macsandbox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "macsandbox-run"
+path = "src/main.rs"
+
+[dependencies]
+macsandbox-loader = { workspace = true }
+macsandbox-runtime = { workspace = true }

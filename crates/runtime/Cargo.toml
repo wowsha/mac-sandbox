@@ -1,0 +1,13 @@
+[package]
+name = "macsandbox-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+macsandbox-arch = { workspace = true }
+macsandbox-kernel = { workspace = true }
+macsandbox-loader = { workspace = true }
+
+[dev-dependencies]
+macsandbox-fixture = { workspace = true }
