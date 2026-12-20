@@ -1,0 +1,31 @@
+[package]
+name = "macsandbox-unpack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only UDIF/raw APFS image inspection and userland extraction for macsandbox"
+
+[lib]
+name = "macsandbox_unpack"
+path = "src/lib.rs"
+
+[[bin]]
+name = "macsandbox-unpack"
+path = "src/main.rs"
+
+[dependencies]
+apfs = "0.5.1"
+bzip2 = "0.6"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+lzfse_rust = "0.2"
+lzma-rust2 = "0.26"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+udif = "0.6.0"
+
+[dev-dependencies]
+tempfile = "3"
