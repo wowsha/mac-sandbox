@@ -823,6 +823,56 @@ impl Codegen {
                 Ok(Flow::Next)
             }
 
+            Insn::LdpStp {
+                sf,
+                load,
+                mode,
+                imm7,
+                rt,
+                rt2,
+                rn,
+            } => {
+                let scale: i64 = if sf { 8 } else { 4 };
+                let imm = ((imm7 as i32) << 25) >> 25; // sign-extend 7 bits
+                let offset = (imm as i64 * scale) as i32;
+
+                self.load_gpr(RAX, rn, true);
+                // Post-index uses the base as the access address; pre-index and
+                // offset forms add the displacement first.
+                if mode != 1 && offset != 0 {
+                    self.alu_ri32(0, RAX, offset as u32, true);
+                }
+
+                let size: u8 = if sf { 3 } else { 2 };
+                if load {
+                    self.load_mem(RCX, size, false);
+                    self.alu_ri32(0, RAX, scale as u32, true);
+                    self.load_mem(RDX, size, false);
+                    self.alu_ri32(5, RAX, scale as u32, true);
+                    self.store_gpr(RCX, rt, false);
+                    self.store_gpr(RDX, rt2, false);
+                } else {
+                    self.load_gpr(RCX, rt, false);
+                    self.load_gpr(RDX, rt2, false);
+                    self.store_mem(RCX, size);
+                    self.alu_ri32(0, RAX, scale as u32, true);
+                    self.store_mem(RDX, size);
+                    self.alu_ri32(5, RAX, scale as u32, true);
+                }
+
+                if mode == 3 {
+                    // Pre-index: write back the access address.
+                    self.store_gpr(RAX, rn, true);
+                } else if mode == 1 {
+                    // Post-index: write back base + offset.
+                    if offset != 0 {
+                        self.alu_ri32(0, RAX, offset as u32, true);
+                    }
+                    self.store_gpr(RAX, rn, true);
+                }
+                Ok(Flow::Next)
+            }
+
             Insn::LdrLiteral { opc, target, rt } => {
                 match opc {
                     0 => {
@@ -935,6 +985,18 @@ mod tests {
 
     fn ret(rn: u32) -> u32 {
         0xD65F_0000 | (rn << 5)
+    }
+
+    fn ldp_stp(rt: u32, rt2: u32, rn: u32, imm7: i32, mode: u32, load: bool, sf: bool) -> u32 {
+        let opc = if sf { 2u32 } else { 0 };
+        (opc << 30)
+            | (0x5 << 27)
+            | (mode << 23)
+            | ((load as u32) << 22)
+            | (((imm7 as u32) & 0x7F) << 15)
+            | (rt2 << 10)
+            | (rn << 5)
+            | rt
     }
 
     fn svc(imm16: u16) -> u32 {
@@ -1118,6 +1180,48 @@ mod tests {
         assert_eq!(run_at(BASE, &words, BASE + 8, &mut state), 0);
         assert_eq!(state.x[0], 42);
         assert_eq!(state.pc, BASE + 4);
+    }
+
+    #[test]
+    fn load_store_pair_offset() {
+        let mut buf = Box::new([0u64; 4]);
+        let addr = buf.as_mut_ptr() as u64;
+        let words = [
+            movz(1, 0x1111),
+            movz(2, 0x2222),
+            ldp_stp(1, 2, 0, 2, 2, false, true), // stp x1, x2, [x0, #16]
+            ldp_stp(3, 4, 0, 2, 2, true, true),  // ldp x3, x4, [x0, #16]
+            b(0),
+        ];
+        let mut state = GuestState::default();
+        state.x[0] = addr;
+        assert_eq!(run(&words, &mut state), 0);
+        assert_eq!(buf[2], 0x1111);
+        assert_eq!(buf[3], 0x2222);
+        assert_eq!(state.x[3], 0x1111);
+        assert_eq!(state.x[4], 0x2222);
+        assert_eq!(state.x[0], addr);
+    }
+
+    #[test]
+    fn load_store_pair_pre_and_post_index() {
+        let mut buf = Box::new([0u64; 4]);
+        let addr = buf.as_mut_ptr() as u64;
+        let words = [
+            movz(1, 0x33),
+            movz(2, 0x44),
+            ldp_stp(1, 2, 0, -2, 3, false, true), // stp x1, x2, [x0, #-16]!
+            ldp_stp(3, 4, 0, 2, 1, true, true),   // ldp x3, x4, [x0], #16
+            b(0),
+        ];
+        let mut state = GuestState::default();
+        state.x[0] = addr + 16;
+        assert_eq!(run(&words, &mut state), 0);
+        assert_eq!(buf[0], 0x33);
+        assert_eq!(buf[1], 0x44);
+        assert_eq!(state.x[3], 0x33);
+        assert_eq!(state.x[4], 0x44);
+        assert_eq!(state.x[0], addr + 16);
     }
 
     #[test]

@@ -92,6 +92,16 @@ pub enum Insn {
         target: u64,
         rt: u8,
     },
+    LdpStp {
+        sf: bool,
+        load: bool,
+        /// 1 = post-index, 2 = signed offset (or non-temporal), 3 = pre-index.
+        mode: u8,
+        imm7: u8,
+        rt: u8,
+        rt2: u8,
+        rn: u8,
+    },
     Nop,
     Unsupported(u32),
 }
@@ -233,6 +243,24 @@ pub fn decode(word: u32, pc: u64) -> Insn {
         };
     }
 
+    // Load/store register pair (immediate, integer): opc 101 0 0 mode L imm7 Rt2 Rn Rt
+    if word & 0x3E00_0000 == 0x2800_0000 {
+        let opc = (word >> 30) & 0x3;
+        if opc == 0 || opc == 2 {
+            return Insn::LdpStp {
+                sf: opc == 2,
+                load: (word >> 22) & 1 != 0,
+                mode: ((word >> 23) & 0x3) as u8,
+                imm7: ((word >> 15) & 0x7F) as u8,
+                rt2: ((word >> 10) & 0x1F) as u8,
+                rn: ((word >> 5) & 0x1F) as u8,
+                rt: (word & 0x1F) as u8,
+            };
+        }
+        // FP/SIMD load/store pairs are not supported yet.
+        return Insn::Unsupported(word);
+    }
+
     // Load/store register (unsigned immediate): size 111 0 01 opc imm12 Rn Rt
     if word & 0x3F00_0000 == 0x3900_0000 {
         return Insn::LdrStrImm {
@@ -304,6 +332,36 @@ mod tests {
     fn decodes_ret_and_nop() {
         assert_eq!(decode(0xD65F_03C0, 0), Insn::Ret { rn: 30 });
         assert_eq!(decode(0xD503_201F, 0), Insn::Nop);
+    }
+
+    #[test]
+    fn decodes_load_store_pair() {
+        // stp x29, x30, [sp, #-16]!
+        assert_eq!(
+            decode(0xA9BF_7BFD, 0),
+            Insn::LdpStp {
+                sf: true,
+                load: false,
+                mode: 3,
+                imm7: 0x7E,
+                rt: 29,
+                rt2: 30,
+                rn: 31,
+            }
+        );
+        // ldp x29, x30, [sp], #16
+        assert_eq!(
+            decode(0xA8C1_7BFD, 0),
+            Insn::LdpStp {
+                sf: true,
+                load: true,
+                mode: 1,
+                imm7: 2,
+                rt: 29,
+                rt2: 30,
+                rn: 31,
+            }
+        );
     }
 
     #[test]
