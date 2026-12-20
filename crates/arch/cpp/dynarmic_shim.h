@@ -1,0 +1,57 @@
+#ifndef MACSANDBOX_DYNARMIC_SHIM_H
+#define MACSANDBOX_DYNARMIC_SHIM_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct DynShim DynShim;
+
+/* Result flags returned by dyn_shim_run. */
+#define DYN_HALT_SVC 1u
+#define DYN_HALT_EXCEPTION 2u
+#define DYN_HALT_FALLBACK 4u
+#define DYN_HALT_OTHER 8u
+
+DynShim *dyn_shim_create(void);
+void dyn_shim_destroy(DynShim *shim);
+
+void dyn_shim_get_gprs(const DynShim *shim, uint64_t out[31]);
+void dyn_shim_set_gprs(DynShim *shim, const uint64_t in[31]);
+uint64_t dyn_shim_get_sp(const DynShim *shim);
+void dyn_shim_set_sp(DynShim *shim, uint64_t value);
+uint64_t dyn_shim_get_pc(const DynShim *shim);
+void dyn_shim_set_pc(DynShim *shim, uint64_t value);
+uint32_t dyn_shim_get_pstate(const DynShim *shim);
+void dyn_shim_set_pstate(DynShim *shim, uint32_t value);
+
+void dyn_shim_get_vectors(const DynShim *shim, uint64_t out[64]);
+void dyn_shim_set_vectors(DynShim *shim, const uint64_t in[64]);
+uint32_t dyn_shim_get_fpcr(const DynShim *shim);
+void dyn_shim_set_fpcr(DynShim *shim, uint32_t value);
+uint32_t dyn_shim_get_fpsr(const DynShim *shim);
+void dyn_shim_set_fpsr(DynShim *shim, uint32_t value);
+
+uint64_t dyn_shim_get_tpidr_el0(const DynShim *shim);
+void dyn_shim_set_tpidr_el0(DynShim *shim, uint64_t value);
+uint64_t dyn_shim_get_tpidrro_el0(const DynShim *shim);
+void dyn_shim_set_tpidrro_el0(DynShim *shim, uint64_t value);
+
+/* Runs guest code until an SVC, an exception, or a fallback request. */
+uint32_t dyn_shim_run(DynShim *shim);
+
+uint32_t dyn_shim_last_svc(const DynShim *shim);
+int32_t dyn_shim_last_exception_kind(const DynShim *shim);
+uint64_t dyn_shim_last_exception_pc(const DynShim *shim);
+uint64_t dyn_shim_last_fallback_pc(const DynShim *shim);
+
+void dyn_shim_clear_cache(DynShim *shim);
+void dyn_shim_invalidate_cache_range(DynShim *shim, uint64_t start, uint64_t length);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MACSANDBOX_DYNARMIC_SHIM_H */

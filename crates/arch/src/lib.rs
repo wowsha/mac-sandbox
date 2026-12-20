@@ -1,8 +1,12 @@
-//! ARM64 guest architecture: decoder, JIT backend, and CPU state.
+//! ARM64 guest execution backed by the Eden Dynarmic A64 JIT (0BSD).
+//!
+//! `GuestState` is the canonical register state that the kernel layer reads
+//! and writes. `Executor` wraps one Dynarmic `Jit` instance through the C ABI
+//! shim in `cpp/` and synchronises `GuestState` around every run.
 
-pub mod a64;
-pub mod exec_mem;
-pub mod jit;
 pub mod state;
 
+mod dynarmic;
+
+pub use dynarmic::{ExecError, Executor, Halt};
 pub use state::GuestState;

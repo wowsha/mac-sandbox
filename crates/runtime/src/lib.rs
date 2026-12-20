@@ -1,22 +1,18 @@
-//! Sandbox runtime: maps a Mach-O image, compiles guest blocks with the JIT,
+//! Sandbox runtime: maps a Mach-O image, runs guest code on the Dynarmic JIT,
 //! and dispatches `svc` exits to the kernel layer.
 
-use std::collections::HashMap;
 use std::fmt;
 
-use macsandbox_arch::GuestState;
-use macsandbox_arch::jit::{CompileError, CompiledBlock, compile_block};
+use macsandbox_arch::{ExecError, Executor, GuestState, Halt};
 use macsandbox_kernel::{Kernel, KernelError, SyscallOutcome};
 use macsandbox_loader::{LoaderError, MachO};
 
 /// One running user-mode macOS sandbox.
 pub struct Sandbox {
     pub kernel: Kernel,
-    blocks: HashMap<u64, CompiledBlock>,
-    /// Print compiled blocks, branches and syscalls to stderr.
+    executor: Executor,
+    /// Print syscalls to stderr (and enable kernel tracing).
     pub trace: bool,
-    /// Optional limit on executed blocks (useful for runaway-guest tests).
-    pub max_blocks: Option<u64>,
 }
 
 impl Sandbox {
@@ -24,11 +20,11 @@ impl Sandbox {
     pub fn from_macho(macho: &MachO) -> Result<Self, RunError> {
         let mut kernel = Kernel::new();
         kernel.map_image(macho)?;
+        let executor = Executor::new()?;
         Ok(Self {
             kernel,
-            blocks: HashMap::new(),
+            executor,
             trace: false,
-            max_blocks: None,
         })
     }
 
@@ -38,55 +34,24 @@ impl Sandbox {
             pc: entry,
             ..Default::default()
         };
-        let mut executed: u64 = 0;
 
         loop {
-            if let Some(limit) = self.max_blocks
-                && executed >= limit
-            {
-                return Err(RunError::BlockLimit(limit));
-            }
-            executed += 1;
-
-            let pc = state.pc;
-            if !self.blocks.contains_key(&pc) {
-                let block = {
-                    let memory = &self.kernel.memory;
-                    compile_block(pc, |addr| memory.read_u32(addr))?
-                };
-                if self.trace {
-                    eprintln!(
-                        "[jit] compiled block at {pc:#x} ({} instructions)",
-                        block.instruction_count
-                    );
-                }
-                self.blocks.insert(pc, block);
-            }
-
-            let ret = self
-                .blocks
-                .get(&pc)
-                .expect("block was inserted above")
-                .call(&mut state);
-
-            match ret {
-                0 => {
-                    if self.trace {
-                        eprintln!("[jit] branch -> {:#x}", state.pc);
-                    }
-                }
-                1 => match self.kernel.handle_syscall(&mut state) {
+            match self.executor.run(&mut state) {
+                Halt::Svc { .. } => match self.kernel.handle_syscall(&mut state) {
                     SyscallOutcome::Continue => {}
                     SyscallOutcome::Exit(code) => return Ok(code),
                 },
-                other => return Err(RunError::BadBlockReturn(other)),
+                Halt::Exception { pc, kind } => {
+                    return Err(RunError::GuestException { pc, kind });
+                }
+                Halt::Fallback { pc } => return Err(RunError::UnsupportedInstruction { pc }),
+                Halt::Other(flags) => {
+                    return Err(RunError::Executor(format!(
+                        "unexpected Dynarmic halt flags {flags:#x}"
+                    )));
+                }
             }
         }
-    }
-
-    /// Number of blocks compiled so far.
-    pub fn compiled_blocks(&self) -> usize {
-        self.blocks.len()
     }
 }
 
@@ -95,9 +60,10 @@ impl Sandbox {
 pub enum RunError {
     Loader(LoaderError),
     Kernel(KernelError),
-    Compile(CompileError),
-    BadBlockReturn(u64),
-    BlockLimit(u64),
+    Exec(ExecError),
+    GuestException { pc: u64, kind: i32 },
+    UnsupportedInstruction { pc: u64 },
+    Executor(String),
 }
 
 impl fmt::Display for RunError {
@@ -105,9 +71,17 @@ impl fmt::Display for RunError {
         match self {
             RunError::Loader(e) => write!(f, "failed to load Mach-O image: {e}"),
             RunError::Kernel(e) => write!(f, "kernel setup failed: {e}"),
-            RunError::Compile(e) => write!(f, "JIT compilation failed: {e}"),
-            RunError::BadBlockReturn(v) => write!(f, "JIT block returned unexpected status {v}"),
-            RunError::BlockLimit(n) => write!(f, "guest exceeded the block limit of {n}"),
+            RunError::Exec(e) => write!(f, "{e}"),
+            RunError::GuestException { pc, kind } => {
+                write!(f, "guest raised JIT exception kind {kind} at {pc:#x}")
+            }
+            RunError::UnsupportedInstruction { pc } => {
+                write!(
+                    f,
+                    "guest executed an instruction needing interpreter fallback at {pc:#x}"
+                )
+            }
+            RunError::Executor(msg) => write!(f, "executor error: {msg}"),
         }
     }
 }
@@ -126,8 +100,8 @@ impl From<KernelError> for RunError {
     }
 }
 
-impl From<CompileError> for RunError {
-    fn from(e: CompileError) -> Self {
-        RunError::Compile(e)
+impl From<ExecError> for RunError {
+    fn from(e: ExecError) -> Self {
+        RunError::Exec(e)
     }
 }

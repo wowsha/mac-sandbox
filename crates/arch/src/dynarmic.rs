@@ -1,0 +1,209 @@
+//! ARM64 guest execution backed by the Eden Dynarmic A64 JIT (0BSD).
+//!
+//! `GuestState` is the canonical register state the kernel layer reads and
+//! writes. `Executor` wraps one Dynarmic `Jit` instance and synchronises
+//! `GuestState` in and out around every run. The C++ shim lives in `cpp/`.
+
+use std::fmt;
+
+use crate::GuestState;
+
+#[repr(C)]
+struct DynShim {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn dyn_shim_create() -> *mut DynShim;
+    fn dyn_shim_destroy(shim: *mut DynShim);
+
+    fn dyn_shim_get_gprs(shim: *const DynShim, out: *mut u64);
+    fn dyn_shim_set_gprs(shim: *mut DynShim, input: *const u64);
+    fn dyn_shim_get_sp(shim: *const DynShim) -> u64;
+    fn dyn_shim_set_sp(shim: *mut DynShim, value: u64);
+    fn dyn_shim_get_pc(shim: *const DynShim) -> u64;
+    fn dyn_shim_set_pc(shim: *mut DynShim, value: u64);
+    fn dyn_shim_get_pstate(shim: *const DynShim) -> u32;
+    fn dyn_shim_set_pstate(shim: *mut DynShim, value: u32);
+
+    fn dyn_shim_get_vectors(shim: *const DynShim, out: *mut u64);
+    fn dyn_shim_set_vectors(shim: *mut DynShim, input: *const u64);
+    fn dyn_shim_get_fpcr(shim: *const DynShim) -> u32;
+    fn dyn_shim_set_fpcr(shim: *mut DynShim, value: u32);
+    fn dyn_shim_get_fpsr(shim: *const DynShim) -> u32;
+    fn dyn_shim_set_fpsr(shim: *mut DynShim, value: u32);
+
+    fn dyn_shim_get_tpidr_el0(shim: *const DynShim) -> u64;
+    fn dyn_shim_set_tpidr_el0(shim: *mut DynShim, value: u64);
+    fn dyn_shim_get_tpidrro_el0(shim: *const DynShim) -> u64;
+    fn dyn_shim_set_tpidrro_el0(shim: *mut DynShim, value: u64);
+
+    fn dyn_shim_run(shim: *mut DynShim) -> u32;
+
+    fn dyn_shim_last_svc(shim: *const DynShim) -> u32;
+    fn dyn_shim_last_exception_kind(shim: *const DynShim) -> i32;
+    fn dyn_shim_last_exception_pc(shim: *const DynShim) -> u64;
+    fn dyn_shim_last_fallback_pc(shim: *const DynShim) -> u64;
+
+    fn dyn_shim_clear_cache(shim: *mut DynShim);
+    fn dyn_shim_invalidate_cache_range(shim: *mut DynShim, start: u64, length: u64);
+}
+
+const HALT_SVC: u32 = 1;
+const HALT_EXCEPTION: u32 = 2;
+const HALT_FALLBACK: u32 = 4;
+
+/// Why the JIT stopped running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Halt {
+    /// The guest executed an `svc`; `state.pc` is the next instruction.
+    Svc { imm: u32 },
+    /// The JIT reported an exception (unallocated encoding, breakpoint, ...).
+    Exception { pc: u64, kind: i32 },
+    /// The JIT asked for an interpreter fallback at `pc`.
+    Fallback { pc: u64 },
+    /// Any other halt reason.
+    Other(u32),
+}
+
+/// Errors from the executor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecError {
+    CreateFailed,
+}
+
+impl fmt::Display for ExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExecError::CreateFailed => write!(f, "could not create the Dynarmic JIT instance"),
+        }
+    }
+}
+
+impl std::error::Error for ExecError {}
+
+/// One Dynarmic JIT instance, owning its own register file and code cache.
+pub struct Executor {
+    shim: *mut DynShim,
+}
+
+// The executor is used from the thread that runs the sandbox.
+unsafe impl Send for Executor {}
+
+impl Executor {
+    /// Creates a new JIT instance. Call once per sandbox.
+    pub fn new() -> Result<Self, ExecError> {
+        let shim = unsafe { dyn_shim_create() };
+        if shim.is_null() {
+            return Err(ExecError::CreateFailed);
+        }
+        Ok(Self { shim })
+    }
+
+    /// Copies `state` into the JIT register file.
+    fn load(&mut self, state: &GuestState) {
+        unsafe {
+            dyn_shim_set_gprs(self.shim, state.x.as_ptr());
+            dyn_shim_set_sp(self.shim, state.sp);
+            dyn_shim_set_pc(self.shim, state.pc);
+            // Guest NZCV (bits 3..0) maps to PSTATE bits 31..28.
+            dyn_shim_set_pstate(self.shim, (state.nzcv & 0xF) << 28);
+        }
+    }
+
+    /// Copies the JIT register file back into `state`.
+    fn save(&mut self, state: &mut GuestState) {
+        unsafe {
+            dyn_shim_get_gprs(self.shim, state.x.as_mut_ptr());
+            state.sp = dyn_shim_get_sp(self.shim);
+            state.pc = dyn_shim_get_pc(self.shim);
+            state.nzcv = (dyn_shim_get_pstate(self.shim) >> 28) & 0xF;
+        }
+    }
+
+    /// Runs guest code until an SVC, an exception, or a fallback request.
+    ///
+    /// `state` is synchronised into the JIT before running and updated from
+    /// the JIT afterwards. FP/SIMD registers, FPCR/FPSR and TPIDR registers
+    /// live inside the JIT instance across calls.
+    pub fn run(&mut self, state: &mut GuestState) -> Halt {
+        self.load(state);
+        let flags = unsafe { dyn_shim_run(self.shim) };
+        self.save(state);
+
+        if flags & HALT_SVC != 0 {
+            let imm = unsafe { dyn_shim_last_svc(self.shim) };
+            return Halt::Svc { imm };
+        }
+        if flags & HALT_EXCEPTION != 0 {
+            let pc = unsafe { dyn_shim_last_exception_pc(self.shim) };
+            let kind = unsafe { dyn_shim_last_exception_kind(self.shim) };
+            return Halt::Exception { pc, kind };
+        }
+        if flags & HALT_FALLBACK != 0 {
+            let pc = unsafe { dyn_shim_last_fallback_pc(self.shim) };
+            return Halt::Fallback { pc };
+        }
+        Halt::Other(flags)
+    }
+
+    /// Reads the 32 128-bit FP/SIMD registers (pairs of u64 each).
+    pub fn vectors(&self) -> [u64; 64] {
+        let mut out = [0u64; 64];
+        unsafe { dyn_shim_get_vectors(self.shim, out.as_mut_ptr()) };
+        out
+    }
+
+    /// Writes the 32 128-bit FP/SIMD registers.
+    pub fn set_vectors(&mut self, vectors: &[u64; 64]) {
+        unsafe { dyn_shim_set_vectors(self.shim, vectors.as_ptr()) };
+    }
+
+    pub fn fpcr(&self) -> u32 {
+        unsafe { dyn_shim_get_fpcr(self.shim) }
+    }
+
+    pub fn set_fpcr(&mut self, value: u32) {
+        unsafe { dyn_shim_set_fpcr(self.shim, value) };
+    }
+
+    pub fn fpsr(&self) -> u32 {
+        unsafe { dyn_shim_get_fpsr(self.shim) }
+    }
+
+    pub fn set_fpsr(&mut self, value: u32) {
+        unsafe { dyn_shim_set_fpsr(self.shim, value) };
+    }
+
+    pub fn tpidr_el0(&self) -> u64 {
+        unsafe { dyn_shim_get_tpidr_el0(self.shim) }
+    }
+
+    pub fn set_tpidr_el0(&mut self, value: u64) {
+        unsafe { dyn_shim_set_tpidr_el0(self.shim, value) };
+    }
+
+    pub fn tpidrro_el0(&self) -> u64 {
+        unsafe { dyn_shim_get_tpidrro_el0(self.shim) }
+    }
+
+    pub fn set_tpidrro_el0(&mut self, value: u64) {
+        unsafe { dyn_shim_set_tpidrro_el0(self.shim, value) };
+    }
+
+    /// Discards all translated code.
+    pub fn clear_cache(&mut self) {
+        unsafe { dyn_shim_clear_cache(self.shim) };
+    }
+
+    /// Discards translated code covering `[start, start + length)`.
+    pub fn invalidate_cache_range(&mut self, start: u64, length: u64) {
+        unsafe { dyn_shim_invalidate_cache_range(self.shim, start, length) };
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        unsafe { dyn_shim_destroy(self.shim) };
+    }
+}

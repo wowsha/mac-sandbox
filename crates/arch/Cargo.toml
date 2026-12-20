@@ -3,5 +3,9 @@ name = "macsandbox-arch"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "build.rs"
 
 [dependencies]
+
+[build-dependencies]
+cc = "1"

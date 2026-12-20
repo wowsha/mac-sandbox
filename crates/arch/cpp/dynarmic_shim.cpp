@@ -1,0 +1,391 @@
+// C ABI shim over the Eden Dynarmic A64 JIT (0BSD).
+//
+// Guest virtual addresses are host addresses: the sandbox maps guest memory
+// one-to-one into its own address space, so the memory callbacks can read and
+// write through the guest address directly.
+
+#include "dynarmic_shim.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <memory>
+#include <new>
+#include <optional>
+
+#include <xbyak/xbyak.h>
+
+#include "dynarmic/interface/A64/a64.h"
+#include "dynarmic/interface/exclusive_monitor.h"
+#include "dynarmic/interface/halt_reason.h"
+
+namespace {
+
+using Dynarmic::A64::Jit;
+using Dynarmic::A64::UserCallbacks;
+using Dynarmic::A64::VAddr;
+using Dynarmic::A64::Vector;
+using Dynarmic::HaltReason;
+
+inline void *host_ptr(VAddr vaddr) {
+    return reinterpret_cast<void *>(static_cast<std::uintptr_t>(vaddr));
+}
+
+inline const void *host_cptr(VAddr vaddr) {
+    return reinterpret_cast<const void *>(static_cast<std::uintptr_t>(vaddr));
+}
+
+class ShimCallbacks final : public UserCallbacks {
+public:
+    Jit *jit = nullptr;
+    bool svc_pending = false;
+    std::uint32_t last_svc = 0;
+    bool exc_pending = false;
+    std::int32_t last_exc_kind = 0;
+    std::uint64_t last_exc_pc = 0;
+    bool fallback_pending = false;
+    std::uint64_t last_fallback_pc = 0;
+
+    // --- memory -----------------------------------------------------------
+
+    std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
+        std::uint32_t value = 0;
+        std::memcpy(&value, host_cptr(vaddr), sizeof(value));
+        return value;
+    }
+
+    std::uint8_t MemoryRead8(VAddr vaddr) override {
+        std::uint8_t value = 0;
+        std::memcpy(&value, host_cptr(vaddr), 1);
+        return value;
+    }
+
+    std::uint16_t MemoryRead16(VAddr vaddr) override {
+        std::uint16_t value = 0;
+        std::memcpy(&value, host_cptr(vaddr), 2);
+        return value;
+    }
+
+    std::uint32_t MemoryRead32(VAddr vaddr) override {
+        std::uint32_t value = 0;
+        std::memcpy(&value, host_cptr(vaddr), 4);
+        return value;
+    }
+
+    std::uint64_t MemoryRead64(VAddr vaddr) override {
+        std::uint64_t value = 0;
+        std::memcpy(&value, host_cptr(vaddr), 8);
+        return value;
+    }
+
+    Vector MemoryRead128(VAddr vaddr) override {
+        Vector value{};
+        std::memcpy(value.data(), host_cptr(vaddr), 16);
+        return value;
+    }
+
+    void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+        std::memcpy(host_ptr(vaddr), &value, 1);
+    }
+
+    void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+        std::memcpy(host_ptr(vaddr), &value, 2);
+    }
+
+    void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+        std::memcpy(host_ptr(vaddr), &value, 4);
+    }
+
+    void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+        std::memcpy(host_ptr(vaddr), &value, 8);
+    }
+
+    void MemoryWrite128(VAddr vaddr, Vector value) override {
+        std::memcpy(host_ptr(vaddr), value.data(), 16);
+    }
+
+    // Exclusive stores: single-threaded compare-and-write. They return true
+    // when the store completed and false when the reservation was lost.
+
+    bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value,
+                               std::uint8_t expected) override {
+        auto *p = static_cast<std::uint8_t *>(host_ptr(vaddr));
+        if (*p == expected) {
+            *p = value;
+            return true;
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value,
+                                std::uint16_t expected) override {
+        std::uint16_t current = 0;
+        std::memcpy(&current, host_cptr(vaddr), 2);
+        if (current == expected) {
+            std::memcpy(host_ptr(vaddr), &value, 2);
+            return true;
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value,
+                                std::uint32_t expected) override {
+        std::uint32_t current = 0;
+        std::memcpy(&current, host_cptr(vaddr), 4);
+        if (current == expected) {
+            std::memcpy(host_ptr(vaddr), &value, 4);
+            return true;
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value,
+                                std::uint64_t expected) override {
+        std::uint64_t current = 0;
+        std::memcpy(&current, host_cptr(vaddr), 8);
+        if (current == expected) {
+            std::memcpy(host_ptr(vaddr), &value, 8);
+            return true;
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive128(VAddr vaddr, Vector value,
+                                 Vector expected) override {
+        Vector current{};
+        std::memcpy(current.data(), host_cptr(vaddr), 16);
+        if (current == expected) {
+            std::memcpy(host_ptr(vaddr), value.data(), 16);
+            return true;
+        }
+        return false;
+    }
+
+    // --- execution events -------------------------------------------------
+
+    void InterpreterFallback(VAddr pc, size_t /*num_instructions*/) override {
+        fallback_pending = true;
+        last_fallback_pc = pc;
+        if (jit) {
+            jit->HaltExecution(HaltReason::UserDefined1);
+        }
+    }
+
+    void CallSVC(std::uint32_t swi) override {
+        last_svc = swi;
+        svc_pending = true;
+        if (jit) {
+            jit->HaltExecution(HaltReason::UserDefined1);
+        }
+    }
+
+    void ExceptionRaised(VAddr pc, Dynarmic::A64::Exception exception) override {
+        last_exc_pc = pc;
+        last_exc_kind = static_cast<std::int32_t>(exception);
+        exc_pending = true;
+        if (jit) {
+            jit->HaltExecution(HaltReason::UserDefined1);
+        }
+    }
+
+    // --- timing (cycle counting is disabled in the config) ----------------
+
+    void AddTicks(std::uint64_t /*ticks*/) override {}
+
+    std::uint64_t GetTicksRemaining() override { return 1000000; }
+
+    std::uint64_t GetCNTPCT() override { return 0; }
+};
+
+}  // namespace
+
+struct DynShim {
+    // Pointed to by the JIT for MSR/MRS TPIDR_EL0 and TPIDRRO_EL0; must stay
+    // alive for as long as `jit` does.
+    std::uint64_t tpidr_el0 = 0;
+    std::uint64_t tpidrro_el0 = 0;
+
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> monitor;
+    ShimCallbacks callbacks;
+    std::unique_ptr<Jit> jit;
+
+    DynShim() {
+        monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
+
+        Dynarmic::A64::UserConfig conf{};
+        conf.callbacks = &callbacks;
+        conf.processor_id = 0;
+        conf.global_monitor = monitor.get();
+        conf.enable_cycle_counting = false;
+        conf.define_unpredictable_behaviour = false;
+        conf.hook_data_cache_operations = false;
+        conf.hook_isb = false;
+        conf.hook_hint_instructions = false;
+        conf.tpidr_el0 = &tpidr_el0;
+        conf.tpidrro_el0 = &tpidrro_el0;
+        conf.code_cache_size = 128 * 1024 * 1024;
+
+        jit = std::make_unique<Jit>(conf);
+        callbacks.jit = jit.get();
+    }
+};
+
+extern "C" {
+
+DynShim *dyn_shim_create(void) {
+    try {
+        return new DynShim();
+    } catch (const Xbyak::Error &e) {
+        std::fprintf(stderr, "dynarmic_shim: xbyak error %d: %s\n", static_cast<int>(e), e.what());
+        return nullptr;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "dynarmic_shim: create failed: %s\n", e.what());
+        return nullptr;
+    } catch (...) {
+        std::fprintf(stderr, "dynarmic_shim: create failed: unknown exception\n");
+        return nullptr;
+    }
+}
+
+void dyn_shim_destroy(DynShim *shim) {
+    delete shim;
+}
+
+void dyn_shim_get_gprs(const DynShim *shim, std::uint64_t out[31]) {
+    if (!shim || !out) return;
+    const auto regs = shim->jit->GetRegisters();
+    std::memcpy(out, regs.data(), 31 * sizeof(std::uint64_t));
+}
+
+void dyn_shim_set_gprs(DynShim *shim, const std::uint64_t in[31]) {
+    if (!shim || !in) return;
+    std::array<std::uint64_t, 31> regs{};
+    std::memcpy(regs.data(), in, 31 * sizeof(std::uint64_t));
+    shim->jit->SetRegisters(regs);
+}
+
+std::uint64_t dyn_shim_get_sp(const DynShim *shim) {
+    return (shim && shim->jit) ? shim->jit->GetSP() : 0;
+}
+
+void dyn_shim_set_sp(DynShim *shim, std::uint64_t value) {
+    if (shim && shim->jit) shim->jit->SetSP(value);
+}
+
+std::uint64_t dyn_shim_get_pc(const DynShim *shim) {
+    return (shim && shim->jit) ? shim->jit->GetPC() : 0;
+}
+
+void dyn_shim_set_pc(DynShim *shim, std::uint64_t value) {
+    if (shim && shim->jit) shim->jit->SetPC(value);
+}
+
+std::uint32_t dyn_shim_get_pstate(const DynShim *shim) {
+    return (shim && shim->jit) ? shim->jit->GetPstate() : 0;
+}
+
+void dyn_shim_set_pstate(DynShim *shim, std::uint32_t value) {
+    if (shim && shim->jit) shim->jit->SetPstate(value);
+}
+
+void dyn_shim_get_vectors(const DynShim *shim, std::uint64_t out[64]) {
+    if (!shim || !out) return;
+    const auto vectors = shim->jit->GetVectors();
+    for (std::size_t i = 0; i < vectors.size(); ++i) {
+        out[i * 2] = vectors[i][0];
+        out[i * 2 + 1] = vectors[i][1];
+    }
+}
+
+void dyn_shim_set_vectors(DynShim *shim, const std::uint64_t in[64]) {
+    if (!shim || !in) return;
+    std::array<Vector, 32> vectors{};
+    for (std::size_t i = 0; i < vectors.size(); ++i) {
+        vectors[i][0] = in[i * 2];
+        vectors[i][1] = in[i * 2 + 1];
+    }
+    shim->jit->SetVectors(vectors);
+}
+
+std::uint32_t dyn_shim_get_fpcr(const DynShim *shim) {
+    return (shim && shim->jit) ? shim->jit->GetFpcr() : 0;
+}
+
+void dyn_shim_set_fpcr(DynShim *shim, std::uint32_t value) {
+    if (shim && shim->jit) shim->jit->SetFpcr(value);
+}
+
+std::uint32_t dyn_shim_get_fpsr(const DynShim *shim) {
+    return (shim && shim->jit) ? shim->jit->GetFpsr() : 0;
+}
+
+void dyn_shim_set_fpsr(DynShim *shim, std::uint32_t value) {
+    if (shim && shim->jit) shim->jit->SetFpsr(value);
+}
+
+std::uint64_t dyn_shim_get_tpidr_el0(const DynShim *shim) {
+    return shim ? shim->tpidr_el0 : 0;
+}
+
+void dyn_shim_set_tpidr_el0(DynShim *shim, std::uint64_t value) {
+    if (shim) shim->tpidr_el0 = value;
+}
+
+std::uint64_t dyn_shim_get_tpidrro_el0(const DynShim *shim) {
+    return shim ? shim->tpidrro_el0 : 0;
+}
+
+void dyn_shim_set_tpidrro_el0(DynShim *shim, std::uint64_t value) {
+    if (shim) shim->tpidrro_el0 = value;
+}
+
+std::uint32_t dyn_shim_run(DynShim *shim) {
+    if (!shim || !shim->jit) return DYN_HALT_OTHER;
+
+    for (;;) {
+        shim->callbacks.svc_pending = false;
+        shim->callbacks.exc_pending = false;
+        shim->callbacks.fallback_pending = false;
+
+        const auto reason = shim->jit->Run();
+        shim->jit->ClearHalt(HaltReason::UserDefined1);
+
+        if (shim->callbacks.svc_pending) return DYN_HALT_SVC;
+        if (shim->callbacks.exc_pending) return DYN_HALT_EXCEPTION;
+        if (shim->callbacks.fallback_pending) return DYN_HALT_FALLBACK;
+
+        if (static_cast<std::uint32_t>(reason) == 0) {
+            return DYN_HALT_OTHER;
+        }
+        // Some other halt (e.g. a cache invalidation notice): keep running.
+    }
+}
+
+std::uint32_t dyn_shim_last_svc(const DynShim *shim) {
+    return shim ? shim->callbacks.last_svc : 0;
+}
+
+std::int32_t dyn_shim_last_exception_kind(const DynShim *shim) {
+    return shim ? shim->callbacks.last_exc_kind : 0;
+}
+
+std::uint64_t dyn_shim_last_exception_pc(const DynShim *shim) {
+    return shim ? shim->callbacks.last_exc_pc : 0;
+}
+
+std::uint64_t dyn_shim_last_fallback_pc(const DynShim *shim) {
+    return shim ? shim->callbacks.last_fallback_pc : 0;
+}
+
+void dyn_shim_clear_cache(DynShim *shim) {
+    if (shim && shim->jit) shim->jit->ClearCache();
+}
+
+void dyn_shim_invalidate_cache_range(DynShim *shim, std::uint64_t start,
+                                      std::uint64_t length) {
+    if (shim && shim->jit) shim->jit->InvalidateCacheRange(start, static_cast<std::size_t>(length));
+}
+
+}  // extern "C"

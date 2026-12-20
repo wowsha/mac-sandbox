@@ -1,36 +1,21 @@
 //! `macsandbox-run`: runs one arm64 Mach-O image on the user-mode sandbox.
 //!
-//! Usage: macsandbox-run [--trace] [--max-blocks N] <image.macho>
+//! Usage: macsandbox-run [--trace] <image.macho>
 
 use std::process::ExitCode;
 
 use macsandbox_loader::MachO;
 use macsandbox_runtime::Sandbox;
 
-const USAGE: &str = "usage: macsandbox-run [--trace] [--max-blocks N] <image.macho>";
+const USAGE: &str = "usage: macsandbox-run [--trace] <image.macho>";
 
 fn main() -> ExitCode {
     let mut trace = false;
-    let mut max_blocks: Option<u64> = None;
     let mut path: Option<String> = None;
 
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--trace" => trace = true,
-            "--max-blocks" => {
-                let Some(value) = args.next() else {
-                    eprintln!("{USAGE}");
-                    return ExitCode::from(2);
-                };
-                match value.parse::<u64>() {
-                    Ok(n) => max_blocks = Some(n),
-                    Err(_) => {
-                        eprintln!("macsandbox-run: invalid --max-blocks value: {value}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -75,7 +60,6 @@ fn main() -> ExitCode {
     };
     sandbox.trace = trace;
     sandbox.kernel.trace = trace;
-    sandbox.max_blocks = max_blocks;
 
     match sandbox.run(entry) {
         Ok(code) => {
