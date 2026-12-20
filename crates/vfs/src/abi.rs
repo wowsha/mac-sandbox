@@ -1,0 +1,550 @@
+//! Darwin arm64 ABI facts for the VFS: errno values, open/fcntl flags,
+//! `struct stat64` (144 bytes on LP64), `struct dirent` (the LP64
+//! `direntry`, 1048 bytes with an 8-byte aligned `d_reclen`), mode/file-type
+//! bits, and directory-entry type codes.
+//!
+//! Values are ABI facts verified against the XNU reference headers
+//! (`bsd/sys/errno.h`, `bsd/sys/fcntl.h`, `bsd/sys/stat.h`,
+//! `bsd/sys/dirent.h`, `bsd/sys/_types/_s_ifmt.h`, `bsd/sys/unistd.h`);
+//! nothing here is copied from XNU source.
+
+// ---------------------------------------------------------------------------
+// errno values (bsd/sys/errno.h)
+// ---------------------------------------------------------------------------
+
+pub const EPERM: u64 = 1;
+pub const ENOENT: u64 = 2;
+pub const ESRCH: u64 = 3;
+pub const EINTR: u64 = 4;
+pub const EIO: u64 = 5;
+pub const ENXIO: u64 = 6;
+pub const E2BIG: u64 = 7;
+pub const ENOEXEC: u64 = 8;
+pub const EBADF: u64 = 9;
+pub const ECHILD: u64 = 10;
+pub const EDEADLK: u64 = 11;
+pub const ENOMEM: u64 = 12;
+pub const EACCES: u64 = 13;
+pub const EFAULT: u64 = 14;
+pub const ENOTBLK: u64 = 15;
+pub const EBUSY: u64 = 16;
+pub const EEXIST: u64 = 17;
+pub const EXDEV: u64 = 18;
+pub const ENODEV: u64 = 19;
+pub const ENOTDIR: u64 = 20;
+pub const EISDIR: u64 = 21;
+pub const EINVAL: u64 = 22;
+pub const ENFILE: u64 = 23;
+pub const EMFILE: u64 = 24;
+pub const ENOTTY: u64 = 25;
+pub const ETXTBSY: u64 = 26;
+pub const EFBIG: u64 = 27;
+pub const ENOSPC: u64 = 28;
+pub const ESPIPE: u64 = 29;
+pub const EROFS: u64 = 30;
+pub const EMLINK: u64 = 31;
+pub const EPIPE: u64 = 32;
+pub const EDOM: u64 = 33;
+pub const ERANGE: u64 = 34;
+pub const EAGAIN: u64 = 35;
+pub const EINPROGRESS: u64 = 36;
+pub const EALREADY: u64 = 37;
+pub const ENOTSOCK: u64 = 38;
+pub const EDESTADDRREQ: u64 = 39;
+pub const EMSGSIZE: u64 = 40;
+pub const EPROTOTYPE: u64 = 41;
+pub const ENOPROTOOPT: u64 = 42;
+pub const EPROTONOSUPPORT: u64 = 43;
+pub const ESOCKTNOSUPPORT: u64 = 44;
+pub const ENOTSUP: u64 = 45;
+pub const EPFNOSUPPORT: u64 = 46;
+pub const EAFNOSUPPORT: u64 = 47;
+pub const EADDRINUSE: u64 = 48;
+pub const EADDRNOTAVAIL: u64 = 49;
+pub const ENETDOWN: u64 = 50;
+pub const ENETUNREACH: u64 = 51;
+pub const ENETRESET: u64 = 52;
+pub const ECONNABORTED: u64 = 53;
+pub const ECONNRESET: u64 = 54;
+pub const ENOBUFS: u64 = 55;
+pub const EISCONN: u64 = 56;
+pub const ENOTCONN: u64 = 57;
+pub const ESHUTDOWN: u64 = 58;
+pub const ETOOMANYREFS: u64 = 59;
+pub const ETIMEDOUT: u64 = 60;
+pub const ECONNREFUSED: u64 = 61;
+pub const ELOOP: u64 = 62;
+pub const ENAMETOOLONG: u64 = 63;
+pub const EHOSTDOWN: u64 = 64;
+pub const EHOSTUNREACH: u64 = 65;
+pub const ENOTEMPTY: u64 = 66;
+pub const EPROCLIM: u64 = 67;
+pub const EUSERS: u64 = 68;
+pub const EDQUOT: u64 = 69;
+pub const ESTALE: u64 = 70;
+pub const EREMOTE: u64 = 71;
+pub const EBADRPC: u64 = 72;
+pub const ERPCMISMATCH: u64 = 73;
+pub const EPROGUNAVAIL: u64 = 74;
+pub const EPROGMISMATCH: u64 = 75;
+pub const EPROCUNAVAIL: u64 = 76;
+pub const ENOLCK: u64 = 77;
+pub const ENOSYS: u64 = 78;
+pub const EFTYPE: u64 = 79;
+pub const EAUTH: u64 = 80;
+pub const ENEEDAUTH: u64 = 81;
+pub const EPWROFF: u64 = 82;
+pub const EDEVERR: u64 = 83;
+pub const EOVERFLOW: u64 = 84;
+pub const EBADEXEC: u64 = 85;
+pub const EBADARCH: u64 = 86;
+pub const ESHLIBVERS: u64 = 87;
+pub const EBADMACHO: u64 = 88;
+pub const ECANCELED: u64 = 89;
+pub const EIDRM: u64 = 90;
+pub const ENOMSG: u64 = 91;
+pub const EILSEQ: u64 = 92;
+pub const ENOATTR: u64 = 93;
+pub const EBADMSG: u64 = 94;
+pub const EMULTIHOP: u64 = 95;
+pub const ENODATA: u64 = 96;
+pub const ENOLINK: u64 = 97;
+pub const ENOSR: u64 = 98;
+pub const ENOSTR: u64 = 99;
+pub const EPROTO: u64 = 100;
+pub const ETIME: u64 = 101;
+pub const EOPNOTSUPP: u64 = 102;
+pub const ENOPOLICY: u64 = 103;
+pub const ENOTRECOVERABLE: u64 = 104;
+pub const EOWNERDEAD: u64 = 105;
+pub const EQFULL: u64 = 106;
+pub const ENOTCAPABLE: u64 = 107;
+
+/// Human-readable name for a Darwin errno value (diagnostics/tests).
+pub fn errno_name(errno: u64) -> &'static str {
+    match errno {
+        EPERM => "EPERM",
+        ENOENT => "ENOENT",
+        ESRCH => "ESRCH",
+        EINTR => "EINTR",
+        EIO => "EIO",
+        ENXIO => "ENXIO",
+        EBADF => "EBADF",
+        EDEADLK => "EDEADLK",
+        ENOMEM => "ENOMEM",
+        EACCES => "EACCES",
+        EFAULT => "EFAULT",
+        EBUSY => "EBUSY",
+        EEXIST => "EEXIST",
+        EXDEV => "EXDEV",
+        ENODEV => "ENODEV",
+        ENOTDIR => "ENOTDIR",
+        EISDIR => "EISDIR",
+        EINVAL => "EINVAL",
+        ENFILE => "ENFILE",
+        EMFILE => "EMFILE",
+        ENOTTY => "ENOTTY",
+        EFBIG => "EFBIG",
+        ENOSPC => "ENOSPC",
+        ESPIPE => "ESPIPE",
+        EROFS => "EROFS",
+        EPIPE => "EPIPE",
+        EDOM => "EDOM",
+        ERANGE => "ERANGE",
+        EAGAIN => "EAGAIN",
+        ENOTSUP => "ENOTSUP",
+        ETIMEDOUT => "ETIMEDOUT",
+        ELOOP => "ELOOP",
+        ENAMETOOLONG => "ENAMETOOLONG",
+        ENOTEMPTY => "ENOTEMPTY",
+        EDQUOT => "EDQUOT",
+        ENOLCK => "ENOLCK",
+        ENOSYS => "ENOSYS",
+        EFTYPE => "EFTYPE",
+        EOVERFLOW => "EOVERFLOW",
+        ECANCELED => "ECANCELED",
+        EILSEQ => "EILSEQ",
+        ENOATTR => "ENOATTR",
+        ENOTCAPABLE => "ENOTCAPABLE",
+        _ => "?",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open(2) flags (bsd/sys/fcntl.h)
+// ---------------------------------------------------------------------------
+
+pub const O_RDONLY: i32 = 0x0000;
+pub const O_WRONLY: i32 = 0x0001;
+pub const O_RDWR: i32 = 0x0002;
+pub const O_ACCMODE: i32 = 0x0003;
+pub const O_NONBLOCK: i32 = 0x0000_0004;
+pub const O_APPEND: i32 = 0x0000_0008;
+pub const O_SHLOCK: i32 = 0x0000_0010;
+pub const O_EXLOCK: i32 = 0x0000_0020;
+pub const O_ASYNC: i32 = 0x0000_0040;
+pub const O_NOFOLLOW: i32 = 0x0000_0100;
+pub const O_CREAT: i32 = 0x0000_0200;
+pub const O_TRUNC: i32 = 0x0000_0400;
+pub const O_EXCL: i32 = 0x0000_0800;
+pub const O_EVTONLY: i32 = 0x0000_8000;
+pub const O_NOCTTY: i32 = 0x0002_0000;
+pub const O_DIRECTORY: i32 = 0x0010_0000;
+pub const O_SYMLINK: i32 = 0x0020_0000;
+pub const O_CLOEXEC: i32 = 0x0100_0000;
+pub const O_CLOFORK: i32 = 0x0800_0000;
+pub const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
+pub const O_EXEC: i32 = 0x4000_0000;
+pub const O_SEARCH: i32 = O_EXEC | O_DIRECTORY;
+
+// ---------------------------------------------------------------------------
+// fcntl(2) (bsd/sys/fcntl.h)
+// ---------------------------------------------------------------------------
+
+pub const F_DUPFD: i32 = 0;
+pub const F_GETFD: i32 = 1;
+pub const F_SETFD: i32 = 2;
+pub const F_GETFL: i32 = 3;
+pub const F_SETFL: i32 = 4;
+pub const F_GETOWN: i32 = 5;
+pub const F_SETOWN: i32 = 6;
+pub const F_GETLK: i32 = 7;
+pub const F_SETLK: i32 = 8;
+pub const F_SETLKW: i32 = 9;
+pub const F_SETLKWTIMEOUT: i32 = 10;
+pub const F_PREALLOCATE: i32 = 42;
+pub const F_RDADVISE: i32 = 44;
+pub const F_RDAHEAD: i32 = 45;
+pub const F_NOCACHE: i32 = 48;
+pub const F_LOG2PHYS: i32 = 49;
+pub const F_GETPATH: i32 = 50;
+pub const F_FULLFSYNC: i32 = 51;
+pub const F_GETPROTECTIONCLASS: i32 = 63;
+pub const F_SETPROTECTIONCLASS: i32 = 64;
+pub const F_GETLKPID: i32 = 66;
+pub const F_DUPFD_CLOEXEC: i32 = 67;
+pub const F_SETNOSIGPIPE: i32 = 73;
+pub const F_GETNOSIGPIPE: i32 = 74;
+pub const F_GETPROTECTIONLEVEL: i32 = 77;
+pub const F_OFD_SETLK: i32 = 90;
+pub const F_OFD_SETLKW: i32 = 91;
+pub const F_OFD_GETLK: i32 = 92;
+pub const F_OFD_SETLKWTIMEOUT: i32 = 93;
+pub const F_GETPATH_NOFIRMLINK: i32 = 102;
+
+/// `FD_CLOEXEC`: the only per-descriptor flag bit used on Darwin.
+pub const FD_CLOEXEC: u32 = 1;
+/// `FD_CLOFORK` (bsd/sys/fcntl_private.h).
+pub const FD_CLOFORK: u32 = 2;
+
+// ---------------------------------------------------------------------------
+// openat/fstatat/access flags
+// ---------------------------------------------------------------------------
+
+pub const AT_FDCWD: i32 = -2;
+pub const AT_EACCESS: i32 = 0x0010;
+pub const AT_SYMLINK_NOFOLLOW: i32 = 0x0020;
+pub const AT_SYMLINK_FOLLOW: i32 = 0x0040;
+pub const AT_REMOVEDIR: i32 = 0x0080;
+pub const AT_REALDEV: i32 = 0x0200;
+pub const AT_FDONLY: i32 = 0x0400;
+pub const AT_SYMLINK_NOFOLLOW_ANY: i32 = 0x0800;
+pub const AT_RESOLVE_BENEATH: i32 = 0x2000;
+
+/// `access(2)` amode bits (bsd/sys/unistd.h).
+pub const F_OK: i32 = 0;
+pub const X_OK: i32 = 1;
+pub const W_OK: i32 = 2;
+pub const R_OK: i32 = 4;
+
+// ---------------------------------------------------------------------------
+// lseek(2) whence (bsd/sys/unistd.h)
+// ---------------------------------------------------------------------------
+
+pub const SEEK_SET: i32 = 0;
+pub const SEEK_CUR: i32 = 1;
+pub const SEEK_END: i32 = 2;
+pub const SEEK_HOLE: i32 = 3;
+pub const SEEK_DATA: i32 = 4;
+
+// ---------------------------------------------------------------------------
+// File mode bits (bsd/sys/stat.h, bsd/sys/_types/_s_ifmt.h)
+// ---------------------------------------------------------------------------
+
+pub const S_IFMT: u16 = 0o170000;
+pub const S_IFIFO: u16 = 0o010000;
+pub const S_IFCHR: u16 = 0o020000;
+pub const S_IFDIR: u16 = 0o040000;
+pub const S_IFBLK: u16 = 0o060000;
+pub const S_IFREG: u16 = 0o100000;
+pub const S_IFLNK: u16 = 0o120000;
+pub const S_IFSOCK: u16 = 0o140000;
+pub const S_IFWHT: u16 = 0o160000;
+
+pub const S_IRUSR: u16 = 0o400;
+pub const S_IWUSR: u16 = 0o200;
+pub const S_IXUSR: u16 = 0o100;
+pub const S_IRGRP: u16 = 0o040;
+pub const S_IWGRP: u16 = 0o020;
+pub const S_IXGRP: u16 = 0o010;
+pub const S_IROTH: u16 = 0o004;
+pub const S_IWOTH: u16 = 0o002;
+pub const S_IXOTH: u16 = 0o001;
+
+/// `S_ISDIR(m)`-style type test on a raw `st_mode`.
+pub const fn is_dir_mode(mode: u16) -> bool {
+    mode & S_IFMT == S_IFDIR
+}
+
+// ---------------------------------------------------------------------------
+// Directory entry types (bsd/sys/dirent.h)
+// ---------------------------------------------------------------------------
+
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_FIFO: u8 = 1;
+pub const DT_CHR: u8 = 2;
+pub const DT_DIR: u8 = 4;
+pub const DT_BLK: u8 = 6;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+pub const DT_SOCK: u8 = 12;
+pub const DT_WHT: u8 = 14;
+
+/// `MAXPATHLEN` / `PATH_MAX` on Darwin.
+pub const MAXPATHLEN: usize = 1024;
+/// `NAME_MAX` on Darwin.
+pub const NAME_MAX: usize = 255;
+
+// ---------------------------------------------------------------------------
+// struct stat64 / struct stat (LP64, `__DARWIN_64_BIT_INO_T`)
+// ---------------------------------------------------------------------------
+//
+// Layout verified against bsd/sys/stat.h `__DARWIN_STRUCT_STAT64` on arm64:
+//
+//   0   dev_t      st_dev        i32
+//   4   mode_t     st_mode       u16
+//   6   nlink_t    st_nlink      u16
+//   8   ino64_t    st_ino        u64
+//   16  uid_t      st_uid        u32
+//   20  gid_t      st_gid        u32
+//   24  dev_t      st_rdev       i32
+//       (4 bytes padding)
+//   32  timespec   st_atimespec  { i64 sec, i64 nsec }
+//   48  timespec   st_mtimespec
+//   64  timespec   st_ctimespec
+//   80  timespec   st_birthtimespec
+//   96  off_t      st_size       i64
+//   104 blkcnt_t   st_blocks     i64
+//   112 blksize_t  st_blksize    i32
+//   116 uint32     st_flags      u32
+//   120 uint32     st_gen        u32
+//   124 int32      st_lspare     i32
+//   128 int64      st_qspare[2]  [i64; 2]
+//   = 144 bytes
+
+pub const STAT64_SIZE: usize = 144;
+
+pub const STAT64_OFF_DEV: usize = 0;
+pub const STAT64_OFF_MODE: usize = 4;
+pub const STAT64_OFF_NLINK: usize = 6;
+pub const STAT64_OFF_INO: usize = 8;
+pub const STAT64_OFF_UID: usize = 16;
+pub const STAT64_OFF_GID: usize = 20;
+pub const STAT64_OFF_RDEV: usize = 24;
+pub const STAT64_OFF_ATIME: usize = 32;
+pub const STAT64_OFF_ATIME_NSEC: usize = 40;
+pub const STAT64_OFF_MTIME: usize = 48;
+pub const STAT64_OFF_MTIME_NSEC: usize = 56;
+pub const STAT64_OFF_CTIME: usize = 64;
+pub const STAT64_OFF_CTIME_NSEC: usize = 72;
+pub const STAT64_OFF_BIRTHTIME: usize = 80;
+pub const STAT64_OFF_BIRTHTIME_NSEC: usize = 88;
+pub const STAT64_OFF_SIZE: usize = 96;
+pub const STAT64_OFF_BLOCKS: usize = 104;
+pub const STAT64_OFF_BLKSIZE: usize = 112;
+pub const STAT64_OFF_FLAGS: usize = 116;
+pub const STAT64_OFF_GEN: usize = 120;
+pub const STAT64_OFF_LSPARE: usize = 124;
+pub const STAT64_OFF_QSPARE: usize = 128;
+
+/// Darwin arm64 `struct stat` / `struct stat64` (both are this 144-byte
+/// 64-bit-inode layout; the kernel backs syscalls 188/189/190 and
+/// 338/339/340 with it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Stat64 {
+    pub st_dev: i32,
+    pub st_mode: u16,
+    pub st_nlink: u16,
+    pub st_ino: u64,
+    pub st_uid: u32,
+    pub st_gid: u32,
+    pub st_rdev: i32,
+    pub st_atime: i64,
+    pub st_atime_nsec: i64,
+    pub st_mtime: i64,
+    pub st_mtime_nsec: i64,
+    pub st_ctime: i64,
+    pub st_ctime_nsec: i64,
+    pub st_birthtime: i64,
+    pub st_birthtime_nsec: i64,
+    pub st_size: i64,
+    pub st_blocks: i64,
+    pub st_blksize: i32,
+    pub st_flags: u32,
+    pub st_gen: u32,
+    pub st_lspare: i32,
+    pub st_qspare: [i64; 2],
+}
+
+fn put_u16(out: &mut [u8], off: usize, v: u16) {
+    out[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut [u8], off: usize, v: u32) {
+    out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut [u8], off: usize, v: u64) {
+    out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+fn get_u16(src: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([src[off], src[off + 1]])
+}
+
+fn get_u32(src: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+}
+
+fn get_u64(src: &[u8], off: usize) -> u64 {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&src[off..off + 8]);
+    u64::from_le_bytes(b)
+}
+
+impl Stat64 {
+    /// Serializes the record in little-endian Darwin arm64 layout.
+    pub fn encode(&self) -> [u8; STAT64_SIZE] {
+        let mut out = [0u8; STAT64_SIZE];
+        put_u32(&mut out, STAT64_OFF_DEV, self.st_dev as u32);
+        put_u16(&mut out, STAT64_OFF_MODE, self.st_mode);
+        put_u16(&mut out, STAT64_OFF_NLINK, self.st_nlink);
+        put_u64(&mut out, STAT64_OFF_INO, self.st_ino);
+        put_u32(&mut out, STAT64_OFF_UID, self.st_uid);
+        put_u32(&mut out, STAT64_OFF_GID, self.st_gid);
+        put_u32(&mut out, STAT64_OFF_RDEV, self.st_rdev as u32);
+        put_u64(&mut out, STAT64_OFF_ATIME, self.st_atime as u64);
+        put_u64(&mut out, STAT64_OFF_ATIME_NSEC, self.st_atime_nsec as u64);
+        put_u64(&mut out, STAT64_OFF_MTIME, self.st_mtime as u64);
+        put_u64(&mut out, STAT64_OFF_MTIME_NSEC, self.st_mtime_nsec as u64);
+        put_u64(&mut out, STAT64_OFF_CTIME, self.st_ctime as u64);
+        put_u64(&mut out, STAT64_OFF_CTIME_NSEC, self.st_ctime_nsec as u64);
+        put_u64(&mut out, STAT64_OFF_BIRTHTIME, self.st_birthtime as u64);
+        put_u64(
+            &mut out,
+            STAT64_OFF_BIRTHTIME_NSEC,
+            self.st_birthtime_nsec as u64,
+        );
+        put_u64(&mut out, STAT64_OFF_SIZE, self.st_size as u64);
+        put_u64(&mut out, STAT64_OFF_BLOCKS, self.st_blocks as u64);
+        put_u32(&mut out, STAT64_OFF_BLKSIZE, self.st_blksize as u32);
+        put_u32(&mut out, STAT64_OFF_FLAGS, self.st_flags);
+        put_u32(&mut out, STAT64_OFF_GEN, self.st_gen);
+        put_u32(&mut out, STAT64_OFF_LSPARE, self.st_lspare as u32);
+        put_u64(&mut out, STAT64_OFF_QSPARE, self.st_qspare[0] as u64);
+        put_u64(&mut out, STAT64_OFF_QSPARE + 8, self.st_qspare[1] as u64);
+        out
+    }
+
+    /// Parses a little-endian Darwin arm64 `struct stat64` record.
+    pub fn decode(src: &[u8]) -> Option<Self> {
+        if src.len() < STAT64_SIZE {
+            return None;
+        }
+        Some(Self {
+            st_dev: get_u32(src, STAT64_OFF_DEV) as i32,
+            st_mode: get_u16(src, STAT64_OFF_MODE),
+            st_nlink: get_u16(src, STAT64_OFF_NLINK),
+            st_ino: get_u64(src, STAT64_OFF_INO),
+            st_uid: get_u32(src, STAT64_OFF_UID),
+            st_gid: get_u32(src, STAT64_OFF_GID),
+            st_rdev: get_u32(src, STAT64_OFF_RDEV) as i32,
+            st_atime: get_u64(src, STAT64_OFF_ATIME) as i64,
+            st_atime_nsec: get_u64(src, STAT64_OFF_ATIME_NSEC) as i64,
+            st_mtime: get_u64(src, STAT64_OFF_MTIME) as i64,
+            st_mtime_nsec: get_u64(src, STAT64_OFF_MTIME_NSEC) as i64,
+            st_ctime: get_u64(src, STAT64_OFF_CTIME) as i64,
+            st_ctime_nsec: get_u64(src, STAT64_OFF_CTIME_NSEC) as i64,
+            st_birthtime: get_u64(src, STAT64_OFF_BIRTHTIME) as i64,
+            st_birthtime_nsec: get_u64(src, STAT64_OFF_BIRTHTIME_NSEC) as i64,
+            st_size: get_u64(src, STAT64_OFF_SIZE) as i64,
+            st_blocks: get_u64(src, STAT64_OFF_BLOCKS) as i64,
+            st_blksize: get_u32(src, STAT64_OFF_BLKSIZE) as i32,
+            st_flags: get_u32(src, STAT64_OFF_FLAGS),
+            st_gen: get_u32(src, STAT64_OFF_GEN),
+            st_lspare: get_u32(src, STAT64_OFF_LSPARE) as i32,
+            st_qspare: [
+                get_u64(src, STAT64_OFF_QSPARE) as i64,
+                get_u64(src, STAT64_OFF_QSPARE + 8) as i64,
+            ],
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// struct dirent (LP64: `__DARWIN_STRUCT_DIRENTRY` / `struct direntry`)
+// ---------------------------------------------------------------------------
+//
+//   0   u64   d_ino
+//   8   u64   d_seekoff
+//   16  u16   d_reclen
+//   18  u16   d_namlen
+//   20  u8    d_type
+//   21  char  d_name[1024]   (MAXPATHLEN bytes, NUL terminated)
+//   sizeof = 1048 (8-byte aligned)
+//
+// Records in a getdirentries64 buffer are packed back-to-back with
+// `d_reclen` padded to an 8-byte boundary, mirroring XNU's `DIRENT64_LEN`:
+// `(sizeof(direntry) + namlen - (MAXPATHLEN - 1) + 7) & ~7`.
+
+pub const DIRENT64_OFF_INO: usize = 0;
+pub const DIRENT64_OFF_SEEKOFF: usize = 8;
+pub const DIRENT64_OFF_RECLEN: usize = 16;
+pub const DIRENT64_OFF_NAMELEN: usize = 18;
+pub const DIRENT64_OFF_TYPE: usize = 20;
+pub const DIRENT64_OFF_NAME: usize = 21;
+/// `sizeof(struct direntry)` on LP64 Darwin.
+pub const DIRENT64_SIZE: usize = 1048;
+/// Capacity of `d_name` (including the terminating NUL).
+pub const DIRENT64_NAME_CAPACITY: usize = MAXPATHLEN;
+
+/// Length of a dirent record for a name of `namlen` bytes, padded to 8 bytes.
+pub const fn dirent64_reclen(namlen: usize) -> usize {
+    (DIRENT64_SIZE + namlen - (MAXPATHLEN - 1) + 7) & !7
+}
+
+/// Encodes one directory entry into `out` (which must be at least
+/// [`dirent64_reclen`]`(name.len())` bytes) and returns the record length.
+/// Names longer than 1023 bytes are truncated.
+pub fn encode_dirent64(ino: u64, seekoff: u64, dtype: u8, name: &[u8], out: &mut [u8]) -> usize {
+    let namlen = name.len().min(DIRENT64_NAME_CAPACITY - 1);
+    let reclen = dirent64_reclen(namlen);
+    debug_assert!(out.len() >= reclen);
+    for b in &mut out[..reclen] {
+        *b = 0;
+    }
+    put_u64(out, DIRENT64_OFF_INO, ino);
+    put_u64(out, DIRENT64_OFF_SEEKOFF, seekoff);
+    put_u16(out, DIRENT64_OFF_RECLEN, reclen as u16);
+    put_u16(out, DIRENT64_OFF_NAMELEN, namlen as u16);
+    out[DIRENT64_OFF_TYPE] = dtype;
+    out[DIRENT64_OFF_NAME..DIRENT64_OFF_NAME + namlen].copy_from_slice(&name[..namlen]);
+    // d_name[namlen] is already 0 from the zero fill above.
+    reclen
+}
+
+/// `getdirentries64` treats buffers of at least this size as "extended":
+/// the kernel reserves the last 4 bytes for a flags word.
+pub const GETDIRENTRIES64_EXTENDED_BUFSIZE: usize = 1024;
+/// Flag written into the trailing 4 bytes of an extended buffer at EOF.
+pub const GETDIRENTRIES64_EOF: u32 = 1 << 0;

@@ -15,14 +15,118 @@ use crate::{Kernel, SyscallOutcome};
 impl Kernel {
     pub(crate) fn dispatch_bsd(&mut self, number: u16, state: &mut GuestState) -> SyscallOutcome {
         match number {
-            // -- process lifetime / console I/O (fs.rs holds the fd logic) --
+            // -- process lifetime / console + VFS I/O (fs.rs) --
             SYS_EXIT => SyscallOutcome::Exit(state.x[0] as i32),
-            SYS_READ => {
+            SYS_READ | SYS_READ_NOCANCEL => {
                 self.sys_read(state);
                 SyscallOutcome::Continue
             }
-            SYS_WRITE => {
+            SYS_WRITE | SYS_WRITE_NOCANCEL => {
                 self.sys_write(state);
+                SyscallOutcome::Continue
+            }
+            SYS_OPEN => {
+                self.sys_open(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_OPEN_NOCANCEL => {
+                self.sys_open(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_OPENAT => {
+                self.sys_openat(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_OPENAT_NOCANCEL => {
+                self.sys_openat(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_CLOSE => {
+                self.sys_close(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_CLOSE_NOCANCEL => {
+                self.sys_close(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_CHDIR | SYS_PTHREAD_CHDIR => {
+                self.sys_chdir(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FCHDIR | SYS_PTHREAD_FCHDIR => {
+                self.sys_fchdir(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ACCESS => {
+                self.sys_access(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FACCESSAT => {
+                self.sys_faccessat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_DUP => {
+                self.sys_dup(state);
+                SyscallOutcome::Continue
+            }
+            SYS_DUP2 => {
+                self.sys_dup2(state);
+                SyscallOutcome::Continue
+            }
+            SYS_IOCTL => {
+                self.sys_ioctl(state);
+                SyscallOutcome::Continue
+            }
+            SYS_READLINK => {
+                self.sys_readlink(state);
+                SyscallOutcome::Continue
+            }
+            SYS_READLINKAT => {
+                self.sys_readlinkat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETDTABLESIZE => {
+                self.sys_getdtablesize(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FCNTL | SYS_FCNTL_NOCANCEL => {
+                self.sys_fcntl(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FSYNC | SYS_FSYNC_NOCANCEL => {
+                self.sys_fsync(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PREAD | SYS_PREAD_NOCANCEL => {
+                self.sys_pread(state);
+                SyscallOutcome::Continue
+            }
+            SYS_STAT | SYS_STAT64 => {
+                self.sys_stat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FSTAT | SYS_FSTAT64 => {
+                self.sys_fstat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_LSTAT | SYS_LSTAT64 => {
+                self.sys_lstat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FSTATAT | SYS_FSTATAT64 => {
+                self.sys_fstatat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETDIRENTRIES => {
+                self.sys_getdirentries(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETDIRENTRIES64 => {
+                self.sys_getdirentries64(state);
+                SyscallOutcome::Continue
+            }
+            SYS_LSEEK => {
+                self.sys_lseek(state);
                 SyscallOutcome::Continue
             }
 

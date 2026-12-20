@@ -63,6 +63,7 @@ pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PO
 pub use crate::signals::{SigAction, SigAltStack, SignalState};
 pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
+pub use macsandbox_vfs::{Vfs, VfsError};
 
 /// Synthetic uptime base added to the monotonic clock so Mach time is never
 /// zero right after kernel creation (one second).
@@ -139,6 +140,10 @@ pub struct Kernel {
     pub ports: PortTable,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
+    /// Optional host-backed read-only VFS. Descriptors 0/1/2 stay console;
+    /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
+    /// their pre-VFS (no file system) behavior.
+    pub vfs: Option<Vfs>,
 
     // -- time --
     clock: ClockState,
@@ -186,6 +191,7 @@ impl Kernel {
             signals: SignalState::default(),
             ports: PortTable::new(),
             limits: limits::default_limits(),
+            vfs: None,
             clock: ClockState::new(),
             bsd_syscall_count: 0,
             mach_trap_count: 0,
@@ -210,6 +216,24 @@ impl Kernel {
             .unwrap_or("guest")
             .to_string();
         self.exec_path = path;
+    }
+
+    /// Attaches a host-backed read-only VFS; file syscalls then serve guest
+    /// paths from it via descriptors 3 and up.
+    pub fn attach_vfs(&mut self, vfs: Vfs) {
+        self.vfs = Some(vfs);
+    }
+
+    /// Creates a kernel with `vfs` already attached.
+    pub fn with_vfs(vfs: Vfs) -> Self {
+        let mut kernel = Self::new();
+        kernel.vfs = Some(vfs);
+        kernel
+    }
+
+    /// Current guest working directory in the attached VFS, if any.
+    pub fn getcwd(&self) -> Option<&str> {
+        self.vfs.as_ref().map(|vfs| vfs.getcwd())
     }
 
     /// Maps every segment of a Mach-O image into guest memory.

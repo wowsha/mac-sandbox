@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 macsandbox-arch = { workspace = true }
 macsandbox-loader = { workspace = true }
+macsandbox-vfs = { workspace = true }

@@ -1,0 +1,1471 @@
+//! Host-backed read-only Darwin VFS for the macsandbox guest.
+//!
+//! A [`Vfs`] serves a guest path namespace (`/System`, `/usr`, `/bin`,
+//! `/private`, ...) from a host root directory (the extracted macOS system
+//! tree). The base tree is strictly read-only: opens requesting write access
+//! to host-backed files fail with `EROFS`. A small synthetic `/dev` provides
+//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
+//!
+//! * File descriptors are allocated from 3 upward; 0/1/2 are reserved for the
+//!   kernel's console streams.
+//! * Guest paths are resolved component-by-component against the guest
+//!   namespace, so `..` can never climb above `/` and host symlinks whose
+//!   targets are absolute or relative are re-rooted inside the host base
+//!   directory. Symlinks that were flattened into small text files by a
+//!   Windows extraction are followed on a best-effort basis.
+//! * [`abi`] holds the Darwin arm64 layout facts: errno values, open/fcntl
+//!   flags, the 144-byte `struct stat64`, and the 1048-byte LP64
+//!   `struct dirent` record with its 8-byte aligned `d_reclen` packing.
+//!
+//! Our code is original MIT; the layout facts come from the ABI headers.
+
+pub mod abi;
+
+#[cfg(test)]
+mod tests;
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::abi::*;
+
+/// First descriptor number handed out by the VFS (0/1/2 are the console).
+pub const FIRST_FD: i32 = 3;
+/// Per-process descriptor cap used for allocation (matches the classic
+/// Darwin hard-ish table size used by the sandbox).
+pub const MAX_OPEN_FDS: i32 = 1024;
+/// Synthetic device id reported in `st_dev` for the read-only tree.
+pub const ROOT_DEV: i32 = 0x0100_0001;
+/// Maximum number of symlinks followed while resolving one path.
+pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Nominal block size reported in `st_blksize` and used for `st_blocks`.
+const IO_BLOCK_SIZE: i64 = 4096;
+
+/// An error carrying a Darwin errno value (see [`abi`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VfsError(u64);
+
+impl VfsError {
+    pub const fn new(errno: u64) -> Self {
+        Self(errno)
+    }
+
+    /// The positive Darwin errno (`ENOENT`, `EBADF`, ...).
+    pub const fn errno(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for VfsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}({})", errno_name(self.0), self.0)
+    }
+}
+
+impl std::error::Error for VfsError {}
+
+const fn err(errno: u64) -> VfsError {
+    VfsError(errno)
+}
+
+fn io_err(e: io::Error) -> VfsError {
+    VfsError(map_io_error(&e))
+}
+
+fn map_io_error(e: &io::Error) -> u64 {
+    if let Some(code) = e.raw_os_error() {
+        // Host errnos that coincide with Darwin's for the common cases.
+        match code {
+            2 => return ENOENT,
+            13 => return EACCES,
+            17 => return EEXIST,
+            20 => return ENOTDIR,
+            21 => return EISDIR,
+            22 => return EINVAL,
+            28 => return ENOSPC,
+            30 => return EROFS,
+            39 => return ENAMETOOLONG,
+            40 => return ELOOP,
+            78 => return ENOSYS,
+            _ => {}
+        }
+    }
+    match e.kind() {
+        io::ErrorKind::NotFound => ENOENT,
+        io::ErrorKind::PermissionDenied => EACCES,
+        io::ErrorKind::AlreadyExists => EEXIST,
+        io::ErrorKind::NotADirectory => ENOTDIR,
+        io::ErrorKind::IsADirectory => EISDIR,
+        io::ErrorKind::InvalidInput => EINVAL,
+        io::ErrorKind::Unsupported => ENOTSUP,
+        _ => EIO,
+    }
+}
+
+/// Result of one `getdirentries64` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirEntries {
+    /// Number of bytes of directory entries written into the caller buffer.
+    pub bytes: usize,
+    /// Cookie/offset at which this call started (XNU's `*position` out value).
+    pub position: i64,
+    /// True when the end of the directory stream was reached.
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevKind {
+    Null,
+    Zero,
+    Urandom,
+    Random,
+}
+
+impl DevKind {
+    /// Devices in sorted name order.
+    const SORTED: [DevKind; 4] = [
+        DevKind::Null,
+        DevKind::Random,
+        DevKind::Urandom,
+        DevKind::Zero,
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "null" => Some(Self::Null),
+            "zero" => Some(Self::Zero),
+            "urandom" => Some(Self::Urandom),
+            "random" => Some(Self::Random),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Zero => "zero",
+            Self::Urandom => "urandom",
+            Self::Random => "random",
+        }
+    }
+
+    fn rdev(self) -> i32 {
+        match self {
+            Self::Null => 0x0300_0002,
+            Self::Zero => 0x0300_0003,
+            Self::Urandom => 0x0300_0004,
+            Self::Random => 0x0300_0005,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+fn host_kind(meta: &fs::Metadata) -> HostKind {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        HostKind::Symlink
+    } else if ft.is_dir() {
+        HostKind::Dir
+    } else if ft.is_file() {
+        HostKind::File
+    } else {
+        HostKind::Other
+    }
+}
+
+/// A resolved guest path.
+enum Resolved {
+    Host {
+        host: PathBuf,
+        guest: String,
+        meta: fs::Metadata,
+        kind: HostKind,
+    },
+    Dev {
+        kind: DevKind,
+        guest: String,
+    },
+    DevDir {
+        guest: String,
+    },
+}
+
+/// One cached directory entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirEntryItem {
+    name: String,
+    ino: u64,
+    dtype: u8,
+}
+
+enum Kind {
+    File(fs::File),
+    Dir(Vec<DirEntryItem>),
+    Dev(DevKind),
+}
+
+#[derive(Clone, Copy)]
+enum ReadTarget {
+    File,
+    Dir,
+    Dev(DevKind),
+}
+
+/// An open file description: offset, status flags, and object identity are
+/// shared by descriptors created with `dup`/`dup2`/`F_DUPFD*`.
+struct OpenFile {
+    kind: Kind,
+    offset: i64,
+    /// Status flags returned by `F_GETFL` (access mode plus status bits).
+    flags: i32,
+    /// Resolved guest path of the opened object.
+    guest_path: String,
+    /// Metadata snapshot returned by `fstat`.
+    stat: Stat64,
+}
+
+impl OpenFile {
+    fn access_mode(&self) -> i32 {
+        self.flags & O_ACCMODE
+    }
+
+    fn read_target(&self) -> ReadTarget {
+        match &self.kind {
+            Kind::File(_) => ReadTarget::File,
+            Kind::Dir(_) => ReadTarget::Dir,
+            Kind::Dev(dev) => ReadTarget::Dev(*dev),
+        }
+    }
+}
+
+/// A descriptor-table slot: shared open file description plus per-descriptor
+/// flags (`FD_CLOEXEC`, `FD_CLOFORK`).
+struct FdEntry {
+    file: Rc<RefCell<OpenFile>>,
+    fd_flags: u32,
+}
+
+/// Host-backed read-only virtual file system with a per-process descriptor
+/// table, guest cwd, and synthetic `/dev` devices.
+pub struct Vfs {
+    root: PathBuf,
+    /// Absolute normalized guest working directory (`"/"` initially).
+    cwd: String,
+    /// Open descriptors; numbers start at [`FIRST_FD`].
+    fds: BTreeMap<i32, FdEntry>,
+    rng_state: u64,
+}
+
+impl Vfs {
+    /// Creates a VFS rooted at `base_dir` (the extracted macOS system tree).
+    /// The root is canonicalized when possible; the host tree is never
+    /// modified.
+    pub fn new(base_dir: PathBuf) -> Self {
+        let root = fs::canonicalize(&base_dir).unwrap_or(base_dir);
+        let addr = &root as *const PathBuf as usize as u64;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678_9abc_def0);
+        let seed = now ^ ((std::process::id() as u64) << 32) ^ addr.rotate_left(17);
+        Self {
+            root,
+            cwd: "/".to_string(),
+            fds: BTreeMap::new(),
+            rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
+        }
+    }
+
+    /// Host base directory backing the guest root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Current guest working directory (always an absolute normalized path).
+    pub fn getcwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// True when `fd` is an open VFS descriptor.
+    pub fn is_open(&self, fd: i32) -> bool {
+        self.fds.contains_key(&fd)
+    }
+
+    /// Guest path of an open descriptor, if it is still open.
+    pub fn fd_path(&self, fd: i32) -> Option<String> {
+        self.fds
+            .get(&fd)
+            .map(|entry| entry.file.borrow().guest_path.clone())
+    }
+
+    fn file_of(&self, fd: i32) -> Result<Rc<RefCell<OpenFile>>, VfsError> {
+        self.fds
+            .get(&fd)
+            .map(|entry| Rc::clone(&entry.file))
+            .ok_or(err(EBADF))
+    }
+
+    // -- path helpers -------------------------------------------------------
+
+    fn split_guest(path: &str) -> Vec<String> {
+        path.split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn host_path(&self, comps: &[String]) -> PathBuf {
+        let mut p = self.root.clone();
+        for c in comps {
+            p.push(c);
+        }
+        p
+    }
+
+    fn base_from_dirfd(&self, dirfd: i32, path: &str) -> Result<Vec<String>, VfsError> {
+        if path.starts_with('/') {
+            return Ok(Vec::new());
+        }
+        if dirfd == AT_FDCWD {
+            return Ok(Self::split_guest(&self.cwd));
+        }
+        let of = self.file_of(dirfd)?;
+        let of = of.borrow();
+        if !matches!(of.kind, Kind::Dir(_)) {
+            return Err(err(ENOTDIR));
+        }
+        Ok(Self::split_guest(&of.guest_path))
+    }
+
+    fn validate_component(comp: &str) -> Result<(), VfsError> {
+        if comp.len() > NAME_MAX {
+            return Err(err(ENAMETOOLONG));
+        }
+        if comp.as_bytes().contains(&0) {
+            return Err(err(EINVAL));
+        }
+        #[cfg(windows)]
+        {
+            // Never let a guest component be interpreted as a drive prefix,
+            // UNC separator, or alternate data stream by the host.
+            if comp.contains(':') || comp.contains('\\') {
+                return Err(err(ENOENT));
+            }
+            if comp
+                .chars()
+                .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+            {
+                return Err(err(ENOENT));
+            }
+        }
+        Ok(())
+    }
+
+    fn splice_target(
+        &self,
+        cur: &mut Vec<String>,
+        pending: &mut VecDeque<String>,
+        target: &str,
+        symlinks: &mut usize,
+    ) -> Result<(), VfsError> {
+        *symlinks += 1;
+        if *symlinks > MAX_SYMLINK_DEPTH {
+            return Err(err(ELOOP));
+        }
+        if target.is_empty() {
+            return Err(err(ENOENT));
+        }
+        if target.len() >= MAXPATHLEN {
+            return Err(err(ENAMETOOLONG));
+        }
+        if target.starts_with('/') {
+            cur.clear();
+        } else {
+            cur.pop();
+        }
+        for c in target.split('/').filter(|s| !s.is_empty()).rev() {
+            pending.push_front(c.to_string());
+        }
+        Ok(())
+    }
+
+    /// Resolves `path` against `base` within the guest namespace.
+    fn resolve(
+        &self,
+        base: &[String],
+        path: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<Resolved, VfsError> {
+        if path.is_empty() {
+            return Err(err(ENOENT));
+        }
+        if path.as_bytes().contains(&0) {
+            return Err(err(EINVAL));
+        }
+        if path.len() >= MAXPATHLEN {
+            return Err(err(ENAMETOOLONG));
+        }
+        let mut cur: Vec<String> = if path.starts_with('/') {
+            Vec::new()
+        } else {
+            base.to_vec()
+        };
+        let mut pending: VecDeque<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        let mut symlinks = 0usize;
+
+        while let Some(comp) = pending.pop_front() {
+            if comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                // Clamp at the guest root; `..` can never escape the base.
+                cur.pop();
+                continue;
+            }
+            Self::validate_component(&comp)?;
+            cur.push(comp);
+
+            // Synthetic /dev subtree takes precedence over the host tree.
+            if cur.first().map(String::as_str) == Some("dev") {
+                match cur.len() {
+                    1 => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    2 => {
+                        if DevKind::from_name(&cur[1]).is_none() {
+                            return Err(err(ENOENT));
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                        return Err(err(ENOTDIR));
+                    }
+                    _ => return Err(err(ENOTDIR)),
+                }
+            }
+
+            let host = self.host_path(&cur);
+            let is_last = pending.is_empty();
+            let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                if no_follow_any {
+                    return Err(err(ELOOP));
+                }
+                if follow_final || !is_last {
+                    let target = fs::read_link(&host).map_err(io_err)?;
+                    let target = target.to_string_lossy().into_owned();
+                    self.splice_target(&mut cur, &mut pending, &target, &mut symlinks)?;
+                    continue;
+                }
+            }
+            if !is_last && !ft.is_dir() {
+                // Windows-extracted trees may contain a regular file whose
+                // contents are the target of what was originally a symlink.
+                if ft.is_file()
+                    && let Some(target) = soft_link_target(&host, &meta)
+                {
+                    if no_follow_any {
+                        return Err(err(ELOOP));
+                    }
+                    self.splice_target(&mut cur, &mut pending, &target, &mut symlinks)?;
+                    continue;
+                }
+                return Err(err(ENOTDIR));
+            }
+        }
+
+        if cur.first().map(String::as_str) == Some("dev") {
+            if cur.len() == 1 {
+                return Ok(Resolved::DevDir {
+                    guest: "/dev".to_string(),
+                });
+            }
+            if cur.len() == 2 {
+                return match DevKind::from_name(&cur[1]) {
+                    Some(kind) => Ok(Resolved::Dev {
+                        kind,
+                        guest: format!("/dev/{}", cur[1]),
+                    }),
+                    None => Err(err(ENOENT)),
+                };
+            }
+            return Err(err(ENOTDIR));
+        }
+        let host = self.host_path(&cur);
+        let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+        let guest = guest_string(&cur);
+        let kind = host_kind(&meta);
+        Ok(Resolved::Host {
+            host,
+            guest,
+            meta,
+            kind,
+        })
+    }
+
+    fn resolve_from_cwd(&self, path: &str, follow_final: bool) -> Result<Resolved, VfsError> {
+        let base = Self::split_guest(&self.cwd);
+        self.resolve(&base, path, follow_final, false)
+    }
+
+    // -- metadata synthesis -------------------------------------------------
+
+    fn stat_for_resolved(&self, resolved: &Resolved) -> Stat64 {
+        match resolved {
+            Resolved::Host {
+                guest, meta, kind, ..
+            } => stat_from_host(guest, meta, *kind),
+            Resolved::Dev { kind, guest } => Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_ino: inode_of(guest),
+                st_rdev: kind.rdev(),
+                st_blksize: IO_BLOCK_SIZE as i32,
+                ..Default::default()
+            },
+            Resolved::DevDir { guest } => synthetic_dir_stat(guest),
+        }
+    }
+
+    fn list_dir_items(&self, comps: &[String], guest: &str) -> Result<Vec<DirEntryItem>, VfsError> {
+        let mut items = Vec::new();
+        items.push(DirEntryItem {
+            name: ".".to_string(),
+            ino: inode_of(guest),
+            dtype: DT_DIR,
+        });
+        items.push(DirEntryItem {
+            name: "..".to_string(),
+            ino: inode_of(&parent_of(guest)),
+            dtype: DT_DIR,
+        });
+
+        let mut children: Vec<DirEntryItem> = Vec::new();
+        if guest == "/dev" {
+            for dev in DevKind::SORTED {
+                let name = dev.name().to_string();
+                let child_guest = format!("/dev/{name}");
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name,
+                    dtype: DT_CHR,
+                });
+            }
+        } else {
+            let host = self.host_path(comps);
+            let rd = fs::read_dir(&host).map_err(io_err)?;
+            let mut names: Vec<String> = Vec::new();
+            for ent in rd {
+                let ent = ent.map_err(io_err)?;
+                names.push(ent.file_name().to_string_lossy().into_owned());
+            }
+            if guest == "/" {
+                // /dev is always the synthetic device directory.
+                names.retain(|n| n != "dev");
+                names.push("dev".to_string());
+            }
+            names.sort();
+            names.dedup();
+            for name in names {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child_guest = join_guest(guest, &name);
+                if child_guest == "/dev" {
+                    children.push(DirEntryItem {
+                        ino: inode_of("/dev"),
+                        name,
+                        dtype: DT_DIR,
+                    });
+                    continue;
+                }
+                let dtype = match fs::symlink_metadata(host.join(&name)) {
+                    Ok(meta) => dtype_from_meta(&meta),
+                    Err(_) => DT_UNKNOWN,
+                };
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name,
+                    dtype,
+                });
+            }
+        }
+        items.extend(children);
+        Ok(items)
+    }
+
+    fn alloc_fd_from(&self, min: i32) -> Result<i32, VfsError> {
+        for fd in min.max(FIRST_FD)..MAX_OPEN_FDS {
+            if !self.fds.contains_key(&fd) {
+                return Ok(fd);
+            }
+        }
+        Err(err(EMFILE))
+    }
+
+    // -- open / close / dup -------------------------------------------------
+
+    /// `open(path, flags)`: opens a file, directory, or synthetic device
+    /// relative to the guest cwd. Write access to host-backed objects fails
+    /// with `EROFS`.
+    pub fn open(&mut self, path: &str, flags: i32) -> Result<i32, VfsError> {
+        let base = Self::split_guest(&self.cwd);
+        self.open_resolved(&base, path, flags)
+    }
+
+    /// `openat(dirfd, path, flags)`: `dirfd` is `AT_FDCWD` or an open
+    /// directory descriptor; absolute paths ignore `dirfd`.
+    pub fn openat(&mut self, dirfd: i32, path: &str, flags: i32) -> Result<i32, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        self.open_resolved(&base, path, flags)
+    }
+
+    fn open_resolved(&mut self, base: &[String], path: &str, flags: i32) -> Result<i32, VfsError> {
+        let accmode = flags & O_ACCMODE;
+        if accmode == O_ACCMODE {
+            return Err(err(EINVAL));
+        }
+        let write_intent = accmode != O_RDONLY;
+        let no_follow_any = flags & O_NOFOLLOW_ANY != 0;
+        let follow_final = flags & O_NOFOLLOW == 0;
+
+        let resolved = match self.resolve(base, path, follow_final, no_follow_any) {
+            Ok(r) => r,
+            Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => return Err(err(EROFS)),
+            Err(e) => return Err(e),
+        };
+
+        if matches!(
+            &resolved,
+            Resolved::Host {
+                kind: HostKind::Symlink,
+                ..
+            }
+        ) {
+            if flags & O_SYMLINK == 0 {
+                return Err(err(ELOOP));
+            }
+            // Opening the symlink object itself is not supported.
+            return Err(err(ENOTSUP));
+        }
+
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        let is_dir = matches!(&resolved, Resolved::DevDir { .. })
+            || matches!(
+                &resolved,
+                Resolved::Host {
+                    kind: HostKind::Dir,
+                    ..
+                }
+            );
+        let is_dev = matches!(&resolved, Resolved::Dev { .. });
+
+        if write_intent {
+            if is_dir {
+                return Err(err(EISDIR));
+            }
+            if !is_dev {
+                return Err(err(EROFS));
+            }
+        }
+        if flags & O_TRUNC != 0 && !is_dev {
+            if is_dir {
+                return Err(err(EISDIR));
+            }
+            return Err(err(EROFS));
+        }
+        if flags & O_DIRECTORY != 0 && !is_dir {
+            return Err(err(ENOTDIR));
+        }
+
+        let stat = self.stat_for_resolved(&resolved);
+        let (kind, guest_path) = match resolved {
+            Resolved::Host {
+                host, guest, kind, ..
+            } => match kind {
+                HostKind::Dir => {
+                    let comps = Self::split_guest(&guest);
+                    let entries = self.list_dir_items(&comps, &guest)?;
+                    (Kind::Dir(entries), guest)
+                }
+                HostKind::File | HostKind::Other => {
+                    let file = fs::File::open(&host).map_err(io_err)?;
+                    (Kind::File(file), guest)
+                }
+                HostKind::Symlink => return Err(err(ELOOP)),
+            },
+            Resolved::Dev { kind: dev, guest } => (Kind::Dev(dev), guest),
+            Resolved::DevDir { guest } => {
+                let comps = Self::split_guest(&guest);
+                let entries = self.list_dir_items(&comps, &guest)?;
+                (Kind::Dir(entries), guest)
+            }
+        };
+
+        let status_flags = flags
+            & (O_ACCMODE
+                | O_NONBLOCK
+                | O_APPEND
+                | O_SHLOCK
+                | O_EXLOCK
+                | O_ASYNC
+                | O_EVTONLY
+                | O_DIRECTORY);
+        let mut fd_flags = 0u32;
+        if flags & O_CLOEXEC != 0 {
+            fd_flags |= FD_CLOEXEC;
+        }
+        if flags & O_CLOFORK != 0 {
+            fd_flags |= FD_CLOFORK;
+        }
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(OpenFile {
+                    kind,
+                    offset: 0,
+                    flags: status_flags,
+                    guest_path,
+                    stat,
+                })),
+                fd_flags,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
+    /// file description once its last descriptor is closed).
+    pub fn close(&mut self, fd: i32) -> Result<(), VfsError> {
+        self.fds.remove(&fd).map(|_| ()).ok_or(err(EBADF))
+    }
+
+    /// `dup(fd)`: duplicates to the lowest free descriptor (>= 3); the new
+    /// descriptor has `FD_CLOEXEC` cleared and shares the open file
+    /// description (and therefore its offset and status flags).
+    pub fn dup(&mut self, fd: i32) -> Result<i32, VfsError> {
+        let file = self.file_of(fd)?;
+        let newfd = self.alloc_fd_from(FIRST_FD)?;
+        self.fds.insert(newfd, FdEntry { file, fd_flags: 0 });
+        Ok(newfd)
+    }
+
+    /// `dup2(from, to)`: duplicates `from` onto descriptor `to` (>= 3),
+    /// closing any previous occupant. `FD_CLOEXEC` is cleared on `to`.
+    pub fn dup2(&mut self, from: i32, to: i32) -> Result<i32, VfsError> {
+        if !(FIRST_FD..MAX_OPEN_FDS).contains(&to) {
+            return Err(err(EBADF));
+        }
+        let file = self.file_of(from)?;
+        if from == to {
+            return Ok(to);
+        }
+        self.fds.insert(to, FdEntry { file, fd_flags: 0 });
+        Ok(to)
+    }
+
+    // -- I/O ----------------------------------------------------------------
+
+    fn next_random(&mut self) -> u64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 24)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 26)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 26)
+    }
+
+    fn fill_dev(&mut self, dev: DevKind, buf: &mut [u8]) -> Result<(), VfsError> {
+        match dev {
+            DevKind::Null => {}
+            DevKind::Zero => buf.fill(0),
+            DevKind::Urandom | DevKind::Random => {
+                let mut i = 0;
+                while i < buf.len() {
+                    let bytes = self.next_random().to_le_bytes();
+                    let n = (buf.len() - i).min(8);
+                    buf[i..i + n].copy_from_slice(&bytes[..n]);
+                    i += n;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_from(
+        &mut self,
+        fd: i32,
+        buf: &mut [u8],
+        offset: i64,
+        advance: bool,
+    ) -> Result<usize, VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        if of.access_mode() == O_WRONLY {
+            return Err(err(EBADF));
+        }
+        if offset < 0 {
+            return Err(err(EINVAL));
+        }
+        match of.read_target() {
+            ReadTarget::Dir => Err(err(EISDIR)),
+            ReadTarget::File => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let Kind::File(host_file) = &of.kind else {
+                    return Err(err(EIO));
+                };
+                let n = read_file_at(host_file, buf, offset as u64).map_err(io_err)?;
+                if advance {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                Ok(n)
+            }
+            ReadTarget::Dev(dev) => {
+                drop(of);
+                if buf.is_empty() || dev == DevKind::Null {
+                    return Ok(0);
+                }
+                self.fill_dev(dev, buf)?;
+                Ok(buf.len())
+            }
+        }
+    }
+
+    /// `read(fd, buf)`: reads at the descriptor's current offset (advancing
+    /// it) for regular files; synthetic devices ignore offsets.
+    pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let offset = {
+            let file = self.file_of(fd)?;
+            let of = file.borrow();
+            of.offset
+        };
+        self.read_from(fd, buf, offset, true)
+    }
+
+    /// `pread(fd, buf, offset)`: reads at `offset` without changing the
+    /// descriptor's offset. Negative offsets return `EINVAL`.
+    pub fn pread(&mut self, fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, VfsError> {
+        if !self.fds.contains_key(&fd) {
+            return Err(err(EBADF));
+        }
+        if offset < 0 {
+            return Err(err(EINVAL));
+        }
+        self.read_from(fd, buf, offset, false)
+    }
+
+    /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices
+    /// opened for writing; fails with `EBADF` on read-only descriptors and
+    /// `EROFS` for host-backed files.
+    pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        if of.access_mode() == O_RDONLY {
+            return Err(err(EBADF));
+        }
+        match of.kind {
+            Kind::Dev(_) => Ok(data.len()),
+            Kind::Dir(_) => Err(err(EISDIR)),
+            Kind::File(_) => Err(err(EROFS)),
+        }
+    }
+
+    /// `lseek(fd, offset, whence)`: updates and returns the descriptor's
+    /// offset (or directory cookie). Directories support `SEEK_SET`/`SEEK_CUR`
+    /// /`SEEK_END` relative to the entry-cookie stream.
+    pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        let size = match &of.kind {
+            Kind::Dir(entries) => entries.len() as i64,
+            _ => of.stat.st_size,
+        };
+        let cur = of.offset;
+        let new = match of.read_target() {
+            ReadTarget::Dev(_) => {
+                return match whence {
+                    SEEK_SET | SEEK_CUR | SEEK_END => Ok(0),
+                    _ => Err(err(EINVAL)),
+                };
+            }
+            _ => match whence {
+                SEEK_SET => offset,
+                SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
+                SEEK_END => size.checked_add(offset).ok_or(err(EINVAL))?,
+                SEEK_HOLE => {
+                    if offset < 0 || offset >= size {
+                        return Err(err(ENXIO));
+                    }
+                    size
+                }
+                SEEK_DATA => {
+                    if offset < 0 {
+                        return Err(err(EINVAL));
+                    }
+                    if offset >= size {
+                        return Err(err(ENXIO));
+                    }
+                    offset
+                }
+                _ => return Err(err(EINVAL)),
+            },
+        };
+        if new < 0 {
+            return Err(err(EINVAL));
+        }
+        of.offset = new;
+        Ok(new)
+    }
+
+    /// `getdirentries64(fd, buf)`: packs Darwin LP64 `struct dirent` records
+    /// starting at the descriptor's current cookie (advanced past the entries
+    /// written). Returns bytes written, the starting cookie (`position`), and
+    /// whether EOF was reached. Non-directory descriptors return `EINVAL`.
+    ///
+    /// The extended trailing 4-byte EOF flag for buffers of at least 1024
+    /// bytes is written by the kernel syscall wrapper (this method reserves
+    /// nothing and expects the caller to pass the already-shortened slice).
+    pub fn getdirentries64(&mut self, fd: i32, buf: &mut [u8]) -> Result<DirEntries, VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        if of.access_mode() == O_WRONLY {
+            return Err(err(EBADF));
+        }
+        let Kind::Dir(entries) = &of.kind else {
+            return Err(err(EINVAL));
+        };
+        if of.offset < 0 {
+            return Err(err(EINVAL));
+        }
+        let start = of.offset;
+        let (next, written) = pack_dirents(entries, start as usize, buf);
+        let eof = next >= entries.len();
+        of.offset = next as i64;
+        Ok(DirEntries {
+            bytes: written,
+            position: start,
+            eof,
+        })
+    }
+
+    // -- metadata syscalls --------------------------------------------------
+
+    /// `stat(path)`: follows a final symlink.
+    pub fn stat(&self, path: &str) -> Result<Stat64, VfsError> {
+        let resolved = self.resolve_from_cwd(path, true)?;
+        Ok(self.stat_for_resolved(&resolved))
+    }
+
+    /// `lstat(path)`: does not follow a final symlink.
+    pub fn lstat(&self, path: &str) -> Result<Stat64, VfsError> {
+        let resolved = self.resolve_from_cwd(path, false)?;
+        Ok(self.stat_for_resolved(&resolved))
+    }
+
+    /// `fstat(fd)`: metadata snapshot of an open descriptor.
+    pub fn fstat(&self, fd: i32) -> Result<Stat64, VfsError> {
+        let file = self.file_of(fd)?;
+        let st = file.borrow().stat;
+        Ok(st)
+    }
+
+    /// `fstatat(dirfd, path, flags)`: supports `AT_SYMLINK_NOFOLLOW`,
+    /// `AT_FDONLY`, and `AT_SYMLINK_NOFOLLOW_ANY`.
+    pub fn fstatat(&self, dirfd: i32, path: &str, flags: i32) -> Result<Stat64, VfsError> {
+        if flags & AT_FDONLY != 0 {
+            return self.fstat(dirfd);
+        }
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY != 0;
+        let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
+        Ok(self.stat_for_resolved(&resolved))
+    }
+
+    fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
+        if amode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(err(EINVAL));
+        }
+        let st = self.stat_for_resolved(resolved);
+        let mode = st.st_mode;
+        if amode & R_OK != 0 && mode & 0o444 == 0 {
+            return Err(err(EACCES));
+        }
+        if amode & X_OK != 0 && mode & 0o111 == 0 {
+            return Err(err(EACCES));
+        }
+        if amode & W_OK != 0 {
+            // Host-backed objects live on the read-only tree; only synthetic
+            // devices accept writes.
+            if !matches!(resolved, Resolved::Dev { .. }) || mode & 0o222 == 0 {
+                return Err(err(EACCES));
+            }
+        }
+        Ok(())
+    }
+
+    /// `access(path, amode)`: checks existence plus read/execute bits; write
+    /// access is denied (`EACCES`) for host-backed objects.
+    pub fn access(&self, path: &str, amode: i32) -> Result<(), VfsError> {
+        let resolved = self.resolve_from_cwd(path, true)?;
+        self.check_access(&resolved, amode)
+    }
+
+    /// `faccessat(dirfd, path, amode, flags)`: like [`Self::access`] relative
+    /// to `dirfd`.
+    pub fn faccessat(
+        &self,
+        dirfd: i32,
+        path: &str,
+        amode: i32,
+        _flags: i32,
+    ) -> Result<(), VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let resolved = self.resolve(&base, path, true, false)?;
+        self.check_access(&resolved, amode)
+    }
+
+    fn readlink_resolved(&self, resolved: &Resolved, out: &mut [u8]) -> Result<usize, VfsError> {
+        if out.is_empty() {
+            return Err(err(EINVAL));
+        }
+        let target: String = match resolved {
+            Resolved::Host {
+                host, meta, kind, ..
+            } => match kind {
+                HostKind::Symlink => fs::read_link(host)
+                    .map_err(io_err)?
+                    .to_string_lossy()
+                    .into_owned(),
+                HostKind::File => soft_link_target(host, meta).ok_or(err(EINVAL))?,
+                _ => return Err(err(EINVAL)),
+            },
+            _ => return Err(err(EINVAL)),
+        };
+        let bytes = target.as_bytes();
+        let n = bytes.len().min(out.len());
+        out[..n].copy_from_slice(&bytes[..n]);
+        Ok(n)
+    }
+
+    /// `readlink(path, out)`: copies the symlink target (truncated to
+    /// `out.len()`), never NUL-terminated; non-symlinks return `EINVAL`.
+    pub fn readlink(&self, path: &str, out: &mut [u8]) -> Result<usize, VfsError> {
+        let resolved = self.resolve_from_cwd(path, false)?;
+        self.readlink_resolved(&resolved, out)
+    }
+
+    /// `readlinkat(dirfd, path, out)`.
+    pub fn readlinkat(&self, dirfd: i32, path: &str, out: &mut [u8]) -> Result<usize, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let resolved = self.resolve(&base, path, false, false)?;
+        self.readlink_resolved(&resolved, out)
+    }
+
+    // -- working directory --------------------------------------------------
+
+    /// `chdir(path)`: changes the guest cwd (the path must resolve to a
+    /// directory, following symlinks).
+    pub fn chdir(&mut self, path: &str) -> Result<(), VfsError> {
+        let resolved = self.resolve_from_cwd(path, true)?;
+        let guest = match resolved {
+            Resolved::Host {
+                guest,
+                kind: HostKind::Dir,
+                ..
+            } => guest,
+            Resolved::DevDir { guest } => guest,
+            _ => return Err(err(ENOTDIR)),
+        };
+        self.cwd = guest;
+        Ok(())
+    }
+
+    /// `fchdir(fd)`: changes the guest cwd to the directory behind `fd`.
+    pub fn fchdir(&mut self, fd: i32) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let guest = {
+            let of = file.borrow();
+            if !matches!(of.kind, Kind::Dir(_)) {
+                return Err(err(ENOTDIR));
+            }
+            of.guest_path.clone()
+        };
+        self.cwd = guest;
+        Ok(())
+    }
+
+    // -- control ------------------------------------------------------------
+
+    /// `fcntl(fd, cmd, arg)` for commands that do not exchange pointers with
+    /// user memory (`F_GETPATH`/`F_GETLK` are handled by the kernel layer).
+    /// Advisory locking commands (`F_SETLK` family) succeed as no-ops.
+    pub fn fcntl(&mut self, fd: i32, cmd: i32, arg: i64) -> Result<i64, VfsError> {
+        let file = self.file_of(fd)?;
+        match cmd {
+            F_GETFD => {
+                let flags = self.fds.get(&fd).map(|e| e.fd_flags).unwrap_or(0);
+                Ok(flags as i64)
+            }
+            F_SETFD => {
+                if let Some(entry) = self.fds.get_mut(&fd) {
+                    entry.fd_flags = (arg as u32) & (FD_CLOEXEC | FD_CLOFORK);
+                }
+                Ok(0)
+            }
+            F_GETFL => {
+                let flags = file.borrow().flags;
+                Ok(flags as i64)
+            }
+            F_SETFL => {
+                let set = (arg as i32) & (O_APPEND | O_NONBLOCK | O_ASYNC);
+                let mut of = file.borrow_mut();
+                of.flags = (of.flags & !(O_APPEND | O_NONBLOCK | O_ASYNC)) | set;
+                Ok(0)
+            }
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                let min = i32::try_from(arg).map_err(|_| err(EINVAL))?;
+                if !(0..MAX_OPEN_FDS).contains(&min) {
+                    return Err(err(EINVAL));
+                }
+                let newfd = self.alloc_fd_from(min.max(FIRST_FD))?;
+                let fd_flags = if cmd == F_DUPFD_CLOEXEC {
+                    FD_CLOEXEC
+                } else {
+                    0
+                };
+                self.fds.insert(newfd, FdEntry { file, fd_flags });
+                Ok(newfd as i64)
+            }
+            F_SETLK | F_SETLKW | F_SETLKWTIMEOUT | F_OFD_SETLK | F_OFD_SETLKW
+            | F_OFD_SETLKWTIMEOUT => Ok(0),
+            F_NOCACHE | F_RDAHEAD | F_SETNOSIGPIPE | F_FULLFSYNC | F_SETPROTECTIONCLASS => Ok(0),
+            F_GETNOSIGPIPE => Ok(0),
+            _ => Err(err(EINVAL)),
+        }
+    }
+
+    /// `fsync(fd)`: succeeds for any open descriptor (the tree is read-only
+    /// and synthetic devices have nothing to flush).
+    pub fn fsync(&self, fd: i32) -> Result<(), VfsError> {
+        if self.is_open(fd) {
+            Ok(())
+        } else {
+            Err(err(EBADF))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helpers
+// ---------------------------------------------------------------------------
+
+fn guest_string(comps: &[String]) -> String {
+    if comps.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", comps.join("/"))
+    }
+}
+
+fn join_guest(guest: &str, name: &str) -> String {
+    if guest == "/" {
+        format!("/{name}")
+    } else {
+        format!("{guest}/{name}")
+    }
+}
+
+fn parent_of(guest: &str) -> String {
+    if guest == "/" {
+        return "/".to_string();
+    }
+    match guest.rfind('/') {
+        Some(0) | None => "/".to_string(),
+        Some(i) => guest[..i].to_string(),
+    }
+}
+
+/// Deterministic 64-bit FNV-1a inode number for a guest path. Never zero.
+pub fn inode_of(guest: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in guest.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 { 1 } else { h }
+}
+
+fn dtype_from_meta(meta: &fs::Metadata) -> u8 {
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return DT_LNK;
+    }
+    if ft.is_dir() {
+        return DT_DIR;
+    }
+    if ft.is_file() {
+        return DT_REG;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if ft.is_fifo() {
+            return DT_FIFO;
+        }
+        if ft.is_socket() {
+            return DT_SOCK;
+        }
+        if ft.is_block_device() {
+            return DT_BLK;
+        }
+        if ft.is_char_device() {
+            return DT_CHR;
+        }
+    }
+    DT_UNKNOWN
+}
+
+fn system_time_parts(t: Option<SystemTime>) -> (i64, i64) {
+    let Some(t) = t else {
+        return (0, 0);
+    };
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (
+            d.as_secs().min(i64::MAX as u64) as i64,
+            d.subsec_nanos() as i64,
+        ),
+        Err(e) => {
+            let d = e.duration();
+            let secs = d.as_secs().min(i64::MAX as u64) as i64;
+            let nanos = d.subsec_nanos() as i64;
+            if nanos == 0 {
+                (-secs, 0)
+            } else {
+                (-secs - 1, 1_000_000_000 - nanos)
+            }
+        }
+    }
+}
+
+fn synthetic_dir_stat(guest: &str) -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFDIR | 0o755,
+        st_nlink: 2,
+        st_ino: inode_of(guest),
+        st_size: 64,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+/// Paths under these guest prefixes are treated as executable when the host
+/// does not carry Unix mode bits (e.g. a Windows extraction).
+fn guest_is_executable_path(guest: &str) -> bool {
+    const PREFIXES: [&str; 12] = [
+        "/bin/",
+        "/sbin/",
+        "/usr/bin/",
+        "/usr/sbin/",
+        "/usr/lib/",
+        "/usr/libexec/",
+        "/usr/local/bin/",
+        "/usr/local/sbin/",
+        "/System/Library/",
+        "/System/Applications/",
+        "/Applications/",
+        "/Library/",
+    ];
+    PREFIXES.iter().any(|p| guest.starts_with(p)) || guest.ends_with(".dylib")
+}
+
+fn default_perms(kind: HostKind, guest: &str) -> u16 {
+    match kind {
+        HostKind::Dir => 0o755,
+        HostKind::Symlink => 0o755,
+        HostKind::File | HostKind::Other => {
+            if guest_is_executable_path(guest) {
+                0o755
+            } else {
+                0o644
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn host_perms(meta: &fs::Metadata, kind: HostKind, guest: &str) -> u16 {
+    use std::os::unix::fs::PermissionsExt;
+    let bits = (meta.permissions().mode() & 0o7777) as u16;
+    if bits != 0 {
+        bits
+    } else {
+        default_perms(kind, guest)
+    }
+}
+
+#[cfg(not(unix))]
+fn host_perms(_meta: &fs::Metadata, kind: HostKind, guest: &str) -> u16 {
+    default_perms(kind, guest)
+}
+
+fn host_type_bits(meta: &fs::Metadata, kind: HostKind) -> u16 {
+    let _ = meta;
+    match kind {
+        HostKind::File => S_IFREG,
+        HostKind::Dir => S_IFDIR,
+        HostKind::Symlink => S_IFLNK,
+        HostKind::Other => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                let ft = meta.file_type();
+                if ft.is_fifo() {
+                    S_IFIFO
+                } else if ft.is_socket() {
+                    S_IFSOCK
+                } else if ft.is_block_device() {
+                    S_IFBLK
+                } else if ft.is_char_device() {
+                    S_IFCHR
+                } else {
+                    S_IFREG
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                S_IFREG
+            }
+        }
+    }
+}
+
+fn stat_from_host(guest: &str, meta: &fs::Metadata, kind: HostKind) -> Stat64 {
+    let (asec, ansec) = system_time_parts(meta.accessed().ok());
+    let modified = meta.modified().ok();
+    let (msec, mnsec) = system_time_parts(modified);
+    let created = meta.created().ok().or(modified);
+    let (csec, cnsec) = system_time_parts(created);
+    let (bsec, bnsec) = system_time_parts(created);
+    let size = match kind {
+        HostKind::Dir => 64,
+        _ => meta.len().min(i64::MAX as u64) as i64,
+    };
+    let blocks = if kind == HostKind::Dir {
+        0
+    } else {
+        size.saturating_add(511) / 512
+    };
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: host_type_bits(meta, kind) | host_perms(meta, kind, guest),
+        st_nlink: if kind == HostKind::Dir { 2 } else { 1 },
+        st_ino: inode_of(guest),
+        st_atime: asec,
+        st_atime_nsec: ansec,
+        st_mtime: msec,
+        st_mtime_nsec: mnsec,
+        st_ctime: csec,
+        st_ctime_nsec: cnsec,
+        st_birthtime: bsec,
+        st_birthtime_nsec: bnsec,
+        st_size: size,
+        st_blocks: blocks,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+/// Best-effort symlink target for a Windows-extracted tree: a small regular
+/// file whose text looks like a single path is treated as a flattened
+/// symlink when it appears in a directory position.
+fn soft_link_target(host: &Path, meta: &fs::Metadata) -> Option<String> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len == 0 || len >= MAXPATHLEN as u64 {
+        return None;
+    }
+    let bytes = fs::read(host).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let target = text.trim_end_matches(['\r', '\n']);
+    if target.is_empty() || target.len() >= MAXPATHLEN {
+        return None;
+    }
+    if target.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+        return None;
+    }
+    let path_like = target.starts_with('/')
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || (target.contains('/') && !target.contains(' '));
+    if path_like {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
+fn pack_dirents(entries: &[DirEntryItem], start: usize, buf: &mut [u8]) -> (usize, usize) {
+    let mut idx = start;
+    let mut written = 0usize;
+    while idx < entries.len() {
+        let ent = &entries[idx];
+        let reclen = dirent64_reclen(ent.name.len());
+        if written + reclen > buf.len() {
+            break;
+        }
+        let next_cookie = (idx + 1) as u64;
+        let n = encode_dirent64(
+            ent.ino,
+            next_cookie,
+            ent.dtype,
+            ent.name.as_bytes(),
+            &mut buf[written..written + reclen],
+        );
+        written += n;
+        idx += 1;
+    }
+    (idx, written)
+}
+
+#[cfg(unix)]
+fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}

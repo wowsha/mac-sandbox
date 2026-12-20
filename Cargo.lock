@@ -43,6 +43,7 @@ version = "0.0.1"
 dependencies = [
  "macsandbox-arch",
  "macsandbox-loader",
+ "macsandbox-vfs",
 ]
 
 [[package]]
@@ -61,6 +62,10 @@ dependencies = [
  "macsandbox-kernel",
  "macsandbox-loader",
 ]
+
+[[package]]
+name = "macsandbox-vfs"
+version = "0.0.1"
 
 [[package]]
 name = "shlex"

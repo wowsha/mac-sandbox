@@ -1956,3 +1956,788 @@ fn console_io_errors_and_exit_outcome() {
     let (outcome, _) = call_bsd(&mut kernel, SYS_EXIT, &[42]);
     assert_eq!(outcome, SyscallOutcome::Exit(42));
 }
+
+// ---------------------------------------------------------------------------
+// VFS-backed file syscalls (M2)
+// ---------------------------------------------------------------------------
+
+use macsandbox_vfs::abi as vabi;
+
+static VFS_TEST_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct VfsTree {
+    root: std::path::PathBuf,
+}
+
+impl VfsTree {
+    fn new() -> Self {
+        let id = VFS_TEST_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "macsandbox-kernel-vfs-test-{}-{}-{}",
+            std::process::id(),
+            id,
+            nanos
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp root");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, data: &[u8]) {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(p, data).expect("write temp file");
+    }
+
+    fn mkdir(&self, rel: &str) {
+        std::fs::create_dir_all(self.root.join(rel)).expect("create temp dir");
+    }
+
+    fn kernel(&self) -> Kernel {
+        Kernel::with_vfs(Vfs::new(self.root.clone()))
+    }
+}
+
+impl Drop for VfsTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn put_cstr(kernel: &mut Kernel, bytes: &[u8]) -> u64 {
+    let addr = map_scratch(kernel, 0x4000);
+    let mut data = bytes.to_vec();
+    data.push(0);
+    write_guest(kernel, addr, &data);
+    addr
+}
+
+fn read_stat64_guest(kernel: &Kernel, addr: u64) -> vabi::Stat64 {
+    let bytes = read_bytes_guest(kernel, addr, vabi::STAT64_SIZE);
+    vabi::Stat64::decode(&bytes).expect("decode stat64")
+}
+
+/// Parses packed LP64 Darwin `struct dirent` records, validating each
+/// record's length/termination.
+fn parse_dirents_simple(bytes: &[u8]) -> Vec<(u64, u64, u8, String)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let rec = &bytes[off..];
+        assert!(rec.len() >= 24, "dirent header");
+        let ino = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let seekoff = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let reclen = u16::from_le_bytes([rec[16], rec[17]]) as usize;
+        let namlen = u16::from_le_bytes([rec[18], rec[19]]) as usize;
+        let dtype = rec[20];
+        assert_eq!(reclen, vabi::dirent64_reclen(namlen));
+        assert!(reclen <= rec.len());
+        assert_eq!(rec[21 + namlen], 0);
+        let name = String::from_utf8(rec[21..21 + namlen].to_vec()).unwrap();
+        out.push((ino, seekoff, dtype, name));
+        off += reclen;
+    }
+    assert_eq!(off, bytes.len());
+    out
+}
+
+#[test]
+fn vfs_open_read_pread_lseek_stat_fcntl_dup_close() {
+    let tree = VfsTree::new();
+    tree.write("hello.txt", b"hello vfs!");
+    tree.mkdir("sub");
+    tree.write("sub/inner.txt", b"inner-data");
+    let mut kernel = tree.kernel();
+
+    // open(5) with O_CLOEXEC.
+    let path = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, (vabi::O_RDONLY | vabi::O_CLOEXEC) as u64, 0],
+    );
+    assert_ok(&state, 3);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+
+    // read(3) then pread(153): pread leaves the offset untouched.
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 5]);
+    assert_ok(&state, 5);
+    assert_eq!(read_bytes_guest(&kernel, buf, 5), b"hello");
+
+    let (_, state) = call_bsd(&mut kernel, SYS_PREAD, &[3, buf, 4, 6]);
+    assert_ok(&state, 4);
+    assert_eq!(read_bytes_guest(&kernel, buf, 4), b"vfs!");
+    let (_, state) = call_bsd(&mut kernel, SYS_READ_NOCANCEL, &[3, buf, 100]);
+    assert_ok(&state, 5);
+    assert_eq!(read_bytes_guest(&kernel, buf, 5), b" vfs!");
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 10]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_PREAD, &[3, buf, 4, (-1i64) as u64]);
+    assert_err(&state, EINVAL);
+
+    // lseek(199).
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 6, vabi::SEEK_CUR as u64]);
+    assert_ok(&state, 6);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_END as u64]);
+    assert_ok(&state, 10);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, 99]);
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, (-100i64) as u64, 0]);
+    assert_err(&state, EINVAL);
+
+    // fstat(189), fstat64(339), stat(188), stat64(338), lstat(190/340).
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT64, &[3, statbuf]);
+    assert_ok(&state, 0);
+    let fst = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(fst.st_mode & vabi::S_IFMT, vabi::S_IFREG);
+    assert_eq!(fst.st_size, 10);
+    assert_eq!(fst.st_blocks, 1);
+    assert_eq!(fst.st_blksize, 4096);
+    assert_eq!(fst.st_ino, macsandbox_vfs::inode_of("/hello.txt"));
+    assert_eq!(fst.st_uid, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[3, statbuf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_ino, fst.st_ino);
+
+    let path = put_cstr(&mut kernel, b"/hello.txt");
+    for number in [SYS_STAT, SYS_STAT64, SYS_LSTAT, SYS_LSTAT64] {
+        write_guest(&mut kernel, statbuf, &[0xAAu8; vabi::STAT64_SIZE]);
+        let (_, state) = call_bsd(&mut kernel, number, &[path, statbuf]);
+        assert_ok(&state, 0);
+        let st = read_stat64_guest(&kernel, statbuf);
+        assert_eq!(st.st_ino, fst.st_ino, "syscall {number}");
+        assert_eq!(st.st_mode, fst.st_mode, "syscall {number}");
+        assert_eq!(st.st_size, 10, "syscall {number}");
+    }
+    kernel.memory.unmap(path, 0x4000).unwrap();
+
+    // stat on a missing file / unmapped path or stat buffer.
+    let path = put_cstr(&mut kernel, b"/missing");
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[path, statbuf]);
+    assert_err(&state, ENOENT);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[0x10, statbuf]);
+    assert_err(&state, EFAULT);
+    let good = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[good, 0x10]);
+    assert_err(&state, EFAULT);
+    kernel.memory.unmap(good, 0x4000).unwrap();
+    kernel.memory.unmap(path, 0x4000).unwrap();
+
+    // fstatat(469) / fstatat64(470) relative to AT_FDCWD and a dirfd.
+    let sub_path = put_cstr(&mut kernel, b"/sub");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[sub_path, (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64, 0],
+    );
+    assert_ok(&state, 4);
+    kernel.memory.unmap(sub_path, 0x4000).unwrap();
+    let rel = put_cstr(&mut kernel, b"inner.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTATAT64, &[4, rel, statbuf, 0]);
+    assert_ok(&state, 0);
+    let inner = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(inner.st_ino, macsandbox_vfs::inode_of("/sub/inner.txt"));
+    assert_eq!(inner.st_size, 10);
+    kernel.memory.unmap(rel, 0x4000).unwrap();
+    // AT_FDCWD resolves against the cwd ("/"), where hello.txt lives.
+    let hello_rel = put_cstr(&mut kernel, b"hello.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FSTATAT,
+        &[(-2i64) as u64, hello_rel, statbuf, 0],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_ino, fst.st_ino);
+    kernel.memory.unmap(hello_rel, 0x4000).unwrap();
+    let abs = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTATAT64, &[4, abs, statbuf, 0]);
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_ino, fst.st_ino);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FSTATAT64,
+        &[4, abs, statbuf, vabi::AT_FDONLY as u64],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(
+        read_stat64_guest(&kernel, statbuf).st_ino,
+        macsandbox_vfs::inode_of("/sub")
+    );
+    kernel.memory.unmap(abs, 0x4000).unwrap();
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTATAT64, &[99, 0x10, 0x10, 0]);
+    assert_err(&state, EFAULT);
+    let some_rel = put_cstr(&mut kernel, b"hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTATAT64, &[99, some_rel, statbuf, 0]);
+    assert_err(&state, EBADF);
+    kernel.memory.unmap(some_rel, 0x4000).unwrap();
+
+    // fcntl(92): F_GETFD / F_SETFD / F_GETFL / F_SETFL.
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, vabi::FD_CLOEXEC as u64);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_SETFD as u64, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETFL as u64, 0]);
+    assert_ok(&state, vabi::O_RDONLY as u64);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FCNTL,
+        &[3, vabi::F_SETFL as u64, vabi::O_NONBLOCK as u64],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETFL as u64, 0]);
+    assert_ok(&state, vabi::O_NONBLOCK as u64);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_SETFL as u64, 0]);
+    assert_ok(&state, 0);
+
+    // Advisory locking succeeds; F_GETLK reports F_UNLCK.
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_SETLK as u64, statbuf]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, statbuf, &[0xFFu8; 32]);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETLK as u64, statbuf]);
+    assert_ok(&state, 0);
+    let lock = read_bytes_guest(&kernel, statbuf, 24);
+    assert_eq!(&lock[20..22], &2i16.to_le_bytes()); // l_type = F_UNLCK
+    assert!(lock[..20].iter().all(|&b| b == 0));
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETLK as u64, 0x10]);
+    assert_err(&state, EFAULT);
+
+    // F_GETPATH writes the NUL-terminated resolved path.
+    let pathbuf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, pathbuf, &[0xAAu8; 32]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FCNTL,
+        &[3, vabi::F_GETPATH as u64, pathbuf],
+    );
+    assert_ok(&state, 0);
+    let got = read_bytes_guest(&kernel, pathbuf, 11);
+    assert_eq!(&got, b"/hello.txt\0");
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETPATH as u64, 0x10]);
+    assert_err(&state, EFAULT);
+    kernel.memory.unmap(pathbuf, 0x4000).unwrap();
+
+    // Bad fcntl arguments / descriptors.
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, 9999, 0]);
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FCNTL,
+        &[3, vabi::F_DUPFD as u64, (-1i64) as u64],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[99, vabi::F_GETFD as u64, 0]);
+    assert_err(&state, EBADF);
+
+    // F_DUPFD / F_DUPFD_CLOEXEC, dup(41), dup2(90) share the offset.
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_DUPFD as u64, 10]);
+    assert_ok(&state, 10);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FCNTL_NOCANCEL,
+        &[3, vabi::F_DUPFD_CLOEXEC as u64, 11],
+    );
+    assert_ok(&state, 11);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[11, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, vabi::FD_CLOEXEC as u64);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[10, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP, &[3]);
+    assert_ok(&state, 5); // 3 and 4 are in use; lowest free is 5
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP2, &[5, 20]);
+    assert_ok(&state, 20);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[5, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 1]);
+    assert_ok(&state, 1);
+    assert_eq!(read_bytes_guest(&kernel, buf, 1), b"h");
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[5, buf, 1]);
+    assert_ok(&state, 1);
+    assert_eq!(read_bytes_guest(&kernel, buf, 1), b"e");
+    let (_, state) = call_bsd(&mut kernel, SYS_PREAD, &[20, buf, 1, 0]);
+    assert_ok(&state, 1);
+    assert_eq!(read_bytes_guest(&kernel, buf, 1), b"h");
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[20, buf, 1]);
+    assert_ok(&state, 1);
+    assert_eq!(read_bytes_guest(&kernel, buf, 1), b"l");
+
+    // fsync(95) / fsync_nocancel(408) succeed on open read-only descriptors.
+    let (_, state) = call_bsd(&mut kernel, SYS_FSYNC, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSYNC_NOCANCEL, &[20]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSYNC, &[99]);
+    assert_err(&state, EBADF);
+
+    // close(6) / close_nocancel(399); dup shares the description, so the
+    // file stays open until the last descriptor closes.
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 4]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[3, statbuf]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[20, statbuf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_size, 10);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE_NOCANCEL, &[20]);
+    assert_ok(&state, 0);
+
+    // Read-only tree: writes fail cleanly; zero-length read/write still
+    // validates the descriptor.
+    let path = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, vabi::O_WRONLY as u64, 0]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64, 0],
+    );
+    assert_err(&state, ENOTDIR);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[3, buf, 4]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, 0x10, 4]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+
+    // Overlong guest path string -> ENAMETOOLONG; NULL path -> EFAULT.
+    let long = put_cstr(&mut kernel, &vec![b'a'; 1100]);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[long, 0, 0]);
+    assert_err(&state, ENAMETOOLONG);
+    kernel.memory.unmap(long, 0x4000).unwrap();
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[0, 0, 0]);
+    assert_err(&state, EFAULT);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+    kernel.memory.unmap(buf, 0x4000).unwrap();
+    kernel.memory.unmap(statbuf, 0x4000).unwrap();
+}
+
+#[test]
+fn vfs_directories_openat_chdir_links_access_devices() {
+    let tree = VfsTree::new();
+    tree.write("hello.txt", b"hello vfs!");
+    tree.mkdir("sub");
+    tree.write("sub/inner.txt", b"inner-data");
+    tree.write("sub/second.txt", b"second");
+    tree.write("softdir", b"/sub"); // flattened-symlink fallback
+    let mut kernel = tree.kernel();
+
+    let dir_path = put_cstr(&mut kernel, b"/sub");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[dir_path, (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64, 0],
+    );
+    assert_ok(&state, 3);
+    kernel.memory.unmap(dir_path, 0x4000).unwrap();
+
+    // getdirentries64(344) with an extended (>= 1024) buffer.
+    let dirbuf = map_scratch(&mut kernel, 0x4000);
+    let pos_ptr = dirbuf + 0x2000;
+    let bufsize = 2048usize;
+    write_guest(&mut kernel, dirbuf, &vec![0xAAu8; bufsize]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETDIRENTRIES64,
+        &[3, dirbuf, bufsize as u64, pos_ptr],
+    );
+    let bytesread = state.x[0] as usize;
+    assert!(!state.carry());
+    assert!(bytesread > 0 && bytesread < bufsize - 4);
+    assert_eq!(read_u64_guest(&kernel, pos_ptr), 0);
+    let entries = parse_dirents_simple(&read_bytes_guest(&kernel, dirbuf, bytesread));
+    let names: Vec<&str> = entries.iter().map(|e| e.3.as_str()).collect();
+    assert_eq!(names, vec![".", "..", "inner.txt", "second.txt"]);
+    assert_eq!(entries[0].0, macsandbox_vfs::inode_of("/sub"));
+    assert_eq!(entries[1].0, macsandbox_vfs::inode_of("/"));
+    assert_eq!(entries[2].0, macsandbox_vfs::inode_of("/sub/inner.txt"));
+    assert_eq!(entries[2].1, 3);
+    assert_eq!(entries[2].2, vabi::DT_REG);
+    // Extended trailing flags: EOF set on the final call.
+    assert_eq!(
+        read_u32_guest(&kernel, dirbuf + (bufsize - 4) as u64),
+        vabi::GETDIRENTRIES64_EOF
+    );
+
+    // Second call at EOF: 0 bytes, EOF flag still set, position = 4.
+    write_guest(&mut kernel, dirbuf, &vec![0xAAu8; bufsize]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETDIRENTRIES64,
+        &[3, dirbuf, bufsize as u64, pos_ptr],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, pos_ptr), 4);
+    assert_eq!(
+        read_u32_guest(&kernel, dirbuf + (bufsize - 4) as u64),
+        vabi::GETDIRENTRIES64_EOF
+    );
+
+    // lseek(199) rewinds the directory cookie stream.
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+
+    // Legacy getdirentries(196): same dirent records, basep gets the start
+    // cookie, and the trailing 4 bytes are not touched.
+    let basep = dirbuf + 0x2400;
+    write_guest(&mut kernel, dirbuf, &vec![0xAAu8; bufsize]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETDIRENTRIES,
+        &[3, dirbuf, bufsize as u64, basep],
+    );
+    let legacy_len = state.x[0] as usize;
+    assert!(!state.carry());
+    assert_eq!(legacy_len, bytesread);
+    assert_eq!(read_u64_guest(&kernel, basep), 0);
+    let legacy_entries = parse_dirents_simple(&read_bytes_guest(&kernel, dirbuf, legacy_len));
+    assert_eq!(legacy_entries.len(), 4);
+    assert_eq!(
+        read_bytes_guest(&kernel, dirbuf + (bufsize - 4) as u64, 4),
+        [0xAAu8; 4]
+    );
+
+    // Small buffer: only whole records; invalid position pointer -> EFAULT.
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETDIRENTRIES64, &[3, dirbuf, 64, pos_ptr]);
+    let partial = state.x[0] as usize;
+    assert!(!state.carry());
+    assert!(partial > 0 && partial <= 64 && partial.is_multiple_of(8));
+    assert!(!parse_dirents_simple(&read_bytes_guest(&kernel, dirbuf, partial)).is_empty());
+    let (_, state) = call_bsd(&mut kernel, SYS_GETDIRENTRIES64, &[3, 0x10, 64, pos_ptr]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETDIRENTRIES64, &[3, dirbuf, 64, 0x10]);
+    assert_err(&state, EFAULT);
+
+    // Non-directory fd: EINVAL; bad fd: EBADF.
+    let hello = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[hello, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 4);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETDIRENTRIES64,
+        &[4, dirbuf, 2048, pos_ptr],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETDIRENTRIES64,
+        &[99, dirbuf, 2048, pos_ptr],
+    );
+    assert_err(&state, EBADF);
+    kernel.memory.unmap(hello, 0x4000).unwrap();
+
+    // openat(463) / openat_nocancel(464) relative to a dirfd and AT_FDCWD.
+    let rel = put_cstr(&mut kernel, b"inner.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_OPENAT, &[3, rel, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 5);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[5, dirbuf, 32]);
+    let n = state.x[0] as usize;
+    assert!(!state.carry());
+    assert_eq!(&read_bytes_guest(&kernel, dirbuf, n), b"inner-data");
+    let rel_sub = put_cstr(&mut kernel, b"sub/inner.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPENAT_NOCANCEL,
+        &[(-2i64) as u64, rel_sub, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 6);
+    kernel.memory.unmap(rel_sub, 0x4000).unwrap();
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPENAT,
+        &[4, 0x10, vabi::O_RDONLY as u64, 0],
+    );
+    assert_err(&state, EFAULT);
+    // openat relative to a non-directory fd -> ENOTDIR; bad dirfd -> EBADF.
+    let rel2 = put_cstr(&mut kernel, b"second.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPENAT,
+        &[4, rel2, vabi::O_RDONLY as u64, 0],
+    );
+    assert_err(&state, ENOTDIR);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPENAT,
+        &[77, rel2, vabi::O_RDONLY as u64, 0],
+    );
+    assert_err(&state, EBADF);
+    kernel.memory.unmap(rel2, 0x4000).unwrap();
+    kernel.memory.unmap(rel, 0x4000).unwrap();
+
+    // chdir(12) / fchdir(13) / __pthread_chdir(348) / __pthread_fchdir(349).
+    let subp = put_cstr(&mut kernel, b"/sub");
+    let (_, state) = call_bsd(&mut kernel, SYS_CHDIR, &[subp]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.getcwd(), Some("/sub"));
+    let inner_rel = put_cstr(&mut kernel, b"inner.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[inner_rel, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 7);
+    kernel.memory.unmap(inner_rel, 0x4000).unwrap();
+
+    let rootp = put_cstr(&mut kernel, b"/");
+    let (_, state) = call_bsd(&mut kernel, SYS_PTHREAD_CHDIR, &[rootp]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.getcwd(), Some("/"));
+    let (_, state) = call_bsd(&mut kernel, SYS_PTHREAD_FCHDIR, &[3]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.getcwd(), Some("/sub"));
+    let (_, state) = call_bsd(&mut kernel, SYS_FCHDIR, &[4]);
+    assert_err(&state, ENOTDIR);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCHDIR, &[99]);
+    assert_err(&state, EBADF);
+    let missing = put_cstr(&mut kernel, b"/nope");
+    let (_, state) = call_bsd(&mut kernel, SYS_CHDIR, &[missing]);
+    assert_err(&state, ENOENT);
+    let (_, state) = call_bsd(&mut kernel, SYS_CHDIR, &[subp]);
+    assert_ok(&state, 0);
+    let inner_file = put_cstr(&mut kernel, b"inner.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_CHDIR, &[inner_file]);
+    assert_err(&state, ENOTDIR);
+    let (_, state) = call_bsd(&mut kernel, SYS_CHDIR, &[rootp]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.getcwd(), Some("/"));
+    kernel.memory.unmap(inner_file, 0x4000).unwrap();
+    kernel.memory.unmap(rootp, 0x4000).unwrap();
+    kernel.memory.unmap(subp, 0x4000).unwrap();
+    kernel.memory.unmap(missing, 0x4000).unwrap();
+
+    // readlink(58) / readlinkat(473) on the flattened symlink.
+    let soft = put_cstr(&mut kernel, b"/softdir");
+    let linkbuf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_READLINK, &[soft, linkbuf, 16]);
+    assert_ok(&state, 4);
+    assert_eq!(read_bytes_guest(&kernel, linkbuf, 4), b"/sub");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_READLINKAT,
+        &[(-2i64) as u64, soft, linkbuf, 16],
+    );
+    assert_ok(&state, 4);
+    let (_, state) = call_bsd(&mut kernel, SYS_READLINK, &[soft, 0x10, 16]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_READLINK, &[soft, linkbuf, 0]);
+    assert_err(&state, EINVAL);
+    let hellop = put_cstr(&mut kernel, b"/hello.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_READLINK, &[hellop, linkbuf, 16]);
+    assert_err(&state, EINVAL);
+    // Following the flattened symlink as an intermediate component works.
+    let via_soft = put_cstr(&mut kernel, b"/softdir/second.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[via_soft, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 8);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[8, linkbuf, 32]);
+    let n = state.x[0] as usize;
+    assert!(!state.carry());
+    assert_eq!(&read_bytes_guest(&kernel, linkbuf, n), b"second");
+    kernel.memory.unmap(via_soft, 0x4000).unwrap();
+    kernel.memory.unmap(soft, 0x4000).unwrap();
+
+    // access(33) / faccessat(466).
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_ACCESS,
+        &[hellop, (vabi::R_OK | vabi::F_OK) as u64],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_ACCESS, &[hellop, vabi::W_OK as u64]);
+    assert_err(&state, EACCES);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FACCESSAT,
+        &[(-2i64) as u64, hellop, vabi::R_OK as u64, 0],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_ACCESS, &[0x10, vabi::R_OK as u64]);
+    assert_err(&state, EFAULT);
+    kernel.memory.unmap(hellop, 0x4000).unwrap();
+
+    // Synthetic /dev: null/zero/urandom with character-device metadata.
+    let nullp = put_cstr(&mut kernel, b"/dev/null");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[nullp, (vabi::O_RDWR | vabi::O_CLOEXEC) as u64, 0],
+    );
+    assert_ok(&state, 9);
+    kernel.memory.unmap(nullp, 0x4000).unwrap();
+    let iobuf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[9, iobuf, 8]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, iobuf, b"discard");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[9, iobuf, 7]);
+    assert_ok(&state, 7);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[9, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT64, &[9, statbuf]);
+    assert_ok(&state, 0);
+    let dev_st = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(dev_st.st_mode & vabi::S_IFMT, vabi::S_IFCHR);
+    assert_eq!(dev_st.st_size, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[9, vabi::F_GETPATH as u64, iobuf]);
+    assert_ok(&state, 0);
+    assert_eq!(&read_bytes_guest(&kernel, iobuf, 10), b"/dev/null\0");
+    let (_, state) = call_bsd(&mut kernel, SYS_IOCTL, &[9, 0x4008_7468, 0]);
+    assert_err(&state, ENOTTY);
+    let (_, state) = call_bsd(&mut kernel, SYS_IOCTL, &[99, 0x4008_7468, 0]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_IOCTL, &[1, 0x4008_7468, 0]);
+    assert_err(&state, ENOTTY);
+
+    let zerop = put_cstr(&mut kernel, b"/dev/zero");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN_NOCANCEL,
+        &[zerop, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 10);
+    kernel.memory.unmap(zerop, 0x4000).unwrap();
+    write_guest(&mut kernel, iobuf, &[0xAAu8; 16]);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[10, iobuf, 16]);
+    assert_ok(&state, 16);
+    assert_eq!(read_bytes_guest(&kernel, iobuf, 16), [0u8; 16]);
+
+    // fstat on console fds reports a character device even with a VFS.
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT64, &[1, statbuf]);
+    assert_ok(&state, 0);
+    let con_st = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(con_st.st_mode & vabi::S_IFMT, vabi::S_IFCHR);
+    // Console fcntl basics.
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[0, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[1, vabi::F_GETFL as u64, 0]);
+    assert_ok(&state, vabi::O_WRONLY as u64);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[1, vabi::F_GETPATH as u64, iobuf]);
+    assert_ok(&state, 0);
+    assert_eq!(&read_bytes_guest(&kernel, iobuf, 13), b"/dev/console\0");
+
+    kernel.memory.unmap(iobuf, 0x4000).unwrap();
+    kernel.memory.unmap(statbuf, 0x4000).unwrap();
+    kernel.memory.unmap(dirbuf, 0x4000).unwrap();
+    kernel.memory.unmap(linkbuf, 0x4000).unwrap();
+}
+
+#[test]
+fn file_syscalls_without_vfs_fail_cleanly() {
+    let mut kernel = Kernel::new();
+    assert!(kernel.vfs.is_none());
+    assert_eq!(kernel.getcwd(), None);
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+
+    // Descriptor operations on a missing VFS.
+    for (number, args) in [
+        (SYS_PREAD, vec![3u64, buf, 4, 0]),
+        (SYS_PREAD_NOCANCEL, vec![3, buf, 4, 0]),
+        (SYS_LSEEK, vec![3, 0, 0]),
+        (SYS_FCNTL, vec![3, vabi::F_GETFD as u64, 0]),
+        (SYS_FSTAT, vec![3, statbuf]),
+        (SYS_FSTAT64, vec![3, statbuf]),
+        (SYS_DUP, vec![3]),
+        (SYS_DUP2, vec![3, 5]),
+        (SYS_FSYNC, vec![3]),
+        (SYS_FCHDIR, vec![3]),
+        (SYS_GETDIRENTRIES64, vec![3, buf, 2048, buf + 0x1000]),
+        (SYS_GETDIRENTRIES, vec![3, buf, 2048, buf + 0x1000]),
+    ] {
+        let (_, state) = call_bsd(&mut kernel, number, &args);
+        assert_err(&state, EBADF);
+    }
+    // close(6) without a VFS keeps the pre-VFS ENOSYS + unimplemented counter.
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("close"), Some(&1));
+
+    // Path operations have no namespace.
+    for (number, args) in [
+        (SYS_STAT, vec![0x10u64, statbuf]),
+        (SYS_STAT64, vec![0x10, statbuf]),
+        (SYS_LSTAT, vec![0x10, statbuf]),
+        (SYS_LSTAT64, vec![0x10, statbuf]),
+        (SYS_FSTATAT, vec![(-2i64) as u64, 0x10, statbuf, 0]),
+        (SYS_FSTATAT64, vec![(-2i64) as u64, 0x10, statbuf, 0]),
+        (SYS_ACCESS, vec![0x10, vabi::R_OK as u64]),
+        (
+            SYS_FACCESSAT,
+            vec![(-2i64) as u64, 0x10, vabi::R_OK as u64, 0],
+        ),
+        (SYS_READLINK, vec![0x10, buf, 16]),
+        (SYS_READLINKAT, vec![(-2i64) as u64, 0x10, buf, 16]),
+        (SYS_CHDIR, vec![0x10]),
+        (SYS_PTHREAD_CHDIR, vec![0x10]),
+    ] {
+        let (_, state) = call_bsd(&mut kernel, number, &args);
+        assert_err(&state, ENOENT);
+    }
+
+    // Console behavior is preserved without a VFS.
+    let (_, state) = call_bsd(&mut kernel, SYS_PREAD, &[0, buf, 4, 0]);
+    assert_err(&state, ESPIPE);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[0, 0, 0]);
+    assert_err(&state, ESPIPE);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT64, &[0, statbuf]);
+    assert_ok(&state, 0);
+    let st = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(st.st_mode & vabi::S_IFMT, vabi::S_IFCHR);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[1, statbuf]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[2, statbuf]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT, &[(-1i64) as u64, statbuf]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[0, vabi::F_GETFD as u64, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[1, vabi::F_GETFL as u64, 0]);
+    assert_ok(&state, vabi::O_WRONLY as u64);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[0, vabi::F_GETPATH as u64, buf]);
+    assert_ok(&state, 0);
+    assert_eq!(&read_bytes_guest(&kernel, buf, 13), b"/dev/console\0");
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP2, &[1, 2]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP2, &[2, 2]);
+    assert_ok(&state, 2);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSYNC, &[1]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_IOCTL, &[99, 0, 0]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("ioctl"), Some(&1));
+
+    // getdtablesize(89) reports the soft RLIMIT_NOFILE.
+    let (_, state) = call_bsd(&mut kernel, SYS_GETDTABLESIZE, &[]);
+    assert_ok(&state, 256);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[0x10, 0, 0]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("open"), Some(&1));
+
+    kernel.memory.unmap(buf, 0x4000).unwrap();
+    kernel.memory.unmap(statbuf, 0x4000).unwrap();
+}

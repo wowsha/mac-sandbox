@@ -1,0 +1,1072 @@
+//! Unit tests for the VFS and its Darwin ABI layout encoders.
+
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempTree {
+    root: PathBuf,
+}
+
+impl TempTree {
+    fn new() -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "macsandbox-vfs-test-{}-{}-{}",
+            std::process::id(),
+            id,
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create temp root");
+        Self { root }
+    }
+
+    fn write(&self, rel: &str, data: &[u8]) {
+        let p = self.root.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(p, data).expect("write temp file");
+    }
+
+    fn mkdir(&self, rel: &str) {
+        fs::create_dir_all(self.root.join(rel)).expect("create temp dir");
+    }
+
+    fn vfs(&self) -> Vfs {
+        Vfs::new(self.root.clone())
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn fd_err(res: Result<i32, VfsError>) -> u64 {
+    match res {
+        Ok(fd) => panic!("expected error, got fd {fd}"),
+        Err(e) => e.errno(),
+    }
+}
+
+fn err_of<T: std::fmt::Debug>(res: Result<T, VfsError>) -> u64 {
+    match res {
+        Ok(v) => panic!("expected error, got {v:?}"),
+        Err(e) => e.errno(),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedDirent {
+    ino: u64,
+    seekoff: u64,
+    reclen: usize,
+    namlen: usize,
+    dtype: u8,
+    name: String,
+}
+
+fn parse_dirents(buf: &[u8]) -> Vec<ParsedDirent> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < buf.len() {
+        let rec = &buf[off..];
+        assert!(rec.len() >= 24, "truncated dirent header");
+        let ino = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+        let seekoff = u64::from_le_bytes(rec[8..16].try_into().unwrap());
+        let reclen = u16::from_le_bytes(rec[16..18].try_into().unwrap()) as usize;
+        let namlen = u16::from_le_bytes(rec[18..20].try_into().unwrap()) as usize;
+        let dtype = rec[20];
+        assert_eq!(reclen % 8, 0, "d_reclen must be 8-byte aligned");
+        assert!(reclen > 21 + namlen, "d_reclen too small for name");
+        assert!(reclen <= rec.len(), "d_reclen runs past buffer");
+        let name_bytes = &rec[21..21 + namlen];
+        assert_eq!(rec[21 + namlen], 0, "d_name must be NUL terminated");
+        let name = String::from_utf8(name_bytes.to_vec()).unwrap();
+        out.push(ParsedDirent {
+            ino,
+            seekoff,
+            reclen,
+            namlen,
+            dtype,
+            name,
+        });
+        off += reclen;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ABI layout constants and encoders
+// ---------------------------------------------------------------------------
+
+#[test]
+fn errno_values_match_darwin() {
+    assert_eq!(EPERM, 1);
+    assert_eq!(ENOENT, 2);
+    assert_eq!(EIO, 5);
+    assert_eq!(ENXIO, 6);
+    assert_eq!(EBADF, 9);
+    assert_eq!(ENOMEM, 12);
+    assert_eq!(EACCES, 13);
+    assert_eq!(EFAULT, 14);
+    assert_eq!(EBUSY, 16);
+    assert_eq!(EEXIST, 17);
+    assert_eq!(ENOTDIR, 20);
+    assert_eq!(EISDIR, 21);
+    assert_eq!(EINVAL, 22);
+    assert_eq!(EMFILE, 24);
+    assert_eq!(ENOTTY, 25);
+    assert_eq!(ENOSPC, 28);
+    assert_eq!(ESPIPE, 29);
+    assert_eq!(EROFS, 30);
+    assert_eq!(EPIPE, 32);
+    assert_eq!(EAGAIN, 35);
+    assert_eq!(ENOTSUP, 45);
+    assert_eq!(ETIMEDOUT, 60);
+    assert_eq!(ELOOP, 62);
+    assert_eq!(ENAMETOOLONG, 63);
+    assert_eq!(ENOTEMPTY, 66);
+    assert_eq!(ENOSYS, 78);
+    assert_eq!(EOVERFLOW, 84);
+    assert_eq!(ENOATTR, 93);
+    assert_eq!(errno_name(ENOENT), "ENOENT");
+    assert_eq!(errno_name(ELOOP), "ELOOP");
+}
+
+#[test]
+fn open_fcntl_and_mode_constants_match_darwin() {
+    assert_eq!(O_RDONLY, 0);
+    assert_eq!(O_WRONLY, 1);
+    assert_eq!(O_RDWR, 2);
+    assert_eq!(O_ACCMODE, 3);
+    assert_eq!(O_NONBLOCK, 0x4);
+    assert_eq!(O_APPEND, 0x8);
+    assert_eq!(O_NOFOLLOW, 0x100);
+    assert_eq!(O_CREAT, 0x200);
+    assert_eq!(O_TRUNC, 0x400);
+    assert_eq!(O_EXCL, 0x800);
+    assert_eq!(O_DIRECTORY, 0x10_0000);
+    assert_eq!(O_SYMLINK, 0x20_0000);
+    assert_eq!(O_CLOEXEC, 0x100_0000);
+    assert_eq!(O_CLOFORK, 0x800_0000);
+    assert_eq!(O_NOFOLLOW_ANY, 0x2000_0000);
+    assert_eq!(O_EXEC, 0x4000_0000);
+    assert_eq!(O_SEARCH, O_EXEC | O_DIRECTORY);
+
+    assert_eq!(F_DUPFD, 0);
+    assert_eq!(F_GETFD, 1);
+    assert_eq!(F_SETFD, 2);
+    assert_eq!(F_GETFL, 3);
+    assert_eq!(F_SETFL, 4);
+    assert_eq!(F_GETLK, 7);
+    assert_eq!(F_SETLK, 8);
+    assert_eq!(F_SETLKW, 9);
+    assert_eq!(F_GETPATH, 50);
+    assert_eq!(F_DUPFD_CLOEXEC, 67);
+    assert_eq!(F_OFD_SETLK, 90);
+    assert_eq!(FD_CLOEXEC, 1);
+    assert_eq!(FD_CLOFORK, 2);
+
+    assert_eq!(AT_FDCWD, -2);
+    assert_eq!(AT_SYMLINK_NOFOLLOW, 0x20);
+    assert_eq!(AT_SYMLINK_FOLLOW, 0x40);
+    assert_eq!(AT_FDONLY, 0x400);
+    assert_eq!(F_OK, 0);
+    assert_eq!(X_OK, 1);
+    assert_eq!(W_OK, 2);
+    assert_eq!(R_OK, 4);
+    assert_eq!(SEEK_SET, 0);
+    assert_eq!(SEEK_CUR, 1);
+    assert_eq!(SEEK_END, 2);
+    assert_eq!(SEEK_HOLE, 3);
+    assert_eq!(SEEK_DATA, 4);
+
+    assert_eq!(S_IFMT, 0o170000);
+    assert_eq!(S_IFIFO, 0o010000);
+    assert_eq!(S_IFCHR, 0o020000);
+    assert_eq!(S_IFDIR, 0o040000);
+    assert_eq!(S_IFBLK, 0o060000);
+    assert_eq!(S_IFREG, 0o100000);
+    assert_eq!(S_IFLNK, 0o120000);
+    assert_eq!(S_IFSOCK, 0o140000);
+    assert_eq!(DT_DIR, 4);
+    assert_eq!(DT_REG, 8);
+    assert_eq!(DT_LNK, 10);
+    assert_eq!(DT_CHR, 2);
+    assert!(is_dir_mode(S_IFDIR | 0o755));
+    assert!(!is_dir_mode(S_IFREG | 0o755));
+}
+
+#[test]
+fn stat64_layout_is_144_bytes() {
+    assert_eq!(STAT64_SIZE, 144);
+    // Offsets follow the arm64 `__DARWIN_STRUCT_STAT64` fields.
+    let offsets = [
+        STAT64_OFF_DEV,
+        STAT64_OFF_MODE,
+        STAT64_OFF_NLINK,
+        STAT64_OFF_INO,
+        STAT64_OFF_UID,
+        STAT64_OFF_GID,
+        STAT64_OFF_RDEV,
+        STAT64_OFF_ATIME,
+        STAT64_OFF_ATIME_NSEC,
+        STAT64_OFF_MTIME,
+        STAT64_OFF_MTIME_NSEC,
+        STAT64_OFF_CTIME,
+        STAT64_OFF_CTIME_NSEC,
+        STAT64_OFF_BIRTHTIME,
+        STAT64_OFF_BIRTHTIME_NSEC,
+        STAT64_OFF_SIZE,
+        STAT64_OFF_BLOCKS,
+        STAT64_OFF_BLKSIZE,
+        STAT64_OFF_FLAGS,
+        STAT64_OFF_GEN,
+        STAT64_OFF_LSPARE,
+        STAT64_OFF_QSPARE,
+    ];
+    let expected = [
+        0usize, 4, 6, 8, 16, 20, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 116, 120, 124,
+        128,
+    ];
+    assert_eq!(offsets, expected);
+    // qspare[2] of i64 ends at 128 + 16 == 144.
+    assert_eq!(STAT64_OFF_QSPARE + 16, STAT64_SIZE);
+
+    let st = Stat64 {
+        st_dev: 0x0100_0001,
+        st_mode: S_IFREG | 0o644,
+        st_nlink: 3,
+        st_ino: 0x1122_3344_5566_7788,
+        st_uid: 501,
+        st_gid: 20,
+        st_rdev: 0x0300_0002,
+        st_atime: 1_700_000_001,
+        st_atime_nsec: 111,
+        st_mtime: 1_700_000_002,
+        st_mtime_nsec: 222,
+        st_ctime: 1_700_000_003,
+        st_ctime_nsec: 333,
+        st_birthtime: 1_700_000_004,
+        st_birthtime_nsec: 444,
+        st_size: 0x1_0000_0005,
+        st_blocks: 8,
+        st_blksize: 4096,
+        st_flags: 0x40,
+        st_gen: 7,
+        st_lspare: -1,
+        st_qspare: [0x0102_0304_0506_0708, -2],
+    };
+    let bytes = st.encode();
+    assert_eq!(bytes.len(), 144);
+    // Spot-check raw little-endian field placement.
+    assert_eq!(
+        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+        0x0100_0001
+    );
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), S_IFREG | 0o644);
+    assert_eq!(u16::from_le_bytes([bytes[6], bytes[7]]), 3);
+    assert_eq!(
+        u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        0x1122_3344_5566_7788
+    );
+    assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 501);
+    assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 20);
+    assert_eq!(
+        u64::from_le_bytes(bytes[32..40].try_into().unwrap()),
+        1_700_000_001
+    );
+    assert_eq!(u64::from_le_bytes(bytes[40..48].try_into().unwrap()), 111);
+    assert_eq!(
+        u64::from_le_bytes(bytes[96..104].try_into().unwrap()),
+        0x1_0000_0005
+    );
+    assert_eq!(
+        u32::from_le_bytes(bytes[112..116].try_into().unwrap()),
+        4096
+    );
+    assert_eq!(
+        u32::from_le_bytes(bytes[116..120].try_into().unwrap()),
+        0x40
+    );
+    assert_eq!(Stat64::decode(&bytes), Some(st));
+    assert_eq!(Stat64::decode(&bytes[..143]), None);
+}
+
+#[test]
+fn dirent64_layout_and_encoding() {
+    assert_eq!(DIRENT64_OFF_INO, 0);
+    assert_eq!(DIRENT64_OFF_SEEKOFF, 8);
+    assert_eq!(DIRENT64_OFF_RECLEN, 16);
+    assert_eq!(DIRENT64_OFF_NAMELEN, 18);
+    assert_eq!(DIRENT64_OFF_TYPE, 20);
+    assert_eq!(DIRENT64_OFF_NAME, 21);
+    assert_eq!(DIRENT64_SIZE, 1048);
+    assert_eq!(DIRENT64_NAME_CAPACITY, 1024);
+    assert_eq!(GETDIRENTRIES64_EXTENDED_BUFSIZE, 1024);
+    assert_eq!(GETDIRENTRIES64_EOF, 1);
+
+    for namlen in 0..=1023usize {
+        let reclen = dirent64_reclen(namlen);
+        assert_eq!(reclen % 8, 0);
+        assert!(reclen > 21 + namlen, "namlen {namlen}");
+        assert!(reclen <= 1048, "namlen {namlen} -> {reclen}");
+        assert!(reclen <= u16::MAX as usize);
+    }
+
+    let mut buf = [0xAAu8; 64];
+    let n = encode_dirent64(0xdead_beef, 5, DT_REG, b"hello", &mut buf);
+    assert_eq!(n, dirent64_reclen(5));
+    assert_eq!(
+        u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+        0xdead_beef
+    );
+    assert_eq!(u64::from_le_bytes(buf[8..16].try_into().unwrap()), 5);
+    assert_eq!(u16::from_le_bytes([buf[16], buf[17]]), n as u16);
+    assert_eq!(u16::from_le_bytes([buf[18], buf[19]]), 5);
+    assert_eq!(buf[20], DT_REG);
+    assert_eq!(&buf[21..27], b"hello\0");
+    assert!(buf[27..n].iter().all(|&b| b == 0));
+    // Name truncates to 1023 bytes + NUL and still fits the record.
+    let mut big = [0u8; 1048];
+    let name = vec![b'x'; 2000];
+    let n = encode_dirent64(1, 2, DT_REG, &name, &mut big);
+    assert_eq!(n, dirent64_reclen(1023));
+    assert_eq!(u16::from_le_bytes([big[18], big[19]]), 1023);
+    assert_eq!(big[21 + 1023], 0);
+}
+
+// ---------------------------------------------------------------------------
+// VFS behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn open_read_pread_lseek_close() {
+    let tree = TempTree::new();
+    tree.write("hello.txt", b"hello, macos world!");
+    let mut vfs = tree.vfs();
+
+    // Bad descriptors before any open.
+    assert_eq!(err_of(vfs.close(3)), EBADF);
+    let mut scratch = [0u8; 4];
+    assert_eq!(err_of(vfs.read(3, &mut scratch)), EBADF);
+    assert_eq!(err_of(vfs.pread(3, &mut scratch, 0)), EBADF);
+    assert_eq!(err_of(vfs.lseek(3, 0, SEEK_SET)), EBADF);
+    assert_eq!(err_of(vfs.fstat(3)), EBADF);
+    assert_eq!(err_of(vfs.write(3, b"x")), EBADF);
+    assert_eq!(err_of(vfs.fsync(3)), EBADF);
+    assert_eq!(vfs.fd_path(3), None);
+
+    let fd = vfs.open("/hello.txt", O_RDONLY).expect("open");
+    assert_eq!(fd, FIRST_FD);
+    assert!(vfs.is_open(fd));
+    assert_eq!(vfs.fd_path(fd).as_deref(), Some("/hello.txt"));
+
+    let mut buf = [0u8; 32];
+    assert_eq!(vfs.read(fd, &mut buf[..5]).unwrap(), 5);
+    assert_eq!(&buf[..5], b"hello");
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b", macos world!");
+    assert_eq!(vfs.read(fd, &mut buf).unwrap(), 0); // EOF
+
+    // pread does not move the file offset.
+    let mut p = [0u8; 5];
+    assert_eq!(vfs.pread(fd, &mut p, 7).unwrap(), 5);
+    assert_eq!(&p, b"macos");
+    assert_eq!(vfs.pread(fd, &mut p, 1000).unwrap(), 0);
+    assert_eq!(err_of(vfs.pread(fd, &mut p, -1)), EINVAL);
+    assert_eq!(vfs.read(fd, &mut buf).unwrap(), 0);
+
+    // lseek.
+    assert_eq!(vfs.lseek(fd, 0, SEEK_SET).unwrap(), 0);
+    assert_eq!(vfs.lseek(fd, 7, SEEK_CUR).unwrap(), 7);
+    assert_eq!(vfs.read(fd, &mut buf[..5]).unwrap(), 5);
+    assert_eq!(&buf[..5], b"macos");
+    let len = 19i64;
+    assert_eq!(vfs.lseek(fd, -1, SEEK_END).unwrap(), len - 1);
+    assert_eq!(vfs.read(fd, &mut buf[..1]).unwrap(), 1);
+    assert_eq!(buf[0], b'!');
+    assert_eq!(vfs.lseek(fd, 0, SEEK_END).unwrap(), len);
+    assert_eq!(vfs.lseek(fd, 0, SEEK_HOLE).unwrap(), len);
+    assert_eq!(vfs.lseek(fd, 0, SEEK_DATA).unwrap(), 0);
+    assert_eq!(err_of(vfs.lseek(fd, len, SEEK_DATA)), ENXIO);
+    assert_eq!(err_of(vfs.lseek(fd, -5, SEEK_CUR)), EINVAL);
+    assert_eq!(err_of(vfs.lseek(fd, -100, SEEK_SET)), EINVAL);
+    assert_eq!(err_of(vfs.lseek(fd, 0, 12345)), EINVAL);
+    // Seeking past EOF is allowed on regular files.
+    assert_eq!(vfs.lseek(fd, 100, SEEK_SET).unwrap(), 100);
+    assert_eq!(vfs.read(fd, &mut buf).unwrap(), 0);
+
+    vfs.close(fd).unwrap();
+    assert!(!vfs.is_open(fd));
+    assert_eq!(err_of(vfs.read(fd, &mut buf)), EBADF);
+    assert_eq!(err_of(vfs.close(fd)), EBADF);
+}
+
+#[test]
+fn open_errors_and_read_only_tree() {
+    let tree = TempTree::new();
+    tree.write("file.txt", b"data");
+    tree.mkdir("dir");
+    tree.write("dir/inner.txt", b"inner");
+    let mut vfs = tree.vfs();
+
+    assert_eq!(fd_err(vfs.open("/missing", O_RDONLY)), ENOENT);
+    assert_eq!(fd_err(vfs.open("", O_RDONLY)), ENOENT);
+    // Write access to the read-only host tree.
+    assert_eq!(fd_err(vfs.open("/file.txt", O_WRONLY)), EROFS);
+    assert_eq!(fd_err(vfs.open("/file.txt", O_RDWR)), EROFS);
+    assert_eq!(fd_err(vfs.open("/file.txt", O_RDONLY | O_TRUNC)), EROFS);
+    assert_eq!(fd_err(vfs.open("/dir", O_WRONLY)), EISDIR);
+    assert_eq!(fd_err(vfs.open("/dir", O_RDONLY | O_TRUNC)), EISDIR);
+    assert_eq!(fd_err(vfs.open("/new.txt", O_RDONLY | O_CREAT)), EROFS);
+    assert_eq!(fd_err(vfs.open("/new.txt", O_WRONLY | O_CREAT,)), EROFS);
+    assert_eq!(
+        fd_err(vfs.open("/file.txt", O_RDONLY | O_CREAT | O_EXCL)),
+        EEXIST
+    );
+    // O_CREAT on an existing file opened read-only succeeds.
+    let fd = vfs
+        .open("/file.txt", O_RDONLY | O_CREAT)
+        .expect("open existing");
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.open("/file.txt", O_DIRECTORY)), ENOTDIR);
+    let fd = vfs
+        .open("/dir/", O_RDONLY | O_DIRECTORY)
+        .expect("open dir with trailing slash");
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.open("/a/../file.txt", O_RDONLY)), ENOENT);
+
+    // Invalid access mode bits (3) are rejected.
+    assert_eq!(fd_err(vfs.open("/file.txt", O_ACCMODE)), EINVAL);
+
+    // Overlong paths and components.
+    let long_path = format!("/{}", "a".repeat(1100));
+    assert_eq!(fd_err(vfs.open(&long_path, O_RDONLY)), ENAMETOOLONG);
+    let long_comp = format!("/{}", "b".repeat(256));
+    assert_eq!(fd_err(vfs.open(&long_comp, O_RDONLY)), ENAMETOOLONG);
+
+    // Directories and read-only descriptors.
+    let dirfd = vfs.open("/dir", O_RDONLY | O_DIRECTORY).expect("open dir");
+    let mut buf = [0u8; 16];
+    assert_eq!(err_of(vfs.read(dirfd, &mut buf)), EISDIR);
+    assert_eq!(err_of(vfs.pread(dirfd, &mut buf, 0)), EISDIR);
+    vfs.close(dirfd).unwrap();
+
+    let fd = vfs.open("/file.txt", O_RDONLY).unwrap();
+    assert_eq!(err_of(vfs.write(fd, b"nope")), EBADF);
+    assert_eq!(err_of(vfs.write(fd, &[])), EBADF);
+    assert_eq!(vfs.fsync(fd).unwrap(), ());
+    vfs.close(fd).unwrap();
+}
+
+#[test]
+fn path_traversal_stays_inside_root() {
+    let tree = TempTree::new();
+    tree.write("inside.txt", b"inside");
+    tree.mkdir("sub");
+    tree.write("sub/nested.txt", b"nested");
+    let mut vfs = tree.vfs();
+
+    // `/..` clamps to the guest root, so `/../inside.txt` is `/inside.txt`.
+    let fd = vfs
+        .open("/../inside.txt", O_RDONLY)
+        .expect("clamped dotdot");
+    let mut clamped = [0u8; 16];
+    let n = vfs.read(fd, &mut clamped).unwrap();
+    assert_eq!(&clamped[..n], b"inside");
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.open("/../../etc/passwd", O_RDONLY)), ENOENT);
+    // A directory is still listed as the root itself.
+    let fd = vfs.open("/../../..", O_RDONLY | O_DIRECTORY).expect("root");
+    let st = vfs.fstat(fd).unwrap();
+    assert_eq!(st.st_ino, inode_of("/"));
+    vfs.close(fd).unwrap();
+
+    // `.` and internal `..` work normally.
+    let fd = vfs
+        .open("/./sub/../inside.txt", O_RDONLY)
+        .expect("dot path");
+    let mut buf = [0u8; 16];
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"inside");
+    vfs.close(fd).unwrap();
+
+    let fd = vfs.open("//sub//nested.txt", O_RDONLY).expect("slashes");
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"nested");
+    vfs.close(fd).unwrap();
+
+    // An outside file next to the temp root must never be reachable.
+    let outside_name = format!(
+        "macsandbox-vfs-outside-{}-{}.txt",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let outside = std::env::temp_dir().join(&outside_name);
+    fs::write(&outside, b"secret").unwrap();
+    let escape_path = format!("/../{outside_name}");
+    assert_eq!(fd_err(vfs.open(&escape_path, O_RDONLY)), ENOENT);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // Absolute host symlink pointing at the outside file is re-rooted to
+        // guest `/` and therefore cannot escape.
+        symlink(&outside, tree.root.join("escape")).unwrap();
+        assert_eq!(fd_err(vfs.open("/escape", O_RDONLY)), ENOENT);
+        // Relative symlink climbing above the guest root is clamped too.
+        symlink(
+            format!("../../{outside_name}"),
+            tree.root.join("rel_escape"),
+        )
+        .unwrap();
+        assert_eq!(fd_err(vfs.open("/rel_escape", O_RDONLY)), ENOENT);
+    }
+
+    let _ = fs::remove_file(&outside);
+}
+
+#[test]
+fn stat_fstat_fstatat_and_access() {
+    let tree = TempTree::new();
+    tree.write("a.txt", b"abc");
+    tree.mkdir("sub");
+    tree.write("sub/b.txt", b"bb");
+    let mut vfs = tree.vfs();
+
+    let st = vfs.stat("/a.txt").unwrap();
+    assert_eq!(st.st_mode & S_IFMT, S_IFREG);
+    assert_eq!(st.st_dev, ROOT_DEV);
+    assert_eq!(st.st_size, 3);
+    assert_eq!(st.st_blocks, 1);
+    assert_eq!(st.st_blksize, 4096);
+    assert_eq!(st.st_nlink, 1);
+    assert_eq!(st.st_ino, inode_of("/a.txt"));
+    assert_ne!(st.st_ino, 0);
+    assert_eq!(st.st_uid, 0);
+    assert_eq!(st.st_gid, 0);
+    let bytes = st.encode();
+    assert_eq!(Stat64::decode(&bytes), Some(st));
+
+    let dst = vfs.stat("/sub").unwrap();
+    assert_eq!(dst.st_mode & S_IFMT, S_IFDIR);
+    assert_eq!(dst.st_nlink, 2);
+    assert_eq!(dst.st_size, 64);
+    assert_eq!(dst.st_ino, inode_of("/sub"));
+
+    assert_eq!(err_of(vfs.stat("/missing")), ENOENT);
+    assert_eq!(err_of(vfs.stat("/a.txt/child")), ENOTDIR);
+    assert_eq!(err_of(vfs.stat("")), ENOENT);
+
+    // fstat matches stat on the identity/size/type fields (ignoring host
+    // atime updates).
+    let fd = vfs.open("/a.txt", O_RDONLY).unwrap();
+    let fst = vfs.fstat(fd).unwrap();
+    assert_eq!(fst.st_ino, st.st_ino);
+    assert_eq!(fst.st_mode, st.st_mode);
+    assert_eq!(fst.st_size, st.st_size);
+    assert_eq!(fst.st_dev, st.st_dev);
+    assert_eq!(err_of(vfs.fstat(fd + 100)), EBADF);
+    vfs.close(fd).unwrap();
+
+    // fstatat absolute/relative with AT_FDCWD and a directory fd.
+    let at1 = vfs.fstatat(AT_FDCWD, "/a.txt", 0).unwrap();
+    assert_eq!(at1.st_ino, st.st_ino);
+    assert_eq!(at1.st_mode, st.st_mode);
+    assert_eq!(at1.st_size, st.st_size);
+    let at2 = vfs.fstatat(AT_FDCWD, "a.txt", 0).unwrap();
+    assert_eq!(at2.st_ino, st.st_ino);
+    assert_eq!(at2.st_size, st.st_size);
+    let subfd = vfs.open("/sub", O_RDONLY | O_DIRECTORY).unwrap();
+    let bst = vfs.fstatat(subfd, "b.txt", 0).unwrap();
+    assert_eq!(bst.st_ino, inode_of("/sub/b.txt"));
+    assert_eq!(bst.st_size, 2);
+    let abs_at = vfs.fstatat(subfd, "/a.txt", 0).unwrap();
+    assert_eq!(abs_at.st_ino, st.st_ino);
+    assert_eq!(abs_at.st_size, st.st_size);
+    assert_eq!(
+        vfs.fstatat(subfd, "missing", 0).unwrap_err().errno(),
+        ENOENT
+    );
+    assert_eq!(
+        vfs.fstatat(subfd + 50, "b.txt", 0).unwrap_err().errno(),
+        EBADF
+    );
+    assert_eq!(
+        vfs.fstatat(subfd, "b.txt", AT_FDONLY).unwrap().st_ino,
+        inode_of("/sub")
+    );
+    assert_eq!(
+        vfs.fstatat(subfd, "", AT_FDONLY).unwrap().st_ino,
+        inode_of("/sub")
+    );
+    vfs.close(subfd).unwrap();
+    // Relative resolution against a non-directory fd fails with ENOTDIR.
+    let fd = vfs.open("/a.txt", O_RDONLY).unwrap();
+    let err = vfs
+        .fstatat(fd, "relative", 0)
+        .expect_err("ENOTDIR expected");
+    assert_eq!(err.errno(), ENOTDIR);
+    vfs.close(fd).unwrap();
+
+    // access.
+    assert_eq!(vfs.access("/a.txt", F_OK).unwrap(), ());
+    assert_eq!(vfs.access("/a.txt", R_OK).unwrap(), ());
+    assert_eq!(err_of(vfs.access("/missing", F_OK)), ENOENT);
+    assert_eq!(err_of(vfs.access("/a.txt", W_OK)), EACCES);
+    assert_eq!(err_of(vfs.access("/a.txt", 8)), EINVAL);
+    let dirfd = vfs.open("/sub", O_RDONLY | O_DIRECTORY).unwrap();
+    assert_eq!(vfs.faccessat(dirfd, "b.txt", R_OK, 0).unwrap(), ());
+    assert_eq!(err_of(vfs.faccessat(dirfd, "missing", R_OK, 0)), ENOENT);
+    vfs.close(dirfd).unwrap();
+
+    // Executable path: present in /bin (Windows default) and chmod 0755 on Unix.
+    tree.write("bin/tool", b"#!/bin/sh\n");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            tree.root.join("bin/tool"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    assert_eq!(vfs.access("/bin/tool", R_OK | X_OK).unwrap(), ());
+    let tool = vfs.stat("/bin/tool").unwrap();
+    assert_ne!(tool.st_mode & 0o111, 0);
+}
+
+#[test]
+fn symlinks_readlink_and_softlink_fallback() {
+    let tree = TempTree::new();
+    tree.write("target.txt", b"target-data");
+    tree.mkdir("sub");
+    tree.write("sub/inner.txt", b"inner-data");
+    let mut vfs = tree.vfs();
+
+    // Soft-link fallback (simulates Windows-extracted symlinks as text files).
+    tree.write("linkdir", b"/sub");
+    let fd = vfs
+        .open("/linkdir/inner.txt", O_RDONLY)
+        .expect("softlink dir");
+    let mut buf = [0u8; 32];
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"inner-data");
+    vfs.close(fd).unwrap();
+    let mut linkbuf = [0u8; 32];
+    let n = vfs.readlink("/linkdir", &mut linkbuf).unwrap();
+    assert_eq!(&linkbuf[..n], b"/sub");
+    // A regular file with ordinary content is not a symlink.
+    assert_eq!(err_of(vfs.readlink("/target.txt", &mut linkbuf)), EINVAL);
+    // Truncating readlink returns the truncated length without a NUL.
+    tree.write("softlong", b"/sub/inner.txt");
+    let mut tiny = [0u8; 4];
+    assert_eq!(vfs.readlink("/softlong", &mut tiny).unwrap(), 4);
+    assert_eq!(&tiny, b"/sub");
+    assert_eq!(err_of(vfs.readlink("/softlong", &mut [])), EINVAL);
+    assert_eq!(err_of(vfs.readlink("/missing", &mut linkbuf)), ENOENT);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("target.txt", tree.root.join("link")).unwrap();
+        symlink("/sub", tree.root.join("absdir")).unwrap();
+        symlink("loop", tree.root.join("loop")).unwrap();
+
+        // stat follows; lstat reports the link.
+        let followed = vfs.stat("/link").unwrap();
+        assert_eq!(followed.st_mode & S_IFMT, S_IFREG);
+        assert_eq!(followed.st_ino, inode_of("/target.txt"));
+        assert_eq!(followed.st_size, 11);
+        let link_st = vfs.lstat("/link").unwrap();
+        assert_eq!(link_st.st_mode & S_IFMT, S_IFLNK);
+        assert_eq!(link_st.st_ino, inode_of("/link"));
+        assert_eq!(
+            vfs.fstatat(AT_FDCWD, "/link", AT_SYMLINK_NOFOLLOW).unwrap(),
+            link_st
+        );
+        assert_eq!(vfs.fstatat(AT_FDCWD, "/link", 0).unwrap(), followed);
+
+        // readlink returns the raw link target.
+        let mut out = [0u8; 64];
+        let n = vfs.readlink("/link", &mut out).unwrap();
+        assert_eq!(&out[..n], b"target.txt");
+
+        // Opening follows by default; O_NOFOLLOW reports ELOOP.
+        let fd = vfs.open("/link", O_RDONLY).unwrap();
+        let n = vfs.read(fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"target-data");
+        vfs.close(fd).unwrap();
+        assert_eq!(fd_err(vfs.open("/link", O_RDONLY | O_NOFOLLOW)), ELOOP);
+        assert_eq!(fd_err(vfs.open("/link", O_RDONLY | O_NOFOLLOW_ANY)), ELOOP);
+
+        // Symlink to a directory resolves through its target; absolute targets
+        // are guest-absolute (re-rooted under the host base).
+        let fd = vfs
+            .open("/absdir/inner.txt", O_RDONLY)
+            .expect("abs symlink");
+        let n = vfs.read(fd, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"inner-data");
+        vfs.close(fd).unwrap();
+        assert_eq!(vfs.stat("/absdir").unwrap().st_ino, inode_of("/sub"));
+
+        // Symlink loops return ELOOP.
+        assert_eq!(err_of(vfs.stat("/loop")), ELOOP);
+        assert_eq!(fd_err(vfs.open("/loop", O_RDONLY)), ELOOP);
+
+        // O_DIRECTORY through a symlink to a file is ENOTDIR.
+        assert_eq!(fd_err(vfs.open("/link", O_RDONLY | O_DIRECTORY)), ENOTDIR);
+    }
+}
+
+#[test]
+fn getdirentries64_cookies_and_extended_buffer() {
+    let tree = TempTree::new();
+    tree.mkdir("dir");
+    tree.write("dir/a", b"1");
+    tree.write("dir/bb", b"22");
+    tree.write("dir/ccc", b"333");
+    tree.mkdir("dir/d");
+    tree.write("root.txt", b"root");
+    let mut vfs = tree.vfs();
+
+    let fd = vfs.open("/dir", O_RDONLY | O_DIRECTORY).expect("open dir");
+    let mut buf = [0u8; 256];
+    let mut names: Vec<String> = Vec::new();
+    let mut expected_cookie = 0i64;
+    let mut eof_seen = false;
+    loop {
+        let de = vfs.getdirentries64(fd, &mut buf).unwrap();
+        assert_eq!(de.position, expected_cookie, "start cookie per call");
+        if de.bytes == 0 {
+            assert!(de.eof);
+            break;
+        }
+        let entries = parse_dirents(&buf[..de.bytes]);
+        assert!(!entries.is_empty());
+        for ent in &entries {
+            assert_eq!(ent.reclen, dirent64_reclen(ent.namlen));
+            let expected_ino = match ent.name.as_str() {
+                "." => inode_of("/dir"),
+                ".." => inode_of("/"),
+                other => inode_of(&format!("/dir/{other}")),
+            };
+            assert_eq!(ent.ino, expected_ino, "inode for {}", ent.name);
+            assert_eq!(ent.seekoff, expected_cookie as u64 + 1);
+            expected_cookie += 1;
+            names.push(ent.name.clone());
+        }
+        if entries.iter().any(|e| e.name == ".") {
+            assert_eq!(entries[0].name, ".");
+            assert_eq!(entries[0].dtype, DT_DIR);
+            assert_eq!(entries[1].name, "..");
+            assert_eq!(entries[1].dtype, DT_DIR);
+        }
+        if de.eof {
+            eof_seen = true;
+            break;
+        }
+    }
+    assert!(eof_seen);
+    assert_eq!(names, vec![".", "..", "a", "bb", "ccc", "d"]);
+    // ".", "..", "d" are directories; files are regular.
+    assert_eq!(expected_cookie, 6);
+
+    // Calling again at EOF yields 0 bytes and stays at EOF.
+    let de = vfs.getdirentries64(fd, &mut buf).unwrap();
+    assert_eq!(de.bytes, 0);
+    assert!(de.eof);
+
+    // Rewind via lseek and resume from a middle cookie.
+    assert_eq!(vfs.lseek(fd, 1, SEEK_SET).unwrap(), 1);
+    let de = vfs.getdirentries64(fd, &mut buf).unwrap();
+    assert_eq!(de.position, 1);
+    let entries = parse_dirents(&buf[..de.bytes]);
+    assert_eq!(entries[0].name, "..");
+    assert_eq!(entries[0].dtype, DT_DIR);
+
+    // Full listing after rewind, verifying d_type per entry.
+    vfs.lseek(fd, 0, SEEK_SET).unwrap();
+    let de = vfs.getdirentries64(fd, &mut buf).unwrap();
+    let entries = parse_dirents(&buf[..de.bytes]);
+    let by_name: Vec<(&str, u8)> = entries.iter().map(|e| (e.name.as_str(), e.dtype)).collect();
+    assert_eq!(
+        by_name,
+        vec![
+            (".", DT_DIR),
+            ("..", DT_DIR),
+            ("a", DT_REG),
+            ("bb", DT_REG),
+            ("ccc", DT_REG),
+            ("d", DT_DIR),
+        ]
+    );
+    let dotdot = &entries[1];
+    assert_eq!(dotdot.ino, inode_of("/"));
+
+    // Small buffer: only whole records that fit are returned, never a partial one.
+    vfs.lseek(fd, 0, SEEK_SET).unwrap();
+    let mut small = [0u8; 48];
+    let de = vfs.getdirentries64(fd, &mut small).unwrap();
+    assert!(de.bytes > 0 && de.bytes <= 48);
+    assert_eq!(de.bytes % 8, 0);
+    let entries = parse_dirents(&small[..de.bytes]);
+    assert_eq!(entries[0].name, ".");
+    // A buffer too small for even one record writes nothing and advances nothing.
+    vfs.lseek(fd, 0, SEEK_SET).unwrap();
+    let de = vfs.getdirentries64(fd, &mut [0u8; 8]).unwrap();
+    assert_eq!(de.bytes, 0);
+    assert!(!de.eof);
+    assert_eq!(de.position, 0);
+    assert_eq!(vfs.lseek(fd, 0, SEEK_CUR).unwrap(), 0);
+
+    // A buffer large enough for the whole directory reports EOF on the
+    // first call; the VFS layer leaves the trailing 4 extended-flag bytes
+    // untouched (the kernel syscall wrapper writes them).
+    vfs.lseek(fd, 0, SEEK_SET).unwrap();
+    let mut big = [0xAAu8; 2048];
+    let effective = big.len() - 4;
+    let de = vfs.getdirentries64(fd, &mut big[..effective]).unwrap();
+    let parsed = parse_dirents(&big[..de.bytes]);
+    assert_eq!(de.bytes, parsed.iter().map(|e| e.reclen).sum::<usize>());
+    assert_eq!(parsed.len(), 6);
+    assert!(de.eof);
+    assert_eq!(&big[effective..], &[0xAAu8; 4]);
+    vfs.close(fd).unwrap();
+
+    // Non-directory and invalid descriptors.
+    let file_fd = vfs.open("/root.txt", O_RDONLY).unwrap();
+    assert_eq!(err_of(vfs.getdirentries64(file_fd, &mut buf)), EINVAL);
+    vfs.close(file_fd).unwrap();
+    assert_eq!(err_of(vfs.getdirentries64(file_fd, &mut buf)), EBADF);
+}
+
+#[test]
+fn chdir_fchdir_getcwd_and_openat() {
+    let tree = TempTree::new();
+    tree.write("a.txt", b"aaa");
+    tree.mkdir("sub");
+    tree.write("sub/b.txt", b"bbb");
+    let mut vfs = tree.vfs();
+
+    assert_eq!(vfs.getcwd(), "/");
+    vfs.chdir("/sub").unwrap();
+    assert_eq!(vfs.getcwd(), "/sub");
+
+    // Relative open, pread, and openat all resolve against the cwd.
+    let fd = vfs.open("b.txt", O_RDONLY).expect("relative open");
+    let mut buf = [0u8; 8];
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"bbb");
+    vfs.close(fd).unwrap();
+    let fd = vfs.open("../a.txt", O_RDONLY).expect("parent relative");
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"aaa");
+    vfs.close(fd).unwrap();
+    let fd = vfs
+        .openat(AT_FDCWD, "b.txt", O_RDONLY)
+        .expect("AT_FDCWD openat");
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.openat(AT_FDCWD, "nope", O_RDONLY)), ENOENT);
+
+    assert_eq!(vfs.stat("b.txt").unwrap().st_ino, inode_of("/sub/b.txt"));
+    assert_eq!(vfs.access("../a.txt", R_OK).unwrap(), ());
+    let mut out = [0u8; 16];
+    assert_eq!(err_of(vfs.readlink("../a.txt", &mut out)), EINVAL);
+
+    vfs.chdir("..").unwrap();
+    assert_eq!(vfs.getcwd(), "/");
+    assert_eq!(err_of(vfs.chdir("/missing")), ENOENT);
+    assert_eq!(err_of(vfs.chdir("/a.txt")), ENOTDIR);
+
+    // fchdir into a directory fd; fails on files.
+    let subfd = vfs.open("/sub", O_RDONLY | O_DIRECTORY).unwrap();
+    vfs.fchdir(subfd).unwrap();
+    assert_eq!(vfs.getcwd(), "/sub");
+    let filefd = vfs.open("/a.txt", O_RDONLY).unwrap();
+    assert_eq!(err_of(vfs.fchdir(filefd)), ENOTDIR);
+    assert_eq!(err_of(vfs.fchdir(999)), EBADF);
+    vfs.close(filefd).unwrap();
+
+    // openat relative to a directory fd; absolute path ignores the fd.
+    let fd = vfs.openat(subfd, "b.txt", O_RDONLY).expect("openat dirfd");
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"bbb");
+    vfs.close(fd).unwrap();
+    let fd = vfs.openat(subfd, "../a.txt", O_RDONLY).expect("openat ..");
+    vfs.close(fd).unwrap();
+    let fd = vfs.openat(subfd, "/a.txt", O_RDONLY).expect("openat abs");
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.openat(subfd, "missing", O_RDONLY)), ENOENT);
+    let fd = vfs.open("/a.txt", O_RDONLY).unwrap();
+    assert_eq!(fd_err(vfs.openat(fd, "child", O_RDONLY)), ENOTDIR);
+    let fd = vfs.open("/a.txt", O_RDONLY).unwrap();
+    let err = vfs
+        .openat(fd, "/a.txt", O_RDONLY)
+        .expect("abs ignores bad dirfd");
+    vfs.close(err).unwrap();
+    vfs.close(fd).unwrap();
+    assert_eq!(fd_err(vfs.openat(777, "b.txt", O_RDONLY)), EBADF);
+
+    // Virtual /dev is a directory that can be entered; relative device names resolve.
+    vfs.chdir("/dev").unwrap();
+    assert_eq!(vfs.getcwd(), "/dev");
+    let fd = vfs.open("null", O_RDONLY).expect("dev null relative");
+    assert_eq!(vfs.fd_path(fd).as_deref(), Some("/dev/null"));
+    vfs.close(fd).unwrap();
+    vfs.chdir("/").unwrap();
+    assert_eq!(vfs.getcwd(), "/");
+}
+
+#[test]
+fn dup_dup2_fcntl_and_fsync() {
+    let tree = TempTree::new();
+    tree.write("a.txt", b"abc");
+    let mut vfs = tree.vfs();
+
+    assert_eq!(fd_err(vfs.dup(3)), EBADF);
+    assert_eq!(fd_err(vfs.dup2(3, 4)), EBADF);
+    assert_eq!(err_of(vfs.fcntl(3, F_GETFD, 0)), EBADF);
+
+    let fd = vfs.open("/a.txt", O_RDONLY | O_CLOEXEC).expect("open");
+    assert_eq!(vfs.fcntl(fd, F_GETFD, 0).unwrap(), FD_CLOEXEC as i64);
+    assert_eq!(vfs.fcntl(fd, F_SETFD, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_GETFD, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_SETFD, 1).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_GETFD, 0).unwrap(), FD_CLOEXEC as i64);
+    assert_eq!(vfs.fcntl(fd, F_GETFL, 0).unwrap(), O_RDONLY as i64);
+    assert_eq!(vfs.fcntl(fd, F_SETFL, O_NONBLOCK as i64).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_GETFL, 0).unwrap(), O_NONBLOCK as i64);
+    assert_eq!(vfs.fcntl(fd, F_SETFL, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_GETFL, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_SETLK, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_SETLKW, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_OFD_SETLK, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_NOCACHE, 1).unwrap(), 0);
+    assert_eq!(vfs.fcntl(fd, F_GETNOSIGPIPE, 0).unwrap(), 0);
+    assert_eq!(err_of(vfs.fcntl(fd, 9999, 0)), EINVAL);
+    assert_eq!(err_of(vfs.fcntl(fd, F_DUPFD, -1)), EINVAL);
+    assert_eq!(err_of(vfs.fcntl(fd, F_DUPFD, 1024)), EINVAL);
+
+    // F_DUPFD / F_DUPFD_CLOEXEC allocate at or above arg.
+    let d1 = vfs.fcntl(fd, F_DUPFD, 10).unwrap() as i32;
+    assert_eq!(d1, 10);
+    assert_eq!(vfs.fcntl(d1, F_GETFD, 0).unwrap(), 0);
+    assert_eq!(vfs.fcntl(d1, F_GETFL, 0).unwrap(), O_RDONLY as i64);
+    let d2 = vfs.fcntl(fd, F_DUPFD_CLOEXEC, 11).unwrap() as i32;
+    assert_eq!(d2, 11);
+    assert_eq!(vfs.fcntl(d2, F_GETFD, 0).unwrap(), FD_CLOEXEC as i64);
+
+    // dup shares the file offset and clears FD_CLOEXEC. The lowest free
+    // descriptor is 4 because 3 is the original.
+    let d3 = vfs.dup(fd).unwrap();
+    assert_eq!(d3, 4);
+    assert_eq!(vfs.fcntl(d3, F_GETFD, 0).unwrap(), 0);
+    let mut one = [0u8; 1];
+    assert_eq!(vfs.read(fd, &mut one).unwrap(), 1);
+    assert_eq!(one[0], b'a');
+    assert_eq!(vfs.read(d3, &mut one).unwrap(), 1);
+    assert_eq!(one[0], b'b');
+
+    // dup2 onto an explicit descriptor.
+    let d4 = vfs.dup2(fd, 20).unwrap();
+    assert_eq!(d4, 20);
+    assert_eq!(vfs.fcntl(d4, F_GETFD, 0).unwrap(), 0);
+    assert_eq!(vfs.read(d4, &mut one).unwrap(), 1);
+    assert_eq!(one[0], b'c');
+    assert_eq!(vfs.read(fd, &mut one).unwrap(), 0);
+    assert_eq!(vfs.fd_path(d4).as_deref(), Some("/a.txt"));
+
+    // dup2 with from == to is a no-op returning `to`.
+    assert_eq!(vfs.dup2(20, 20).unwrap(), 20);
+    assert_eq!(err_of(vfs.dup2(20, 2)), EBADF);
+    assert_eq!(err_of(vfs.dup2(999, 30)), EBADF);
+    // dup2 closes a previous occupant.
+    let d5 = vfs.dup2(fd, 20).unwrap();
+    assert_eq!(d5, 20);
+
+    // Closing the original leaves the duplicates usable.
+    vfs.close(fd).unwrap();
+    assert_eq!(vfs.fstat(20).unwrap().st_ino, inode_of("/a.txt"));
+    assert_eq!(vfs.fsync(20).unwrap(), ());
+
+    // Open mode bits are reflected by F_GETFL.
+    let dev = vfs
+        .open("/dev/null", O_WRONLY | O_APPEND)
+        .expect("dev null rw");
+    assert_eq!(
+        vfs.fcntl(dev, F_GETFL, 0).unwrap() as i32,
+        O_WRONLY | O_APPEND
+    );
+    vfs.close(dev).unwrap();
+}
+
+#[test]
+fn synthetic_devices() {
+    let tree = TempTree::new();
+    let mut vfs = tree.vfs();
+
+    let devdir = vfs.open("/dev", O_RDONLY | O_DIRECTORY).expect("open /dev");
+    let mut buf = [0u8; 512];
+    let de = vfs.getdirentries64(devdir, &mut buf).unwrap();
+    let entries = parse_dirents(&buf[..de.bytes]);
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec![".", "..", "null", "random", "urandom", "zero"]);
+    for e in &entries {
+        if e.name != "." && e.name != ".." {
+            assert_eq!(e.dtype, DT_CHR);
+            assert_eq!(e.ino, inode_of(&format!("/dev/{}", e.name)));
+        }
+    }
+    vfs.close(devdir).unwrap();
+
+    // /dev/null: reads EOF, writes succeed, lseek succeeds.
+    let fd = vfs.open("/dev/null", O_RDWR).expect("null rdwr");
+    let mut out = [0xFFu8; 8];
+    assert_eq!(vfs.read(fd, &mut out).unwrap(), 0);
+    assert_eq!(out, [0xFFu8; 8]);
+    assert_eq!(vfs.write(fd, b"discard me").unwrap(), 10);
+    assert_eq!(vfs.lseek(fd, 5, SEEK_SET).unwrap(), 0);
+    let st = vfs.fstat(fd).unwrap();
+    assert_eq!(st.st_mode & S_IFMT, S_IFCHR);
+    assert_eq!(st.st_rdev, DevKind::Null.rdev());
+    assert_eq!(vfs.fd_path(fd).as_deref(), Some("/dev/null"));
+    assert_eq!(vfs.fstatat(AT_FDCWD, "/dev/null", 0).unwrap(), st);
+    assert_eq!(vfs.access("/dev/null", R_OK | W_OK).unwrap(), ());
+    vfs.close(fd).unwrap();
+
+    // Writing to a read-only /dev/null descriptor is EBADF.
+    let fd = vfs.open("/dev/null", O_RDONLY).unwrap();
+    assert_eq!(err_of(vfs.write(fd, b"x")), EBADF);
+    vfs.close(fd).unwrap();
+
+    // /dev/zero yields zeros.
+    let fd = vfs.open("/dev/zero", O_RDONLY).expect("zero");
+    let mut zeros = [0xAAu8; 16];
+    assert_eq!(vfs.read(fd, &mut zeros).unwrap(), 16);
+    assert!(zeros.iter().all(|&b| b == 0));
+    vfs.close(fd).unwrap();
+
+    // /dev/urandom fills with non-zero pseudo-random bytes.
+    let fd = vfs.open("/dev/urandom", O_RDONLY).expect("urandom");
+    let mut rnd = [0u8; 32];
+    assert_eq!(vfs.read(fd, &mut rnd).unwrap(), 32);
+    assert!(rnd.iter().any(|&b| b != 0));
+    vfs.close(fd).unwrap();
+
+    // Minimal device subtree does not expose arbitrary host /dev files.
+    assert_eq!(fd_err(vfs.open("/dev/doesnotexist", O_RDONLY)), ENOENT);
+    assert_eq!(fd_err(vfs.open("/dev/null/child", O_RDONLY)), ENOTDIR);
+    assert_eq!(err_of(vfs.stat("/dev/null/child")), ENOTDIR);
+    assert_eq!(err_of(vfs.readlink("/dev/null", &mut buf)), EINVAL);
+}
