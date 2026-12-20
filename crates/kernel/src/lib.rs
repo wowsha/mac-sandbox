@@ -1,52 +1,159 @@
-//! Minimal Darwin kernel layer for M1.
+//! Darwin kernel layer for the macsandbox arm64 user-mode guest.
 //!
-//! The kernel answers the small set of BSD syscalls the hello fixture needs
-//! (`write`, `exit`) plus anonymous `mmap`/`munmap`/`mprotect` so the runtime
-//! can be exercised beyond the first milestone. Unknown syscalls return
-//! `ENOSYS` using the Darwin arm64 convention: carry set, errno in x0.
+//! The kernel answers BSD syscalls and Mach traps directly in Rust; guest
+//! memory is backed one-to-one at guest VA == host VA by [`GuestMemory`].
+//!
+//! # ABI summary
+//!
+//! * `svc #0x80` with the call number in the low 32 bits of `x16`
+//!   ([`abi::SVC_TRAP_NO`]).
+//! * Positive `x16` (16-bit) selects the BSD table; `x16 == 0` is the
+//!   indirect syscall with the number in `x0` and arguments from `x1`.
+//! * Negative `x16` selects a Mach trap `-x16`; `-3`/`-4` are the special
+//!   `mach_absolute_time`/`mach_continuous_time` probes (nanoseconds in `x0`).
+//! * `x16 == 0x80000000` is the platform trap (cthread get/set in `x3`).
+//! * BSD errors set the carry flag and return a positive errno in `x0`
+//!   (`x1 = 0`); success clears carry. Mach traps never use the carry flag and
+//!   return `kern_return_t` in `x0`.
+//!
+//! # Layout
+//!
+//! * [`abi`] – constants (syscall/trap numbers, errno, flags, MIBs, ...)
+//! * [`syscalls`] – dispatch, tracing, and handler families:
+//!   `bsd`, `mach`, `fs`, `proc`, `signal`, `thread`, `time`, `vm`
+//! * [`memory`] – guest mappings
+//! * [`signals`], [`thread`], [`ports`], [`limits`] – per-process kernel state
+//!
+//! Unknown or not-yet-implemented calls never panic: they follow the Darwin
+//! error convention (`ENOSYS` for BSD, `KERN_INVALID_ARGUMENT`/`KERN_FAILURE`
+//! for Mach traps) and are counted in [`Kernel::unimplemented_syscalls`].
+//!
+//! # Time base
+//!
+//! The kernel has one monotonic nanosecond clock (see [`syscalls::time`]).
+//! `mach_timebase_info_trap` (-89) reports `{ numer = 1, denom = 1 }` and the
+//! absolute/continuous time probes return nanoseconds directly, so timebase
+//! conversion is the identity.
 
+pub mod abi;
+pub mod limits;
 pub mod memory;
+mod names;
+mod ports;
+mod rng;
+mod signals;
+pub mod syscalls;
+#[cfg(test)]
+mod tests;
+mod thread;
 
-use std::io::{Read, Write};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use macsandbox_arch::GuestState;
 use macsandbox_loader::MachO;
 
-use crate::memory::{GuestMemory, MemoryError};
+pub use crate::abi::{
+    EACCES, EBADF, EFAULT, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS,
+    ENOTSUP, EPERM, EPIPE, ERANGE, EROFS, ESRCH, ETIMEDOUT, SYS_EXIT, SYS_MMAP, SYS_MPROTECT,
+    SYS_MUNMAP, SYS_READ, SYS_WRITE,
+};
+pub use crate::limits::Rlimit;
+pub use crate::memory::{GuestMemory, MemoryError};
+pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
+pub use crate::signals::{SigAction, SigAltStack, SignalState};
+pub use crate::syscalls::{TrapKind, UnimplementedCall};
+pub use crate::thread::{PthreadRegistration, ThreadState};
 
-// Darwin BSD syscall numbers (arm64 uses the same table as x86-64).
-pub const SYS_EXIT: u64 = 1;
-pub const SYS_READ: u64 = 3;
-pub const SYS_WRITE: u64 = 4;
-pub const SYS_MUNMAP: u64 = 73;
-pub const SYS_MPROTECT: u64 = 74;
-pub const SYS_MMAP: u64 = 197;
-
-// Darwin errno values used by M1.
-pub const EBADF: u64 = 9;
-pub const ENOMEM: u64 = 12;
-pub const EFAULT: u64 = 14;
-pub const EINVAL: u64 = 22;
-pub const ENOSYS: u64 = 78;
-
-// mmap flags we understand.
-const MAP_FIXED: u64 = 0x0010;
-const MAP_ANON: u64 = 0x1000;
+/// Synthetic uptime base added to the monotonic clock so Mach time is never
+/// zero right after kernel creation (one second).
+pub(crate) const TIME_BASE_OFFSET_NS: u64 = 1_000_000_000;
 
 /// Result of handling one syscall.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyscallOutcome {
     /// Return to userland at `state.pc`.
     Continue,
-    /// Terminate the process with this exit status.
+    /// Terminate the process with this exit status. Fatal crashes use the
+    /// shell convention `128 + signal` (134 for `abort_with_payload`, 139 for
+    /// `os_fault_with_payload`).
     Exit(i32),
 }
 
-/// The kernel layer: guest memory plus syscall handling.
+/// Monotonic clock plus the host wall clock captured at kernel creation.
+struct ClockState {
+    start: Instant,
+    wall_base: Duration,
+}
+
+impl ClockState {
+    fn new() -> Self {
+        let wall_base = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Self {
+            start: Instant::now(),
+            wall_base,
+        }
+    }
+}
+
+/// The kernel layer: guest memory, synthetic process state, and syscall
+/// handling.
+///
+/// Fields that the runtime shares with the kernel (process identity, stack
+/// top, thread registration, signal state, ports, limits) are public so the
+/// M2 runtime can configure them; call [`Kernel::set_process`] before running
+/// userland to record the executable path.
 pub struct Kernel {
+    /// Guest address-space mappings and host backing.
     pub memory: GuestMemory,
-    /// Print each syscall to stderr when true.
+    /// Print each syscall (name, number, arguments, result) to stderr.
     pub trace: bool,
+
+    // -- synthetic process identity (read by getpid/proc_info/sysctl/csops) --
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub svuid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub svgid: u32,
+    /// Full path of the main executable (`proc_info(PROC_PIDPATHINFO)`, ...).
+    pub exec_path: String,
+    /// Short process name (up to 15 chars used in `proc_bsdshortinfo.pbsi_comm`).
+    pub process_name: String,
+    /// Main-thread stack top reported by `sysctl kern.usrstack64`. The runtime
+    /// overrides this when laying out the guest stack.
+    pub usrstack: u64,
+    /// Code-signing flags returned by `csops(CS_OPS_STATUS)`.
+    pub cs_flags: u32,
+
+    // -- shared per-process state (future runtime threads/signals/VFS) --
+    /// Current thread state: TSD base, thread id, pthread registration.
+    pub thread: ThreadState,
+    /// Signal actions, blocked mask, pending bits, alternate stack.
+    pub signals: SignalState,
+    /// Synthetic Mach port names handed out to the guest.
+    pub ports: PortTable,
+    /// Per-process resource limits (`getrlimit`/`setrlimit`).
+    pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
+
+    // -- time --
+    clock: ClockState,
+
+    // -- accounting / observability --
+    /// Number of BSD syscalls dispatched.
+    pub bsd_syscall_count: u64,
+    /// Number of Mach traps dispatched (excluding special -3/-4 probes).
+    pub mach_trap_count: u64,
+    /// Number of platform traps (`x16 = 0x80000000`).
+    pub platform_trap_count: u64,
+    /// Monotonic source for `mach_generate_activity_id` (-43).
+    pub(crate) next_activity_id: u64,
+    unimplemented: BTreeMap<String, u64>,
+    last_unimplemented: Option<UnimplementedCall>,
 }
 
 impl Default for Kernel {
@@ -56,11 +163,53 @@ impl Default for Kernel {
 }
 
 impl Kernel {
+    /// Creates a kernel with a default synthetic process: pid 1000, parent 1,
+    /// uid/euid 501, gid/egid 20, path `/guest`, macOS 27.3 identities.
     pub fn new() -> Self {
         Self {
             memory: GuestMemory::new(),
             trace: false,
+            pid: 1000,
+            ppid: 1,
+            pgid: 1000,
+            uid: 501,
+            euid: 501,
+            svuid: 501,
+            gid: 20,
+            egid: 20,
+            svgid: 20,
+            exec_path: "/guest".to_string(),
+            process_name: "guest".to_string(),
+            usrstack: abi::DEFAULT_USRSTACK,
+            cs_flags: abi::DEFAULT_CS_FLAGS,
+            thread: ThreadState::default(),
+            signals: SignalState::default(),
+            ports: PortTable::new(),
+            limits: limits::default_limits(),
+            clock: ClockState::new(),
+            bsd_syscall_count: 0,
+            mach_trap_count: 0,
+            platform_trap_count: 0,
+            next_activity_id: 1,
+            unimplemented: BTreeMap::new(),
+            last_unimplemented: None,
         }
+    }
+
+    /// Sets the synthetic process identity and executable path. The process
+    /// name is derived from the final path component.
+    pub fn set_process(&mut self, pid: i32, ppid: i32, exec_path: impl Into<String>) {
+        self.pid = pid;
+        self.ppid = ppid;
+        self.pgid = pid;
+        let path = exec_path.into();
+        self.process_name = path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("guest")
+            .to_string();
+        self.exec_path = path;
     }
 
     /// Maps every segment of a Mach-O image into guest memory.
@@ -80,183 +229,84 @@ impl Kernel {
         Ok(())
     }
 
-    /// Handles the syscall described by `state.x[16]` and returns what to do next.
-    pub fn handle_syscall(&mut self, state: &mut GuestState) -> SyscallOutcome {
-        let number = state.x[16];
-        if self.trace {
-            eprintln!(
-                "[syscall] x16={number:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x} pc={:#x}",
-                state.x[0], state.x[1], state.x[2], state.x[3], state.x[4], state.x[5], state.pc
-            );
-        }
+    // -- clock --------------------------------------------------------------
 
-        // Negative syscall numbers are Mach traps; M1 does not implement any.
-        if (number as i64) < 0 {
-            return_error(state, ENOSYS);
-            return SyscallOutcome::Continue;
-        }
-
-        match number {
-            SYS_EXIT => {
-                let status = state.x[0] as i32;
-                SyscallOutcome::Exit(status)
-            }
-            SYS_WRITE => {
-                self.sys_write(state);
-                SyscallOutcome::Continue
-            }
-            SYS_READ => {
-                self.sys_read(state);
-                SyscallOutcome::Continue
-            }
-            SYS_MMAP => {
-                self.sys_mmap(state);
-                SyscallOutcome::Continue
-            }
-            SYS_MUNMAP => {
-                self.sys_munmap(state);
-                SyscallOutcome::Continue
-            }
-            SYS_MPROTECT => {
-                self.sys_mprotect(state);
-                SyscallOutcome::Continue
-            }
-            _ => {
-                return_error(state, ENOSYS);
-                SyscallOutcome::Continue
-            }
-        }
+    /// `mach_absolute_time`: monotonic nanoseconds (synthetic 1 s base +
+    /// elapsed) since kernel creation.
+    pub fn absolute_time_ns(&self) -> u64 {
+        let elapsed = self.clock.start.elapsed();
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        TIME_BASE_OFFSET_NS.saturating_add(ns)
     }
 
-    fn sys_write(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
-        let buf = state.x[1];
-        let len = usize::try_from(state.x[2]).unwrap_or(usize::MAX);
-        if len == 0 {
-            return_value(state, 0);
-            return;
-        }
-        if fd != 1 && fd != 2 {
-            return_error(state, EBADF);
-            return;
-        }
-        let Some(bytes) = self.memory.read_bytes(buf, len) else {
-            return_error(state, EFAULT);
-            return;
-        };
-        // Copy out so the mutable borrow of `self` ends before touching state.
-        let data = bytes.to_vec();
-        let result = if fd == 1 {
-            let mut out = std::io::stdout().lock();
-            out.write_all(&data).and_then(|_| out.flush())
-        } else {
-            let mut err = std::io::stderr().lock();
-            err.write_all(&data).and_then(|_| err.flush())
-        };
-        match result {
-            Ok(()) => return_value(state, len as u64),
-            Err(_) => return_error(state, 5), // EIO
-        }
+    /// `mach_continuous_time`: identical to [`Self::absolute_time_ns`] because
+    /// the sandbox has no suspend state.
+    pub fn continuous_time_ns(&self) -> u64 {
+        self.absolute_time_ns()
     }
 
-    fn sys_read(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
-        let buf = state.x[1];
-        let len = usize::try_from(state.x[2]).unwrap_or(usize::MAX);
-        if fd != 0 {
-            return_error(state, EBADF);
-            return;
-        }
-        if len == 0 {
-            return_value(state, 0);
-            return;
-        }
-        let Some(dst) = self.memory.read_bytes_mut(buf, len) else {
-            return_error(state, EFAULT);
-            return;
-        };
-        let mut stdin = std::io::stdin().lock();
-        match stdin.read(dst) {
-            Ok(n) => return_value(state, n as u64),
-            Err(_) => return_error(state, 5), // EIO
-        }
+    /// Monotonic time elapsed since the kernel was created.
+    pub fn elapsed_since_start(&self) -> Duration {
+        self.clock.start.elapsed()
     }
 
-    fn sys_mmap(&mut self, state: &mut GuestState) {
-        let addr = state.x[0];
-        let len = state.x[1];
-        let _prot = state.x[2];
-        let flags = state.x[3];
-        let fd = state.x[4] as i32;
-        let _offset = state.x[5];
-
-        if len == 0 {
-            return_error(state, EINVAL);
-            return;
-        }
-        let Ok(size) = usize::try_from(len) else {
-            return_error(state, ENOMEM);
-            return;
-        };
-
-        // M1 supports anonymous mappings only.
-        if flags & MAP_ANON == 0 || (fd != -1 && fd != 0) {
-            return_error(state, ENOSYS);
-            return;
-        }
-
-        if flags & MAP_FIXED != 0 {
-            if addr == 0 {
-                return_error(state, EINVAL);
-                return;
-            }
-            match self.memory.map_fixed(addr, size, &[], true) {
-                Ok(()) => return_value(state, addr),
-                Err(_) => return_error(state, ENOMEM),
-            }
-            return;
-        }
-
-        match self.memory.map_anon(size, addr) {
-            Ok(mapped) => return_value(state, mapped),
-            Err(_) => return_error(state, ENOMEM),
-        }
+    /// Host wall-clock time as a duration since the Unix epoch.
+    pub fn wall_time(&self) -> Duration {
+        self.clock
+            .wall_base
+            .saturating_add(self.clock.start.elapsed())
     }
 
-    fn sys_munmap(&mut self, state: &mut GuestState) {
-        let addr = state.x[0];
-        let len = state.x[1];
-        match usize::try_from(len) {
-            Ok(size) => match self.memory.unmap(addr, size) {
-                Ok(()) => return_value(state, 0),
-                Err(_) => return_error(state, EINVAL),
-            },
-            Err(_) => return_error(state, EINVAL),
-        }
+    /// One consistent snapshot for `gettimeofday`: `(unix_secs, unix_usecs,
+    /// mach_absolute_time_ns)`.
+    pub(crate) fn clock_snapshot(&self) -> (u64, u32, u64) {
+        let elapsed = self.clock.start.elapsed();
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let mach_ns = TIME_BASE_OFFSET_NS.saturating_add(ns);
+        let wall = self.clock.wall_base.saturating_add(elapsed);
+        (wall.as_secs(), wall.subsec_micros(), mach_ns)
     }
 
-    fn sys_mprotect(&mut self, state: &mut GuestState) {
-        let addr = state.x[0];
-        let len = state.x[1];
-        let prot = state.x[2] as u32;
-        match usize::try_from(len) {
-            Ok(size) => match self.memory.protect(addr, size, prot) {
-                Ok(()) => return_value(state, 0),
-                Err(_) => return_error(state, EINVAL),
-            },
-            Err(_) => return_error(state, EINVAL),
+    // -- observability ------------------------------------------------------
+
+    /// Counter map of calls the kernel could not implement (or only stubbed),
+    /// keyed by canonical syscall name (`"open"`, `"mach_msg2_trap"`), unknown
+    /// numbers (`"bsd#999"`, `"mach#-127"`), or unsupported sub-operation
+    /// (`"csops(ops=8)"`, `"sysctl(mib=1.42)"`).
+    pub fn unimplemented_syscalls(&self) -> &BTreeMap<String, u64> {
+        &self.unimplemented
+    }
+
+    /// Total number of unimplemented/stubbed calls since creation.
+    pub fn unimplemented_total(&self) -> u64 {
+        self.unimplemented.values().sum()
+    }
+
+    /// The most recent unimplemented/stubbed call, including its argument
+    /// registers and any decoded detail (for example a `mach_msg` header).
+    pub fn last_unimplemented(&self) -> Option<&UnimplementedCall> {
+        self.last_unimplemented.as_ref()
+    }
+
+    /// Sorted `name: count` lines, one per missing call (empty if none).
+    pub fn format_unimplemented_report(&self) -> String {
+        let mut out = String::new();
+        for (name, count) in &self.unimplemented {
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(&count.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Prints the missing-call summary to stderr (nothing when empty).
+    pub fn print_unimplemented_report(&self) {
+        let report = self.format_unimplemented_report();
+        if !report.is_empty() {
+            eprint!("[kernel] unimplemented calls:\n{report}");
         }
     }
-}
-
-fn return_value(state: &mut GuestState, value: u64) {
-    state.x[0] = value;
-    state.set_carry(false);
-}
-
-fn return_error(state: &mut GuestState, errno: u64) {
-    state.x[0] = errno;
-    state.set_carry(true);
 }
 
 /// Errors while setting up the kernel layer.

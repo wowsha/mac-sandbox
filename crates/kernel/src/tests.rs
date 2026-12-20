@@ -1,0 +1,1958 @@
+//! Unit tests for the M2 syscall surface: ABI conventions, time, identity,
+//! entropy, signals, resource limits, sysctl/proc_info/csops, VM traps, port
+//! bookkeeping, crash exits, and unimplemented-call observability.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use macsandbox_arch::GuestState;
+
+use crate::abi::*;
+use crate::limits::{RLIMIT_NLIMITS, RLIMIT_NOFILE, RLIMIT_STACK};
+use crate::ports::{HOST_SELF_PORT, TASK_SELF_PORT, THREAD_SELF_PORT};
+use crate::*;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn call_bsd(kernel: &mut Kernel, number: u16, args: &[u64]) -> (SyscallOutcome, GuestState) {
+    let mut state = GuestState::default();
+    state.x[16] = number as u64;
+    for (i, arg) in args.iter().enumerate() {
+        state.x[i] = *arg;
+    }
+    let outcome = kernel.handle_syscall(&mut state);
+    (outcome, state)
+}
+
+fn call_mach(kernel: &mut Kernel, trap: u32, args: &[u64]) -> (SyscallOutcome, GuestState) {
+    let mut state = GuestState::default();
+    state.x[16] = (-(trap as i64)) as u64;
+    for (i, arg) in args.iter().enumerate() {
+        state.x[i] = *arg;
+    }
+    let outcome = kernel.handle_syscall(&mut state);
+    (outcome, state)
+}
+
+fn call_special(kernel: &mut Kernel, number: i64) -> GuestState {
+    let mut state = GuestState::default();
+    state.x[16] = number as u64;
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    state
+}
+
+fn assert_ok(state: &GuestState, expected_x0: u64) {
+    assert!(!state.carry(), "expected carry clear, got {:?}", state);
+    assert_eq!(state.x[0], expected_x0, "unexpected x0: {:?}", state);
+    assert_eq!(state.x[1], 0, "x1 must be zero on success: {:?}", state);
+}
+
+fn assert_err(state: &GuestState, expected_errno: u64) {
+    assert!(
+        state.carry(),
+        "expected carry set for errno {expected_errno}"
+    );
+    assert_eq!(state.x[0], expected_errno);
+    assert_eq!(state.x[1], 0);
+}
+
+fn map_scratch(kernel: &mut Kernel, size: usize) -> u64 {
+    kernel.memory.map_anon(size, 0).expect("scratch mapping")
+}
+
+fn write_guest(kernel: &mut Kernel, addr: u64, bytes: &[u8]) {
+    assert!(kernel.memory.write_bytes(addr, bytes));
+}
+
+fn write_u64_guest(kernel: &mut Kernel, addr: u64, value: u64) {
+    write_guest(kernel, addr, &value.to_le_bytes());
+}
+
+fn read_u32_guest(kernel: &Kernel, addr: u64) -> u32 {
+    kernel.memory.read_u32(addr).expect("mapped u32")
+}
+
+fn read_i32_guest(kernel: &Kernel, addr: u64) -> i32 {
+    read_u32_guest(kernel, addr) as i32
+}
+
+fn read_u64_guest(kernel: &Kernel, addr: u64) -> u64 {
+    kernel.memory.read_u64(addr).expect("mapped u64")
+}
+
+fn read_bytes_guest(kernel: &Kernel, addr: u64, len: usize) -> Vec<u8> {
+    kernel
+        .memory
+        .read_bytes(addr, len)
+        .expect("mapped bytes")
+        .to_vec()
+}
+
+fn sysctl_call(
+    kernel: &mut Kernel,
+    mib: &[i32],
+    oldp: u64,
+    oldlenp: u64,
+    newp: u64,
+    newlen: u64,
+) -> (SyscallOutcome, GuestState) {
+    let mib_addr = map_scratch(kernel, 0x4000);
+    let mut bytes = Vec::new();
+    for v in mib {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    write_guest(kernel, mib_addr, &bytes);
+    let result = call_bsd(
+        kernel,
+        SYS_SYSCTL,
+        &[mib_addr, mib.len() as u64, oldp, oldlenp, newp, newlen],
+    );
+    kernel.memory.unmap(mib_addr, 0x4000).expect("unmap mib");
+    result
+}
+
+fn sysctl_by_name(
+    kernel: &mut Kernel,
+    name: &str,
+    oldp: u64,
+    oldlenp: u64,
+    newp: u64,
+    newlen: u64,
+) -> (SyscallOutcome, GuestState) {
+    let name_addr = map_scratch(kernel, 0x4000);
+    write_guest(kernel, name_addr, name.as_bytes());
+    let result = call_bsd(
+        kernel,
+        SYS_SYSCTLBYNAME,
+        &[name_addr, name.len() as u64, oldp, oldlenp, newp, newlen],
+    );
+    kernel.memory.unmap(name_addr, 0x4000).expect("unmap name");
+    result
+}
+
+// ---------------------------------------------------------------------------
+// ABI conventions and dispatch
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bsd_success_and_error_conventions() {
+    let mut kernel = Kernel::new();
+    let (_, state) = call_bsd(&mut kernel, SYS_GETPID, &[]);
+    assert_ok(&state, kernel.pid as u64);
+
+    let (_, state) = call_bsd(&mut kernel, 999, &[]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("bsd#999"), Some(&1));
+
+    let (_, state) = call_bsd(&mut kernel, 5, &[]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("open"), Some(&1));
+
+    let (outcome, _) = call_bsd(&mut kernel, SYS_EXIT, &[7]);
+    assert_eq!(outcome, SyscallOutcome::Exit(7));
+}
+
+#[test]
+fn unknown_mach_trap_returns_kern_error_and_clears_carry() {
+    let mut kernel = Kernel::new();
+    let mut state = GuestState::default();
+    state.x[16] = (-127i64) as u64;
+    state.x[0] = 0xdead;
+    let outcome = kernel.handle_syscall(&mut state);
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry());
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+    assert_eq!(kernel.unimplemented_syscalls().get("mach#-127"), Some(&1));
+    assert_eq!(
+        kernel.last_unimplemented().map(|c| c.name.as_str()),
+        Some("mach#-127")
+    );
+}
+
+#[test]
+fn indirect_syscall_shifts_arguments() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+
+    // x16 == 0: number in x0, args start at x1 (getpid).
+    let mut state = GuestState::default();
+    state.x[0] = SYS_GETPID as u64;
+    state.x[16] = 0;
+    kernel.handle_syscall(&mut state);
+    assert_ok(&state, kernel.pid as u64);
+
+    // Indirect getentropy: x0=number, x1=buffer, x2=size.
+    let mut state = GuestState::default();
+    state.x[0] = SYS_GETENTROPY as u64;
+    state.x[1] = buf;
+    state.x[2] = 16;
+    state.x[16] = 0;
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    assert_ok(&state, 0);
+    let bytes = read_bytes_guest(&kernel, buf, 16);
+    assert!(bytes.iter().any(|&b| b != 0));
+
+    // Indirect syscall number 0 is not a real call.
+    let mut state = GuestState::default();
+    state.x[0] = 0;
+    state.x[16] = 0;
+    kernel.handle_syscall(&mut state);
+    assert_err(&state, ENOSYS);
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+#[test]
+fn absolute_and_continuous_time_are_monotonic_nanoseconds() {
+    let mut kernel = Kernel::new();
+    let first = call_special(&mut kernel, MACH_ARM_TRAP_ABSTIME as i64);
+    assert!(!first.carry());
+    assert!(first.x[0] >= 1_000_000_000, "synthetic base must be set");
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let second = call_special(&mut kernel, MACH_ARM_TRAP_ABSTIME as i64);
+    assert!(second.x[0] > first.x[0], "clock must be monotonic");
+
+    let cont = call_special(&mut kernel, MACH_ARM_TRAP_CONTTIME as i64);
+    assert!(cont.x[0] >= second.x[0]);
+    assert!(cont.x[0] <= kernel.absolute_time_ns());
+    assert_eq!(first.x[1], 0);
+}
+
+#[test]
+fn timebase_info_reports_identity_and_validates_pointer() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(&mut kernel, MACH_TIMEBASE_INFO, &[cell]);
+    assert!(!state.carry());
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), 1);
+    assert_eq!(read_u32_guest(&kernel, cell + 4), 1);
+
+    let (_, state) = call_mach(&mut kernel, MACH_TIMEBASE_INFO, &[0x1234]);
+    assert_eq!(state.x[0], KERN_INVALID_ADDRESS);
+    assert!(!state.carry());
+}
+
+#[test]
+fn gettimeofday_fills_timeval_timezone_and_mach_time() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let tp = buf;
+    let tzp = buf + 0x20;
+    let mat = buf + 0x40;
+
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (_, state) = call_bsd(&mut kernel, SYS_GETTIMEOFDAY, &[tp, tzp, mat]);
+    assert_ok(&state, 0);
+
+    let tv_sec = read_u64_guest(&kernel, tp);
+    let tv_usec = read_u32_guest(&kernel, tp + 8);
+    let after = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!((before.saturating_sub(1)..=after + 1).contains(&tv_sec));
+    assert!(tv_usec < 1_000_000);
+    assert_eq!(read_u32_guest(&kernel, tp + 12), 0, "timeval padding");
+    assert_eq!(read_bytes_guest(&kernel, tzp, 8), vec![0u8; 8]);
+    let mach = read_u64_guest(&kernel, mat);
+    let now = kernel.absolute_time_ns();
+    assert!(mach <= now);
+    assert!(now - mach < 200_000_000, "mach time must match the trap");
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETTIMEOFDAY, &[0x10, 0, 0]);
+    assert_err(&state, EFAULT);
+}
+
+#[test]
+fn mach_wait_until_sleeps_for_near_deadline_and_accepts_past_deadlines() {
+    let mut kernel = Kernel::new();
+    let start = Instant::now();
+    let deadline = kernel.absolute_time_ns() + 3_000_000;
+    let (_, state) = call_mach(&mut kernel, MACH_WAIT_UNTIL, &[deadline]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!state.carry());
+    assert!(start.elapsed() >= std::time::Duration::from_millis(2));
+
+    let start = Instant::now();
+    let (_, state) = call_mach(&mut kernel, MACH_WAIT_UNTIL, &[1]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(start.elapsed() < std::time::Duration::from_millis(50));
+}
+
+// ---------------------------------------------------------------------------
+// Process identity and credentials
+// ---------------------------------------------------------------------------
+
+#[test]
+fn process_identity_and_credentials() {
+    let mut kernel = Kernel::new();
+    assert_eq!(call_bsd(&mut kernel, SYS_GETPID, &[]).1.x[0], 1000);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETPPID, &[]).1.x[0], 1);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETUID, &[]).1.x[0], 501);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETEUID, &[]).1.x[0], 501);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETGID, &[]).1.x[0], 20);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETEGID, &[]).1.x[0], 20);
+    assert_ok(&call_bsd(&mut kernel, SYS_ISSETUGID, &[]).1, 0);
+
+    kernel.set_process(4321, 99, "/bin/ls");
+    assert_eq!(kernel.process_name, "ls");
+    assert_eq!(kernel.pid, 4321);
+    assert_eq!(kernel.ppid, 99);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETPID, &[]).1.x[0], 4321);
+    assert_eq!(call_bsd(&mut kernel, SYS_GETPPID, &[]).1.x[0], 99);
+}
+
+#[test]
+fn credential_set_variants() {
+    let mut kernel = Kernel::new();
+
+    // Same-id changes succeed; changing to a foreign id as non-root fails.
+    let (_, state) = call_bsd(&mut kernel, SYS_SETUID, &[501]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETUID, &[1234]);
+    assert_err(&state, EPERM);
+    assert_eq!(kernel.euid, 501);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SETEUID, &[501]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETEUID, &[1234]);
+    assert_err(&state, EPERM);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SETREUID, &[u32::MAX as u64, 501]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETREUID, &[1234, u32::MAX as u64]);
+    assert_err(&state, EPERM);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SETGID, &[20]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETGID, &[99]);
+    assert_err(&state, EPERM);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETEGID, &[20]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETREGID, &[u32::MAX as u64, 20]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETREGID, &[99, u32::MAX as u64]);
+    assert_err(&state, EPERM);
+}
+
+// ---------------------------------------------------------------------------
+// Entropy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn getentropy_fills_buffers_and_validates_arguments() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[buf, 32]);
+    assert_ok(&state, 0);
+    let first = read_bytes_guest(&kernel, buf, 32);
+    assert!(first.iter().any(|&b| b != 0));
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[buf, 32]);
+    assert_ok(&state, 0);
+    let second = read_bytes_guest(&kernel, buf, 32);
+    assert_ne!(first, second, "two 32-byte draws should not collide");
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[buf, 256]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[buf, 257]);
+    assert_err(&state, EINVAL);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[0, 0]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[buf, 0]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETENTROPY, &[0x10, 16]);
+    assert_err(&state, EFAULT);
+}
+
+// ---------------------------------------------------------------------------
+// Resource limits and getrusage
+// ---------------------------------------------------------------------------
+
+#[test]
+fn getrlimit_setrlimit_round_trip() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRLIMIT, &[RLIMIT_NOFILE as u64, buf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, buf), 256);
+    assert_eq!(read_u64_guest(&kernel, buf + 8), 10240);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRLIMIT, &[RLIMIT_STACK as u64, buf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, buf), 8 * 1024 * 1024);
+    assert_eq!(read_u64_guest(&kernel, buf + 8), 64 * 1024 * 1024);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRLIMIT, &[RLIMIT_NLIMITS as u64, buf]);
+    assert_err(&state, EINVAL);
+
+    // Lower the soft NOFILE limit, then verify.
+    let entry = buf + 0x100;
+    write_guest(&mut kernel, entry, &128u64.to_le_bytes());
+    write_guest(&mut kernel, entry + 8, &10240u64.to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SETRLIMIT, &[RLIMIT_NOFILE as u64, entry]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRLIMIT, &[RLIMIT_NOFILE as u64, buf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, buf), 128);
+
+    // cur > max is EINVAL.
+    write_guest(&mut kernel, entry, &200u64.to_le_bytes());
+    write_guest(&mut kernel, entry + 8, &100u64.to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SETRLIMIT, &[RLIMIT_NOFILE as u64, entry]);
+    assert_err(&state, EINVAL);
+
+    // Raising the hard limit as non-root is EPERM.
+    write_guest(&mut kernel, entry, &256u64.to_le_bytes());
+    write_guest(&mut kernel, entry + 8, &20_000u64.to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SETRLIMIT, &[RLIMIT_NOFILE as u64, entry]);
+    assert_err(&state, EPERM);
+
+    // Bad pointer is EFAULT.
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRLIMIT, &[RLIMIT_NOFILE as u64, 0x10]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_SETRLIMIT, &[RLIMIT_NOFILE as u64, 0x10]);
+    assert_err(&state, EFAULT);
+}
+
+#[test]
+fn getrusage_returns_synthetic_record() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRUSAGE, &[0, buf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, buf, 144).len(), 144);
+    assert_eq!(
+        read_u64_guest(&kernel, buf + 32),
+        kernel.memory.total_mapped_bytes()
+    );
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRUSAGE, &[5, buf]);
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETRUSAGE, &[0, 0x10]);
+    assert_err(&state, EFAULT);
+}
+
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+fn write_sigaction(
+    kernel: &mut Kernel,
+    addr: u64,
+    handler: u64,
+    tramp: u64,
+    mask: u32,
+    flags: u32,
+) {
+    let mut bytes = [0u8; 24];
+    bytes[0..8].copy_from_slice(&handler.to_le_bytes());
+    bytes[8..16].copy_from_slice(&tramp.to_le_bytes());
+    bytes[16..20].copy_from_slice(&mask.to_le_bytes());
+    bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+    write_guest(kernel, addr, &bytes);
+}
+
+fn read_sigaction(kernel: &Kernel, addr: u64) -> (u64, u32, u32) {
+    let bytes = read_bytes_guest(kernel, addr, 16);
+    let handler = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let mask = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let flags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+    (handler, mask, flags)
+}
+
+#[test]
+fn sigaction_stores_and_retrieves_handler_flags_and_mask() {
+    let mut kernel = Kernel::new();
+    let nsa = map_scratch(&mut kernel, 0x4000);
+    let osa = nsa + 0x100;
+
+    // Default action query.
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[2, 0, osa]);
+    assert_ok(&state, 0);
+    assert_eq!(read_sigaction(&kernel, osa), (SIG_DFL, 0, 0));
+
+    // Install: mask includes un-blockable SIGKILL/SIGSTOP bits and bogus high
+    // flag bits; both must be sanitized.
+    let mask = 0xffff_ffff;
+    let flags = SA_SIGINFO | SA_RESTART | 0x8000_0000;
+    write_sigaction(&mut kernel, nsa, 0x1234_5678, 0x9abc_def0, mask, flags);
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[2, nsa, osa]);
+    assert_ok(&state, 0);
+    assert_eq!(read_sigaction(&kernel, osa), (SIG_DFL, 0, 0));
+
+    let stored = kernel.signals.actions[2];
+    assert_eq!(stored.handler, 0x1234_5678);
+    assert_eq!(stored.tramp, 0x9abc_def0);
+    assert_eq!(stored.mask, mask & !SIG_CANTMASK);
+    assert_eq!(stored.flags, SA_SIGINFO | SA_RESTART);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[2, 0, osa]);
+    assert_ok(&state, 0);
+    assert_eq!(
+        read_sigaction(&kernel, osa),
+        (0x1234_5678, mask & !SIG_CANTMASK, SA_SIGINFO | SA_RESTART)
+    );
+
+    // SIG_IGN with no flags.
+    write_sigaction(&mut kernel, nsa, SIG_IGN, 0, 0, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[15, nsa, 0]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.actions[15].handler, SIG_IGN);
+    assert!(kernel.signals.actions[15].is_default_or_ignore());
+
+    // Invalid signal selections.
+    for sig in [0u64, 32, SIGKILL as u64, SIGSTOP as u64] {
+        let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[sig, 0, osa]);
+        assert_err(&state, EINVAL);
+    }
+
+    // A failing old-action copyout must not install the new action.
+    write_sigaction(&mut kernel, nsa, 0xaaaa, 0, 0, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[2, nsa, 0x10]);
+    assert_err(&state, EFAULT);
+    assert_eq!(kernel.signals.actions[2].handler, 0x1234_5678);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGACTION, &[2, 0x10, 0]);
+    assert_err(&state, EFAULT);
+}
+
+#[test]
+fn sigprocmask_pthread_sigmask_and_sigpending() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let mask_in = buf;
+    let mask_out = buf + 0x100;
+
+    // Block SIGINT (2) while trying to block SIGKILL (9): cantmask stripped.
+    let block = sigmask(2) | sigmask(SIGKILL);
+    write_guest(&mut kernel, mask_in, &block.to_le_bytes());
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_SIGPROCMASK,
+        &[SIG_BLOCK, mask_in, mask_out],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.mask, sigmask(2));
+    assert_eq!(read_u32_guest(&kernel, mask_out), 0);
+
+    // __pthread_sigmask with SETMASK: old mask returned, SIGSTOP stripped.
+    let set = sigmask(15) | sigmask(SIGSTOP);
+    write_guest(&mut kernel, mask_in, &set.to_le_bytes());
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PTHREAD_SIGMASK,
+        &[SIG_SETMASK, mask_in, mask_out],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.mask, sigmask(15));
+    assert_eq!(read_u32_guest(&kernel, mask_out), sigmask(2));
+
+    // UNBLOCK clears the bit.
+    write_guest(&mut kernel, mask_in, &sigmask(15).to_le_bytes());
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_SIGPROCMASK,
+        &[SIG_UNBLOCK, mask_in, mask_out],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.mask, 0);
+    assert_eq!(read_u32_guest(&kernel, mask_out), sigmask(15));
+
+    // set == NULL only reports the old mask, without validating `how`.
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGPROCMASK, &[99, 0, mask_out]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, mask_out), 0);
+
+    // Invalid `how` with a set is EINVAL and leaves the mask unchanged.
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGPROCMASK, &[99, mask_in, mask_out]);
+    assert_err(&state, EINVAL);
+    assert_eq!(kernel.signals.mask, 0);
+
+    // Bad pointer is EFAULT.
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGPROCMASK, &[SIG_BLOCK, 0x10, 0]);
+    assert_err(&state, EFAULT);
+
+    // sigpending reflects pending bits.
+    kernel.signals.mark_pending(3);
+    let pending = buf + 0x200;
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGPENDING, &[pending]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, pending), sigmask(3));
+}
+
+#[test]
+fn sigaltstack_stores_validates_and_reports_state() {
+    let mut kernel = Kernel::new();
+    let nss = map_scratch(&mut kernel, 0x4000);
+    let oss = nss + 0x100;
+
+    // Initially disabled.
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[0, oss]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, oss), 0);
+    assert_eq!(read_u64_guest(&kernel, oss + 8), 0);
+    assert_eq!(read_i32_guest(&kernel, oss + 16), SS_DISABLE);
+
+    // Enable a 16 KiB stack.
+    write_guest(&mut kernel, nss, &0x5000_0000u64.to_le_bytes());
+    write_guest(&mut kernel, nss + 8, &0x4000u64.to_le_bytes());
+    write_guest(&mut kernel, nss + 16, &0u32.to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[nss, oss]);
+    assert_ok(&state, 0);
+    // `oss` reports the previous (disabled) state.
+    assert_eq!(read_i32_guest(&kernel, oss + 16), SS_DISABLE);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[0, oss]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, oss), 0x5000_0000);
+    assert_eq!(read_u64_guest(&kernel, oss + 8), 0x4000);
+    assert_eq!(read_i32_guest(&kernel, oss + 16), 0);
+
+    // Too small is ENOMEM (XNU minimum is 8 KiB).
+    write_guest(&mut kernel, nss + 8, &4096u64.to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[nss, 0]);
+    assert_err(&state, ENOMEM);
+
+    // SS_ONSTACK is not accepted from user space.
+    write_guest(&mut kernel, nss + 8, &0x4000u64.to_le_bytes());
+    write_guest(&mut kernel, nss + 16, &(SS_ONSTACK as u32).to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[nss, 0]);
+    assert_err(&state, EINVAL);
+
+    // Disable.
+    write_guest(&mut kernel, nss + 16, &(SS_DISABLE as u32).to_le_bytes());
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[nss, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGALTSTACK, &[0, oss]);
+    assert_ok(&state, 0);
+    assert_eq!(read_i32_guest(&kernel, oss + 16), SS_DISABLE);
+}
+
+#[test]
+fn pthread_kill_and_kill_mark_pending() {
+    let mut kernel = Kernel::new();
+    let (_, state) = call_mach(&mut kernel, MACH_THREAD_SELF, &[]);
+    let thread_port = state.x[0];
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PTHREAD_KILL,
+        &[thread_port, 30], // SIGUSR1
+    );
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.pending, sigmask(30));
+
+    let (_, state) = call_bsd(&mut kernel, SYS_PTHREAD_KILL, &[thread_port, 40]);
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_PTHREAD_KILL, &[0xdead, 15]);
+    assert_err(&state, ESRCH);
+
+    let pid = kernel.pid as u64;
+    let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[pid, 15, 0]);
+    assert_ok(&state, 0);
+    assert_eq!(kernel.signals.pending, sigmask(30) | sigmask(15));
+
+    let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[424242, 15, 0]);
+    assert_err(&state, ESRCH);
+    let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[pid, 0, 0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[pid, 40, 0]);
+    assert_err(&state, EINVAL);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SIGRETURN, &[0, 0, 0]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("sigreturn"), Some(&1));
+}
+
+// ---------------------------------------------------------------------------
+// Thread state, platform trap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bsdthread_register_ctl_and_thread_ids() {
+    let mut kernel = Kernel::new();
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_BSDTHREAD_REGISTER,
+        &[
+            0x1000_2000,
+            0x1000_3000,
+            0x5,
+            0x7000_0000,
+            0x8000_0000,
+            0x18,
+            0x2f0,
+        ],
+    );
+    assert_ok(&state, 0);
+    assert!(kernel.thread.pthread_registered);
+    let reg = kernel.thread.pthread;
+    assert_eq!(reg.threadstart, 0x1000_2000);
+    assert_eq!(reg.wqthread, 0x1000_3000);
+    assert_eq!(reg.flags, 5);
+    assert_eq!(reg.stack_addr_hint, 0x7000_0000);
+    assert_eq!(reg.targetconc_ptr, 0x8000_0000);
+    assert_eq!(reg.dispatchqueue_offset, 0x18);
+    assert_eq!(reg.tsd_offset, 0x2f0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_BSDTHREAD_CTL, &[0x40, 1, 2, 3]);
+    assert_ok(&state, 0);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFID, &[]);
+    assert_ok(&state, kernel.thread.thread_id);
+    let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFUSAGE, &[]);
+    assert_ok(&state, 0);
+}
+
+#[test]
+fn platform_trap_sets_and_gets_cthread() {
+    let mut kernel = Kernel::new();
+
+    // Set cthread: x16 = 0x80000000, code 2 in x3, base in x0.
+    let mut state = GuestState::default();
+    state.x[16] = PLATFORM_SYSCALL_TRAP_NO as u64;
+    state.x[3] = PLATFORM_SYSCALL_SET_CTHREAD;
+    state.x[0] = 0x0000_0001_2345_0000;
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    assert_eq!(kernel.thread.cthread_self, 0x0000_0001_2345_0000);
+    assert_eq!(kernel.platform_trap_count, 1);
+
+    // Get cthread; also test the sign-extended register form.
+    let mut state = GuestState::default();
+    state.x[16] = 0xffff_ffff_8000_0000;
+    state.x[3] = PLATFORM_SYSCALL_GET_CTHREAD;
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    assert_eq!(state.x[0], 0x0000_0001_2345_0000);
+
+    // Unknown code is a no-op.
+    let mut state = GuestState::default();
+    state.x[16] = PLATFORM_SYSCALL_TRAP_NO as u64;
+    state.x[3] = 7;
+    state.x[0] = 0x55;
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    assert_eq!(state.x[0], 0x55);
+    assert_eq!(kernel.thread.cthread_self, 0x0000_0001_2345_0000);
+}
+
+// ---------------------------------------------------------------------------
+// Mach ports
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mach_self_ports_and_reply_ports() {
+    let mut kernel = Kernel::new();
+
+    let (_, state) = call_mach(&mut kernel, MACH_HOST_SELF, &[]);
+    assert_eq!(state.x[0], HOST_SELF_PORT as u64);
+    let (_, state) = call_mach(&mut kernel, MACH_TASK_SELF, &[]);
+    assert_eq!(state.x[0], TASK_SELF_PORT as u64);
+    let (_, state) = call_mach(&mut kernel, MACH_THREAD_SELF, &[]);
+    assert_eq!(state.x[0], THREAD_SELF_PORT as u64);
+    assert!(!state.carry());
+
+    let (_, r1) = call_mach(&mut kernel, MACH_REPLY_PORT, &[]);
+    let (_, r2) = call_mach(&mut kernel, MACH_REPLY_PORT, &[]);
+    let (_, special) = call_mach(&mut kernel, MACH_THREAD_GET_SPECIAL_REPLY_PORT, &[]);
+    assert_ne!(r1.x[0], 0);
+    assert_ne!(r1.x[0], r2.x[0]);
+    assert_ne!(special.x[0], r1.x[0]);
+    assert_ne!(special.x[0], r2.x[0]);
+    assert!(kernel.ports.is_valid(r1.x[0] as u32));
+    assert!(!kernel.ports.is_valid(0x0000_9999));
+}
+
+#[test]
+fn mach_port_bookkeeping_traps() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+
+    // allocate(RECEIVE)
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+    assert!(kernel.ports.is_valid(port));
+    assert_ne!(port, 0);
+
+    // mod_refs: valid name/right succeeds; bad right/name fail.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, port as u64, MACH_PORT_RIGHT_SEND as u64, 1],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_MOD_REFS, &[task, port as u64, 99, 1]);
+    assert_eq!(state.x[0], KERN_INVALID_RIGHT);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, 0x7777, MACH_PORT_RIGHT_SEND as u64, 1],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
+
+    // insert_right on a valid name; unknown name fails.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[task, port as u64, port as u64, port as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_INSERT_RIGHT, &[task, 0x7777, 0, 0]);
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
+
+    // port_type reports SEND|RECEIVE for known names.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_SEND_RECEIVE);
+
+    // construct: options, context, name*
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_CONSTRUCT, &[task, 0, 0xfeed, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let constructed = read_u32_guest(&kernel, cell);
+    assert!(kernel.ports.is_valid(constructed));
+    assert_ne!(constructed, port);
+
+    // insert/extract/move member between two valid names.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_MEMBER,
+        &[task, constructed as u64, port as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOVE_MEMBER,
+        &[task, constructed as u64, port as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_EXTRACT_MEMBER,
+        &[task, constructed as u64, port as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // destruct removes the constructed name.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_DESTRUCT,
+        &[task, constructed as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!kernel.ports.is_valid(constructed));
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_DESTRUCT,
+        &[task, constructed as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
+
+    // deallocate releases the allocated name.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!kernel.ports.is_valid(port));
+
+    // Wrong task port is rejected.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_ALLOCATE, &[0x999, 1, cell]);
+    assert_eq!(state.x[0], KERN_INVALID_TASK);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_ALLOCATE, &[task, 99, cell]);
+    assert_eq!(state.x[0], KERN_INVALID_VALUE);
+}
+
+#[test]
+fn activity_id_pid_for_task_and_timers() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(2345, 1, "/bin/ls");
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+
+    // mach_generate_activity_id (-43)
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[2, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let id1 = read_u64_guest(&kernel, cell);
+    assert_eq!(id1, 1);
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[3, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u64_guest(&kernel, cell), 3);
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[0, cell]);
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+
+    // pid_for_task (-46)
+    let (_, state) = call_mach(&mut kernel, MACH_PID_FOR_TASK, &[task, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), 2345);
+
+    // mk_timer: create returns a port; destroy/arm/cancel/arm_leeway are
+    // accepted as no-op successes.
+    let (_, state) = call_mach(&mut kernel, MACH_MK_TIMER_CREATE, &[]);
+    let timer = state.x[0];
+    assert!(timer >= 0x1000);
+    assert!(kernel.ports.is_valid(timer as u32));
+    let (_, state) = call_mach(&mut kernel, MACH_MK_TIMER_ARM, &[timer, 1_000_000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_MK_TIMER_CANCEL, &[timer, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_MK_TIMER_ARM_LEEWAY, &[timer, 1, 2, 3]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_MK_TIMER_DESTROY, &[timer]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // yield traps and pfz_exit
+    for trap in [
+        MACH_SWTCH_PRI,
+        MACH_SWTCH,
+        MACH_THREAD_SWITCH,
+        MACH_PFZ_EXIT,
+    ] {
+        let args: &[u64] = if trap == MACH_THREAD_SWITCH {
+            &[0, 1, 0]
+        } else {
+            &[]
+        };
+        let (_, state) = call_mach(&mut kernel, trap, args);
+        assert_eq!(state.x[0], KERN_SUCCESS);
+        assert!(!state.carry());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Virtual memory
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mach_vm_allocate_deallocate_protect_and_purgable() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+    assert_eq!(kernel.memory.total_mapped_bytes(), 0x4000);
+
+    // Anywhere allocation of 0x4000 bytes.
+    write_guest(&mut kernel, cell, &0u64.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x4000, VM_FLAGS_ANYWHERE],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!state.carry());
+    let addr = read_u64_guest(&kernel, cell);
+    assert_ne!(addr, 0);
+    assert!(addr.is_multiple_of(GUEST_PAGE_SIZE));
+    assert!(kernel.memory.is_mapped(addr, 0x4000));
+    assert_eq!(read_bytes_guest(&kernel, addr, 0x4000), vec![0u8; 0x4000]);
+
+    // Non-page-multiple sizes round up to the 16 KiB guest page.
+    write_guest(&mut kernel, cell, &0u64.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x100, VM_FLAGS_ANYWHERE],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let small = read_u64_guest(&kernel, cell);
+    assert!(small.is_multiple_of(GUEST_PAGE_SIZE));
+    assert!(kernel.memory.is_mapped(small, 0x4000));
+
+    // protect subrange to read-only, invalid protection rejected.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_PROTECT,
+        &[task, addr + 0x4000 - 0x1000, 0x1000, 0, VM_PROT_READ as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_VM_PROTECT, &[task, addr, 0x4000, 0, 0x40]);
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+
+    // purgable control reads/writes a 32-bit `int state` and reports
+    // nonvolatile.
+    let state_cell = cell + 0x100;
+    write_guest(&mut kernel, state_cell, &1u32.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_PURGABLE_CONTROL,
+        &[task, addr, VM_PURGABLE_GET_STATE, state_cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(
+        read_u32_guest(&kernel, state_cell),
+        VM_PURGABLE_NONVOLATILE as u32
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_PURGABLE_CONTROL,
+        &[task, addr, 99, state_cell],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("vm_purgable_control"),
+        Some(&1)
+    );
+
+    // purge all is accepted (the state pointer is still an in/out int).
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_PURGABLE_CONTROL,
+        &[task, 0, VM_PURGABLE_PURGE_ALL, state_cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    // A null state pointer fails cleanly.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_PURGABLE_CONTROL,
+        &[task, addr, VM_PURGABLE_GET_STATE, 0],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_ADDRESS);
+
+    // deallocate frees the region; repeating is idempotent.
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, addr, 0x4000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!kernel.memory.is_mapped(addr, 1));
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, addr, 0x4000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, small, 0x4000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // Wrong task port.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[0x999, cell, 0x4000, VM_FLAGS_ANYWHERE],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_TASK);
+}
+
+#[test]
+fn mach_vm_allocate_fixed_and_overwrite() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+    // 64 KiB aligned so fixed mapping works on every supported host
+    // (Windows reserves at 64 KiB allocation granularity).
+    const FIXED: u64 = 0x4000_0000;
+
+    write_guest(&mut kernel, cell, &FIXED.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x4000, VM_FLAGS_FIXED],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u64_guest(&kernel, cell), FIXED);
+    assert!(kernel.memory.is_mapped(FIXED, 0x4000));
+
+    // A second fixed allocation at the same address fails unless OVERWRITE.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x4000, VM_FLAGS_FIXED],
+    );
+    assert_eq!(state.x[0], KERN_NO_SPACE);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x4000, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_bytes_guest(&kernel, FIXED, 0x4000), vec![0u8; 0x4000]);
+
+    // Unaligned fixed address is rejected.
+    write_guest(&mut kernel, cell, &(FIXED + 0x100).to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_ALLOCATE,
+        &[task, cell, 0x4000, VM_FLAGS_FIXED],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_ADDRESS);
+
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, FIXED, 0x4000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!kernel.memory.is_mapped(FIXED, 1));
+}
+
+#[test]
+fn mach_vm_map_anywhere_and_fixed() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+
+    write_guest(&mut kernel, cell, &0u64.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_MAP,
+        &[
+            task,
+            cell,
+            0x8000,
+            0,
+            VM_FLAGS_ANYWHERE,
+            VM_PROT_READ as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let addr = read_u64_guest(&kernel, cell);
+    assert_ne!(addr, 0);
+    assert!(addr.is_multiple_of(GUEST_PAGE_SIZE));
+    assert!(kernel.memory.is_mapped(addr, 0x8000));
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, addr, 0x8000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    const FIXED: u64 = 0x4001_0000;
+    write_guest(&mut kernel, cell, &FIXED.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VM_MAP,
+        &[
+            task,
+            cell,
+            0x4000,
+            0,
+            VM_FLAGS_FIXED,
+            VM_PROT_READ as u64 | VM_PROT_WRITE as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u64_guest(&kernel, cell), FIXED);
+    assert!(kernel.memory.is_mapped(FIXED, 0x4000));
+    let (_, state) = call_mach(&mut kernel, MACH_VM_DEALLOCATE, &[task, FIXED, 0x4000]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+}
+
+#[test]
+fn bsd_mmap_anon_map_jit_fixed_protect_munmap_madvise() {
+    let mut kernel = Kernel::new();
+
+    // Anonymous MAP_JIT mapping.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MMAP,
+        &[0, 0x3000, 3, MAP_ANON | MAP_PRIVATE | MAP_JIT, u64::MAX, 0],
+    );
+    assert_ok(&state, state.x[0]);
+    let addr = state.x[0];
+    assert_ne!(addr, 0);
+    assert!(addr.is_multiple_of(GUEST_PAGE_SIZE));
+    assert!(kernel.memory.is_mapped(addr, 0x4000));
+    assert_eq!(read_bytes_guest(&kernel, addr, 0x4000), vec![0u8; 0x4000]);
+
+    // mprotect a subrange read-only.
+    let (_, state) = call_bsd(&mut kernel, SYS_MPROTECT, &[addr, 0x2000, 1]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MPROTECT, &[addr, 0x2000, 0x40]);
+    assert_err(&state, EINVAL);
+
+    // madvise is a no-op success.
+    let (_, state) = call_bsd(&mut kernel, SYS_MADVISE, &[addr, 0x4000, 4]);
+    assert_ok(&state, 0);
+
+    // munmap releases the whole region.
+    let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[addr, 0x3000]);
+    assert_ok(&state, 0);
+    assert!(!kernel.memory.is_mapped(addr, 1));
+
+    // len == 0 is invalid.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MMAP,
+        &[0, 0, 3, MAP_ANON | MAP_PRIVATE, u64::MAX, 0],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[addr, 0]);
+    assert_err(&state, EINVAL);
+
+    // MAP_FIXED replaces an existing anonymous mapping.
+    const FIXED: u64 = 0x4002_0000;
+    for _ in 0..2 {
+        let (_, state) = call_bsd(
+            &mut kernel,
+            SYS_MMAP,
+            &[
+                FIXED,
+                0x4000,
+                3,
+                MAP_ANON | MAP_PRIVATE | MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        assert_ok(&state, FIXED);
+        assert!(kernel.memory.is_mapped(FIXED, 0x4000));
+    }
+    let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[FIXED, 0x4000]);
+    assert_ok(&state, 0);
+
+    // MAP_FIXED at a non-page-aligned address is invalid.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MMAP,
+        &[FIXED + 0x10, 0x4000, 3, MAP_ANON | MAP_FIXED, u64::MAX, 0],
+    );
+    assert_err(&state, EINVAL);
+
+    // File-backed mmap is not implemented: ENOSYS and counted.
+    let (_, state) = call_bsd(&mut kernel, SYS_MMAP, &[0, 0x4000, 3, MAP_PRIVATE, 3, 0]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("mmap(file-backed)"),
+        Some(&1)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// sysctl
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sysctl_reports_os_and_hardware_identity() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1234, 1, "/bin/ls");
+    let out = map_scratch(&mut kernel, 0x4000);
+    let len_cell = map_scratch(&mut kernel, 0x4000);
+
+    // Size query for kern.ostype: oldp == NULL writes the required length.
+    write_guest(&mut kernel, len_cell, &0u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, KERN_OSTYPE], 0, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, len_cell), 7); // "Darwin\0"
+
+    // Real read.
+    write_guest(&mut kernel, len_cell, &64u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, KERN_OSTYPE], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, len_cell), 7);
+    assert_eq!(read_bytes_guest(&kernel, out, 7), b"Darwin\0");
+
+    // Too-small buffer: prefix copied, ENOMEM, required length reported.
+    write_guest(&mut kernel, len_cell, &3u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, KERN_OSTYPE], out, len_cell, 0, 0);
+    assert_err(&state, ENOMEM);
+    assert_eq!(read_u64_guest(&kernel, len_cell), 7);
+    assert_eq!(read_bytes_guest(&kernel, out, 3), b"Dar");
+
+    // hw.pagesize = 0x4000, hw.memsize = 8 GiB, hw.ncpu = 1, hw.memsize quad.
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_HW, HW_PAGESIZE], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out), 0x4000);
+    assert_eq!(read_u64_guest(&kernel, len_cell), 4);
+
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_HW, HW_MEMSIZE], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 8 * 1024 * 1024 * 1024);
+    assert_eq!(read_u64_guest(&kernel, len_cell), 8);
+
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_HW, HW_NCPU], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out), 1);
+
+    // kern.osversion = "26C62\0" (macOS 27.3 build) and kern.usrstack64.
+    write_guest(&mut kernel, len_cell, &64u64.to_le_bytes());
+    let (_, state) = sysctl_call(
+        &mut kernel,
+        &[CTL_KERN, KERN_OSVERSION],
+        out,
+        len_cell,
+        0,
+        0,
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, out, 6), b"26C62\0");
+
+    kernel.usrstack = 0x0000_0001_2345_0000;
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_call(
+        &mut kernel,
+        &[CTL_KERN, KERN_USRSTACK64],
+        out,
+        len_cell,
+        0,
+        0,
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 0x0000_0001_2345_0000);
+
+    // Read-only sysctls reject writes with EPERM.
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, KERN_OSTYPE], out, len_cell, out, 4);
+    assert_err(&state, EPERM);
+
+    // Unknown MIB returns ENOTSUP and is counted.
+    let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, 9999], out, len_cell, 0, 0);
+    assert_err(&state, ENOTSUP);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("sysctl(mib=1.9999)"),
+        Some(&1)
+    );
+
+    // Bad namelen and bad pointers.
+    let (_, state) = call_bsd(&mut kernel, SYS_SYSCTL, &[out, 1, 0, 0, 0, 0]);
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_SYSCTL, &[0x10, 2, 0, 0, 0, 0]);
+    assert_err(&state, EFAULT);
+}
+
+#[test]
+fn sysctl_by_name_and_name2oid() {
+    let mut kernel = Kernel::new();
+    let out = map_scratch(&mut kernel, 0x4000);
+    let len_cell = map_scratch(&mut kernel, 0x4000);
+
+    // hw.machine -> "arm64\0"; hw.cputype/cpusubtype/cpufamily via 274.
+    write_guest(&mut kernel, len_cell, &64u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.machine", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, out, 6), b"arm64\0");
+
+    write_guest(&mut kernel, len_cell, &4u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.cputype", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out) as i32, CPU_TYPE_ARM64);
+
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.cpusubtype", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out) as i32, CPU_SUBTYPE_ARM64E);
+
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.cpufamily", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out) as i32, CPUFAMILY_ARM_COLL);
+
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.tbfrequency", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out), 1_000_000_000);
+
+    // kern.osproductversion "27.3\0" and kern.dyld_flags = 0x80 (u64).
+    write_guest(&mut kernel, len_cell, &64u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(&mut kernel, "kern.osproductversion", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, out, 5), b"27.3\0");
+
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(&mut kernel, "kern.dyld_flags", out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(
+        read_u64_guest(&kernel, out),
+        DYLD_FLAGS_DISABLE_PAGE_IN_LINKING
+    );
+
+    // Unknown name returns ENOTSUP and is counted.
+    let (_, state) = sysctl_by_name(&mut kernel, "kern.no_such_sysctl", out, len_cell, 0, 0);
+    assert_err(&state, ENOTSUP);
+    assert_eq!(
+        kernel
+            .unimplemented_syscalls()
+            .get("sysctl(name=kern.no_such_sysctl)"),
+        Some(&1)
+    );
+
+    // XNU's internal name2oid MIB [0, 3] translates names to numeric MIBs.
+    let mib_buf = map_scratch(&mut kernel, 0x4000);
+    let name_buf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, name_buf, b"hw.memsize");
+    write_u64_guest(&mut kernel, len_cell, CTL_MAXNAME as u64 * 4);
+    let (_, state) = sysctl_call(
+        &mut kernel,
+        &[0, 3],
+        mib_buf,
+        len_cell,
+        name_buf,
+        b"hw.memsize".len() as u64,
+    );
+    assert_ok(&state, 0);
+    let oid_len = read_u64_guest(&kernel, len_cell) / 4;
+    assert_eq!(oid_len, 2);
+    let oid0 = read_i32_guest(&kernel, mib_buf);
+    let oid1 = read_i32_guest(&kernel, mib_buf + 4);
+    assert_eq!((oid0, oid1), (CTL_HW, HW_MEMSIZE));
+
+    // The returned MIB is directly usable with sysctl.
+    write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[oid0, oid1], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 8 * 1024 * 1024 * 1024);
+
+    // Synthetic OID_AUTO names also round-trip through name2oid.
+    write_guest(&mut kernel, name_buf, b"hw.cputype");
+    write_u64_guest(&mut kernel, len_cell, CTL_MAXNAME as u64 * 4);
+    let (_, state) = sysctl_call(
+        &mut kernel,
+        &[0, 3],
+        mib_buf,
+        len_cell,
+        name_buf,
+        b"hw.cputype".len() as u64,
+    );
+    assert_ok(&state, 0);
+    let oid0 = read_i32_guest(&kernel, mib_buf);
+    let oid1 = read_i32_guest(&kernel, mib_buf + 4);
+    write_guest(&mut kernel, len_cell, &4u64.to_le_bytes());
+    let (_, state) = sysctl_call(&mut kernel, &[oid0, oid1], out, len_cell, 0, 0);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out) as i32, CPU_TYPE_ARM64);
+
+    // Unknown name through name2oid is ENOTSUP.
+    write_guest(&mut kernel, name_buf, b"kern.bogus");
+    write_u64_guest(&mut kernel, len_cell, CTL_MAXNAME as u64 * 4);
+    let (_, state) = sysctl_call(
+        &mut kernel,
+        &[0, 3],
+        mib_buf,
+        len_cell,
+        name_buf,
+        b"kern.bogus".len() as u64,
+    );
+    assert_err(&state, ENOTSUP);
+}
+
+// ---------------------------------------------------------------------------
+// proc_info and csops
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(4321, 77, "/bin/ls");
+    let buf = map_scratch(&mut kernel, 0x4000);
+
+    // PROC_PIDT_SHORTBSDINFO (flavor 13), 64 bytes.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDT_SHORTBSDINFO as u64,
+            0,
+            buf,
+            64,
+        ],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf), 4321);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 77);
+    assert_eq!(read_u32_guest(&kernel, buf + 8), 4321);
+    assert_eq!(read_u32_guest(&kernel, buf + 12), SRUN);
+    assert_eq!(read_bytes_guest(&kernel, buf + 16, 3), b"ls\0");
+    assert_eq!(read_u32_guest(&kernel, buf + 32), PROC_FLAG_LP64);
+    assert_eq!(read_u32_guest(&kernel, buf + 36), 501);
+    assert_eq!(read_u32_guest(&kernel, buf + 40), 20);
+    assert_eq!(read_u32_guest(&kernel, buf + 44), 501);
+    assert_eq!(read_u32_guest(&kernel, buf + 48), 20);
+    assert_eq!(read_u32_guest(&kernel, buf + 52), 501);
+    assert_eq!(read_u32_guest(&kernel, buf + 56), 20);
+    assert_eq!(read_u32_guest(&kernel, buf + 60), 0);
+
+    // Explicit pid equal to self works; foreign pid is ESRCH.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            4321,
+            PROC_PIDT_SHORTBSDINFO as u64,
+            0,
+            buf,
+            64,
+        ],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            999,
+            PROC_PIDT_SHORTBSDINFO as u64,
+            0,
+            buf,
+            64,
+        ],
+    );
+    assert_err(&state, ESRCH);
+
+    // Buffer size checks.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDT_SHORTBSDINFO as u64,
+            0,
+            buf,
+            32,
+        ],
+    );
+    assert_err(&state, ENOMEM);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDT_SHORTBSDINFO as u64,
+            0,
+            0x10,
+            64,
+        ],
+    );
+    assert_err(&state, EFAULT);
+
+    // PROC_PIDPATHINFO (flavor 11): 1024..=4096 accepted, zero padded.
+    let path_buf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, path_buf, &[0xaa; 4096]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDPATHINFO as u64,
+            0,
+            path_buf,
+            4096,
+        ],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, path_buf, 8), b"/bin/ls\0");
+    assert!(
+        read_bytes_guest(&kernel, path_buf + 8, 64)
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDPATHINFO as u64,
+            0,
+            path_buf,
+            1024,
+        ],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDPATHINFO as u64,
+            0,
+            path_buf,
+            512,
+        ],
+    );
+    assert_err(&state, ENOMEM);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDPATHINFO as u64,
+            0,
+            path_buf,
+            4097,
+        ],
+    );
+    assert_err(&state, EOVERFLOW);
+
+    // PROC_PIDTASKINFO (flavor 4), 96 bytes.
+    let before = kernel.bsd_syscall_count;
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDTASKINFO as u64,
+            0,
+            buf,
+            96,
+        ],
+    );
+    assert_ok(&state, 0);
+    let virt = read_u64_guest(&kernel, buf);
+    assert!(virt >= 0x8000);
+    assert_eq!(read_u64_guest(&kernel, buf + 8), virt);
+    assert_eq!(read_i32_guest(&kernel, buf + 84), 1); // threadnum
+    assert_eq!(read_i32_guest(&kernel, buf + 88), 1); // numrunning
+    assert!(read_i32_guest(&kernel, buf + 76) >= before as i32 - 8);
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[
+            PROC_INFO_CALL_PIDINFO as u64,
+            0,
+            PROC_PIDTASKINFO as u64,
+            0,
+            buf,
+            64,
+        ],
+    );
+    assert_err(&state, ENOMEM);
+
+    // Unknown flavor is EINVAL and counted.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[PROC_INFO_CALL_PIDINFO as u64, 0, 7, 0, buf, 4096],
+    );
+    assert_err(&state, EINVAL);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("proc_info(flavor=7)"),
+        Some(&1)
+    );
+
+    // Unknown call number is ENOTSUP and counted.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[1, 0, PROC_PIDT_SHORTBSDINFO as u64, 0, buf, 64],
+    );
+    assert_err(&state, ENOTSUP);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("proc_info(callnum=1)"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn csops_status_pidoffset_and_cdhash() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1234, 1, "/bin/ls");
+    let buf = map_scratch(&mut kernel, 0x4000);
+
+    // CS_OPS_STATUS returns CS_VALID | CS_PLATFORM_BINARY by default.
+    let (_, state) = call_bsd(&mut kernel, SYS_CSOPS, &[0, CS_OPS_STATUS as u64, buf, 4]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf), CS_VALID | CS_PLATFORM_BINARY);
+
+    // CS_OPS_STATUS with NULL buffer is a query that succeeds without writing.
+    let (_, state) = call_bsd(&mut kernel, SYS_CSOPS, &[0, CS_OPS_STATUS as u64, 0, 0]);
+    assert_ok(&state, 0);
+
+    // CS_OPS_PIDOFFSET returns 0 (single-slice image).
+    write_guest(&mut kernel, buf, &0xffff_ffff_ffff_ffffu64.to_le_bytes());
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_PIDOFFSET as u64, buf, 8],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, buf), 0);
+
+    // CS_OPS_CDHASH writes 20 deterministic bytes; requires usersize 20.
+    let hash_a = buf + 0x100;
+    let hash_b = buf + 0x200;
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[1234, CS_OPS_CDHASH as u64, hash_a, 20],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_CDHASH as u64, hash_b, 20],
+    );
+    assert_ok(&state, 0);
+    let a = read_bytes_guest(&kernel, hash_a, 20);
+    let b = read_bytes_guest(&kernel, hash_b, 20);
+    assert_eq!(a.len(), 20);
+    assert_eq!(a, b);
+    assert!(a.iter().any(|&x| x != 0));
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_CDHASH as u64, hash_a, 16],
+    );
+    assert_err(&state, EINVAL);
+
+    // Foreign pid is ESRCH; unsupported op is ENOTSUP and counted.
+    let (_, state) = call_bsd(&mut kernel, SYS_CSOPS, &[999, CS_OPS_STATUS as u64, buf, 4]);
+    assert_err(&state, ESRCH);
+    let (_, state) = call_bsd(&mut kernel, SYS_CSOPS, &[0, 99, buf, 4]);
+    assert_err(&state, ENOTSUP);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("csops(ops=99)"),
+        Some(&1)
+    );
+
+    // Bad output pointer is EFAULT.
+    let (_, state) = call_bsd(&mut kernel, SYS_CSOPS, &[0, CS_OPS_STATUS as u64, 0x10, 4]);
+    assert_err(&state, EFAULT);
+}
+
+// ---------------------------------------------------------------------------
+// Telemetry no-ops, bridge time, shared region, crash exits
+// ---------------------------------------------------------------------------
+
+#[test]
+fn telemetry_noops_bridge_time_and_shared_region_probe() {
+    let mut kernel = Kernel::new();
+
+    for number in [
+        SYS_KDEBUG_TRACE_STRING,
+        SYS_KDEBUG_TRACE64,
+        SYS_KDEBUG_TRACE,
+        SYS_LOG_DATA,
+    ] {
+        let (_, state) = call_bsd(&mut kernel, number, &[1, 2, 3, 4, 5]);
+        assert_ok(&state, 0);
+    }
+
+    let (_, state) = call_bsd(&mut kernel, SYS_MEMORYSTATUS_AVAILABLE_MEMORY, &[]);
+    assert_ok(&state, AVAILABLE_MEMORY);
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MACH_BRIDGE_REMOTE_TIME,
+        &[0x1234_5678_9abc],
+    );
+    assert_ok(&state, 0x1234_5678_9abc);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_SHARED_REGION_CHECK_NP, &[0]);
+    assert_err(&state, ENOENT);
+
+    // objc_bp_assist_cfg_np is deliberately ENOSYS and counted.
+    let (_, state) = call_bsd(&mut kernel, SYS_OBJC_BP_ASSIST_CFG_NP, &[1, 2]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("objc_bp_assist_cfg_np"),
+        Some(&1)
+    );
+
+    // terminate_with_payload needs launchd: EPERM and counted.
+    let (_, state) = call_bsd(&mut kernel, SYS_TERMINATE_WITH_PAYLOAD, &[1, 2, 3, 0, 0, 0]);
+    assert_err(&state, EPERM);
+    assert_eq!(
+        kernel
+            .unimplemented_syscalls()
+            .get("terminate_with_payload"),
+        Some(&1)
+    );
+}
+
+#[test]
+fn abort_with_payload_terminates_with_sigabrt_status() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let reason = buf + 0x100;
+    write_guest(&mut kernel, reason, b"objc fatal test\0");
+    write_guest(&mut kernel, buf, &[0xde, 0xad, 0xbe, 0xef]);
+
+    let (outcome, _) = call_bsd(
+        &mut kernel,
+        SYS_ABORT_WITH_PAYLOAD,
+        &[3, 0x1234, buf, 4, reason, 0],
+    );
+    assert_eq!(outcome, SyscallOutcome::Exit(EXIT_SIGABRT));
+    assert_eq!(EXIT_SIGABRT, 134);
+
+    // Null reason and payload must also terminate cleanly.
+    let (outcome, _) = call_bsd(&mut kernel, SYS_ABORT_WITH_PAYLOAD, &[0, 0, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Exit(134));
+}
+
+#[test]
+fn os_fault_with_payload_terminates_with_sigsegv_status() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, buf, b"fault reason\0");
+    let (outcome, _) = call_bsd(
+        &mut kernel,
+        SYS_OS_FAULT_WITH_PAYLOAD,
+        &[1, 0x2a, buf, 0, buf, 0],
+    );
+    assert_eq!(outcome, SyscallOutcome::Exit(EXIT_SIGSEGV));
+    assert_eq!(EXIT_SIGSEGV, 139);
+}
+
+// ---------------------------------------------------------------------------
+// Mach message stubs and observability
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mach_msg_stubs_report_failure_and_decode_requests() {
+    let mut kernel = Kernel::new();
+    let msg = map_scratch(&mut kernel, 0x4000);
+
+    // mach_msg_header_t: bits, size, remote, local, voucher, id.
+    let mut header = [0u8; 24];
+    header[0..4].copy_from_slice(&0x0000_0013u32.to_le_bytes());
+    header[4..8].copy_from_slice(&40u32.to_le_bytes());
+    header[8..12].copy_from_slice(&TASK_SELF_PORT.to_le_bytes());
+    header[12..16].copy_from_slice(&0u32.to_le_bytes());
+    header[16..20].copy_from_slice(&0u32.to_le_bytes());
+    header[20..24].copy_from_slice(&4242i32.to_le_bytes());
+    write_guest(&mut kernel, msg, &header);
+
+    let (_, state) = call_mach(&mut kernel, MACH_MSG_TRAP, &[msg, 0, 40, 0, 0, 0, 0]);
+    assert_eq!(state.x[0], KERN_FAILURE);
+    assert!(!state.carry());
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("mach_msg_trap"),
+        Some(&1)
+    );
+    let last = kernel.last_unimplemented().expect("recorded call");
+    assert_eq!(last.kind, TrapKind::Mach);
+    assert_eq!(last.number, 31);
+    assert_eq!(last.args[0], msg);
+    let detail = last.detail.as_deref().unwrap_or("");
+    assert!(detail.contains("remote=0x203"), "detail: {detail}");
+    assert!(detail.contains("id=4242"), "detail: {detail}");
+
+    // Second call increments the counter; overwrite trap is separate.
+    let _ = call_mach(&mut kernel, MACH_MSG_TRAP, &[msg, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("mach_msg_trap"),
+        Some(&2)
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_OVERWRITE_TRAP,
+        &[msg, 1, 40, 128, 0, 0, 0, msg],
+    );
+    assert_eq!(state.x[0], KERN_FAILURE);
+    assert_eq!(
+        kernel
+            .unimplemented_syscalls()
+            .get("mach_msg_overwrite_trap"),
+        Some(&1)
+    );
+
+    // mach_msg2_trap: 8 packed arguments.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[
+            msg,
+            0x11,
+            0x0000_0028_0000_0013,
+            0x0000_0000_0000_0203,
+            7,
+            0,
+            0x1000,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_FAILURE);
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("mach_msg2_trap"),
+        Some(&1)
+    );
+    let last = kernel.last_unimplemented().expect("recorded call");
+    let detail = last.detail.as_deref().unwrap_or("");
+    assert!(detail.contains("options=0x11"), "detail: {detail}");
+    assert!(detail.contains("remote=0x203"), "detail: {detail}");
+
+    assert_eq!(kernel.unimplemented_total(), 4);
+    let report = kernel.format_unimplemented_report();
+    assert!(report.contains("mach_msg_trap: 2\n"));
+    assert!(report.contains("mach_msg2_trap: 1\n"));
+}
+
+#[test]
+fn unimplemented_calls_are_counted_with_stable_names() {
+    let mut kernel = Kernel::new();
+
+    let (_, state) = call_bsd(&mut kernel, 999, &[]);
+    assert_err(&state, ENOSYS);
+    let (_, state) = call_bsd(&mut kernel, 999, &[]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("bsd#999"), Some(&2));
+
+    // Known-but-unimplemented BSD names use the canonical syscall name.
+    for (num, name) in [
+        (5u16, "open"),
+        (6, "close"),
+        (54, "ioctl"),
+        (360, "bsdthread_create"),
+        (361, "bsdthread_terminate"),
+        (515, "ulock_wait"),
+        (536, "shared_region_map_and_slide_2_np"),
+        (550, "map_with_linking_np"),
+    ] {
+        let (_, state) = call_bsd(&mut kernel, num, &[]);
+        assert_err(&state, ENOSYS);
+        assert_eq!(
+            kernel.unimplemented_syscalls().get(name),
+            Some(&1),
+            "missing counter for {name}"
+        );
+        assert_eq!(
+            kernel.last_unimplemented().map(|c| c.name.as_str()),
+            Some(name)
+        );
+    }
+
+    // Known-but-unimplemented Mach traps use canonical trap names.
+    for (trap, name) in [
+        (MACH_SEMAPHORE_WAIT, "semaphore_wait_trap"),
+        (
+            MACH_PORT_GET_ATTRIBUTES,
+            "_kernelrpc_mach_port_get_attributes_trap",
+        ),
+        (MACH_HOST_CREATE_VOUCHER, "host_create_mach_voucher_trap"),
+        (MACH_IOKIT_USER_CLIENT, "iokit_user_client_trap"),
+    ] {
+        let (_, state) = call_mach(&mut kernel, trap, &[0; 8]);
+        assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+        assert!(!state.carry());
+        assert_eq!(kernel.unimplemented_syscalls().get(name), Some(&1));
+    }
+
+    let report = kernel.format_unimplemented_report();
+    assert!(report.contains("open: 1\n"));
+    assert!(report.contains("bsd#999: 2\n"));
+    assert!(kernel.unimplemented_total() >= 13);
+}
+
+// ---------------------------------------------------------------------------
+// Console read/write and exit (M1 behavior preserved)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn console_io_errors_and_exit_outcome() {
+    let mut kernel = Kernel::new();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, buf, b"hello");
+
+    // fd 1/2 are stdout/stderr; other fds are EBADF (VFS not present yet).
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[7, buf, 5]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 5]);
+    assert_err(&state, EBADF);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[0, 0x10, 5]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[1, 0, 0]);
+    assert_ok(&state, 0);
+
+    let (outcome, _) = call_bsd(&mut kernel, SYS_EXIT, &[42]);
+    assert_eq!(outcome, SyscallOutcome::Exit(42));
+}

@@ -1,0 +1,475 @@
+//! Darwin arm64 ABI constants used by the kernel layer.
+//!
+//! Values are verified against the XNU reference tree pinned in
+//! `docs/research/m2-abi-notes.md` (XNU `xnu-12377.121.6`): BSD syscall
+//! numbers from `bsd/kern/syscalls.master`, Mach trap numbers from
+//! `osfmk/kern/syscall_sw.c`, errno values from `bsd/sys/errno.h`, and
+//! structure layouts from the matching headers. Only ABI facts live here.
+
+// ---------------------------------------------------------------------------
+// Syscall ABI
+// ---------------------------------------------------------------------------
+
+/// The trap instruction is `svc #0x80`; the number is read from the low 32
+/// bits of `x16`.
+pub const SVC_TRAP_NO: u32 = 0x80;
+
+/// `x16 == 0x80000000` selects the platform trap (cthread get/set).
+pub const PLATFORM_SYSCALL_TRAP_NO: u32 = 0x8000_0000;
+
+/// Special negative "trap" numbers handled before the Mach trap table:
+/// `x16 = -3` returns `mach_absolute_time()` in `x0`, `x16 = -4` returns
+/// `mach_continuous_time()` in `x0`; neither uses the carry-flag convention.
+pub const MACH_ARM_TRAP_ABSTIME: i32 = -3;
+pub const MACH_ARM_TRAP_CONTTIME: i32 = -4;
+
+/// Platform trap codes (in `x3`; payload in `x0` for code 2).
+pub const PLATFORM_SYSCALL_SET_CTHREAD: u64 = 2;
+pub const PLATFORM_SYSCALL_GET_CTHREAD: u64 = 3;
+
+/// Guest arm64 page size (16 KiB): `vm_page_size` / `_COMM_PAGE_USER_PAGE_SHIFT_64 = 14`.
+pub const GUEST_PAGE_SIZE: u64 = 0x4000;
+pub const GUEST_PAGE_SHIFT: u32 = 14;
+
+// ---------------------------------------------------------------------------
+// BSD syscall numbers (subset implemented or referenced directly)
+// ---------------------------------------------------------------------------
+
+pub const SYS_EXIT: u16 = 1;
+pub const SYS_READ: u16 = 3;
+pub const SYS_WRITE: u16 = 4;
+pub const SYS_GETPID: u16 = 20;
+pub const SYS_SETUID: u16 = 23;
+pub const SYS_GETUID: u16 = 24;
+pub const SYS_GETEUID: u16 = 25;
+pub const SYS_KILL: u16 = 37;
+pub const SYS_GETPPID: u16 = 39;
+pub const SYS_GETEGID: u16 = 43;
+pub const SYS_SIGACTION: u16 = 46;
+pub const SYS_GETGID: u16 = 47;
+pub const SYS_SIGPROCMASK: u16 = 48;
+pub const SYS_SIGPENDING: u16 = 52;
+pub const SYS_SIGALTSTACK: u16 = 53;
+pub const SYS_MUNMAP: u16 = 73;
+pub const SYS_MPROTECT: u16 = 74;
+pub const SYS_MADVISE: u16 = 75;
+pub const SYS_GETTIMEOFDAY: u16 = 116;
+pub const SYS_GETRUSAGE: u16 = 117;
+pub const SYS_SETREUID: u16 = 126;
+pub const SYS_SETREGID: u16 = 127;
+pub const SYS_CSOPS: u16 = 169;
+pub const SYS_KDEBUG_TRACE_STRING: u16 = 178;
+pub const SYS_KDEBUG_TRACE64: u16 = 179;
+pub const SYS_KDEBUG_TRACE: u16 = 180;
+pub const SYS_SETGID: u16 = 181;
+pub const SYS_SETEGID: u16 = 182;
+pub const SYS_SETEUID: u16 = 183;
+pub const SYS_SIGRETURN: u16 = 184;
+pub const SYS_GETRLIMIT: u16 = 194;
+pub const SYS_SETRLIMIT: u16 = 195;
+pub const SYS_MMAP: u16 = 197;
+pub const SYS_SYSCTL: u16 = 202;
+pub const SYS_SYSCTLBYNAME: u16 = 274;
+pub const SYS_SHARED_REGION_CHECK_NP: u16 = 294;
+pub const SYS_ISSETUGID: u16 = 327;
+pub const SYS_PTHREAD_KILL: u16 = 328;
+pub const SYS_PTHREAD_SIGMASK: u16 = 329;
+pub const SYS_PROC_INFO: u16 = 336;
+pub const SYS_BSDTHREAD_REGISTER: u16 = 366;
+pub const SYS_THREAD_SELFID: u16 = 372;
+pub const SYS_BSDTHREAD_CTL: u16 = 478;
+pub const SYS_THREAD_SELFUSAGE: u16 = 482;
+pub const SYS_GETENTROPY: u16 = 500;
+pub const SYS_TERMINATE_WITH_PAYLOAD: u16 = 520;
+pub const SYS_ABORT_WITH_PAYLOAD: u16 = 521;
+pub const SYS_OS_FAULT_WITH_PAYLOAD: u16 = 529;
+pub const SYS_MACH_BRIDGE_REMOTE_TIME: u16 = 531;
+pub const SYS_LOG_DATA: u16 = 533;
+pub const SYS_MEMORYSTATUS_AVAILABLE_MEMORY: u16 = 534;
+pub const SYS_OBJC_BP_ASSIST_CFG_NP: u16 = 535;
+pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u16 = 536;
+pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
+
+// ---------------------------------------------------------------------------
+// Mach trap numbers (positive N; guest passes x16 = -N)
+// ---------------------------------------------------------------------------
+
+pub const MACH_VM_ALLOCATE: u32 = 10;
+pub const MACH_VM_PURGABLE_CONTROL: u32 = 11;
+pub const MACH_VM_DEALLOCATE: u32 = 12;
+pub const MACH_VM_PROTECT: u32 = 14;
+pub const MACH_VM_MAP: u32 = 15;
+pub const MACH_PORT_ALLOCATE: u32 = 16;
+pub const MACH_PORT_DEALLOCATE: u32 = 18;
+pub const MACH_PORT_MOD_REFS: u32 = 19;
+pub const MACH_PORT_MOVE_MEMBER: u32 = 20;
+pub const MACH_PORT_INSERT_RIGHT: u32 = 21;
+pub const MACH_PORT_INSERT_MEMBER: u32 = 22;
+pub const MACH_PORT_EXTRACT_MEMBER: u32 = 23;
+pub const MACH_PORT_CONSTRUCT: u32 = 24;
+pub const MACH_PORT_DESTRUCT: u32 = 25;
+pub const MACH_REPLY_PORT: u32 = 26;
+pub const MACH_THREAD_SELF: u32 = 27;
+pub const MACH_TASK_SELF: u32 = 28;
+pub const MACH_HOST_SELF: u32 = 29;
+pub const MACH_MSG_TRAP: u32 = 31;
+pub const MACH_MSG_OVERWRITE_TRAP: u32 = 32;
+pub const MACH_SEMAPHORE_SIGNAL: u32 = 33;
+pub const MACH_SEMAPHORE_SIGNAL_ALL: u32 = 34;
+pub const MACH_SEMAPHORE_SIGNAL_THREAD: u32 = 35;
+pub const MACH_SEMAPHORE_WAIT: u32 = 36;
+pub const MACH_SEMAPHORE_WAIT_SIGNAL: u32 = 37;
+pub const MACH_SEMAPHORE_TIMEDWAIT: u32 = 38;
+pub const MACH_SEMAPHORE_TIMEDWAIT_SIGNAL: u32 = 39;
+pub const MACH_PORT_GET_ATTRIBUTES: u32 = 40;
+pub const MACH_PORT_GUARD: u32 = 41;
+pub const MACH_PORT_UNGUARD: u32 = 42;
+pub const MACH_GENERATE_ACTIVITY_ID: u32 = 43;
+pub const MACH_TASK_NAME_FOR_PID: u32 = 44;
+pub const MACH_TASK_FOR_PID: u32 = 45;
+pub const MACH_PID_FOR_TASK: u32 = 46;
+pub const MACH_MSG2_TRAP: u32 = 47;
+pub const MACH_THREAD_GET_SPECIAL_REPLY_PORT: u32 = 50;
+pub const MACH_PFZ_EXIT: u32 = 58;
+pub const MACH_SWTCH_PRI: u32 = 59;
+pub const MACH_SWTCH: u32 = 60;
+pub const MACH_THREAD_SWITCH: u32 = 61;
+pub const MACH_CLOCK_SLEEP_TRAP: u32 = 62;
+pub const MACH_HOST_CREATE_VOUCHER: u32 = 70;
+pub const MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
+pub const MACH_PORT_TYPE: u32 = 76;
+pub const MACH_PORT_REQUEST_NOTIFICATION: u32 = 77;
+pub const MACH_TIMEBASE_INFO: u32 = 89;
+pub const MACH_WAIT_UNTIL: u32 = 90;
+pub const MACH_MK_TIMER_CREATE: u32 = 91;
+pub const MACH_MK_TIMER_DESTROY: u32 = 92;
+pub const MACH_MK_TIMER_ARM: u32 = 93;
+pub const MACH_MK_TIMER_CANCEL: u32 = 94;
+pub const MACH_MK_TIMER_ARM_LEEWAY: u32 = 95;
+pub const MACH_IOKIT_USER_CLIENT: u32 = 100;
+
+// ---------------------------------------------------------------------------
+// errno values (bsd/sys/errno.h)
+// ---------------------------------------------------------------------------
+
+pub const EPERM: u64 = 1;
+pub const ENOENT: u64 = 2;
+pub const ESRCH: u64 = 3;
+pub const EINTR: u64 = 4;
+pub const EIO: u64 = 5;
+pub const EBADF: u64 = 9;
+pub const ECHILD: u64 = 10;
+pub const ENOMEM: u64 = 12;
+pub const EACCES: u64 = 13;
+pub const EFAULT: u64 = 14;
+pub const EBUSY: u64 = 16;
+pub const EEXIST: u64 = 17;
+pub const ENOTDIR: u64 = 20;
+pub const EISDIR: u64 = 21;
+pub const EINVAL: u64 = 22;
+pub const EMFILE: u64 = 24;
+pub const ENOTTY: u64 = 25;
+pub const EFBIG: u64 = 27;
+pub const ENOSPC: u64 = 28;
+pub const ESPIPE: u64 = 29;
+pub const EROFS: u64 = 30;
+pub const EPIPE: u64 = 32;
+pub const ERANGE: u64 = 34;
+pub const EAGAIN: u64 = 35;
+pub const ENOTSUP: u64 = 45;
+pub const ETIMEDOUT: u64 = 60;
+pub const ENAMETOOLONG: u64 = 63;
+pub const ENOTEMPTY: u64 = 66;
+pub const ENOSYS: u64 = 78;
+pub const EOVERFLOW: u64 = 84;
+pub const ECANCELED: u64 = 89;
+pub const ENOATTR: u64 = 93;
+
+/// Human-readable name for an errno value (for tracing only).
+pub fn errno_name(errno: u64) -> &'static str {
+    match errno {
+        EPERM => "EPERM",
+        ENOENT => "ENOENT",
+        ESRCH => "ESRCH",
+        EINTR => "EINTR",
+        EIO => "EIO",
+        EBADF => "EBADF",
+        ECHILD => "ECHILD",
+        ENOMEM => "ENOMEM",
+        EACCES => "EACCES",
+        EFAULT => "EFAULT",
+        EBUSY => "EBUSY",
+        EEXIST => "EEXIST",
+        ENOTDIR => "ENOTDIR",
+        EISDIR => "EISDIR",
+        EINVAL => "EINVAL",
+        EMFILE => "EMFILE",
+        ENOTTY => "ENOTTY",
+        EFBIG => "EFBIG",
+        ENOSPC => "ENOSPC",
+        ESPIPE => "ESPIPE",
+        EROFS => "EROFS",
+        EPIPE => "EPIPE",
+        ERANGE => "ERANGE",
+        EAGAIN => "EAGAIN",
+        ENOTSUP => "ENOTSUP",
+        ETIMEDOUT => "ETIMEDOUT",
+        ENAMETOOLONG => "ENAMETOOLONG",
+        ENOTEMPTY => "ENOTEMPTY",
+        ENOSYS => "ENOSYS",
+        EOVERFLOW => "EOVERFLOW",
+        ECANCELED => "ECANCELED",
+        ENOATTR => "ENOATTR",
+        _ => "?",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kern_return_t (osfmk/mach/kern_return.h)
+// ---------------------------------------------------------------------------
+
+pub const KERN_SUCCESS: u64 = 0;
+pub const KERN_INVALID_ADDRESS: u64 = 1;
+pub const KERN_PROTECTION_FAILURE: u64 = 2;
+pub const KERN_NO_SPACE: u64 = 3;
+pub const KERN_INVALID_ARGUMENT: u64 = 4;
+pub const KERN_FAILURE: u64 = 5;
+pub const KERN_RESOURCE_SHORTAGE: u64 = 6;
+pub const KERN_ABORTED: u64 = 14;
+pub const KERN_INVALID_NAME: u64 = 15;
+pub const KERN_INVALID_TASK: u64 = 16;
+pub const KERN_INVALID_RIGHT: u64 = 17;
+pub const KERN_INVALID_VALUE: u64 = 18;
+
+/// Human-readable name for a `kern_return_t` value (for tracing only).
+pub fn kern_return_name(kr: u64) -> &'static str {
+    match kr {
+        KERN_SUCCESS => "KERN_SUCCESS",
+        KERN_INVALID_ADDRESS => "KERN_INVALID_ADDRESS",
+        KERN_PROTECTION_FAILURE => "KERN_PROTECTION_FAILURE",
+        KERN_NO_SPACE => "KERN_NO_SPACE",
+        KERN_INVALID_ARGUMENT => "KERN_INVALID_ARGUMENT",
+        KERN_FAILURE => "KERN_FAILURE",
+        KERN_RESOURCE_SHORTAGE => "KERN_RESOURCE_SHORTAGE",
+        KERN_ABORTED => "KERN_ABORTED",
+        KERN_INVALID_NAME => "KERN_INVALID_NAME",
+        KERN_INVALID_TASK => "KERN_INVALID_TASK",
+        KERN_INVALID_RIGHT => "KERN_INVALID_RIGHT",
+        KERN_INVALID_VALUE => "KERN_INVALID_VALUE",
+        _ => "?",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mach VM constants
+// ---------------------------------------------------------------------------
+
+pub const VM_PROT_READ: u32 = 1;
+pub const VM_PROT_WRITE: u32 = 2;
+pub const VM_PROT_EXECUTE: u32 = 4;
+
+/// `VM_FLAGS_FIXED` is the absence of `VM_FLAGS_ANYWHERE`.
+pub const VM_FLAGS_FIXED: u64 = 0;
+pub const VM_FLAGS_ANYWHERE: u64 = 0x0000_0001;
+pub const VM_FLAGS_RANDOM_ADDR: u64 = 0x0000_0008;
+pub const VM_FLAGS_PURGABLE: u64 = 0x0000_0010;
+pub const VM_FLAGS_OVERWRITE: u64 = 0x0000_4000;
+
+pub const VM_PURGABLE_SET_STATE: u64 = 0;
+pub const VM_PURGABLE_GET_STATE: u64 = 1;
+pub const VM_PURGABLE_PURGE_ALL: u64 = 2;
+pub const VM_PURGABLE_NONVOLATILE: u64 = 0;
+
+/// Default synthetic physical memory size (8 GiB) reported by `hw.memsize`,
+/// `memorystatus_available_memory`, and the commpage.
+pub const DEFAULT_MEMORY_SIZE: u64 = 8 * 1024 * 1024 * 1024;
+pub const AVAILABLE_MEMORY: u64 = 4 * 1024 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// BSD mmap / mprotect flags
+// ---------------------------------------------------------------------------
+
+pub const MAP_SHARED: u64 = 0x0001;
+pub const MAP_PRIVATE: u64 = 0x0002;
+pub const MAP_FIXED: u64 = 0x0010;
+pub const MAP_JIT: u64 = 0x0800;
+pub const MAP_ANON: u64 = 0x1000;
+pub const MAP_ANONYMOUS: u64 = MAP_ANON;
+
+// ---------------------------------------------------------------------------
+// Mach ports / rights
+// ---------------------------------------------------------------------------
+
+pub const MACH_PORT_NULL: u32 = 0;
+pub const MACH_PORT_DEAD: u32 = u32::MAX;
+
+pub const MACH_PORT_RIGHT_SEND: u32 = 0;
+pub const MACH_PORT_RIGHT_RECEIVE: u32 = 1;
+pub const MACH_PORT_RIGHT_SEND_ONCE: u32 = 2;
+pub const MACH_PORT_RIGHT_PORT_SET: u32 = 3;
+pub const MACH_PORT_RIGHT_DEAD_NAME: u32 = 4;
+pub const MACH_PORT_RIGHT_LABELH: u32 = 5;
+pub const MACH_PORT_RIGHT_NUMBER: u32 = 6;
+
+pub const MACH_PORT_TYPE_SEND: u32 = 1 << 16;
+pub const MACH_PORT_TYPE_RECEIVE: u32 = 1 << 17;
+pub const MACH_PORT_TYPE_SEND_RECEIVE: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE;
+
+// ---------------------------------------------------------------------------
+// Signals (bsd/sys/signal.h)
+// ---------------------------------------------------------------------------
+
+pub const NSIG: usize = 32;
+pub const SIGKILL: u32 = 9;
+pub const SIGSTOP: u32 = 17;
+pub const SIGABRT: u32 = 6;
+pub const SIGSEGV: u32 = 11;
+
+pub const SIG_BLOCK: u64 = 1;
+pub const SIG_UNBLOCK: u64 = 2;
+pub const SIG_SETMASK: u64 = 3;
+
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+
+pub const SA_ONSTACK: u32 = 0x0001;
+pub const SA_RESTART: u32 = 0x0002;
+pub const SA_RESETHAND: u32 = 0x0004;
+pub const SA_NOCLDSTOP: u32 = 0x0008;
+pub const SA_NODEFER: u32 = 0x0010;
+pub const SA_NOCLDWAIT: u32 = 0x0020;
+pub const SA_SIGINFO: u32 = 0x0040;
+/// Flags the kernel accepts from user space (`SA_USERSPACE_MASK`).
+pub const SA_USERSPACE_MASK: u32 =
+    SA_ONSTACK | SA_RESTART | SA_RESETHAND | SA_NOCLDSTOP | SA_NODEFER | SA_NOCLDWAIT | SA_SIGINFO;
+
+pub const SS_ONSTACK: i32 = 0x0001;
+pub const SS_DISABLE: i32 = 0x0004;
+
+/// Signals that can never be blocked: `sigmask(SIGKILL) | sigmask(SIGSTOP)`.
+pub const SIG_CANTMASK: u32 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
+
+/// Smallest alternate signal stack accepted by XNU (`OLDMINSIGSTKSZ`).
+pub const SIGALTSTACK_MIN_SIZE: u64 = 8 * 1024;
+
+/// `sigmask(m)` for 1-based signal numbers.
+pub const fn sigmask(sig: u32) -> u32 {
+    1u32 << (sig - 1)
+}
+
+// ---------------------------------------------------------------------------
+// Process / proc_info / sysctl / code signing
+// ---------------------------------------------------------------------------
+
+pub const PROC_INFO_CALL_PIDINFO: i32 = 0x2;
+
+pub const PROC_PIDTASKINFO: u32 = 4;
+pub const PROC_PIDPATHINFO: u32 = 11;
+pub const PROC_PIDT_SHORTBSDINFO: u32 = 13;
+
+pub const MAXCOMLEN: usize = 16;
+pub const MAXPATHLEN: usize = 1024;
+pub const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * MAXPATHLEN;
+
+/// `p_stat` value for a running process (`SRUN`).
+pub const SRUN: u32 = 2;
+/// `PROC_FLAG_LP64`: this is a 64-bit process.
+pub const PROC_FLAG_LP64: u32 = 0x10;
+
+pub const CS_OPS_STATUS: u32 = 0;
+pub const CS_OPS_CDHASH: u32 = 5;
+pub const CS_OPS_PIDOFFSET: u32 = 6;
+pub const CS_OPS_ENTITLEMENTS_BLOB: u32 = 7;
+pub const CS_OPS_DER_ENTITLEMENTS_BLOB: u32 = 16;
+pub const CS_OPS_VALIDATION_CATEGORY: u32 = 17;
+
+pub const CS_VALID: u32 = 0x0000_0001;
+pub const CS_RUNTIME: u32 = 0x0001_0000;
+pub const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+pub const CS_CDHASH_LEN: usize = 20;
+
+/// Default synthetic code-signing flags: a valid platform binary. System
+/// binaries (dyld shared cache, `/bin/ls`) are platform binaries; reporting
+/// this avoids signature/entitlement lookups our VFS-less kernel cannot
+/// satisfy yet. Runtime may override `Kernel::cs_flags`.
+pub const DEFAULT_CS_FLAGS: u32 = CS_VALID | CS_PLATFORM_BINARY;
+
+// Signal-like exit codes used when the kernel terminates a guest itself
+// (`128 + signal`, the shell convention).
+pub const EXIT_SIGABRT: i32 = 128 + SIGABRT as i32;
+pub const EXIT_SIGSEGV: i32 = 128 + SIGSEGV as i32;
+
+// ---------------------------------------------------------------------------
+// sysctl MIBs (bsd/sys/sysctl.h)
+// ---------------------------------------------------------------------------
+
+pub const CTL_KERN: i32 = 1;
+pub const CTL_HW: i32 = 6;
+pub const CTL_MACHDEP: i32 = 7;
+pub const CTL_MAXNAME: usize = 12;
+
+pub const KERN_OSTYPE: i32 = 1;
+pub const KERN_OSRELEASE: i32 = 2;
+pub const KERN_OSREV: i32 = 3;
+pub const KERN_VERSION: i32 = 4;
+pub const KERN_MAXPROC: i32 = 6;
+pub const KERN_MAXFILES: i32 = 7;
+pub const KERN_ARGMAX: i32 = 8;
+pub const KERN_SECURELVL: i32 = 9;
+pub const KERN_HOSTNAME: i32 = 10;
+pub const KERN_POSIX1: i32 = 17;
+pub const KERN_BOOTTIME: i32 = 21;
+pub const KERN_OSRELDATE: i32 = 26;
+pub const KERN_MAXFILESPERPROC: i32 = 29;
+pub const KERN_MAXPROCPERUID: i32 = 30;
+pub const KERN_USRSTACK64: i32 = 59;
+pub const KERN_NX_PROTECTION: i32 = 60;
+pub const KERN_OSVERSION: i32 = 65;
+
+pub const HW_MACHINE: i32 = 1;
+pub const HW_MODEL: i32 = 2;
+pub const HW_NCPU: i32 = 3;
+pub const HW_BYTEORDER: i32 = 4;
+pub const HW_PHYSMEM: i32 = 5;
+pub const HW_USERMEM: i32 = 6;
+pub const HW_PAGESIZE: i32 = 7;
+pub const HW_EPOCH: i32 = 10;
+pub const HW_FLOATINGPT: i32 = 11;
+pub const HW_MACHINE_ARCH: i32 = 12;
+pub const HW_VECTORUNIT: i32 = 13;
+pub const HW_CACHELINE: i32 = 16;
+pub const HW_L1ICACHESIZE: i32 = 17;
+pub const HW_L1DCACHESIZE: i32 = 18;
+pub const HW_L2CACHESIZE: i32 = 20;
+pub const HW_TB_FREQ: i32 = 23;
+pub const HW_MEMSIZE: i32 = 24;
+pub const HW_AVAILCPU: i32 = 25;
+pub const HW_TARGET: i32 = 26;
+pub const HW_PRODUCT: i32 = 27;
+
+/// Mach-o `CPU_TYPE_ARM64` (`CPU_TYPE_ARM | CPU_ARCH_ABI64`).
+pub const CPU_TYPE_ARM64: i32 = 0x0100_000C;
+/// `CPU_SUBTYPE_ARM64E`.
+pub const CPU_SUBTYPE_ARM64E: i32 = 2;
+/// `CPUFAMILY_ARM_COLL`: a known Apple Silicon family identifier.
+pub const CPUFAMILY_ARM_COLL: i32 = 0x2876_f5b5_u32 as i32;
+
+/// `kern.osproductversion` for the target userland (macOS 27.3, build 26C62).
+pub const OS_PRODUCT_VERSION: &str = "27.3";
+/// `kern.osversion` (build number) for the target userland.
+pub const OS_BUILD_VERSION: &str = "26C62";
+/// `kern.osrelease` (Darwin version paired with macOS 27.3).
+pub const OS_RELEASE: &str = "26.3.0";
+/// `kern.ostype`.
+pub const OS_TYPE: &str = "Darwin";
+/// `kern.version`.
+pub const OS_VERSION_STRING: &str = "Darwin Kernel Version 26.3.0: macsandbox (M2)";
+/// `kern.dyld_flags`: bit 7 (`disablePageInLinking`) is set until page-in
+/// linking (syscall 550) is implemented.
+pub const DYLD_FLAGS_DISABLE_PAGE_IN_LINKING: u64 = 0x0000_0080;
+/// `kern.osrevision`: the classic BSD revision constant XNU reports.
+pub const KERN_OSREVISION_VALUE: i32 = 199506;
+
+/// Default main-thread stack top (`kern.usrstack64`). The M2 runtime overrides
+/// `Kernel::usrstack` when it lays out the real main stack.
+pub const DEFAULT_USRSTACK: u64 = 0x0000_0001_6FE0_0000;

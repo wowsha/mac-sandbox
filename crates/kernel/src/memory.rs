@@ -121,9 +121,67 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Maps `size` bytes at exactly `addr`, first unmapping any recorded
+    /// regions fully covered by the new range.
+    ///
+    /// Used by `mmap(MAP_FIXED)` and `vm_allocate(VM_FLAGS_OVERWRITE)` to
+    /// replace an existing mapping. Partially overlapping regions are rejected
+    /// because `GuestMemory` only tracks whole-region unmaps.
+    pub fn map_fixed_replace(
+        &mut self,
+        addr: u64,
+        size: usize,
+        data: &[u8],
+        writable: bool,
+    ) -> Result<(), MemoryError> {
+        let Some(size) = page_align(size) else {
+            return Err(MemoryError::InvalidRange {
+                addr,
+                size: data.len(),
+            });
+        };
+        if size == 0 || data.len() > size {
+            return Err(MemoryError::InvalidRange {
+                addr,
+                size: data.len(),
+            });
+        }
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        for r in &self.regions {
+            let r_end = r.start + r.len;
+            if addr < r_end && r.start < end && !(addr <= r.start && r_end <= end) {
+                return Err(MemoryError::FixedMappingUnavailable {
+                    addr,
+                    size,
+                    detail: format!(
+                        "range partially overlaps existing mapping {:#x}+{:#x}",
+                        r.start, r.len
+                    ),
+                });
+            }
+        }
+        let covered: Vec<Region> = self
+            .regions
+            .iter()
+            .copied()
+            .filter(|r| {
+                let r_end = r.start + r.len;
+                addr <= r.start && r_end <= end
+            })
+            .collect();
+        for r in covered {
+            self.regions.retain(|x| *x != r);
+            platform::unmap(r.start, r.len as usize);
+        }
+        self.map_fixed(addr, size, data, writable)
+    }
+
     /// Maps anonymous zeroed memory, preferring `hint` when it is non-zero.
     ///
-    /// Returns the guest address of the mapping.
+    /// Returns the guest address of the mapping. The returned base is aligned
+    /// to the arm64 guest page size (16 KiB) on every host.
     pub fn map_anon(&mut self, size: usize, hint: u64) -> Result<u64, MemoryError> {
         let Some(size) = page_align(size) else {
             return Err(MemoryError::InvalidRange { addr: hint, size });
@@ -139,25 +197,43 @@ impl GuestMemory {
         Ok(addr)
     }
 
-    /// Removes a mapping. M1 unmaps the whole region containing `addr`.
+    /// Removes a mapping whose recorded region starts at `addr`.
+    ///
+    /// `size` may cover the whole region or exceed it, but partial unmaps of a
+    /// region are not supported yet (the host allocation is released whole).
     pub fn unmap(&mut self, addr: u64, size: usize) -> Result<(), MemoryError> {
         let Some(index) = self.regions.iter().position(|r| r.start == addr) else {
             return Err(MemoryError::InvalidRange { addr, size });
         };
+        if size == 0 || (size as u64) < self.regions[index].len {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
         let region = self.regions.remove(index);
         platform::unmap(region.start, region.len as usize);
         Ok(())
     }
 
-    /// Changes host protection for the region starting at `addr`.
+    /// Changes host protection for `[addr, addr + size)`.
     ///
-    /// `prot` uses Darwin VM_PROT bits: read=1, write=2, execute=4.
+    /// The range must be page-aligned and lie inside one recorded region; it
+    /// may be a subrange of that region (for example making one `__DATA_CONST`
+    /// page read-only). `prot` uses Darwin VM_PROT bits: read=1, write=2,
+    /// execute=4.
     pub fn protect(&mut self, addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
-        let Some(index) = self.regions.iter().position(|r| r.start == addr) else {
+        if size == 0 {
             return Err(MemoryError::InvalidRange { addr, size });
-        };
-        let region = self.regions[index];
-        platform::protect(region.start, region.len as usize, prot)
+        }
+        let end = addr
+            .checked_add(size as u64)
+            .ok_or(MemoryError::InvalidRange { addr, size })?;
+        let inside = self
+            .regions
+            .iter()
+            .any(|r| addr >= r.start && end <= r.start + r.len);
+        if !inside {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        platform::protect(addr, size, prot)
     }
 
     fn overlaps(&self, addr: u64, len: u64) -> bool {
@@ -200,6 +276,51 @@ impl GuestMemory {
     pub fn read_u32(&self, addr: u64) -> Option<u32> {
         let bytes = self.read_bytes(addr, 4)?;
         Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Reads a little-endian 64-bit word from guest memory.
+    pub fn read_u64(&self, addr: u64) -> Option<u64> {
+        let bytes = self.read_bytes(addr, 8)?;
+        Some(u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]))
+    }
+
+    /// Copies `data` into guest memory. Returns false if the range is unmapped.
+    pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        match self.read_bytes_mut(addr, data.len()) {
+            Some(dst) => {
+                dst.copy_from_slice(data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes a little-endian 32-bit word to guest memory.
+    pub fn write_u32(&mut self, addr: u64, value: u32) -> bool {
+        self.write_bytes(addr, &value.to_le_bytes())
+    }
+
+    /// Writes a little-endian 64-bit word to guest memory.
+    pub fn write_u64(&mut self, addr: u64, value: u64) -> bool {
+        self.write_bytes(addr, &value.to_le_bytes())
+    }
+
+    /// Returns `(start, len)` of the recorded region containing `addr`.
+    pub fn region_containing(&self, addr: u64) -> Option<(u64, u64)> {
+        self.regions
+            .iter()
+            .find(|r| addr >= r.start && addr < r.start + r.len)
+            .map(|r| (r.start, r.len))
+    }
+
+    /// Total bytes currently mapped in the guest address space.
+    pub fn total_mapped_bytes(&self) -> u64 {
+        self.regions.iter().map(|r| r.len).sum()
     }
 
     /// True if `[addr, addr + len)` is fully mapped.
@@ -411,10 +532,20 @@ mod platform {
         hint: u64,
         _regions: &[Region],
     ) -> Result<(u64, *mut u8), MemoryError> {
+        // Guest arm64 binaries expect 16 KiB aligned allocations, while the
+        // host page is 4 KiB. Over-map by one guest page, align the base up to
+        // 16 KiB, and release the unused prefix and suffix.
+        const GUEST_PAGE: usize = 0x4000;
+        let map_len = size
+            .checked_add(GUEST_PAGE)
+            .ok_or(MemoryError::OutOfMemory {
+                size,
+                detail: "mapping size overflow".to_string(),
+            })?;
         let p = unsafe {
             mmap(
                 hint as *mut c_void,
-                size,
+                map_len,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
@@ -427,7 +558,19 @@ mod platform {
                 detail: std::io::Error::last_os_error().to_string(),
             });
         }
-        Ok((p as u64, p.cast::<u8>()))
+        let base = p as u64;
+        let aligned = (base + (GUEST_PAGE as u64 - 1)) & !(GUEST_PAGE as u64 - 1);
+        let map_end = base + map_len as u64;
+        let end = aligned + size as u64;
+        unsafe {
+            if aligned > base {
+                munmap(base as *mut c_void, (aligned - base) as usize);
+            }
+            if map_end > end {
+                munmap(end as *mut c_void, (map_end - end) as usize);
+            }
+        }
+        Ok((aligned, aligned as *mut u8))
     }
 
     pub(super) fn unmap(addr: u64, size: usize) {
