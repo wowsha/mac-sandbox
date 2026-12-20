@@ -99,16 +99,20 @@ where
 
     let mut pc = entry;
     let mut count = 0usize;
+    let mut ended = false;
     while count < MAX_BLOCK_INSNS {
         let word = read(pc).ok_or(CompileError::Truncated { pc })?;
         let insn = decode(word, pc);
         count += 1;
-        match cg.emit_insn(pc, insn)? {
+        match cg.emit_insn(pc, word, insn)? {
             Flow::Next => pc = pc.wrapping_add(4),
-            Flow::Ended => break,
+            Flow::Ended => {
+                ended = true;
+                break;
+            }
         }
     }
-    if count == MAX_BLOCK_INSNS {
+    if !ended {
         // No terminator within the limit: end the block at the next PC.
         cg.emit_exit(pc, 0);
     }
@@ -564,7 +568,7 @@ impl Codegen {
         self.shift_ri(ext, reg, amount, w);
     }
 
-    fn emit_insn(&mut self, pc: u64, insn: Insn) -> Result<Flow, CompileError> {
+    fn emit_insn(&mut self, pc: u64, word: u32, insn: Insn) -> Result<Flow, CompileError> {
         match insn {
             Insn::Nop => Ok(Flow::Next),
 
@@ -577,6 +581,10 @@ impl Codegen {
                 imm16,
                 rd,
             } => {
+                // opc=1 is unallocated, and 32-bit moves only have hw 0..=1.
+                if opc == 1 || (!sf && hw > 1) {
+                    return Err(CompileError::Unsupported { pc, word });
+                }
                 let shift = (hw as u32) * 16;
                 let value = (imm16 as u64) << shift;
                 match opc {
@@ -619,10 +627,7 @@ impl Codegen {
                         }
                     }
                     _ => {
-                        return Err(CompileError::Unsupported {
-                            pc,
-                            word: 0x1280_0000,
-                        });
+                        return Err(CompileError::Unsupported { pc, word });
                     }
                 }
                 Ok(Flow::Next)
@@ -733,6 +738,10 @@ impl Codegen {
                 rn,
                 rd,
             } => {
+                // ROR is not an add/sub shift, and 32-bit forms use amounts 0..=31.
+                if shift == 3 || (!sf && amount > 31) {
+                    return Err(CompileError::Unsupported { pc, word });
+                }
                 self.load_gpr(RCX, rm, false);
                 if amount != 0 {
                     self.apply_shift(RCX, shift, amount, sf);
@@ -756,6 +765,9 @@ impl Codegen {
                 rn,
                 rd,
             } => {
+                if !sf && amount > 31 {
+                    return Err(CompileError::Unsupported { pc, word });
+                }
                 self.load_gpr(RCX, rm, false);
                 if amount != 0 {
                     self.apply_shift(RCX, shift, amount, sf);
@@ -786,11 +798,15 @@ impl Codegen {
                 rt,
             } => {
                 if size > 3 {
-                    return Err(CompileError::Unsupported { pc, word: 0 });
+                    return Err(CompileError::Unsupported { pc, word });
                 }
                 if size == 3 && (opc == 2 || opc == 3) {
                     // PRFM (opc=2) or reserved (opc=3): no architectural effect here.
                     return Ok(Flow::Next);
+                }
+                if size == 2 && opc == 3 {
+                    // No 32-bit sign-extending word load exists.
+                    return Err(CompileError::Unsupported { pc, word });
                 }
                 let offset = imm12 << size;
                 self.load_gpr(RAX, rn, true);

@@ -92,7 +92,12 @@ impl GuestMemory {
         data: &[u8],
         writable: bool,
     ) -> Result<(), MemoryError> {
-        let size = page_align(size);
+        let Some(size) = page_align(size) else {
+            return Err(MemoryError::InvalidRange {
+                addr,
+                size: data.len(),
+            });
+        };
         if size == 0 || data.len() > size {
             return Err(MemoryError::InvalidRange {
                 addr,
@@ -102,9 +107,12 @@ impl GuestMemory {
         if self.overlaps(addr, size as u64) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        let ptr = platform::map_fixed(addr, size, writable)?;
+        let ptr = platform::map_fixed(addr, size)?;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        }
+        if !writable {
+            let _ = platform::protect(addr, size, 1);
         }
         self.regions.push(Region {
             start: addr,
@@ -117,7 +125,9 @@ impl GuestMemory {
     ///
     /// Returns the guest address of the mapping.
     pub fn map_anon(&mut self, size: usize, hint: u64) -> Result<u64, MemoryError> {
-        let size = page_align(size);
+        let Some(size) = page_align(size) else {
+            return Err(MemoryError::InvalidRange { addr: hint, size });
+        };
         if size == 0 {
             return Err(MemoryError::InvalidRange { addr: hint, size });
         }
@@ -206,9 +216,10 @@ impl Drop for GuestMemory {
     }
 }
 
-fn page_align(n: usize) -> usize {
+/// Rounds `n` up to a host page. Returns `None` on overflow.
+fn page_align(n: usize) -> Option<usize> {
     const PAGE: usize = 4096;
-    (n + PAGE - 1) & !(PAGE - 1)
+    n.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
 }
 
 #[cfg(windows)]
@@ -242,11 +253,7 @@ mod platform {
         fn VirtualFree(lp_address: *mut c_void, size: usize, free_type: u32) -> i32;
     }
 
-    pub(super) fn map_fixed(
-        addr: u64,
-        size: usize,
-        _writable: bool,
-    ) -> Result<*mut u8, MemoryError> {
+    pub(super) fn map_fixed(addr: u64, size: usize) -> Result<*mut u8, MemoryError> {
         let p = unsafe {
             VirtualAlloc(
                 addr as *mut c_void,
@@ -260,6 +267,18 @@ mod platform {
                 addr,
                 size,
                 detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        if p as u64 != addr {
+            // VirtualAlloc rounds an explicit address down to the allocation
+            // granularity. Mapping elsewhere would lie about where it landed.
+            unsafe {
+                VirtualFree(p, 0, MEM_RELEASE);
+            }
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "address is not aligned to the Windows allocation granularity".to_string(),
             });
         }
         Ok(p.cast::<u8>())
@@ -282,10 +301,14 @@ mod platform {
         };
         if hint != 0 {
             let wanted = hint & !0xFFFF; // allocation granularity
-            let overlaps = regions.iter().any(|r| {
-                let r_end = r.start + r.len;
-                wanted < r_end && r.start < wanted + size as u64
-            });
+            let wanted_end = wanted.checked_add(size as u64);
+            let overlaps = match wanted_end {
+                Some(wanted_end) => regions.iter().any(|r| {
+                    let r_end = r.start.saturating_add(r.len);
+                    wanted < r_end && r.start < wanted_end
+                }),
+                None => true,
+            };
             if !overlaps {
                 let p = attempt(wanted);
                 if !p.is_null() {
@@ -357,11 +380,7 @@ mod platform {
         fn munmap(addr: *mut c_void, len: usize) -> i32;
     }
 
-    pub(super) fn map_fixed(
-        addr: u64,
-        size: usize,
-        _writable: bool,
-    ) -> Result<*mut u8, MemoryError> {
+    pub(super) fn map_fixed(addr: u64, size: usize) -> Result<*mut u8, MemoryError> {
         let p = unsafe {
             mmap(
                 addr as *mut c_void,
@@ -372,7 +391,12 @@ mod platform {
                 0,
             )
         };
-        if p == MAP_FAILED {
+        if p == MAP_FAILED || p as u64 != addr {
+            if p != MAP_FAILED {
+                unsafe {
+                    munmap(p, size);
+                }
+            }
             return Err(MemoryError::FixedMappingUnavailable {
                 addr,
                 size,

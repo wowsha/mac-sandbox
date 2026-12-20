@@ -134,6 +134,11 @@ impl MachO {
                             reason: "sections past cmdsize",
                         });
                     }
+                    if fileoff > data.len() as u64 {
+                        return Err(LoaderError::SegmentOutOfBounds {
+                            index: index as usize,
+                        });
+                    }
                     if filesize > 0 {
                         let end = fileoff.checked_add(filesize).ok_or(
                             LoaderError::SegmentOutOfBounds {
@@ -182,12 +187,22 @@ impl MachO {
         }
 
         let entry_offset = entry_offset.ok_or(LoaderError::MissingEntry)?;
+        if !entry_offset.is_multiple_of(4) {
+            return Err(LoaderError::EntryOutsideSegments(entry_offset));
+        }
         let mut entry = None;
         for seg in &segments {
             if entry_offset >= seg.fileoff
                 && entry_offset < seg.fileoff.saturating_add(seg.filesize)
             {
-                entry = Some(seg.vmaddr + (entry_offset - seg.fileoff));
+                let delta = entry_offset - seg.fileoff;
+                if delta >= seg.vmsize {
+                    return Err(LoaderError::EntryOutsideSegments(entry_offset));
+                }
+                let Some(addr) = seg.vmaddr.checked_add(delta) else {
+                    return Err(LoaderError::EntryOutsideSegments(entry_offset));
+                };
+                entry = Some(addr);
                 break;
             }
         }
@@ -207,9 +222,16 @@ impl MachO {
 
     /// Returns the file bytes backing `segment`.
     pub fn segment_bytes(&self, segment: &Segment) -> &[u8] {
-        let start = segment.fileoff as usize;
-        let end = start + segment.filesize as usize;
-        &self.data[start..end]
+        let Ok(start) = usize::try_from(segment.fileoff) else {
+            return &[];
+        };
+        let Ok(len) = usize::try_from(segment.filesize) else {
+            return &[];
+        };
+        let Some(end) = start.checked_add(len) else {
+            return &[];
+        };
+        self.data.get(start..end).unwrap_or(&[])
     }
 }
 
