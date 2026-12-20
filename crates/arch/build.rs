@@ -1,6 +1,6 @@
 //! Builds the C++ Dynarmic shim and links the Dynarmic static libraries.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=cpp/dynarmic_shim.cpp");
@@ -8,29 +8,21 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MACSANDBOX_DYNARMIC_SRC");
     println!("cargo:rerun-if-env-changed=MACSANDBOX_DYNARMIC_BUILD");
 
-    let manifest_dir =
-        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.join("..").join("..");
+
+    // In a git worktree the prebuilt Dynarmic libraries live in the main
+    // checkout's `target/work`, so fall back to it when this tree has none.
+    let work_dir = shared_work_dir(&workspace_root);
 
     // Include root of the Dynarmic sources (the directory containing `dynarmic/`).
     let dynarmic_src = std::env::var_os("MACSANDBOX_DYNARMIC_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            workspace_root
-                .join("target")
-                .join("work")
-                .join("dynarmic-eden")
-                .join("src")
-        });
+        .unwrap_or_else(|| work_dir.join("dynarmic-eden").join("src"));
     // Directory containing the built static libraries (CMake build tree).
     let dynarmic_build = std::env::var_os("MACSANDBOX_DYNARMIC_BUILD")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            workspace_root
-                .join("target")
-                .join("work")
-                .join("dynarmic-eden-build")
-        });
+        .unwrap_or_else(|| work_dir.join("dynarmic-eden-build"));
 
     let mut build = cc::Build::new();
     build
@@ -54,10 +46,7 @@ fn main() {
         dynarmic_build.join("externals").join("fmt"),
         dynarmic_build.join("externals").join("mcl").join("src"),
         dynarmic_build.join("externals").join("zydis"),
-        dynarmic_build
-            .join("externals")
-            .join("zydis")
-            .join("zycore"),
+        dynarmic_build.join("externals").join("zydis").join("zycore"),
     ] {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
@@ -66,26 +55,40 @@ fn main() {
     }
     // Relink when the prebuilt static libraries change.
     for lib in [
-        dynarmic_build
-            .join("src")
-            .join("dynarmic")
-            .join("dynarmic.lib"),
+        dynarmic_build.join("src").join("dynarmic").join("dynarmic.lib"),
         dynarmic_build.join("externals").join("fmt").join("fmt.lib"),
-        dynarmic_build
-            .join("externals")
-            .join("mcl")
-            .join("src")
-            .join("mcl.lib"),
-        dynarmic_build
-            .join("externals")
-            .join("zydis")
-            .join("Zydis.lib"),
-        dynarmic_build
-            .join("externals")
-            .join("zydis")
-            .join("zycore")
-            .join("Zycore.lib"),
+        dynarmic_build.join("externals").join("mcl").join("src").join("mcl.lib"),
+        dynarmic_build.join("externals").join("zydis").join("Zydis.lib"),
+        dynarmic_build.join("externals").join("zydis").join("zycore").join("Zycore.lib"),
     ] {
         println!("cargo:rerun-if-changed={}", lib.display());
     }
+}
+
+/// Returns this tree's `target/work`, or the main checkout's when this is a git
+/// worktree that has no local copy.
+fn shared_work_dir(workspace_root: &Path) -> PathBuf {
+    let local = workspace_root.join("target").join("work");
+    if local.join("dynarmic-eden").join("src").exists() || local.join("dynarmic-eden-build").exists()
+    {
+        return local;
+    }
+
+    // In a linked worktree, the common git dir is `<main-checkout>/.git`.
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .current_dir(workspace_root)
+        .output();
+    if let Ok(output) = output
+        && output.status.success()
+    {
+        let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+        if let Some(main_root) = common.parent() {
+            let candidate = main_root.join("target").join("work");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    local
 }
