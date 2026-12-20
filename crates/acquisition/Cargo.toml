@@ -1,0 +1,30 @@
+[package]
+name = "macsandbox-acquisition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-app macOS IPSW discovery, resumable chunked download, and verification against Apple's catalogs"
+
+[lib]
+name = "macsandbox_acquisition"
+path = "src/lib.rs"
+
+[[bin]]
+name = "macsandbox-acquire"
+path = "src/bin/macsandbox-acquire.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+url = "2"
+# Mozilla root certificates in DER form (CDLA-Permissive-2.0, data only) so the
+# trust store can combine them with Apple's own published roots.
+webpki-root-certs = "1"
+
+[dev-dependencies]
+tempfile = "3"
