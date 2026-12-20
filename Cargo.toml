@@ -7,6 +7,7 @@ members = [
     "crates/runtime",
     "crates/cli",
     "crates/fixture",
+    "crates/launcher",
 ]
 
 [workspace.package]
@@ -21,6 +22,7 @@ macsandbox-loader = { path = "crates/loader" }
 macsandbox-kernel = { path = "crates/kernel" }
 macsandbox-runtime = { path = "crates/runtime" }
 macsandbox-fixture = { path = "crates/fixture" }
+macsandbox-launcher = { path = "crates/launcher" }
 
 [profile.dev]
 debug = "line-tables-only"
