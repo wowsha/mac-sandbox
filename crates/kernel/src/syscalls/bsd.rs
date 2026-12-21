@@ -129,6 +129,10 @@ impl Kernel {
                 self.sys_lseek(state);
                 SyscallOutcome::Continue
             }
+            SYS_FSTATFS64 => {
+                self.sys_fstatfs64(state);
+                SyscallOutcome::Continue
+            }
 
             // -- process identity and credentials (proc.rs) --
             SYS_GETPID => {
@@ -269,6 +273,10 @@ impl Kernel {
                 self.sys_csops(state);
                 SyscallOutcome::Continue
             }
+            SYS_CSRCTL => {
+                self.sys_csrctl(state);
+                SyscallOutcome::Continue
+            }
             SYS_GETENTROPY => {
                 self.sys_getentropy(state);
                 SyscallOutcome::Continue
@@ -305,6 +313,13 @@ impl Kernel {
                 // off" and falls back to its normal breakpoint path.
                 self.unimplemented_bsd(SYS_OBJC_BP_ASSIST_CFG_NP, state)
             }
+            SYS_GETATTRLISTBULK => {
+                // libc's fts uses getattrlistbulk when available and only
+                // falls back to getdirentries on ENOTSUP (not ENOSYS).
+                let _ = self.unimplemented_bsd(SYS_GETATTRLISTBULK, state);
+                return_error(state, ENOTSUP);
+                SyscallOutcome::Continue
+            }
 
             // -- thread / pthread registration (thread.rs) --
             SYS_BSDTHREAD_REGISTER => {
@@ -324,10 +339,10 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
 
-            // -- shared region probes: report "not configured" so dyld uses
-            //    its own mapping path once VFS/mmap file support lands. --
+            // -- shared region: reports the pre-mapped dyld cache region when
+            //    the runtime attached one, ENOENT otherwise. --
             SYS_SHARED_REGION_CHECK_NP => {
-                return_error(state, ENOENT);
+                self.sys_shared_region_check_np(state);
                 SyscallOutcome::Continue
             }
 

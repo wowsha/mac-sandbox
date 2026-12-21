@@ -345,10 +345,61 @@ impl Kernel {
         let desc_count_and_rcv_name = state.x[5];
         let rcv_size_and_priority = state.x[6];
         let timeout = state.x[7];
-        let detail = format!(
+        let send_size = (bits_and_send_size >> 32) as u32;
+        let rcv_size = (rcv_size_and_priority & 0xffff_ffff) as u32;
+        let msg_id = (voucher_and_id >> 32) as i32;
+        // Kernel-object (MIG) call to the host port, sent as a combined
+        // send+receive with a reply port. We synthesize the handful of host
+        // MIG replies the startup path needs.
+        if (options & 0x2_0000_0000) != 0 && (options & 0x3) == 0x3 {
+            if msg_id == 200 && self.complete_host_info(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 206 && self.complete_host_get_clock_service(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 3418 && self.complete_semaphore_create(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 3409 && self.complete_task_get_special_port(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 3405 && self.complete_task_info(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 3410 && self.complete_task_set_special_port(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 4811 && self.complete_mach_vm_map(data, send_size, rcv_size) {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            if msg_id == 4822
+                && self.complete_mach_vm_deferred_reclamation_allocate(data, send_size, rcv_size)
+            {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+            // task_restartable subsystem (8000): libobjc registers restartable
+            // PC ranges at startup. Accept the registration and synchronization
+            // as no-ops; the sandbox never injects restart ASTs.
+            if (msg_id == 8000 || msg_id == 8001)
+                && self.complete_simple_success_reply(data, rcv_size, msg_id)
+            {
+                return_mach(state, KERN_SUCCESS);
+                return;
+            }
+        }
+        let mut detail = format!(
             "data={data:#x} options={options:#x} bits={:#x} send_size={} remote={:#x} local={:#x} voucher={:#x} id={} desc_count={} rcv_name={:#x} rcv_size={} priority={} timeout={}",
             bits_and_send_size as u32,
-            (bits_and_send_size >> 32) as u32,
+            send_size,
             remote_and_local as u32,
             (remote_and_local >> 32) as u32,
             voucher_and_id as u32,
@@ -359,6 +410,16 @@ impl Kernel {
             rcv_size_and_priority as u32,
             timeout
         );
+        if data != 0
+            && let Some(bytes) = self.memory.read_bytes(data, (send_size as usize).min(256))
+        {
+            let mut hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            detail.push_str(&format!(" send_hex={hex}"));
+        }
         self.note_unimplemented(
             TrapKind::Mach,
             MACH_MSG2_TRAP as i64,
@@ -367,5 +428,369 @@ impl Kernel {
             Some(detail),
         );
         return_mach(state, KERN_FAILURE);
+    }
+
+    /// Synthesizes the reply to a `host_info` MIG kobject call (`mach_host`
+    /// subsystem message id 200) in-place in the caller's send/receive buffer.
+    ///
+    /// Request layout: header (24), NDR (8), `flavor` (4), `count` (4).
+    /// Reply layout: header (24), NDR (8), `RetCode` (4), `count` (4), data.
+    fn complete_host_info(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 72 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let flavor = i32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let count = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        let mut reply = vec![0u8; 72];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes()); // MOVE_SEND_ONCE
+        reply[4..8].copy_from_slice(&72u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&300i32.to_le_bytes()); // id + 100
+        // NDR_record: int_rep = little endian.
+        reply[28] = 1;
+        // RetCode = KERN_SUCCESS (offset 32..36).
+        if flavor == 5 {
+            // HOST_PRIORITY_INFO: eight priorities, mirroring xnu host.c.
+            let priorities: [i32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
+            let out_count = count.min(8);
+            reply[36..40].copy_from_slice(&out_count.to_le_bytes());
+            for (i, value) in priorities.iter().take(out_count as usize).enumerate() {
+                let off = 40 + i * 4;
+                reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        } else if flavor == 1 {
+            // HOST_BASIC_INFO: one CPU, arm64e, 8 GiB RAM.
+            let basic: [i32; 10] = [
+                1,
+                1,
+                0x7fff_f000,
+                CPU_TYPE_ARM64,
+                CPU_SUBTYPE_ARM64E,
+                0,
+                1,
+                1,
+                1,
+                1,
+            ];
+            let out_count = count.min(basic.len() as u32);
+            reply[36..40].copy_from_slice(&out_count.to_le_bytes());
+            let mut off = 40;
+            for value in basic.iter().take(out_count as usize) {
+                reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                off += 4;
+            }
+            if out_count == basic.len() as u32 {
+                let size = off + 8;
+                reply[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+                reply.resize(size, 0);
+                reply[off..off + 8].copy_from_slice(&(8u64 << 30).to_le_bytes());
+            }
+        } else {
+            // Unsupported flavor: return KERN_FAILURE.
+            reply[32..36].copy_from_slice(&5u32.to_le_bytes());
+        }
+        if !self.memory.write_bytes(data, &reply) {
+            return false;
+        }
+        true
+    }
+
+    /// Synthesizes a complex MIG reply for `host_get_clock_service`
+    /// (`mach_host` id 206) carrying one `MOVE_SEND` port descriptor.
+    fn complete_host_get_clock_service(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 36 || rcv_size < 40 {
+            return false;
+        }
+        let port_name = self.ports.allocate();
+        let mut reply = [0u8; 40];
+        reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
+        reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(206 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes()); // descriptor count
+        // mach_msg_port_descriptor_t at offset 28:
+        // name, pad1, then pad2:16 | disposition:8 (MOVE_SEND=17) | type:8 (PORT=0).
+        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Builds a minimal simple `mig_reply_error_t` (header + NDR + RetCode)
+    /// with `KERN_SUCCESS` for routines without out parameters.
+    fn complete_simple_success_reply(&mut self, data: u64, rcv_size: u32, request_id: i32) -> bool {
+        if data == 0 || rcv_size < 36 {
+            return false;
+        }
+        let Some(ndr) = self.memory.read_bytes(data + 24, 8).map(|b| {
+            let mut out = [0u8; 8];
+            out.copy_from_slice(b);
+            out
+        }) else {
+            return false;
+        };
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(request_id + 100).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        // RetCode at 32..36 remains KERN_SUCCESS (zero).
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Synthesizes the complex `task_get_special_port` reply (task subsystem
+    /// id 3409) with a send-right descriptor for the requested special port.
+    fn complete_task_get_special_port(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 36 || rcv_size < 40 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 36) else {
+            return false;
+        };
+        let which = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let port_name = match which {
+            1 => TASK_SELF_PORT,
+            2 => HOST_SELF_PORT,
+            _ => {
+                if let Some(&name) = self.special_ports.get(&which) {
+                    name
+                } else {
+                    let name = self.ports.allocate();
+                    self.special_ports.insert(which, name);
+                    name
+                }
+            }
+        };
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[24..32]);
+        let mut reply = [0u8; 40];
+        reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
+        reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3409 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Synthesizes the simple success reply for `task_set_special_port`
+    /// (task subsystem id 3410). The request is complex (one COPY_SEND port
+    /// descriptor), so its NDR record starts at offset 40 rather than 24.
+    fn complete_task_set_special_port(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 52 || rcv_size < 36 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 52) else {
+            return false;
+        };
+        let port_name = u32::from_le_bytes([req[28], req[29], req[30], req[31]]);
+        let which = u32::from_le_bytes([req[48], req[49], req[50], req[51]]);
+        self.special_ports.insert(which, port_name);
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3410 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&req[40..48]);
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Handles the MIG `task_info` call (task subsystem id 3405).
+    ///
+    /// Currently answers `TASK_AUDIT_TOKEN` (flavor 15); the startup path
+    /// compares the returned pid and requires a non-zero pidversion.
+    fn complete_task_info(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 40 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let flavor = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let count = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[24..32]);
+
+        if flavor == 15 {
+            let out_count = count.min(8);
+            let reply_size = 40 + out_count * 4;
+            if rcv_size < reply_size {
+                return false;
+            }
+            let token: [u32; 8] = [
+                0xffff_ffff,
+                self.euid,
+                self.egid,
+                self.uid,
+                self.gid,
+                self.pid as u32,
+                100_000,
+                1,
+            ];
+            let mut reply = vec![0u8; reply_size as usize];
+            reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+            reply[4..8].copy_from_slice(&reply_size.to_le_bytes());
+            reply[20..24].copy_from_slice(&(3405 + 100i32).to_le_bytes());
+            reply[24..32].copy_from_slice(&ndr);
+            // RetCode at 32..36 remains KERN_SUCCESS.
+            reply[36..40].copy_from_slice(&out_count.to_le_bytes());
+            for (i, value) in token.iter().take(out_count as usize).enumerate() {
+                let off = 40 + i * 4;
+                reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            return self.memory.write_bytes(data, &reply);
+        }
+
+        if rcv_size < 36 {
+            return false;
+        }
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3405 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        reply[32..36].copy_from_slice(&(KERN_INVALID_ARGUMENT as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Handles `mach_vm_deferred_reclamation_buffer_allocate` (mach_vm
+    /// subsystem id 4822), used by libsystem_malloc's deferred-reclamation
+    /// ring. Allocates a zeroed ring mapping large enough for `max_len`
+    /// entries and reports a 10s sampling period.
+    fn complete_mach_vm_deferred_reclamation_allocate(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 52 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let len = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let max_len = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[24..32]);
+
+        const RING_HEADER: u64 = 112;
+        const ENTRY_SIZE: u64 = 16;
+        const MAX_RING_SIZE: u64 = 128 << 20;
+        let ring_size = (max_len as u64)
+            .checked_mul(ENTRY_SIZE)
+            .and_then(|v| v.checked_add(RING_HEADER))
+            .and_then(|v| v.checked_add(GUEST_PAGE_SIZE - 1))
+            .map(|v| v & !(GUEST_PAGE_SIZE - 1));
+        let result = match ring_size {
+            Some(size) if len != 0 && max_len >= len && size <= MAX_RING_SIZE => {
+                match self.memory.map_anon(size as usize, 0) {
+                    Ok(addr) => Ok(addr),
+                    Err(_) => Err(KERN_NO_SPACE),
+                }
+            }
+            Some(_) if len != 0 && max_len >= len => Err(KERN_NO_SPACE),
+            _ => Err(KERN_INVALID_ARGUMENT),
+        };
+        let mut reply = vec![0u8; if result.is_ok() { 52 } else { 36 }];
+        let reply_size = reply.len() as u32;
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&reply_size.to_le_bytes());
+        reply[20..24].copy_from_slice(&(4822 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        match result {
+            Ok(address) => {
+                self.deferred_reclamation_buffer = Some(address);
+                // 10 seconds, matching vm_reclaim_sampling_period_ns; the
+                // kernel timebase is 1:1 nanoseconds in this sandbox.
+                let sampling_period: u64 = 10_000_000_000;
+                reply[36..44].copy_from_slice(&address.to_le_bytes());
+                reply[44..52].copy_from_slice(&sampling_period.to_le_bytes());
+            }
+            Err(kr) => {
+                reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
+            }
+        }
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Handles the MIG `mach_vm_map` kobject call (mach_vm subsystem id 4811)
+    /// used by libSystem when the fast `_kernelrpc_mach_vm_map_trap` path does
+    /// not apply (e.g. non-default max protection or inheritance).
+    ///
+    /// Request layout: header (24), complex body descriptor count (4), one
+    /// port descriptor (12), NDR (8), inout address (8), size (8), mask (8),
+    /// flags (4), object offset (8), copy (4), cur_protection (4),
+    /// max_protection (4), inheritance (4); total 100 bytes.
+    /// Reply: simple 44-byte success with the out address, or 36-byte error.
+    fn complete_mach_vm_map(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 100 || rcv_size < 44 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 100) else {
+            return false;
+        };
+        let word = |off: usize| u32::from_le_bytes(req[off..off + 4].try_into().unwrap());
+        let dword = |off: usize| u64::from_le_bytes(req[off..off + 8].try_into().unwrap());
+        let object_name = word(28);
+        let address_in = dword(48);
+        let size = dword(56);
+        let mask = dword(64);
+        let flags = word(72) as u64;
+        let object_offset = dword(76);
+        let copy = word(84);
+        let cur_prot = word(88);
+        let max_prot = word(92);
+        let inheritance = word(96);
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[40..48]);
+
+        let result = if object_name != 0 || object_offset != 0 {
+            // No memory-object backing is available in the sandbox.
+            Err(KERN_INVALID_ARGUMENT)
+        } else {
+            let _ = (copy, max_prot, inheritance);
+            self.map_vm_anonymous(address_in, size, mask, flags, cur_prot)
+        };
+
+        let mut reply = vec![0u8; if result.is_ok() { 44 } else { 36 }];
+        let reply_bits = 0x12u32; // MOVE_SEND_ONCE, simple reply
+        let reply_size = reply.len() as u32;
+        reply[0..4].copy_from_slice(&reply_bits.to_le_bytes());
+        reply[4..8].copy_from_slice(&reply_size.to_le_bytes());
+        reply[20..24].copy_from_slice(&(4811 + 100i32).to_le_bytes());
+        // Copy the NDR record from the request (offset 40..48).
+        reply[24..32].copy_from_slice(&ndr);
+        match result {
+            Ok(mapped) => {
+                // RetCode = KERN_SUCCESS at offset 32, out address at 36.
+                reply[36..44].copy_from_slice(&mapped.to_le_bytes());
+            }
+            Err(kr) => {
+                reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
+            }
+        }
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Synthesizes the complex `semaphore_create` reply (task subsystem id
+    /// 3418), returning a fresh send right descriptor.
+    fn complete_semaphore_create(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 40 {
+            return false;
+        }
+        let port_name = self.ports.allocate();
+        let mut reply = [0u8; 40];
+        reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
+        reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3418 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
     }
 }

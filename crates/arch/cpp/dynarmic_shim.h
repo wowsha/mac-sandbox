@@ -14,6 +14,7 @@ typedef struct DynShim DynShim;
 #define DYN_HALT_EXCEPTION 2u
 #define DYN_HALT_FALLBACK 4u
 #define DYN_HALT_OTHER 8u
+#define DYN_HALT_MEMORY_FAULT 16u
 
 DynShim *dyn_shim_create(void);
 void dyn_shim_destroy(DynShim *shim);
@@ -46,6 +47,8 @@ uint32_t dyn_shim_last_svc(const DynShim *shim);
 int32_t dyn_shim_last_exception_kind(const DynShim *shim);
 uint64_t dyn_shim_last_exception_pc(const DynShim *shim);
 uint64_t dyn_shim_last_fallback_pc(const DynShim *shim);
+uint64_t dyn_shim_last_fault_addr(const DynShim *shim);
+uint64_t dyn_shim_last_fault_pc(const DynShim *shim);
 
 void dyn_shim_clear_cache(DynShim *shim);
 void dyn_shim_invalidate_cache_range(DynShim *shim, uint64_t start, uint64_t length);

@@ -144,6 +144,17 @@ pub struct Kernel {
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
     pub vfs: Option<Vfs>,
+    /// Base of the pre-mapped dyld shared cache region reported by
+    /// `shared_region_check_np` (294), or `None` when no shared region is
+    /// attached.
+    pub shared_region_base: Option<u64>,
+    /// Size of the pre-mapped shared region in bytes, when attached.
+    pub shared_region_size: Option<u64>,
+    /// Special task ports installed by `task_set_special_port` / returned by
+    /// `task_get_special_port`.
+    special_ports: BTreeMap<u32, u32>,
+    /// Address of the task's deferred-reclamation ring buffer, if allocated.
+    deferred_reclamation_buffer: Option<u64>,
 
     // -- time --
     clock: ClockState,
@@ -192,6 +203,10 @@ impl Kernel {
             ports: PortTable::new(),
             limits: limits::default_limits(),
             vfs: None,
+            shared_region_base: None,
+            shared_region_size: None,
+            special_ports: BTreeMap::new(),
+            deferred_reclamation_buffer: None,
             clock: ClockState::new(),
             bsd_syscall_count: 0,
             mach_trap_count: 0,
@@ -237,18 +252,50 @@ impl Kernel {
     }
 
     /// Maps every segment of a Mach-O image into guest memory.
+    ///
+    /// All non-`__PAGEZERO` segments are covered by one contiguous mapping
+    /// rounded out to Windows' 64 KiB allocation granularity (the image's
+    /// 16 KiB-aligned segments cannot each be placed independently with
+    /// `VirtualAlloc`/`MapViewOfFileEx`). The whole mapping starts writable
+    /// so guest `mprotect` calls on any individual segment work; the guest
+    /// runs guest code through Dynarmic callbacks rather than by executing
+    /// host pages directly, so host page execute bits are not required.
     pub fn map_image(&mut self, image: &MachO) -> Result<(), KernelError> {
+        let mut low: Option<u64> = None;
+        let mut high: Option<u64> = None;
+        for seg in &image.segments {
+            if seg.vmsize == 0 || seg.name == "__PAGEZERO" {
+                continue;
+            }
+            let end = seg
+                .vmaddr
+                .checked_add(seg.vmsize)
+                .ok_or_else(|| KernelError::ImageSegmentTooLarge(seg.name.clone()))?;
+            low = Some(low.map_or(seg.vmaddr, |v| v.min(seg.vmaddr)));
+            high = Some(high.map_or(end, |v| v.max(end)));
+        }
+        let (Some(low), Some(high)) = (low, high) else {
+            return Ok(());
+        };
+        const HOST_GRANULARITY: u64 = 0x1_0000;
+        let base = low & !(HOST_GRANULARITY - 1);
+        let end = high
+            .checked_add(HOST_GRANULARITY - 1)
+            .map(|v| v & !(HOST_GRANULARITY - 1))
+            .ok_or_else(|| KernelError::ImageSegmentTooLarge("__TEXT".to_string()))?;
+        let total = usize::try_from(end - base)
+            .map_err(|_| KernelError::ImageSegmentTooLarge("__TEXT".to_string()))?;
+        self.memory
+            .map_fixed(base, total, &[], true)
+            .map_err(KernelError::Memory)?;
         for seg in &image.segments {
             if seg.vmsize == 0 || seg.name == "__PAGEZERO" {
                 continue;
             }
             let data = image.segment_bytes(seg);
-            let size = usize::try_from(seg.vmsize)
-                .map_err(|_| KernelError::ImageSegmentTooLarge(seg.name.clone()))?;
-            let writable = seg.initprot & 2 != 0;
-            self.memory
-                .map_fixed(seg.vmaddr, size, data, writable)
-                .map_err(KernelError::Memory)?;
+            if !data.is_empty() && !self.memory.write_bytes(seg.vmaddr, data) {
+                return Err(KernelError::ImageSegmentTooLarge(seg.name.clone()));
+            }
         }
         Ok(())
     }
@@ -279,6 +326,17 @@ impl Kernel {
         self.clock
             .wall_base
             .saturating_add(self.clock.start.elapsed())
+    }
+
+    /// Synthetic boot time as a duration since the Unix epoch.
+    ///
+    /// Wall time and Mach absolute time share the same elapsed-time origin, so
+    /// `kern.boottime` must remain constant: wall time now minus synthetic
+    /// uptime (`TIME_BASE_OFFSET_NS`).
+    pub fn boot_time(&self) -> Duration {
+        self.clock
+            .wall_base
+            .saturating_sub(Duration::from_nanos(TIME_BASE_OFFSET_NS))
     }
 
     /// One consistent snapshot for `gettimeofday`: `(unix_secs, unix_usecs,

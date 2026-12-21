@@ -8,7 +8,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=MACSANDBOX_DYNARMIC_SRC");
     println!("cargo:rerun-if-env-changed=MACSANDBOX_DYNARMIC_BUILD");
 
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir =
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.join("..").join("..");
 
     // In a git worktree the prebuilt Dynarmic libraries live in the main
@@ -46,7 +47,10 @@ fn main() {
         dynarmic_build.join("externals").join("fmt"),
         dynarmic_build.join("externals").join("mcl").join("src"),
         dynarmic_build.join("externals").join("zydis"),
-        dynarmic_build.join("externals").join("zydis").join("zycore"),
+        dynarmic_build
+            .join("externals")
+            .join("zydis")
+            .join("zycore"),
     ] {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
@@ -55,11 +59,25 @@ fn main() {
     }
     // Relink when the prebuilt static libraries change.
     for lib in [
-        dynarmic_build.join("src").join("dynarmic").join("dynarmic.lib"),
+        dynarmic_build
+            .join("src")
+            .join("dynarmic")
+            .join("dynarmic.lib"),
         dynarmic_build.join("externals").join("fmt").join("fmt.lib"),
-        dynarmic_build.join("externals").join("mcl").join("src").join("mcl.lib"),
-        dynarmic_build.join("externals").join("zydis").join("Zydis.lib"),
-        dynarmic_build.join("externals").join("zydis").join("zycore").join("Zycore.lib"),
+        dynarmic_build
+            .join("externals")
+            .join("mcl")
+            .join("src")
+            .join("mcl.lib"),
+        dynarmic_build
+            .join("externals")
+            .join("zydis")
+            .join("Zydis.lib"),
+        dynarmic_build
+            .join("externals")
+            .join("zydis")
+            .join("zycore")
+            .join("Zycore.lib"),
     ] {
         println!("cargo:rerun-if-changed={}", lib.display());
     }
@@ -69,7 +87,8 @@ fn main() {
 /// worktree that has no local copy.
 fn shared_work_dir(workspace_root: &Path) -> PathBuf {
     let local = workspace_root.join("target").join("work");
-    if local.join("dynarmic-eden").join("src").exists() || local.join("dynarmic-eden-build").exists()
+    if local.join("dynarmic-eden").join("src").exists()
+        || local.join("dynarmic-eden-build").exists()
     {
         return local;
     }

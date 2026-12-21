@@ -149,6 +149,26 @@ impl GuestMemory {
         let Some(end) = addr.checked_add(size as u64) else {
             return Err(MemoryError::InvalidRange { addr, size });
         };
+        // Overwriting a strict subrange of an existing mapping (e.g. malloc
+        // replacing the interior of a guard-page reservation) can be done in
+        // place: zero the bytes and make the subrange writable again. Keeping
+        // the outer host allocation avoids unmap/remap at host granularity.
+        if self
+            .regions
+            .iter()
+            .any(|r| addr >= r.start && end <= r.start + r.len)
+        {
+            platform::protect(addr, size, 3).map_err(|_| MemoryError::ProtectFailed {
+                addr,
+                size,
+                detail: "failed to restore write access for overwritten subrange".to_string(),
+            })?;
+            let Some(dst) = self.read_bytes_mut(addr, size) else {
+                return Err(MemoryError::InvalidRange { addr, size });
+            };
+            dst.fill(0);
+            return Ok(());
+        }
         for r in &self.regions {
             let r_end = r.start + r.len;
             if addr < r_end && r.start < end && !(addr <= r.start && r_end <= end) {
@@ -176,6 +196,31 @@ impl GuestMemory {
             platform::unmap(r.start, r.len as usize);
         }
         self.map_fixed(addr, size, data, writable)
+    }
+
+    /// Reserves `size` bytes at exactly `addr` without committing backing
+    /// pages. The range is inaccessible until `protect` (or a subrange
+    /// replacement such as `map_fixed_replace`) grants access.
+    ///
+    /// Used for large `VM_PROT_NONE` reservations such as libsystem_malloc's
+    /// pointer-range arena, which on 64-bit Darwin can be tens of gigabytes
+    /// and would otherwise consume Windows commit charge up front.
+    pub fn map_fixed_reserved(&mut self, addr: u64, size: usize) -> Result<(), MemoryError> {
+        let Some(size) = page_align(size) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if size == 0 {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        if self.overlaps(addr, size as u64) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        platform::reserve(addr, size)?;
+        self.regions.push(Region {
+            start: addr,
+            len: size as u64,
+        });
+        Ok(())
     }
 
     /// Maps anonymous zeroed memory, preferring `hint` when it is non-zero.
@@ -437,20 +482,66 @@ mod platform {
                 }
             }
         }
-        let p = attempt(0);
-        if p.is_null() {
-            return Err(MemoryError::OutOfMemory {
-                size,
-                detail: std::io::Error::last_os_error().to_string(),
-            });
+        // Use a deterministic guest arena instead of VirtualAlloc(NULL).
+        // Windows can hand out arbitrary process addresses that collide with
+        // later fixed guest mappings (for example libsystem_malloc's pointer
+        // range arena), and the randomized placement makes runs
+        // non-reproducible.
+        const ARENA_BASE: u64 = 0x0000_0100_0000_0000;
+        const ARENA_LIMIT: u64 = 0x0000_7fff_0000_0000;
+        let mut at = ARENA_BASE;
+        loop {
+            let end = at.saturating_add(size as u64);
+            if end > ARENA_LIMIT {
+                return Err(MemoryError::OutOfMemory {
+                    size,
+                    detail: "guest anonymous mapping arena exhausted".to_string(),
+                });
+            }
+            let mut bumped = at;
+            for r in regions {
+                let r_end = r.start.saturating_add(r.len);
+                if at < r_end && r.start < end {
+                    let aligned = (r_end + 0xFFFF) & !0xFFFF;
+                    if aligned > bumped {
+                        bumped = aligned;
+                    }
+                }
+            }
+            if bumped != at {
+                at = bumped;
+                continue;
+            }
+            let p = attempt(at);
+            if !p.is_null() {
+                return Ok((p as u64, p.cast::<u8>()));
+            }
+            // Another host mapping owns this address; skip past it.
+            at = (end + 0xFFFF) & !0xFFFF;
         }
-        Ok((p as u64, p.cast::<u8>()))
     }
 
     pub(super) fn unmap(addr: u64, _size: usize) {
         unsafe {
             VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
         }
+    }
+
+    pub(super) fn reserve(addr: u64, size: usize) -> Result<(), MemoryError> {
+        let p = unsafe { VirtualAlloc(addr as *mut c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
+        if p.is_null() || p as u64 != addr {
+            if !p.is_null() {
+                unsafe {
+                    VirtualFree(p, 0, MEM_RELEASE);
+                }
+            }
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
@@ -462,6 +553,25 @@ mod platform {
             (true, false, false) => PAGE_READONLY,
         };
         let mut old = 0u32;
+        let ok = unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) };
+        if ok != 0 {
+            return Ok(());
+        }
+        // A page inside a reservation created with MEM_RESERVE only (for
+        // example libsystem_malloc's PROT_NONE pointer-range arena) is not
+        // committed yet. Commit it on first access, then apply the requested
+        // protection. Leaving it PAGE_NOACCESS needs no commit.
+        if prot & 1 == 0 {
+            return Ok(());
+        }
+        let p = unsafe { VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            return Err(MemoryError::ProtectFailed {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
         let ok = unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) };
         if ok == 0 {
             return Err(MemoryError::ProtectFailed {
@@ -525,6 +635,32 @@ mod platform {
             });
         }
         Ok(p.cast::<u8>())
+    }
+
+    pub(super) fn reserve(addr: u64, size: usize) -> Result<(), MemoryError> {
+        let p = unsafe {
+            mmap(
+                addr as *mut c_void,
+                size,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if p == MAP_FAILED || p as u64 != addr {
+            if p != MAP_FAILED {
+                unsafe {
+                    munmap(p, size);
+                }
+            }
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn map_anon(

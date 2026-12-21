@@ -59,6 +59,11 @@ fn errno_from_vfs(e: VfsError) -> u64 {
     e.errno()
 }
 
+fn put_cstr(dst: &mut [u8], text: &[u8]) {
+    let len = text.len().min(dst.len().saturating_sub(1));
+    dst[..len].copy_from_slice(&text[..len]);
+}
+
 /// Synthetic `struct stat64` for the console descriptors 0/1/2.
 fn console_stat(fd: i32) -> Stat64 {
     Stat64 {
@@ -743,6 +748,49 @@ impl Kernel {
             }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
+    }
+
+    /// `fstatfs64(346)`: `(fd, struct statfs64 *)`.
+    ///
+    /// Reports one synthetic read-only APFS mount covering the VFS tree.
+    pub(crate) fn sys_fstatfs64(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        let buf = state.x[1];
+        if fd < 0 {
+            return_error(state, EBADF);
+            return;
+        }
+        if fd >= 3 {
+            let open = self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd));
+            if !open {
+                return_error(state, EBADF);
+                return;
+            }
+        }
+        if buf == 0 {
+            return_error(state, EFAULT);
+            return;
+        }
+        // struct statfs64 (__DARWIN_STRUCT_STATFS64): 2168 bytes on LP64.
+        let mut out = [0u8; 2168];
+        out[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
+        out[4..8].copy_from_slice(&4096i32.to_le_bytes()); // f_iosize
+        out[8..16].copy_from_slice(&(16_000_000u64).to_le_bytes()); // f_blocks
+        out[16..24].copy_from_slice(&(8_000_000u64).to_le_bytes()); // f_bfree
+        out[24..32].copy_from_slice(&(8_000_000u64).to_le_bytes()); // f_bavail
+        out[32..40].copy_from_slice(&(1_000_000u64).to_le_bytes()); // f_files
+        out[40..48].copy_from_slice(&(500_000u64).to_le_bytes()); // f_ffree
+        out[56..60].copy_from_slice(&self.uid.to_le_bytes()); // f_owner
+        out[60..64].copy_from_slice(&0x1au32.to_le_bytes()); // f_type (local)
+        out[64..68].copy_from_slice(&1u32.to_le_bytes()); // f_flags: MNT_RDONLY
+        put_cstr(&mut out[72..88], b"apfs");
+        put_cstr(&mut out[88..1112], b"/");
+        put_cstr(&mut out[1112..2136], b"apfs");
+        if !self.memory.write_bytes(buf, &out) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
     }
 
     /// Legacy `getdirentries(196)`: same LP64 `struct dirent` records as

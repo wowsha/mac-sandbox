@@ -26,6 +26,8 @@ const KERN_MIB_TSCM_AVAILABLE: i32 = 1003;
 const KERN_MIB_SECURE_KERNEL: i32 = 1004;
 const KERN_MIB_HV_VMM_PRESENT: i32 = 1005;
 const KERN_MIB_PROCNAME: i32 = 1006;
+const KERN_MIB_BOOTARGS: i32 = 1007;
+const KERN_MIB_LOCKDOWN_MODE_STATE: i32 = 1008;
 
 const HW_MIB_CPUTYPE: i32 = 1000;
 const HW_MIB_CPUSUBTYPE: i32 = 1001;
@@ -380,6 +382,46 @@ impl Kernel {
         }
     }
 
+    /// `csrctl(483)`: `(uint32_t op, void *useraddr, size_t usersize)`.
+    ///
+    /// The sandbox reports an empty active configuration (all SIP features
+    /// enforced): `CSR_SYSCALL_CHECK` succeeds only for a zero mask and
+    /// `CSR_SYSCALL_GET_ACTIVE_CONFIG` writes zero. Unknown ops return
+    /// `ENOSYS`, matching XNU.
+    pub(crate) fn sys_csrctl(&mut self, state: &mut GuestState) {
+        const CSR_SYSCALL_CHECK: u32 = 0;
+        const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
+        let op = state.x[0] as u32;
+        let useraddr = state.x[1];
+        let usersize = state.x[2];
+        if useraddr == 0 || usersize != 4 {
+            return_error(state, EINVAL);
+            return;
+        }
+        match op {
+            CSR_SYSCALL_CHECK => {
+                let Some(bytes) = self.memory.read_bytes(useraddr, 4) else {
+                    return_error(state, EFAULT);
+                    return;
+                };
+                let mask = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if mask == 0 {
+                    return_value(state, 0);
+                } else {
+                    return_error(state, EPERM);
+                }
+            }
+            CSR_SYSCALL_GET_ACTIVE_CONFIG => {
+                if !self.memory.write_u32(useraddr, 0) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, 0);
+            }
+            _ => return_error(state, ENOSYS),
+        }
+    }
+
     /// Deterministic pseudo-hash for the synthetic code directory hash: FNV-1a
     /// over pid and executable path, expanded to 20 bytes.
     fn synthetic_cdhash(&self) -> [u8; CS_CDHASH_LEN] {
@@ -569,6 +611,8 @@ impl Kernel {
             "kern.secure_kernel" => &[CTL_KERN, KERN_MIB_SECURE_KERNEL],
             "kern.hv_vmm_present" => &[CTL_KERN, KERN_MIB_HV_VMM_PRESENT],
             "kern.procname" => &[CTL_KERN, KERN_MIB_PROCNAME],
+            "kern.bootargs" => &[CTL_KERN, KERN_MIB_BOOTARGS],
+            "security.mac.lockdown_mode_state" => &[CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE],
             // hw.*
             "hw.machine" => &[CTL_HW, HW_MACHINE],
             "hw.model" => &[CTL_HW, HW_MODEL],
@@ -623,10 +667,7 @@ impl Kernel {
             [CTL_KERN, KERN_HOSTNAME] => sysctl_string("macsandbox"),
             [CTL_KERN, KERN_POSIX1] => sysctl_i32(199009),
             [CTL_KERN, KERN_BOOTTIME] => {
-                // Wall-clock boot time = host wall time minus synthetic uptime
-                // (the 1 s time base offset).
-                let wall = self.wall_time();
-                let boot = wall.saturating_sub(std::time::Duration::from_secs(1));
+                let boot = self.boot_time();
                 timeval_bytes(boot.as_secs(), boot.subsec_micros())
             }
             [CTL_KERN, KERN_OSRELDATE] => sysctl_i32(270300),
@@ -642,6 +683,8 @@ impl Kernel {
             | [CTL_KERN, KERN_MIB_SECURE_KERNEL] => sysctl_i32(0),
             [CTL_KERN, KERN_MIB_HV_VMM_PRESENT] => sysctl_i32(1),
             [CTL_KERN, KERN_MIB_PROCNAME] => sysctl_string(&self.process_name),
+            [CTL_KERN, KERN_MIB_BOOTARGS] => sysctl_string(""),
+            [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE] => sysctl_i32(0),
             // 8 GiB physical memory; the legacy 32-bit physmem/usermem
             // selectors saturate to the largest positive page-aligned int.
             [CTL_HW, HW_MACHINE] => sysctl_string("arm64"),

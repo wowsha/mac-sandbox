@@ -2638,6 +2638,265 @@ pub fn load_cache_dir(dir: &Path, arch: &str) -> Result<LoadedDyldCache, CacheLo
     })
 }
 
+// ---------------------------------------------------------------------------
+// Streaming cache layout (metadata only)
+// ---------------------------------------------------------------------------
+
+/// One cache file participating in a [`CacheLayout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheLayoutFile {
+    /// Path of the cache file on the host.
+    pub path: PathBuf,
+    /// The file's own header.
+    pub header: DyldCacheHeader,
+    /// Total byte length of the file.
+    pub size: u64,
+    /// True for file index 0, the main cache.
+    pub is_main: bool,
+}
+
+/// Metadata for mapping a dyld shared cache without reading all of its bytes
+/// into memory: file paths plus the unified mapping table (same indices as
+/// [`DyldCache::mappings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheLayout {
+    /// Header of the main cache file.
+    pub header: DyldCacheHeader,
+    /// Main cache file followed by the declared subcaches.
+    pub files: Vec<CacheLayoutFile>,
+    /// Unified mapping table across the main file and its subcaches.
+    pub mappings: Vec<CacheMapping>,
+    /// Parsed slide-info blobs for mappings that carry one (same order as
+    /// [`DyldCache::slide_infos`]).
+    pub slide_infos: Vec<MappingSlideInfo>,
+}
+
+/// Reads only the cache headers, subcache table, and mapping tables to build a
+/// [`CacheLayout`]. Subcache bodies are never read, so this is fast even for
+/// multi-gigabyte caches.
+pub fn load_cache_layout(dir: &Path, arch: &str) -> Result<CacheLayout, CacheLoadError> {
+    let main_path = dir.join(format!("dyld_shared_cache_{arch}"));
+    let main = std::fs::read(&main_path).map_err(|source| CacheLoadError::Io {
+        path: main_path.clone(),
+        source,
+    })?;
+    let header = DyldCacheHeader::parse(&main)?;
+    let entries = parse_subcache_entries(&main, &header)?;
+
+    let base_path = if header.cache_type == Some(DYLD_CACHE_TYPE_UNIVERSAL) {
+        let file_name = main_path.file_name().and_then(|name| name.to_str());
+        match file_name.and_then(|name| name.strip_suffix(".development")) {
+            Some(stripped) => dir.join(stripped),
+            None => main_path.clone(),
+        }
+    } else {
+        main_path.clone()
+    };
+
+    let mut files = Vec::with_capacity(1 + entries.len());
+    let mut mappings = parse_file_mappings(&main, &header, 0)?;
+    files.push(CacheLayoutFile {
+        path: main_path,
+        header: header.clone(),
+        size: main.len() as u64,
+        is_main: true,
+    });
+
+    const HEADER_PREFIX: usize = 0x4000;
+    for (index, entry) in entries.iter().enumerate() {
+        let suffix = entry
+            .file_suffix
+            .clone()
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_else(|| format!(".{}", index + 1));
+        let path = append_suffix(&base_path, &suffix);
+        let mut file = std::fs::File::open(&path).map_err(|source| CacheLoadError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        let size = file
+            .metadata()
+            .map_err(|source| CacheLoadError::Io {
+                path: path.clone(),
+                source,
+            })?
+            .len();
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut prefix = vec![0u8; usize::try_from(size.min(HEADER_PREFIX as u64)).unwrap_or(0)];
+        file.read_exact(&mut prefix)
+            .map_err(|source| CacheLoadError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let sub_header = DyldCacheHeader::parse(&prefix)?;
+        match sub_header.uuid {
+            Some(actual) if actual == entry.uuid => {}
+            Some(actual) => {
+                return Err(DyldCacheError::SubcacheUuidMismatch {
+                    expected: entry.uuid,
+                    actual,
+                }
+                .into());
+            }
+            None => {
+                return Err(DyldCacheError::InvalidSubcache(
+                    "subcache header is too old to contain a UUID",
+                )
+                .into());
+            }
+        }
+
+        // Make sure the mapping table (which may live past the fixed header)
+        // is inside the prefix we read.
+        let needed = if sub_header.uses_mapping_with_slide() {
+            u64::from(sub_header.mapping_with_slide_offset.unwrap_or(0)).saturating_add(
+                u64::from(sub_header.mapping_with_slide_count.unwrap_or(0))
+                    .saturating_mul(DYLD_CACHE_MAPPING_AND_SLIDE_INFO_SIZE as u64),
+            )
+        } else {
+            u64::from(sub_header.mapping_offset).saturating_add(
+                u64::from(sub_header.mapping_count)
+                    .saturating_mul(DYLD_CACHE_MAPPING_INFO_SIZE as u64),
+            )
+        };
+        if needed > prefix.len() as u64 {
+            if needed > size {
+                return Err(DyldCacheError::InvalidHeader(
+                    "mapping table extends past the end of its cache file",
+                )
+                .into());
+            }
+            let mut bigger = vec![0u8; usize::try_from(needed).unwrap_or(usize::MAX)];
+            file.seek(SeekFrom::Start(0))
+                .map_err(|source| CacheLoadError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            file.read_exact(&mut bigger)
+                .map_err(|source| CacheLoadError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            prefix = bigger;
+        }
+
+        let file_index = files.len();
+        let sub_mappings = parse_layout_mappings(&prefix, &sub_header, file_index, size)?;
+        mappings.extend(sub_mappings);
+        files.push(CacheLayoutFile {
+            path,
+            header: sub_header,
+            size,
+            is_main: false,
+        });
+    }
+
+    // Slide info blobs are collected after all mappings are appended so that
+    // MappingSlideInfo::mapping_index indexes the unified mapping list.
+    let mut slide_infos: Vec<MappingSlideInfo> = Vec::new();
+    for (mapping_index, mapping) in mappings.iter().enumerate() {
+        if mapping.slide_info_file_offset == 0 || mapping.slide_info_file_size == 0 {
+            continue;
+        }
+        let file = &files[mapping.file_index];
+        let mut handle = std::fs::File::open(&file.path).map_err(|source| CacheLoadError::Io {
+            path: file.path.clone(),
+            source,
+        })?;
+        use std::io::{Read, Seek, SeekFrom};
+        handle
+            .seek(SeekFrom::Start(mapping.slide_info_file_offset))
+            .map_err(|source| CacheLoadError::Io {
+                path: file.path.clone(),
+                source,
+            })?;
+        let mut blob = vec![0u8; usize::try_from(mapping.slide_info_file_size).unwrap_or(0)];
+        handle
+            .read_exact(&mut blob)
+            .map_err(|source| CacheLoadError::Io {
+                path: file.path.clone(),
+                source,
+            })?;
+        let info = parse_slide_info(&blob)?;
+        slide_infos.push(MappingSlideInfo {
+            mapping_index,
+            file_index: mapping.file_index,
+            slide_info_file_offset: mapping.slide_info_file_offset,
+            slide_info_file_size: mapping.slide_info_file_size,
+            info,
+        });
+    }
+
+    Ok(CacheLayout {
+        header,
+        files,
+        mappings,
+        slide_infos,
+    })
+}
+
+/// Parses one file's mappings from its header prefix, validating the file
+/// range against the actual file length (not the prefix length).
+fn parse_layout_mappings(
+    prefix: &[u8],
+    header: &DyldCacheHeader,
+    file_index: usize,
+    file_size: u64,
+) -> Result<Vec<CacheMapping>, DyldCacheError> {
+    let file_size_usize = usize::try_from(file_size).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    if header.uses_mapping_with_slide() {
+        let offset = u64::from(header.mapping_with_slide_offset.unwrap_or(0));
+        let count = header.mapping_with_slide_count.unwrap_or(0);
+        let raw = parse_mapping_and_slide_infos(prefix, offset, count)?;
+        for (index, m) in raw.into_iter().enumerate() {
+            validate_mapping(index, m.address, m.size, m.file_offset, file_size_usize)?;
+            out.push(CacheMapping {
+                address: m.address,
+                size: m.size,
+                file_offset: m.file_offset,
+                max_prot: m.max_prot,
+                init_prot: m.init_prot,
+                flags: m.flags,
+                slide_info_file_offset: m.slide_info_file_offset,
+                slide_info_file_size: m.slide_info_file_size,
+                file_index,
+            });
+        }
+    } else {
+        let raw = parse_mapping_infos(
+            prefix,
+            u64::from(header.mapping_offset),
+            header.mapping_count,
+        )?;
+        for (index, m) in raw.into_iter().enumerate() {
+            validate_mapping(index, m.address, m.size, m.file_offset, file_size_usize)?;
+            let (slide_offset, slide_size) =
+                if index == 1 && header.slide_info_size_unused.unwrap_or(0) != 0 {
+                    (
+                        header.slide_info_offset_unused.unwrap_or(0),
+                        header.slide_info_size_unused.unwrap_or(0),
+                    )
+                } else {
+                    (0, 0)
+                };
+            out.push(CacheMapping {
+                address: m.address,
+                size: m.size,
+                file_offset: m.file_offset,
+                max_prot: m.max_prot,
+                init_prot: m.init_prot,
+                flags: 0,
+                slide_info_file_offset: slide_offset,
+                slide_info_file_size: slide_size,
+                file_index,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

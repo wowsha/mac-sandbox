@@ -47,34 +47,72 @@ public:
     std::uint64_t last_exc_pc = 0;
     bool fallback_pending = false;
     std::uint64_t last_fallback_pc = 0;
+    bool fault_pending = false;
+    std::uint64_t last_fault_addr = 0;
+    std::uint64_t last_fault_pc = 0;
+
+    // Guest mappings in this sandbox all live at or above 4 GiB (main image
+    // at 0x1_0000_0000, stack below 6 GiB, shared cache at 6 GiB, commpage at
+    // 64 GiB). Treat lower accesses as guest faults instead of letting the
+    // host access-violate while dereferencing guest addresses directly.
+    static constexpr std::uint64_t MIN_GUEST_ADDR = 0x100000000ULL;
+
+    void RecordFault(VAddr vaddr) {
+        fault_pending = true;
+        last_fault_addr = vaddr;
+        last_fault_pc = jit ? jit->GetPC() : 0;
+        if (jit) {
+            jit->HaltExecution(HaltReason::UserDefined2);
+        }
+    }
 
     // --- memory -----------------------------------------------------------
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return std::nullopt;
+        }
         std::uint32_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), sizeof(value));
         return value;
     }
 
     std::uint8_t MemoryRead8(VAddr vaddr) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return 0;
+        }
         std::uint8_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), 1);
         return value;
     }
 
     std::uint16_t MemoryRead16(VAddr vaddr) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return 0;
+        }
         std::uint16_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), 2);
         return value;
     }
 
     std::uint32_t MemoryRead32(VAddr vaddr) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return 0;
+        }
         std::uint32_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), 4);
         return value;
     }
 
     std::uint64_t MemoryRead64(VAddr vaddr) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return 0;
+        }
         std::uint64_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), 8);
         return value;
@@ -82,27 +120,51 @@ public:
 
     Vector MemoryRead128(VAddr vaddr) override {
         Vector value{};
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return value;
+        }
         std::memcpy(value.data(), host_cptr(vaddr), 16);
         return value;
     }
 
     void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return;
+        }
         std::memcpy(host_ptr(vaddr), &value, 1);
     }
 
     void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return;
+        }
         std::memcpy(host_ptr(vaddr), &value, 2);
     }
 
     void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return;
+        }
         std::memcpy(host_ptr(vaddr), &value, 4);
     }
 
     void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return;
+        }
         std::memcpy(host_ptr(vaddr), &value, 8);
     }
 
     void MemoryWrite128(VAddr vaddr, Vector value) override {
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return;
+        }
         std::memcpy(host_ptr(vaddr), value.data(), 16);
     }
 
@@ -348,10 +410,13 @@ std::uint32_t dyn_shim_run(DynShim *shim) {
         shim->callbacks.svc_pending = false;
         shim->callbacks.exc_pending = false;
         shim->callbacks.fallback_pending = false;
+        shim->callbacks.fault_pending = false;
 
         const auto reason = shim->jit->Run();
         shim->jit->ClearHalt(HaltReason::UserDefined1);
+        shim->jit->ClearHalt(HaltReason::UserDefined2);
 
+        if (shim->callbacks.fault_pending) return DYN_HALT_MEMORY_FAULT;
         if (shim->callbacks.svc_pending) return DYN_HALT_SVC;
         if (shim->callbacks.exc_pending) return DYN_HALT_EXCEPTION;
         if (shim->callbacks.fallback_pending) return DYN_HALT_FALLBACK;
@@ -377,6 +442,14 @@ std::uint64_t dyn_shim_last_exception_pc(const DynShim *shim) {
 
 std::uint64_t dyn_shim_last_fallback_pc(const DynShim *shim) {
     return shim ? shim->callbacks.last_fallback_pc : 0;
+}
+
+std::uint64_t dyn_shim_last_fault_addr(const DynShim *shim) {
+    return shim ? shim->callbacks.last_fault_addr : 0;
+}
+
+std::uint64_t dyn_shim_last_fault_pc(const DynShim *shim) {
+    return shim ? shim->callbacks.last_fault_pc : 0;
 }
 
 void dyn_shim_clear_cache(DynShim *shim) {

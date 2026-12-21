@@ -71,6 +71,7 @@ pub const SYS_SETREUID: u16 = 126;
 pub const SYS_SETREGID: u16 = 127;
 pub const SYS_PREAD: u16 = 153;
 pub const SYS_CSOPS: u16 = 169;
+pub const SYS_CSRCTL: u16 = 483;
 pub const SYS_KDEBUG_TRACE_STRING: u16 = 178;
 pub const SYS_KDEBUG_TRACE64: u16 = 179;
 pub const SYS_KDEBUG_TRACE: u16 = 180;
@@ -125,6 +126,8 @@ pub const SYS_LOG_DATA: u16 = 533;
 pub const SYS_MEMORYSTATUS_AVAILABLE_MEMORY: u16 = 534;
 pub const SYS_OBJC_BP_ASSIST_CFG_NP: u16 = 535;
 pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u16 = 536;
+pub const SYS_FSTATFS64: u16 = 346;
+pub const SYS_GETATTRLISTBULK: u16 = 461;
 pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
 
 // ---------------------------------------------------------------------------

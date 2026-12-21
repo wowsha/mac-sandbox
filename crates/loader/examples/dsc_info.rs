@@ -9,7 +9,7 @@
 
 use std::path::PathBuf;
 
-use macsandbox_loader::dyld_cache::{format_uuid, load_cache_dir, DyldCacheHeader};
+use macsandbox_loader::dyld_cache::{DyldCacheHeader, format_uuid, load_cache_dir};
 
 fn main() {
     let mut dir_arg: Option<String> = None;
@@ -38,13 +38,20 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("main file: {} ({} bytes)", main_path.display(), main_bytes.len());
+    println!(
+        "main file: {} ({} bytes)",
+        main_path.display(),
+        main_bytes.len()
+    );
 
     match DyldCacheHeader::parse(&main_bytes) {
         Ok(h) => {
             println!("magic: {:?}", String::from_utf8_lossy(&h.magic));
             println!("arch: {}", h.arch);
-            println!("mapping table: offset={:#x} count={}", h.mapping_offset, h.mapping_count);
+            println!(
+                "mapping table: offset={:#x} count={}",
+                h.mapping_offset, h.mapping_count
+            );
             println!(
                 "old images table: offset={:#x} count={}",
                 h.images_offset_old, h.images_count_old
@@ -54,11 +61,20 @@ fn main() {
             }
             println!("cache_type: {:?}", h.cache_type);
             println!("dyld_base_address: {:#x}", h.dyld_base_address.unwrap_or(0));
-            println!("shared_region_start: {:#x}", h.shared_region_start.unwrap_or(0));
-            println!("shared_region_size: {:#x}", h.shared_region_size.unwrap_or(0));
+            println!(
+                "shared_region_start: {:#x}",
+                h.shared_region_start.unwrap_or(0)
+            );
+            println!(
+                "shared_region_size: {:#x}",
+                h.shared_region_size.unwrap_or(0)
+            );
             println!("max_slide: {:#x}", h.max_slide.unwrap_or(0));
             println!("dyld_in_cache_mh: {:#x}", h.dyld_in_cache_mh.unwrap_or(0));
-            println!("dyld_in_cache_entry: {:#x}", h.dyld_in_cache_entry.unwrap_or(0));
+            println!(
+                "dyld_in_cache_entry: {:#x}",
+                h.dyld_in_cache_entry.unwrap_or(0)
+            );
             println!(
                 "local_symbols: offset={:#x} size={:#x}",
                 h.local_symbols_offset.unwrap_or(0),

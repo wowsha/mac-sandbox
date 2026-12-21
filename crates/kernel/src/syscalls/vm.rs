@@ -172,6 +172,41 @@ impl Kernel {
         return_value(state, 0);
     }
 
+    /// `shared_region_check_np(294)`: `(uint64_t *start_address)`.
+    ///
+    /// When a shared region is attached (because the runtime pre-mapped the
+    /// dyld shared cache), a non-null pointer receives its base address and
+    /// the call succeeds. `start_address == DYLD_VM_END_MWL (-1)` is XNU's
+    /// special "disable map_with_linking" probe and also succeeds without a
+    /// copyout. A null pointer tells the kernel dyld unmapped the region, so
+    /// the shared-region reference is dropped (the host mapping itself stays
+    /// in place until the sandbox ends). With no shared region attached the
+    /// call fails with `ENOENT`.
+    pub(crate) fn sys_shared_region_check_np(&mut self, state: &mut GuestState) {
+        let start_address = state.x[0];
+        // DYLD_VM_END_MWL (osfmk/mach/dyld_pager.h): disallow MWL in this
+        // process; never a valid user pointer.
+        if start_address == u64::MAX {
+            return_value(state, 0);
+            return;
+        }
+        let Some(base) = self.shared_region_base else {
+            return_error(state, ENOENT);
+            return;
+        };
+        if start_address == 0 {
+            self.shared_region_base = None;
+            self.shared_region_size = None;
+            return_value(state, 0);
+            return;
+        }
+        if !self.memory.write_u64(start_address, base) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
     // -- Mach VM traps -------------------------------------------------------
 
     /// `_kernelrpc_mach_vm_allocate_trap` (-10): `(target_task, address*,
@@ -305,6 +340,70 @@ impl Kernel {
             Ok(()) => return_mach(state, KERN_SUCCESS),
             Err(_) => return_mach(state, KERN_INVALID_ADDRESS),
         }
+    }
+
+    /// Shared implementation for anonymous `mach_vm_map` requests (both the
+    /// `_kernelrpc_mach_vm_map_trap` fast path and the MIG `mach_vm_map`
+    /// fallback). Returns the mapped guest address or a `kern_return_t`.
+    pub(crate) fn map_vm_anonymous(
+        &mut self,
+        requested: u64,
+        size: u64,
+        mask: u64,
+        flags: u64,
+        prot: u32,
+    ) -> Result<u64, u64> {
+        if size == 0 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let Some(size) = guest_size_usize(size) else {
+            return Err(KERN_INVALID_ARGUMENT);
+        };
+        if !valid_prot(prot) {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let mapped = if flags & VM_FLAGS_ANYWHERE != 0 {
+            let hint = if flags & VM_FLAGS_RANDOM_ADDR != 0 {
+                0
+            } else {
+                (requested & !mask) & !(GUEST_PAGE_SIZE - 1)
+            };
+            self.memory
+                .map_anon(size, hint)
+                .map_err(|_| KERN_NO_SPACE)?
+        } else {
+            if requested == 0 || !requested.is_multiple_of(GUEST_PAGE_SIZE) {
+                return Err(KERN_INVALID_ADDRESS);
+            }
+            let result = if flags & VM_FLAGS_OVERWRITE != 0 {
+                self.memory.map_fixed_replace(requested, size, &[], true)
+            } else if prot == 0 {
+                // A PROT_NONE mapping only reserves address space. Avoid
+                // committing tens of gigabytes of host commit charge for
+                // libsystem_malloc's pointer-range arena; pages are committed
+                // when protect/replace later grants access.
+                self.memory.map_fixed_reserved(requested, size)
+            } else {
+                self.memory.map_fixed(requested, size, &[], true)
+            };
+            result.map(|()| requested).map_err(|e| {
+                if self.trace {
+                    eprintln!(
+                        "[vm-debug] map failed requested={requested:#x} size={size:#x} prot={prot} err={e:?} region_at_req={:?} region_at_end={:?}",
+                        self.memory.region_containing(requested),
+                        self.memory.region_containing(requested.wrapping_add(1)),
+                    );
+                }
+                KERN_NO_SPACE
+            })?
+        };
+        if prot != (VM_PROT_READ | VM_PROT_WRITE)
+            && self.memory.protect(mapped, size, prot).is_err()
+        {
+            let _ = self.memory.unmap(mapped, size);
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        Ok(mapped)
     }
 
     /// `_kernelrpc_mach_vm_map_trap` (-15): `(target_task, address*, size,

@@ -1623,6 +1623,7 @@ version = "0.0.1"
 dependencies = [
  "macsandbox-loader",
  "macsandbox-runtime",
+ "macsandbox-vfs",
 ]
 
 [[package]]

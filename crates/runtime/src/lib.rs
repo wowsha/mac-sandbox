@@ -9,9 +9,12 @@ use macsandbox_kernel::{Kernel, KernelError, SyscallOutcome};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod commpage;
+mod pac;
+pub mod shared_cache;
 pub mod startup;
 
 pub use commpage::*;
+pub use shared_cache::*;
 pub use startup::*;
 
 /// Guest arm64 page size (16 KiB), used to validate main-stack geometry.
@@ -182,17 +185,186 @@ impl Sandbox {
         self.run_state(state)
     }
 
+    /// Starts the cached dyld entry stub with the startup registers a real
+    /// `restartWithDyldInCache` call would leave: `x0 = sp` (set by the stub
+    /// itself), `x1 = prevDyldMH` (the on-disk dyld header; we pass the cached
+    /// dyld header so the transition's unmap loop has a valid Mach-O to walk),
+    /// `x2 = sharedCacheHeader`, `x3 = launchTimestamp = 0` so dyld fills it
+    /// from `mach_continuous_time()`.
+    pub fn start_dyld_in_cache(
+        &mut self,
+        entry: u64,
+        spec: &LaunchSpec,
+        prev_dyld_mh: u64,
+        shared_cache_base: u64,
+    ) -> Result<i32, RunError> {
+        let info = self.prepare_start(spec)?;
+        let mut state = GuestState {
+            pc: entry,
+            sp: info.sp,
+            ..Default::default()
+        };
+        state.x[0] = info.sp;
+        state.x[1] = prev_dyld_mh;
+        state.x[2] = shared_cache_base;
+        state.x[3] = 0;
+        self.run_state(state)
+    }
+
     fn run_state(&mut self, mut state: GuestState) -> Result<i32, RunError> {
         loop {
             match self.executor.run(&mut state) {
-                Halt::Svc { .. } => match self.kernel.handle_syscall(&mut state) {
-                    SyscallOutcome::Continue => {}
-                    SyscallOutcome::Exit(code) => return Ok(code),
-                },
+                Halt::Svc { .. } => {
+                    let outcome = self.kernel.handle_syscall(&mut state);
+                    // Probe/cthread traps can update the thread's TSD base; the
+                    // JIT owns TPIDRRO_EL0, so reflect the change there.
+                    let tsd_base = self.kernel.thread.cthread_self;
+                    if self.executor.tpidrro_el0() != tsd_base {
+                        self.executor.set_tpidrro_el0(tsd_base);
+                    }
+                    match outcome {
+                        SyscallOutcome::Continue => {}
+                        SyscallOutcome::Exit(code) => return Ok(code),
+                    }
+                }
                 Halt::Exception { pc, kind } => {
+                    eprintln!(
+                        "[runtime] guest exception kind={kind} pc={pc:#x} state.pc={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x29={:#x} x30={:#x}",
+                        state.pc,
+                        state.sp,
+                        state.x[0],
+                        state.x[1],
+                        state.x[2],
+                        state.x[8],
+                        state.x[16],
+                        state.x[19],
+                        state.x[20],
+                        state.x[21],
+                        state.x[29],
+                        state.x[30],
+                    );
+                    let mut fp = state.x[29];
+                    let mut frames = Vec::new();
+                    for _ in 0..12 {
+                        if fp == 0 {
+                            break;
+                        }
+                        let Some(saved_fp) = self.kernel.memory.read_u64(fp) else {
+                            break;
+                        };
+                        let Some(lr) = self.kernel.memory.read_u64(fp + 8) else {
+                            break;
+                        };
+                        frames.push(format!("{lr:#x}"));
+                        if saved_fp <= fp || saved_fp - fp > 0x10000 {
+                            break;
+                        }
+                        fp = saved_fp;
+                    }
+                    if !frames.is_empty() {
+                        eprintln!("[runtime] guest frames: {}", frames.join(" <- "));
+                    }
                     return Err(RunError::GuestException { pc, kind });
                 }
-                Halt::Fallback { pc } => return Err(RunError::UnsupportedInstruction { pc }),
+                Halt::MemoryFault { pc, addr } => {
+                    eprintln!(
+                        "[runtime] guest memory fault addr={addr:#x} state.pc={:#x} hint_pc={pc:#x} sp={:#x} x0={:#x} x1={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} x28={:#x} x29={:#x} x30={:#x}",
+                        state.pc,
+                        state.sp,
+                        state.x[0],
+                        state.x[1],
+                        state.x[8],
+                        state.x[16],
+                        state.x[19],
+                        state.x[20],
+                        state.x[21],
+                        state.x[22],
+                        state.x[23],
+                        state.x[24],
+                        state.x[25],
+                        state.x[26],
+                        state.x[27],
+                        state.x[28],
+                        state.x[29],
+                        state.x[30],
+                    );
+                    let mut fp = state.x[29];
+                    let mut frames = Vec::new();
+                    for _ in 0..12 {
+                        if fp == 0 {
+                            break;
+                        }
+                        let Some(saved_fp) = self.kernel.memory.read_u64(fp) else {
+                            break;
+                        };
+                        let Some(lr) = self.kernel.memory.read_u64(fp + 8) else {
+                            break;
+                        };
+                        frames.push(format!("{lr:#x}"));
+                        if saved_fp <= fp || saved_fp - fp > 0x10000 {
+                            break;
+                        }
+                        fp = saved_fp;
+                    }
+                    if !frames.is_empty() {
+                        eprintln!("[runtime] guest frames: {}", frames.join(" <- "));
+                    }
+                    if std::env::var_os("MACSANDBOX_DEBUG_CACHE").is_some() {
+                        for &a in &[0x1ed921658u64, 0x1ed921678, 0x1e21308b0, 0x1e21308b8] {
+                            eprintln!(
+                                "[runtime-debug] mem[{a:#x}] = {:#x?}",
+                                self.kernel.memory.read_u64(a)
+                            );
+                        }
+                        eprintln!(
+                            "[runtime-debug] fault region {:?}; x16 region {:?}; x23 region {:?}",
+                            self.kernel.memory.region_containing(addr),
+                            self.kernel.memory.region_containing(state.x[16] & !1),
+                            self.kernel.memory.region_containing(state.x[23])
+                        );
+                        for &base in &[0x7480c00000u64, 0x7480c00880] {
+                            let mut vals = Vec::new();
+                            for off in (0..0x60).step_by(8) {
+                                vals.push(format!(
+                                    "{:016x}",
+                                    self.kernel.memory.read_u64(base + off).unwrap_or(0)
+                                ));
+                            }
+                            eprintln!("[runtime-debug] heap {base:#x}: {}", vals.join(" "));
+                        }
+                    }
+                    return Err(RunError::GuestMemoryFault { pc, addr });
+                }
+                Halt::Fallback { pc } => {
+                    let Some(word) = self.kernel.memory.read_u32(pc) else {
+                        return Err(RunError::UnsupportedInstruction { pc });
+                    };
+                    if std::env::var_os("MACSANDBOX_DEBUG_PAC").is_some()
+                        && (0x180409000..0x18040a000).contains(&pc)
+                    {
+                        eprintln!(
+                            "[pac-debug] fallback pc={pc:#x} state.pc={:#x} word={word:#010x} x16={:#x} x17={:#x} x21={:#x} x23={:#x} x26={:#x}",
+                            state.pc,
+                            state.x[16],
+                            state.x[17],
+                            state.x[21],
+                            state.x[23],
+                            state.x[26],
+                        );
+                    }
+                    match pac::emulate(&mut state, &mut self.kernel.memory, word) {
+                        pac::EmulateOutcome::Emulated => continue,
+                        pac::EmulateOutcome::MemoryFault(addr) => {
+                            return Err(RunError::GuestMemoryFault { pc, addr });
+                        }
+                        pac::EmulateOutcome::Unsupported => {
+                            eprintln!(
+                                "[runtime] unsupported guest instruction {word:#010x} at {pc:#x}"
+                            );
+                            return Err(RunError::UnsupportedInstruction { pc });
+                        }
+                    }
+                }
                 Halt::Other(flags) => {
                     return Err(RunError::Executor(format!(
                         "unexpected Dynarmic halt flags {flags:#x}"
@@ -211,6 +383,7 @@ pub enum RunError {
     Exec(ExecError),
     Startup(StartupError),
     GuestException { pc: u64, kind: i32 },
+    GuestMemoryFault { pc: u64, addr: u64 },
     UnsupportedInstruction { pc: u64 },
     Executor(String),
 }
@@ -224,6 +397,9 @@ impl fmt::Display for RunError {
             RunError::Startup(e) => write!(f, "failed to prepare guest startup: {e}"),
             RunError::GuestException { pc, kind } => {
                 write!(f, "guest raised JIT exception kind {kind} at {pc:#x}")
+            }
+            RunError::GuestMemoryFault { pc, addr } => {
+                write!(f, "guest memory fault at address {addr:#x} (pc {pc:#x})")
             }
             RunError::UnsupportedInstruction { pc } => {
                 write!(

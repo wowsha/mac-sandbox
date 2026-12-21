@@ -11,3 +11,4 @@ path = "src/main.rs"
 [dependencies]
 macsandbox-loader = { workspace = true }
 macsandbox-runtime = { workspace = true }
+macsandbox-vfs = { workspace = true }

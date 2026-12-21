@@ -44,6 +44,8 @@ unsafe extern "C" {
     fn dyn_shim_last_exception_kind(shim: *const DynShim) -> i32;
     fn dyn_shim_last_exception_pc(shim: *const DynShim) -> u64;
     fn dyn_shim_last_fallback_pc(shim: *const DynShim) -> u64;
+    fn dyn_shim_last_fault_addr(shim: *const DynShim) -> u64;
+    fn dyn_shim_last_fault_pc(shim: *const DynShim) -> u64;
 
     fn dyn_shim_clear_cache(shim: *mut DynShim);
     fn dyn_shim_invalidate_cache_range(shim: *mut DynShim, start: u64, length: u64);
@@ -52,6 +54,7 @@ unsafe extern "C" {
 const HALT_SVC: u32 = 1;
 const HALT_EXCEPTION: u32 = 2;
 const HALT_FALLBACK: u32 = 4;
+const HALT_MEMORY_FAULT: u32 = 16;
 
 /// Why the JIT stopped running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub enum Halt {
     Exception { pc: u64, kind: i32 },
     /// The JIT asked for an interpreter fallback at `pc`.
     Fallback { pc: u64 },
+    /// The guest accessed an address outside the mapped guest address space.
+    MemoryFault { pc: u64, addr: u64 },
     /// Any other halt reason.
     Other(u32),
 }
@@ -143,6 +148,11 @@ impl Executor {
         if flags & HALT_FALLBACK != 0 {
             let pc = unsafe { dyn_shim_last_fallback_pc(self.shim) };
             return Halt::Fallback { pc };
+        }
+        if flags & HALT_MEMORY_FAULT != 0 {
+            let pc = unsafe { dyn_shim_last_fault_pc(self.shim) };
+            let addr = unsafe { dyn_shim_last_fault_addr(self.shim) };
+            return Halt::MemoryFault { pc, addr };
         }
         Halt::Other(flags)
     }

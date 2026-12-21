@@ -167,7 +167,7 @@ pub(crate) fn read_c_string_lossy(kernel: &Kernel, addr: u64, max: usize) -> Str
 impl Kernel {
     fn trace_entry(&self, kind: TrapKind, name: &str, number: i64, state: &GuestState) {
         eprintln!(
-            "[syscall] {} {name}({number}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}] pc={:#x}",
+            "[syscall] {} {name}({number}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}] pc={:#x} lr={:#x}",
             kind.label(),
             state.x[0],
             state.x[1],
@@ -177,8 +177,43 @@ impl Kernel {
             state.x[5],
             state.x[6],
             state.x[7],
-            state.pc
+            state.pc,
+            state.x[30]
         );
+        if std::env::var_os("MACSANDBOX_TRACE_FRAMES").is_some() {
+            let mut fp = state.x[29];
+            let mut frames = Vec::new();
+            for _ in 0..10 {
+                if fp == 0 {
+                    break;
+                }
+                let Some(saved_fp) = self.memory.read_u64(fp) else {
+                    break;
+                };
+                let Some(lr) = self.memory.read_u64(fp + 8) else {
+                    break;
+                };
+                frames.push(format!("{lr:#x}"));
+                if saved_fp <= fp || saved_fp - fp > 0x10000 {
+                    break;
+                }
+                fp = saved_fp;
+            }
+            if !frames.is_empty() {
+                eprintln!("[frames] {}", frames.join(" <- "));
+            }
+        }
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        static TRACE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let count = TRACE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if let Some(max) = std::env::var("MACSANDBOX_TRACE_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            && max > 0
+            && count >= max
+        {
+            std::process::exit(99);
+        }
     }
 
     /// Records a call we could not implement (or only stubbed), increments its

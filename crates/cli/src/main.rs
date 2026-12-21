@@ -1,40 +1,235 @@
 //! `macsandbox-run`: runs one arm64 Mach-O image on the user-mode sandbox.
 //!
-//! Usage: macsandbox-run [--trace] <image.macho>
+//! Usage:
+//!   macsandbox-run [--trace] <image.macho>
+//!   macsandbox-run --userland <os-root> --cache-dir <dyld-dir>
+//!                  [--arch arm64e] [--trace] <path-to-main> [args...]
+//!
+//! In the first form a single self-contained Mach-O image is mapped and run
+//! from its entry point (the M1 hello path). In the second form the dyld
+//! shared cache is pre-mapped at its unslid address, the VFS is rooted at
+//! `<os-root>`, the main executable is mapped at its preferred address, and
+//! execution starts at the cached dyld entry point inside the shared cache so
+//! the real macOS dyld loads and runs the main executable.
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use macsandbox_loader::MachO;
-use macsandbox_runtime::Sandbox;
+use macsandbox_loader::dyld_cache::load_cache_layout;
+use macsandbox_runtime::{
+    LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
+};
+use macsandbox_vfs::Vfs;
 
-const USAGE: &str = "usage: macsandbox-run [--trace] <image.macho>";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] <path-to-main> [args...]";
 
-fn main() -> ExitCode {
-    let mut trace = false;
-    let mut path: Option<String> = None;
+struct Options {
+    trace: bool,
+    userland: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+    arch: String,
+    positional: Vec<String>,
+}
 
-    for arg in std::env::args().skip(1) {
+fn parse_args() -> Result<Options, String> {
+    let mut options = Options {
+        trace: false,
+        userland: None,
+        cache_dir: None,
+        arch: "arm64e".to_string(),
+        positional: Vec::new(),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--trace" => trace = true,
+            "--trace" => options.trace = true,
+            "--userland" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--userland requires a directory".to_string())?;
+                options.userland = Some(PathBuf::from(value));
+            }
+            "--cache-dir" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--cache-dir requires a directory".to_string())?;
+                options.cache_dir = Some(PathBuf::from(value));
+            }
+            "--arch" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--arch requires an architecture name".to_string())?;
+                options.arch = value;
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
-                return ExitCode::SUCCESS;
+                std::process::exit(0);
             }
-            _ if path.is_none() => path = Some(arg),
-            other => {
-                eprintln!("macsandbox-run: unexpected argument: {other}");
-                eprintln!("{USAGE}");
-                return ExitCode::from(2);
+            _ if arg.starts_with("--") => {
+                return Err(format!("unknown option: {arg}"));
             }
+            _ => options.positional.push(arg),
         }
     }
+    Ok(options)
+}
 
-    let Some(path) = path else {
+/// Derives the guest path (`/bin/ls`) of a host executable path relative to
+/// the userland root. Falls back to `/<file-name>` when the executable is not
+/// under the provided tree.
+fn guest_path_for(userland: &Path, host_path: &Path) -> String {
+    let root = std::fs::canonicalize(userland).unwrap_or_else(|_| userland.to_path_buf());
+    let host = std::fs::canonicalize(host_path).unwrap_or_else(|_| host_path.to_path_buf());
+    if let Ok(relative) = host.strip_prefix(&root) {
+        let mut guest = String::from("/");
+        for (index, component) in relative.components().enumerate() {
+            if index > 0 {
+                guest.push('/');
+            }
+            guest.push_str(&component.as_os_str().to_string_lossy());
+        }
+        if guest.len() > 1 {
+            return guest;
+        }
+    }
+    let name = host_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "program".to_string());
+    format!("/{name}")
+}
+
+fn run_userland(options: &Options) -> ExitCode {
+    let (Some(userland), Some(cache_dir)) = (&options.userland, &options.cache_dir) else {
+        eprintln!("macsandbox-run: --userland and --cache-dir must be given together");
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let Some(main_host) = options.positional.first() else {
+        eprintln!("macsandbox-run: missing path to the main executable");
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let main_host_path = PathBuf::from(main_host);
+
+    let layout = match load_cache_layout(cache_dir, &options.arch) {
+        Ok(layout) => layout,
+        Err(e) => {
+            eprintln!("macsandbox-run: dyld cache layout: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let data = match std::fs::read(&main_host_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!("macsandbox-run: cannot read {main_host}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let macho = match MachO::parse(data) {
+        Ok(macho) => macho,
+        Err(e) => {
+            eprintln!("macsandbox-run: {main_host}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut sandbox = match Sandbox::from_macho(&macho) {
+        Ok(sandbox) => sandbox,
+        Err(e) => {
+            eprintln!("macsandbox-run: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox.trace = options.trace;
+    sandbox.kernel.trace = options.trace;
+    sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
+
+    let guest_path = guest_path_for(userland, &main_host_path);
+    sandbox.kernel.set_process(1000, 1, guest_path.clone());
+
+    let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
+        Ok(mapped) => mapped,
+        Err(e) => {
+            eprintln!("macsandbox-run: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox.kernel.shared_region_base = Some(mapped.base);
+    sandbox.kernel.shared_region_size = Some(mapped.size);
+    if options.trace {
+        eprintln!(
+            "[dyldboot] mapped shared cache at {:#x}+{:#x} ({} mappings); dyld mh={:#x} entry={:#x}; main {} at {:#x}",
+            mapped.base,
+            mapped.size,
+            mapped.mapping_count,
+            mapped.dyld_mach_header,
+            mapped.dyld_entry,
+            guest_path,
+            macho.preferred_load_address()
+        );
+    }
+    if mapped.dyld_entry == 0 {
+        eprintln!("macsandbox-run: shared cache header has no dyldInCacheEntry");
+        return ExitCode::FAILURE;
+    }
+
+    let all_image_info = match prepare_direct_in_cache_bootstrap(
+        &mut sandbox.kernel.memory,
+        mapped.dyld_mach_header,
+    ) {
+        Ok(addr) => addr,
+        Err(e) => {
+            eprintln!("macsandbox-run: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if options.trace {
+        eprintln!("[dyldboot] dyld_all_image_infos at {all_image_info:#x}");
+    }
+
+    let mut argv = vec![guest_path.clone()];
+    argv.extend(options.positional.iter().skip(1).cloned());
+    let header_addr = macho.preferred_load_address();
+    let spec = LaunchSpec::new(guest_path, argv, Vec::new(), header_addr)
+        .with_ptrauth_disabled(!macho.is_arm64e());
+
+    let result = sandbox.start_dyld_in_cache(
+        mapped.dyld_entry,
+        &spec,
+        mapped.dyld_mach_header,
+        mapped.base,
+    );
+    if (options.trace || result.is_err()) && sandbox.kernel.unimplemented_total() > 0 {
+        sandbox.kernel.print_unimplemented_report();
+    }
+    match result {
+        Ok(code) => {
+            if options.trace {
+                eprintln!("[run] guest exited with status {code}");
+            }
+            if code == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from((code & 0xFF) as u8)
+            }
+        }
+        Err(e) => {
+            eprintln!("macsandbox-run: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_image(options: &Options) -> ExitCode {
+    let Some(path) = options.positional.first() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
 
-    let data = match std::fs::read(&path) {
+    let data = match std::fs::read(path) {
         Ok(data) => data,
         Err(e) => {
             eprintln!("macsandbox-run: cannot read {path}: {e}");
@@ -58,12 +253,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    sandbox.trace = trace;
-    sandbox.kernel.trace = trace;
+    sandbox.trace = options.trace;
+    sandbox.kernel.trace = options.trace;
 
     match sandbox.run(entry) {
         Ok(code) => {
-            if trace {
+            if options.trace {
                 eprintln!("[run] guest exited with status {code}");
             }
             if code == 0 {
@@ -76,5 +271,25 @@ fn main() -> ExitCode {
             eprintln!("macsandbox-run: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn main() -> ExitCode {
+    let options = match parse_args() {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("macsandbox-run: {message}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if options.positional.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    if options.userland.is_some() || options.cache_dir.is_some() {
+        run_userland(&options)
+    } else {
+        run_image(&options)
     }
 }

@@ -38,15 +38,29 @@ Expected output:
 hello from arm64 mach-o
 ```
 
+## Running real macOS userland (M2)
+
+With an extracted macOS 27.3 userland tree and dyld shared cache on disk, the
+real dyld boots from the cache and runs `/bin/ls` (see `docs/DYLDBOOT.md`):
+
+```sh
+cargo run --release -p macsandbox-cli -- \
+  --userland <os-root> --cache-dir <dyld-dir> <os-root>/bin/ls /
+```
+
 ## Current limits
 
 - Windows x86-64 host only for now. Guest memory is mapped one-to-one (guest
   address == host address) and Dynarmic's memory callbacks dereference it
   directly; there is no host fault handling yet.
-- No dyld, libSystem or shared cache yet: only self-contained static Mach-O
-  images making Darwin syscalls directly run.
-- The kernel layer covers the M2 foundation syscalls; VFS, Mach IPC, threads,
-  signal delivery and page-fault handling are not implemented yet.
+- The dyld shared cache is pre-mapped unslid (slide 0). Mach IPC/vouchers,
+  `getattrlist`/`getattrlistbulk`, threads, signal delivery and page-fault
+  handling are still incomplete, so `ls` modes that need them (e.g. `-l`) do
+  not work yet.
+- Other crates: `crates/vfs` (read-only host-directory VFS), `crates/launcher`
+  (egui setup wizard/launcher, `docs/LAUNCHER.md`), `crates/acquisition`
+  (Apple catalog + resumable IPSW downloader, `docs/ACQUISITION.md`),
+  `crates/unpack` (DMG/APFS userland extractor, `docs/UNPACK.md`).
 
 ## Licensing
 
