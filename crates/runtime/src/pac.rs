@@ -6,9 +6,11 @@
 //! (CAS/CASP/LDADD/.../SWP/LDAPR) and the ARMv8.3 PAuth extension, so
 //! reaching either produces an interpreter fallback.
 //!
-//! LSE atomics run on a single guest thread, so acquire/release/sequential
-//! ordering bits decode but need no barriers. All accesses go through
-//! [`GuestMemory`] and fault instead of touching unmapped host memory.
+//! LSE atomics are executed through [`crate::lse_atomics`], which makes every
+//! emulated operation atomic across guest threads (striped host locks keyed by
+//! address; the lock ordering also supplies the acquire/release semantics).
+//! All accesses are validated against [`GuestMemory`] and fault instead of
+//! touching unmapped host memory.
 //!
 //! For PAuth, our model treats pointer signatures as opaque bits that are
 //! never checked:
@@ -34,6 +36,8 @@
 
 use macsandbox_arch::GuestState;
 use macsandbox_kernel::GuestMemory;
+
+use crate::lse_atomics;
 
 /// Canonicalization mask for a code/instruction pointer: preserve bit 55 and
 /// the 47-bit user address (bits 46:0), clear the signature field (bits 63:56
@@ -117,6 +121,7 @@ pub(crate) fn emulate(
     }
 }
 
+#[cfg(test)]
 fn read_sized(memory: &GuestMemory, addr: u64, size: u32) -> Result<u64, EmulateOutcome> {
     let bytes = 1usize << size;
     let slice = memory
@@ -129,6 +134,7 @@ fn read_sized(memory: &GuestMemory, addr: u64, size: u32) -> Result<u64, Emulate
     Ok(value)
 }
 
+#[cfg(test)]
 fn write_sized(
     memory: &mut GuestMemory,
     addr: u64,
@@ -144,6 +150,19 @@ fn write_sized(
     Ok(())
 }
 
+/// Validates `[addr, addr + bytes)` against guest memory and returns a raw
+/// pointer for the atomic helpers (which lock the matching stripe(s)).
+fn checked_ptr(
+    memory: &mut GuestMemory,
+    addr: u64,
+    bytes: usize,
+) -> Result<*mut u8, EmulateOutcome> {
+    let slice = memory
+        .read_bytes_mut(addr, bytes)
+        .ok_or(EmulateOutcome::MemoryFault(addr))?;
+    Ok(slice.as_mut_ptr())
+}
+
 fn mask_for(size: u32) -> u64 {
     match size {
         0 => 0xff,
@@ -151,12 +170,6 @@ fn mask_for(size: u32) -> u64 {
         2 => 0xffff_ffff,
         _ => u64::MAX,
     }
-}
-
-fn sign_extend(value: u64, size: u32) -> i64 {
-    let bits = 8u32 << size;
-    let shift = 64 - bits;
-    ((value << shift) as i64) >> shift
 }
 
 fn base_addr(state: &GuestState, n: u8) -> u64 {
@@ -196,10 +209,8 @@ fn emulate_inner(
         let mask = mask_for(size);
         let compare = state.reg(rs) & mask;
         let new_value = state.reg(t) & mask;
-        let old = read_sized(memory, addr, size)? & mask;
-        if old == compare {
-            write_sized(memory, addr, size, new_value)?;
-        }
+        let ptr = checked_ptr(memory, addr, 1usize << size)?;
+        let old = unsafe { lse_atomics::cas(ptr, size, compare, new_value) };
         state.set_reg(rs, old);
         state.pc = state.pc.wrapping_add(4);
         return Ok("CAS");
@@ -220,17 +231,16 @@ fn emulate_inner(
         let width_bytes = if pair64 { 8u64 } else { 4u64 };
         let mask = mask_for(size);
         let addr = base_addr(state, rn);
-        let second_addr = addr.wrapping_add(width_bytes);
-        let old_lo = read_sized(memory, addr, size)? & mask;
-        let old_hi = read_sized(memory, second_addr, size)? & mask;
         let cmp_lo = state.reg(rs) & mask;
         let cmp_hi = state.reg(rs + 1) & mask;
         let new_lo = state.reg(t) & mask;
         let new_hi = state.reg(t + 1) & mask;
-        if old_lo == cmp_lo && old_hi == cmp_hi {
-            write_sized(memory, addr, size, new_lo)?;
-            write_sized(memory, second_addr, size, new_hi)?;
-        }
+        let width = width_bytes as usize;
+        let second_addr = addr.wrapping_add(width_bytes);
+        let ptr = checked_ptr(memory, addr, width)?;
+        checked_ptr(memory, second_addr, width)?;
+        let (old_lo, old_hi) =
+            unsafe { lse_atomics::casp(ptr, pair64, cmp_lo, cmp_hi, new_lo, new_hi) };
         state.set_reg(rs, old_lo);
         state.set_reg(rs + 1, old_hi);
         state.pc = state.pc.wrapping_add(4);
@@ -251,7 +261,8 @@ fn emulate_inner(
             if (word & 0x3fff_fc00) != 0x38bf_c000 {
                 return Err(EmulateOutcome::Unsupported);
             }
-            let value = read_sized(memory, addr, size)?;
+            let ptr = checked_ptr(memory, addr, 1usize << size)?;
+            let value = unsafe { lse_atomics::ldapr(ptr as *const u8, size) };
             state.set_reg(t, value);
             state.pc = state.pc.wrapping_add(4);
             return Ok("LDAPR");
@@ -260,34 +271,8 @@ fn emulate_inner(
             return Err(EmulateOutcome::Unsupported);
         }
 
-        let mask = mask_for(size);
-        let operand = state.reg(rs) & mask;
-        let old = read_sized(memory, addr, size)? & mask;
-        let new_value = match opc {
-            0x0 => old.wrapping_add(operand),
-            0x1 => old & !operand,
-            0x2 => old ^ operand,
-            0x3 => old | operand,
-            0x4 => {
-                if sign_extend(old, size) >= sign_extend(operand, size) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            0x5 => {
-                if sign_extend(old, size) <= sign_extend(operand, size) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            0x6 => old.max(operand),
-            0x7 => old.min(operand),
-            0x8 => operand, // SWP: store Rs, return old in Rt.
-            _ => unreachable!(),
-        } & mask;
-        write_sized(memory, addr, size, new_value)?;
+        let ptr = checked_ptr(memory, addr, 1usize << size)?;
+        let old = unsafe { lse_atomics::rmw(ptr, size, opc, state.reg(rs)) };
         state.set_reg(t, old);
         state.pc = state.pc.wrapping_add(4);
         return Ok(if opc == 0x8 { "SWP" } else { "atomic RMW" });

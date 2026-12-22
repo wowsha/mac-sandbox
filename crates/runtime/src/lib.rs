@@ -9,6 +9,7 @@ use macsandbox_kernel::{Kernel, KernelError, SyscallOutcome};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod commpage;
+mod lse_atomics;
 mod pac;
 pub mod shared_cache;
 pub mod startup;

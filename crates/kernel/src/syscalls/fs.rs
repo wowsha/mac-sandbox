@@ -1122,6 +1122,12 @@ impl Kernel {
                 return;
             }
         };
+        if self.trace {
+            eprintln!(
+                "[mac_syscall] policy={policy:?} call={} arg={:#x}",
+                state.x[1], state.x[2]
+            );
+        }
         if policy.len() >= 64 {
             return_error(state, ENAMETOOLONG);
             return;
