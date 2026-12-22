@@ -227,37 +227,6 @@ impl Kernel {
         }
     }
 
-    /// `pipe(42)`: `(int fildes[2])`; creates an in-memory pipe and writes
-    /// the two 32-bit descriptor numbers.
-    pub(crate) fn sys_pipe(&mut self, state: &mut GuestState) {
-        let fdp = state.x[0];
-        if fdp == 0 {
-            return_error(state, EFAULT);
-            return;
-        }
-        let Some(vfs) = self.vfs.as_mut() else {
-            return_error(state, ENOSYS);
-            return;
-        };
-        let (read_fd, write_fd) = match vfs.pipe() {
-            Ok(pair) => pair,
-            Err(e) => {
-                return_error(state, errno_from_vfs(e));
-                return;
-            }
-        };
-        let mut out = [0u8; 8];
-        out[0..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(write_fd as u32).to_le_bytes());
-        if !self.memory.write_bytes(fdp, &out) {
-            let _ = vfs.close(read_fd);
-            let _ = vfs.close(write_fd);
-            return_error(state, EFAULT);
-            return;
-        }
-        return_value(state, 0);
-    }
-
     /// `dup2(90)`.
     pub(crate) fn sys_dup2(&mut self, state: &mut GuestState) {
         let from = state.x[0] as i32;
@@ -866,23 +835,86 @@ impl Kernel {
 
     // -- control ------------------------------------------------------------
 
-    /// `ioctl(54)`: no descriptor is a tty, so `TIOCGWINSZ`, `FIONREAD`, and
-    /// every other request report `ENOTTY` (making libc `isatty()` false).
+    /// `ioctl(54)`: no descriptor is a tty (`TIOCGWINSZ` and other tty
+    /// requests report `ENOTTY`, making libc `isatty()` false). The generic
+    /// descriptor ioctls `FIONREAD`, `FIONBIO`, `FIOCLEX` and `FIONCLEX` are
+    /// supported on VFS descriptors (files, pipes, sockets, shared memory).
     pub(crate) fn sys_ioctl(&mut self, state: &mut GuestState) {
         if self.vfs.is_none() {
             self.unimplemented_bsd(SYS_IOCTL, state);
             return;
         }
         let fd = state.x[0] as i32;
+        let req = state.x[1];
+        let arg = state.x[2];
         if fd < 0 {
             return_error(state, EBADF);
             return;
         }
-        if fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd)) {
+        if fd < 3 {
+            // Console descriptors are not a tty and expose no fd ioctls.
+            return_error(state, ENOTTY);
+            return;
+        }
+        if !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd)) {
             return_error(state, EBADF);
             return;
         }
-        return_error(state, ENOTTY);
+        match req {
+            FIONREAD => {
+                let n = match self.vfs.as_ref() {
+                    Some(vfs) => vfs.fionread(fd),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match n {
+                    Ok(n) => {
+                        if self.memory.write_u32(arg, n as u32) {
+                            return_value(state, 0);
+                        } else {
+                            return_error(state, EFAULT);
+                        }
+                    }
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            FIONBIO => {
+                let value = match self.memory.read_u32(arg) {
+                    Some(v) => v != 0,
+                    None => {
+                        return_error(state, EFAULT);
+                        return;
+                    }
+                };
+                let result = match self.vfs.as_mut() {
+                    Some(vfs) => vfs.set_nonblock(fd, value),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            FIOCLEX | FIONCLEX => {
+                let result = match self.vfs.as_mut() {
+                    Some(vfs) => vfs.set_cloexec(fd, req == FIOCLEX),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            _ => return_error(state, ENOTTY),
+        }
     }
 
     /// `fcntl(92)` / `fcntl_nocancel(406)`.
@@ -1054,51 +1086,6 @@ impl Kernel {
             return;
         }
         return_value(state, needed);
-    }
-
-    fn validate_pshm_name(&self, addr: u64) -> Result<String, u64> {
-        let name = self.read_guest_path(addr)?;
-        if name.is_empty() {
-            return Err(EINVAL);
-        }
-        if name.len() > 31 {
-            return Err(ENAMETOOLONG);
-        }
-        Ok(name)
-    }
-
-    /// `shm_open(266)`: `(const char *name, int oflag, int mode)`. The
-    /// sandbox has no writable POSIX shared-memory namespace, so opening an
-    /// existing object reports `ENOENT` and creating one reports `EROFS`.
-    pub(crate) fn sys_shm_open(&mut self, state: &mut GuestState) {
-        let name = match self.validate_pshm_name(state.x[0]) {
-            Ok(name) => name,
-            Err(e) => {
-                return_error(state, e);
-                return;
-            }
-        };
-        let _ = name;
-        let oflag = state.x[1] as i32;
-        let acc = oflag & vabi::O_ACCMODE;
-        if acc == vabi::O_ACCMODE {
-            return_error(state, EINVAL);
-            return;
-        }
-        if oflag & vabi::O_CREAT != 0 {
-            return_error(state, EROFS);
-        } else {
-            return_error(state, ENOENT);
-        }
-    }
-
-    /// `shm_unlink(267)`.
-    pub(crate) fn sys_shm_unlink(&mut self, state: &mut GuestState) {
-        if let Err(e) = self.validate_pshm_name(state.x[0]) {
-            return_error(state, e);
-            return;
-        }
-        return_error(state, ENOENT);
     }
 
     /// `crossarch_trap(38)`: `(uint32_t name)`. The only valid namespace is

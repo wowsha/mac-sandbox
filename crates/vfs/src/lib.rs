@@ -20,6 +20,7 @@
 //! Our code is original MIT; the layout facts come from the ABI headers.
 
 pub mod abi;
+pub mod ipc;
 
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::abi::*;
+use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
 
 /// First descriptor number handed out by the VFS (0/1/2 are the console).
 pub const FIRST_FD: i32 = 3;
@@ -244,45 +246,57 @@ struct DirEntryItem {
     dtype: u8,
 }
 
-/// Shared state between the two ends of a synthetic pipe.
-struct PipeState {
-    buf: VecDeque<u8>,
-    readers: usize,
-    writers: usize,
-}
-
 #[derive(Clone)]
-struct PipeEnd {
-    state: Rc<RefCell<PipeState>>,
-    write: bool,
+enum SocketEndpoint {
+    Pair {
+        state: Rc<RefCell<SocketPairState>>,
+        index: usize,
+    },
+    Unconnected {
+        sock_type: SocketType,
+    },
 }
 
 enum Kind {
     File(fs::File),
     Dir(Vec<DirEntryItem>),
     Dev(DevKind),
-    Pipe(PipeEnd),
-}
-
-impl Drop for OpenFile {
-    fn drop(&mut self) {
-        if let Kind::Pipe(end) = &self.kind {
-            let mut state = end.state.borrow_mut();
-            if end.write {
-                state.writers = state.writers.saturating_sub(1);
-            } else {
-                state.readers = state.readers.saturating_sub(1);
-            }
-        }
-    }
+    Pipe {
+        state: Rc<RefCell<PipeState>>,
+        writer: bool,
+    },
+    Socket(SocketEndpoint),
+    Shm {
+        object: Rc<RefCell<ShmObject>>,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum ReadTarget {
     File,
     Dir,
-    Dev(DevKind),
+    Dev,
     Pipe,
+    Socket,
+    Shm,
+}
+
+enum ReadSource {
+    File,
+    Dir,
+    Dev(DevKind),
+    Pipe(Rc<RefCell<PipeState>>, bool),
+    Socket(SocketEndpoint),
+    Shm(Rc<RefCell<ShmObject>>),
+}
+
+enum WriteSource {
+    File,
+    Dir,
+    Dev,
+    Pipe(Rc<RefCell<PipeState>>, bool),
+    Socket(SocketEndpoint),
+    Shm(Rc<RefCell<ShmObject>>),
 }
 
 /// An open file description: offset, status flags, and object identity are
@@ -296,6 +310,8 @@ struct OpenFile {
     guest_path: String,
     /// Metadata snapshot returned by `fstat`.
     stat: Stat64,
+    /// `F_SETNOSIGPIPE` / `SO_NOSIGPIPE` state (per open file description).
+    nosigpipe: bool,
 }
 
 impl OpenFile {
@@ -307,8 +323,64 @@ impl OpenFile {
         match &self.kind {
             Kind::File(_) => ReadTarget::File,
             Kind::Dir(_) => ReadTarget::Dir,
-            Kind::Dev(dev) => ReadTarget::Dev(*dev),
-            Kind::Pipe(_) => ReadTarget::Pipe,
+            Kind::Dev(_) => ReadTarget::Dev,
+            Kind::Pipe { .. } => ReadTarget::Pipe,
+            Kind::Socket(_) => ReadTarget::Socket,
+            Kind::Shm { .. } => ReadTarget::Shm,
+        }
+    }
+
+    fn read_source(&self) -> ReadSource {
+        match &self.kind {
+            Kind::File(_) => ReadSource::File,
+            Kind::Dir(_) => ReadSource::Dir,
+            Kind::Dev(dev) => ReadSource::Dev(*dev),
+            Kind::Pipe { state, writer } => {
+                ReadSource::Pipe(Rc::clone(state), *writer)
+            }
+            Kind::Socket(endpoint) => ReadSource::Socket(endpoint.clone()),
+            Kind::Shm { object } => ReadSource::Shm(Rc::clone(object)),
+        }
+    }
+
+    fn write_source(&self) -> WriteSource {
+        match &self.kind {
+            Kind::File(_) => WriteSource::File,
+            Kind::Dir(_) => WriteSource::Dir,
+            Kind::Dev(_) => WriteSource::Dev,
+            Kind::Pipe { state, writer } => {
+                WriteSource::Pipe(Rc::clone(state), *writer)
+            }
+            Kind::Socket(endpoint) => WriteSource::Socket(endpoint.clone()),
+            Kind::Shm { object } => WriteSource::Shm(Rc::clone(object)),
+        }
+    }
+
+    fn is_vnode(&self) -> bool {
+        matches!(self.kind, Kind::File(_) | Kind::Dir(_) | Kind::Dev(_))
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        match &self.kind {
+            Kind::Pipe { state, writer } => {
+                if let Ok(mut pipe) = state.try_borrow_mut() {
+                    if *writer {
+                        pipe.writers = pipe.writers.saturating_sub(1);
+                    } else {
+                        pipe.readers = pipe.readers.saturating_sub(1);
+                    }
+                }
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                if let Ok(mut pair) = state.try_borrow_mut() {
+                    let slot = *index & 1;
+                    pair.open[slot] = pair.open[slot].saturating_sub(1);
+                }
+            }
+            _ => {}
+
         }
     }
 }
@@ -321,7 +393,8 @@ struct FdEntry {
 }
 
 /// Host-backed read-only virtual file system with a per-process descriptor
-/// table, guest cwd, and synthetic `/dev` devices.
+/// table, guest cwd, synthetic `/dev` devices, and in-memory pipes, socket
+/// pairs and POSIX shared memory objects.
 pub struct Vfs {
     root: PathBuf,
     /// Absolute normalized guest working directory (`"/"` initially).
@@ -329,7 +402,9 @@ pub struct Vfs {
     /// Open descriptors; numbers start at [`FIRST_FD`].
     fds: BTreeMap<i32, FdEntry>,
     rng_state: u64,
-    next_anon_inode: u64,
+    /// POSIX shared-memory name namespace (`shm_open`/`shm_unlink`).
+    shm_objects: BTreeMap<String, Rc<RefCell<ShmObject>>>,
+    next_shm_ino: u64,
 }
 
 impl Vfs {
@@ -349,7 +424,8 @@ impl Vfs {
             cwd: "/".to_string(),
             fds: BTreeMap::new(),
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
-            next_anon_inode: 1,
+            shm_objects: BTreeMap::new(),
+            next_shm_ino: 0x5348_4d00_0000_0000,
         }
     }
 
@@ -368,11 +444,95 @@ impl Vfs {
         self.fds.contains_key(&fd)
     }
 
-    /// Guest path of an open descriptor, if it is still open.
+    /// Guest path of an open vnode-backed descriptor (`F_GETPATH`), if it is
+    /// still open. Pipes, sockets and POSIX shared memory are not vnodes.
     pub fn fd_path(&self, fd: i32) -> Option<String> {
+        self.fds.get(&fd).and_then(|entry| {
+            let of = entry.file.try_borrow().ok()?;
+            if of.is_vnode() {
+                Some(of.guest_path.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Status flags of an open descriptor (`F_GETFL`).
+    pub fn fd_status_flags(&self, fd: i32) -> Result<i32, VfsError> {
+        Ok(self.file_of(fd)?.borrow().flags)
+    }
+
+    /// Descriptor-level flags (`F_GETFD`).
+    pub fn fd_flags(&self, fd: i32) -> Result<u32, VfsError> {
         self.fds
             .get(&fd)
-            .map(|entry| entry.file.borrow().guest_path.clone())
+            .map(|entry| entry.fd_flags)
+            .ok_or(err(EBADF))
+    }
+
+    /// Sets or clears `FD_CLOEXEC` on a descriptor (`FIOCLEX`/`FIONCLEX`).
+    pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), VfsError> {
+        let entry = self.fds.get_mut(&fd).ok_or(err(EBADF))?;
+        if cloexec {
+            entry.fd_flags |= FD_CLOEXEC;
+        } else {
+            entry.fd_flags &= !FD_CLOEXEC;
+        }
+        Ok(())
+    }
+
+    /// Sets or clears `O_NONBLOCK` on the shared open file description
+    /// (`FIONBIO`).
+    pub fn set_nonblock(&mut self, fd: i32, nonblock: bool) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        if nonblock {
+            of.flags |= O_NONBLOCK;
+        } else {
+            of.flags &= !O_NONBLOCK;
+        }
+        Ok(())
+    }
+
+    /// `FIONREAD`: bytes immediately readable from `fd`.
+    pub fn fionread(&self, fd: i32) -> Result<i32, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        let n = match &of.kind {
+            Kind::Pipe { state, .. } => state.borrow().readable_bytes(),
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow().readable_bytes(*index)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => 0,
+            Kind::Shm { object } => {
+                let len = object.borrow().data.len();
+                let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
+                len.saturating_sub(off)
+            }
+            Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) => {
+                let off = of.offset.max(0);
+                usize::try_from(of.stat.st_size.saturating_sub(off).max(0)).unwrap_or(0)
+            }
+        };
+        Ok(n.min(i32::MAX as usize) as i32)
+    }
+
+    /// `mmap` read path: snapshots `out.len()` bytes starting at `offset`
+    /// from a host-backed file, shared-memory object or zero device. The
+    /// file descriptor offset is not touched.
+    pub fn mmap_read(&self, fd: i32, offset: u64, out: &mut [u8]) -> Result<usize, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::File(host_file) => read_file_at(host_file, out, offset).map_err(io_err),
+            Kind::Shm { object } => Ok(object.borrow().read_at(offset, out)),
+            Kind::Dev(DevKind::Zero | DevKind::Null) => {
+                out.fill(0);
+                Ok(out.len())
+            }
+            Kind::Dev(_) => Err(err(ENODEV)),
+            Kind::Dir(_) | Kind::Pipe { .. } | Kind::Socket(_) => Err(err(ENODEV)),
+        }
     }
 
     fn file_of(&self, fd: i32) -> Result<Rc<RefCell<OpenFile>>, VfsError> {
@@ -690,6 +850,392 @@ impl Vfs {
         Err(err(EMFILE))
     }
 
+    fn alloc_two_fds(&self) -> Result<(i32, i32), VfsError> {
+        let mut first: Option<i32> = None;
+        for fd in FIRST_FD..MAX_OPEN_FDS {
+            if !self.fds.contains_key(&fd) {
+                if let Some(a) = first {
+                    return Ok((a, fd));
+                }
+                first = Some(fd);
+            }
+        }
+        Err(err(EMFILE))
+    }
+
+    // -- pipes --------------------------------------------------------------
+
+    /// Creates an anonymous pipe: returns `(read_fd, write_fd)`. The pipe
+    /// holds up to [`ipc::PIPE_CAPACITY`] (16 KiB) bytes and starts with one
+    /// read and one write descriptor.
+    pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
+        let (rfd, wfd) = self.alloc_two_fds()?;
+        let mut state = PipeState::new();
+        state.readers = 1;
+        state.writers = 1;
+        let state = Rc::new(RefCell::new(state));
+        let make = |writer: bool| {
+            let kind = Kind::Pipe {
+                state: Rc::clone(&state),
+                writer,
+            };
+            let mut stat = synthetic_fifo_stat();
+            stat.st_blksize = ipc::PIPE_CAPACITY as i32;
+            OpenFile {
+                kind,
+                offset: 0,
+                flags: if writer { O_WRONLY } else { O_RDONLY },
+                guest_path: "pipe".to_string(),
+                stat,
+                nosigpipe: false,
+            }
+        };
+        self.fds.insert(
+            rfd,
+            FdEntry {
+                file: Rc::new(RefCell::new(make(false))),
+                fd_flags: 0,
+            },
+        );
+        self.fds.insert(
+            wfd,
+            FdEntry {
+                file: Rc::new(RefCell::new(make(true))),
+                fd_flags: 0,
+            },
+        );
+        Ok((rfd, wfd))
+    }
+
+    // -- sockets (AF_UNIX only) --------------------------------------------
+
+    /// `socket(domain, type, protocol)`: only local `AF_UNIX` stream and
+    /// datagram sockets are supported. The returned descriptor is unconnected
+    /// (`read`/`write` return `ENOTCONN`, `shutdown` returns `ENOTCONN`).
+    pub fn socket(&mut self, domain: i32, sock_type: i32, protocol: i32) -> Result<i32, VfsError> {
+        if domain != AF_UNIX {
+            return Err(err(EAFNOSUPPORT));
+        }
+        if protocol != 0 {
+            return Err(err(EPROTONOSUPPORT));
+        }
+        let Some(kind) = SocketType::from_wire(sock_type) else {
+            return Err(err(EPROTOTYPE));
+        };
+        if sock_type != kind.wire() {
+            return Err(err(EPROTOTYPE));
+        }
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        let of = OpenFile {
+            kind: Kind::Socket(SocketEndpoint::Unconnected { sock_type: kind }),
+            offset: 0,
+            flags: O_RDWR,
+            guest_path: "socket".to_string(),
+            stat: synthetic_socket_stat(kind.wire()),
+            nosigpipe: false,
+        };
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: 0,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `socketpair(domain, type, protocol)`: creates a connected bidirectional
+    /// `AF_UNIX` pair and returns `(fd0, fd1)`.
+    pub fn socketpair(
+        &mut self,
+        domain: i32,
+        sock_type: i32,
+        protocol: i32,
+    ) -> Result<(i32, i32), VfsError> {
+        if domain != AF_UNIX {
+            return Err(err(EAFNOSUPPORT));
+        }
+        if protocol != 0 {
+            return Err(err(EPROTONOSUPPORT));
+        }
+        let Some(kind) = SocketType::from_wire(sock_type) else {
+            return Err(err(EPROTOTYPE));
+        };
+        if sock_type != kind.wire() {
+            return Err(err(EPROTOTYPE));
+        }
+        let (fd0, fd1) = self.alloc_two_fds()?;
+        let mut state = SocketPairState::new(kind);
+        state.open = [1, 1];
+        let state = Rc::new(RefCell::new(state));
+        for (fd, index) in [(fd0, 0usize), (fd1, 1usize)] {
+            let of = OpenFile {
+                kind: Kind::Socket(SocketEndpoint::Pair {
+                    state: Rc::clone(&state),
+                    index,
+                }),
+                offset: 0,
+                flags: O_RDWR,
+                guest_path: "socket".to_string(),
+                stat: synthetic_socket_stat(kind.wire()),
+                nosigpipe: false,
+            };
+            self.fds.insert(
+                fd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(of)),
+                    fd_flags: 0,
+                },
+            );
+        }
+        Ok((fd0, fd1))
+    }
+
+    /// Socket type of a descriptor, or `None` when it is not a socket.
+    pub fn socket_type(&self, fd: i32) -> Result<Option<SocketType>, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::Socket(SocketEndpoint::Pair { state, .. }) => Some(state.borrow().sock_type()),
+            Kind::Socket(SocketEndpoint::Unconnected { sock_type }) => Some(*sock_type),
+            _ => None,
+        })
+    }
+
+    /// `shutdown(fd, how)` on a local socket.
+    pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow_mut().shutdown(*index, how)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
+                if !(0..=2).contains(&how) {
+                    Err(err(EINVAL))
+                } else {
+                    Err(err(ENOTCONN))
+                }
+            }
+            _ => Err(err(ENOTSOCK)),
+        }
+    }
+
+    /// Minimal `setsockopt` for `SOL_SOCKET` options on local sockets.
+    pub fn setsockopt(
+        &mut self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        value: &[u8],
+    ) -> Result<(), VfsError> {
+        if self.socket_type(fd)?.is_none() {
+            return Err(err(ENOTSOCK));
+        }
+        if level != SOL_SOCKET {
+            return Err(err(ENOPROTOOPT));
+        }
+        let int_value = || -> Result<i32, VfsError> {
+            if value.len() < 4 {
+                return Err(err(EINVAL));
+            }
+            Ok(i32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+        };
+        match name {
+            SO_NOSIGPIPE => {
+                let v = int_value()?;
+                let file = self.file_of(fd)?;
+                file.borrow_mut().nosigpipe = v != 0;
+                Ok(())
+            }
+            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE
+            | SO_SNDBUF | SO_RCVBUF | SO_SNDTIMEO | SO_RCVTIMEO => {
+                let _ = int_value()?;
+                Ok(())
+            }
+            SO_LINGER => {
+                if value.len() < 8 {
+                    return Err(err(EINVAL));
+                }
+                Ok(())
+            }
+            _ => Err(err(ENOPROTOOPT)),
+        }
+    }
+
+    /// Minimal `getsockopt` for `SOL_SOCKET` options on local sockets.
+    /// `valsize` is the caller-supplied option buffer size.
+    pub fn getsockopt_i32(
+        &mut self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        valsize: usize,
+    ) -> Result<i32, VfsError> {
+        let Some(kind) = self.socket_type(fd)? else {
+            return Err(err(ENOTSOCK));
+        };
+        if level != SOL_SOCKET {
+            return Err(err(ENOPROTOOPT));
+        }
+        if valsize < 4 {
+            return Err(err(EINVAL));
+        }
+        match name {
+            SO_TYPE => Ok(kind.wire()),
+            SO_ERROR => Ok(0),
+            SO_NOSIGPIPE => {
+                let file = self.file_of(fd)?;
+                Ok(i32::from(file.borrow().nosigpipe))
+            }
+            SO_SNDBUF | SO_RCVBUF => Ok(ipc::SOCKET_CAPACITY as i32),
+            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE => Ok(0),
+            _ => Err(err(ENOPROTOOPT)),
+        }
+    }
+
+    // -- POSIX shared memory ------------------------------------------------
+
+    /// `shm_open(name, oflag, mode)`: opens or creates a named shared-memory
+    /// object. Names are limited to 31 characters (Darwin `PSHMNAMLEN`).
+    /// `O_ACCMODE`, `O_CREAT`, `O_EXCL` and `O_TRUNC` follow POSIX; the new
+    /// descriptor always has `FD_CLOEXEC` set.
+    pub fn shm_open(&mut self, name: &str, oflag: i32, mode: i32) -> Result<i32, VfsError> {
+        if name.is_empty() {
+            return Err(err(EINVAL));
+        }
+        if name.len() > ipc::SHM_NAME_MAX {
+            return Err(err(ENAMETOOLONG));
+        }
+        if oflag & O_ACCMODE == O_ACCMODE {
+            return Err(err(EINVAL));
+        }
+        let existing = self.shm_objects.get(name).cloned();
+        if existing.is_some() && oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        if existing.is_none() && oflag & O_CREAT == 0 {
+            return Err(err(ENOENT));
+        }
+        let object = match existing {
+            Some(obj) => {
+                if oflag & O_TRUNC != 0 {
+                    obj.borrow_mut().data.clear();
+                }
+                obj
+            }
+            None => {
+                self.next_shm_ino = self.next_shm_ino.wrapping_add(1);
+                let obj = Rc::new(RefCell::new(ShmObject {
+                    name: name.to_string(),
+                    mode: (mode & 0o7777) as u16,
+                    ino: self.next_shm_ino,
+                    data: Vec::new(),
+                }));
+                self.shm_objects.insert(name.to_string(), Rc::clone(&obj));
+                obj
+            }
+        };
+        let status_flags = oflag & (O_ACCMODE | O_NONBLOCK | O_APPEND | O_ASYNC);
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        let (mode, ino) = {
+            let obj = object.borrow();
+            (obj.mode, obj.ino)
+        };
+        let stat = Stat64 {
+            st_dev: ROOT_DEV,
+            st_mode: S_IFREG | mode,
+            st_nlink: 1,
+            st_ino: ino,
+            st_blksize: IO_BLOCK_SIZE as i32,
+            ..Default::default()
+        };
+        let of = OpenFile {
+            kind: Kind::Shm { object },
+            offset: 0,
+            flags: status_flags,
+            guest_path: format!("shm:{name}"),
+            stat,
+            nosigpipe: false,
+        };
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: FD_CLOEXEC,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `shm_unlink(name)`: removes a shared-memory name; open descriptors keep
+    /// the object alive until closed.
+    pub fn shm_unlink(&mut self, name: &str) -> Result<(), VfsError> {
+        if name.is_empty() || name.len() > ipc::SHM_NAME_MAX {
+            return Err(err(EINVAL));
+        }
+        match self.shm_objects.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(err(ENOENT)),
+        }
+    }
+
+    /// `ftruncate(fd, length)` for shared-memory objects (host files are on a
+    /// read-only tree and report `EROFS`).
+    pub fn ftruncate(&mut self, fd: i32, length: i64) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::Shm { object } => object.borrow_mut().truncate(length),
+            Kind::Dir(_) => Err(err(EISDIR)),
+            Kind::File(_) => Err(err(EROFS)),
+            _ => Err(err(EINVAL)),
+        }
+    }
+
+    // -- multiplexing readiness --------------------------------------------
+
+    /// Readiness of an open descriptor for `poll`/`select`. Console fds are
+    /// handled in the kernel layer; this only covers VFS descriptors.
+    pub fn poll_fd(&self, fd: i32) -> Result<FdPoll, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) | Kind::Shm { .. } => FdPoll {
+                readable: true,
+                writable: true,
+                hup: false,
+                err: false,
+            },
+            Kind::Pipe { state, writer } => {
+                let pipe = state.borrow();
+                if *writer {
+                    let readers = pipe.readers;
+                    let full = pipe.bytes_available() >= pipe.capacity();
+                    FdPoll {
+                        readable: false,
+                        writable: readers > 0 && !full,
+                        hup: false,
+                        err: readers == 0,
+                    }
+                } else {
+                    let writers = pipe.writers;
+                    let has_data = pipe.bytes_available() > 0;
+                    FdPoll {
+                        readable: has_data || writers == 0,
+                        writable: false,
+                        hup: writers == 0,
+                        err: false,
+                    }
+                }
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow().poll(*index)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => FdPoll::default(),
+        })
+    }
+
     // -- open / close / dup -------------------------------------------------
 
     /// `open(path, flags)`: opens a file, directory, or synthetic device
@@ -817,69 +1363,12 @@ impl Vfs {
                     flags: status_flags,
                     guest_path,
                     stat,
+                    nosigpipe: false,
                 })),
                 fd_flags,
             },
         );
         Ok(fd)
-    }
-
-    /// Creates an anonymous pipe: returns `(read_fd, write_fd)` backed by a
-    /// shared in-memory byte stream.
-    pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
-        let state = Rc::new(RefCell::new(PipeState {
-            buf: VecDeque::new(),
-            readers: 1,
-            writers: 1,
-        }));
-        let ino = 0x7069_7065_0000_0000 | self.next_anon_inode;
-        self.next_anon_inode = self.next_anon_inode.wrapping_add(1);
-        let stat = Stat64 {
-            st_dev: ROOT_DEV,
-            st_mode: S_IFIFO | 0o600,
-            st_nlink: 1,
-            st_ino: ino,
-            st_blksize: IO_BLOCK_SIZE as i32,
-            ..Default::default()
-        };
-        let read_fd = self.alloc_fd_from(FIRST_FD)?;
-        self.fds.insert(
-            read_fd,
-            FdEntry {
-                file: Rc::new(RefCell::new(OpenFile {
-                    kind: Kind::Pipe(PipeEnd {
-                        state: Rc::clone(&state),
-                        write: false,
-                    }),
-                    offset: 0,
-                    flags: O_RDONLY,
-                    guest_path: "/pipe".to_string(),
-                    stat,
-                })),
-                fd_flags: 0,
-            },
-        );
-        let write_fd = match self.alloc_fd_from(FIRST_FD) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.fds.remove(&read_fd);
-                return Err(e);
-            }
-        };
-        self.fds.insert(
-            write_fd,
-            FdEntry {
-                file: Rc::new(RefCell::new(OpenFile {
-                    kind: Kind::Pipe(PipeEnd { state, write: true }),
-                    offset: 0,
-                    flags: O_WRONLY,
-                    guest_path: "/pipe".to_string(),
-                    stat,
-                })),
-                fd_flags: 0,
-            },
-        );
-        Ok((read_fd, write_fd))
     }
 
     /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
@@ -954,39 +1443,25 @@ impl Vfs {
         if offset < 0 {
             return Err(err(EINVAL));
         }
-        if let Kind::Pipe(end) = &of.kind {
-            if !advance {
-                return Err(err(ESPIPE));
-            }
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let mut state = end.state.borrow_mut();
-            let n = buf.len().min(state.buf.len());
-            for slot in &mut buf[..n] {
-                *slot = state.buf.pop_front().expect("pipe byte");
-            }
-            if n == 0 && state.writers > 0 {
-                return Err(err(EAGAIN));
-            }
-            return Ok(n);
-        }
-        match of.read_target() {
-            ReadTarget::Dir => Err(err(EISDIR)),
-            ReadTarget::File => {
+        let source = of.read_source();
+        match source {
+            ReadSource::Dir => Err(err(EISDIR)),
+            ReadSource::File => {
                 if buf.is_empty() {
                     return Ok(0);
                 }
-                let Kind::File(host_file) = &of.kind else {
-                    return Err(err(EIO));
+                let n = match &of.kind {
+                    Kind::File(host_file) => {
+                        read_file_at(host_file, buf, offset as u64).map_err(io_err)?
+                    }
+                    _ => return Err(err(EIO)),
                 };
-                let n = read_file_at(host_file, buf, offset as u64).map_err(io_err)?;
                 if advance {
                     of.offset = of.offset.saturating_add(n as i64);
                 }
                 Ok(n)
             }
-            ReadTarget::Dev(dev) => {
+            ReadSource::Dev(dev) => {
                 drop(of);
                 if buf.is_empty() || dev == DevKind::Null {
                     return Ok(0);
@@ -994,12 +1469,39 @@ impl Vfs {
                 self.fill_dev(dev, buf)?;
                 Ok(buf.len())
             }
-            ReadTarget::Pipe => Err(err(ESPIPE)),
+            ReadSource::Shm(object) => {
+                let n = object.borrow().read_at(offset as u64, buf);
+                if advance {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                Ok(n)
+            }
+            ReadSource::Pipe(state, writer) => {
+                if !advance {
+                    return Err(err(ESPIPE));
+                }
+                if writer {
+                    return Err(err(EBADF));
+                }
+                state.borrow_mut().read(buf)
+            }
+            ReadSource::Socket(endpoint) => {
+                if !advance {
+                    return Err(err(ESPIPE));
+                }
+                match endpoint {
+                    SocketEndpoint::Pair { state, index } => {
+                        state.borrow_mut().read(index, buf)
+                    }
+                    SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                }
+            }
         }
     }
 
     /// `read(fd, buf)`: reads at the descriptor's current offset (advancing
-    /// it) for regular files; synthetic devices ignore offsets.
+    /// it) for regular files and shared-memory objects; synthetic devices,
+    /// pipes and sockets ignore offsets.
     pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
         let offset = {
             let file = self.file_of(fd)?;
@@ -1010,7 +1512,8 @@ impl Vfs {
     }
 
     /// `pread(fd, buf, offset)`: reads at `offset` without changing the
-    /// descriptor's offset. Negative offsets return `EINVAL`.
+    /// descriptor's offset. Negative offsets return `EINVAL`; non-seekable
+    /// descriptors (pipes, sockets) return `ESPIPE`.
     pub fn pread(&mut self, fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, VfsError> {
         if !self.fds.contains_key(&fd) {
             return Err(err(EBADF));
@@ -1021,56 +1524,73 @@ impl Vfs {
         self.read_from(fd, buf, offset, false)
     }
 
-    /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices
-    /// opened for writing; fails with `EBADF` on read-only descriptors and
-    /// `EROFS` for host-backed files.
+    /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices,
+    /// buffers bytes for pipes and sockets, and writes to shared-memory
+    /// objects. Fails with `EBADF` on read-only descriptors and `EROFS` for
+    /// host-backed files.
     pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, VfsError> {
         let file = self.file_of(fd)?;
-        let of = file.borrow();
+        let mut of = file.borrow_mut();
         if of.access_mode() == O_RDONLY {
             return Err(err(EBADF));
         }
-        if let Kind::Pipe(end) = &of.kind {
-            if !end.write {
-                return Err(err(EBADF));
+        let source = of.write_source();
+        match source {
+            WriteSource::Dev => Ok(data.len()),
+            WriteSource::Dir => Err(err(EISDIR)),
+            WriteSource::File => Err(err(EROFS)),
+            WriteSource::Shm(object) => {
+                let mut obj = object.borrow_mut();
+                if of.flags & O_APPEND != 0 {
+                    of.offset = obj.data.len() as i64;
+                }
+                if of.offset < 0 {
+                    return Err(err(EINVAL));
+                }
+                let n = obj.write_at(of.offset as u64, data)?;
+                of.offset = of.offset.saturating_add(n as i64);
+                Ok(n)
             }
-            let mut state = end.state.borrow_mut();
-            if state.readers == 0 {
-                return Err(err(EPIPE));
+            WriteSource::Pipe(state, writer) => {
+                if !writer {
+                    return Err(err(EBADF));
+                }
+                state.borrow_mut().write(data)
             }
-            state.buf.extend(data.iter().copied());
-            return Ok(data.len());
-        }
-        match of.kind {
-            Kind::Dev(_) => Ok(data.len()),
-            Kind::Dir(_) => Err(err(EISDIR)),
-            Kind::File(_) => Err(err(EROFS)),
-            Kind::Pipe(_) => Err(err(EBADF)),
+            WriteSource::Socket(endpoint) => match endpoint {
+                SocketEndpoint::Pair { state, index } => {
+                    state.borrow_mut().write(index, data)
+                }
+                SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+            },
         }
     }
 
     /// `lseek(fd, offset, whence)`: updates and returns the descriptor's
     /// offset (or directory cookie). Directories support `SEEK_SET`/`SEEK_CUR`
-    /// /`SEEK_END` relative to the entry-cookie stream.
+    /// /`SEEK_END` relative to the entry-cookie stream; pipes and sockets
+    /// return `ESPIPE`.
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
         let file = self.file_of(fd)?;
         let mut of = file.borrow_mut();
-        if let Kind::Pipe(_) = &of.kind {
+        if let Kind::Pipe { .. } = &of.kind {
             return Err(err(ESPIPE));
         }
         let size = match &of.kind {
             Kind::Dir(entries) => entries.len() as i64,
+            Kind::Shm { object } => object.borrow().data.len() as i64,
             _ => of.stat.st_size,
         };
         let cur = of.offset;
-        let new = match of.read_target() {
-            ReadTarget::Dev(_) => {
+        let target = of.read_target();
+        let new = match target {
+            ReadTarget::Dev => {
                 return match whence {
                     SEEK_SET | SEEK_CUR | SEEK_END => Ok(0),
                     _ => Err(err(EINVAL)),
                 };
             }
-            ReadTarget::Pipe => return Err(err(ESPIPE)),
+            ReadTarget::Pipe | ReadTarget::Socket => return Err(err(ESPIPE)),
             _ => match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
@@ -1181,9 +1701,38 @@ impl Vfs {
         Ok(self.stat_with_path(path, false)?.stat)
     }
 
-    /// `fstat(fd)`: metadata snapshot of an open descriptor.
+    /// `fstat(fd)`: metadata snapshot of an open descriptor. Pipes report
+    /// `S_IFIFO` with the buffered byte count and 16 KiB `st_blksize`;
+    /// sockets report `S_IFSOCK`; shared-memory objects report the current
+    /// size as a regular file.
     pub fn fstat(&self, fd: i32) -> Result<Stat64, VfsError> {
-        Ok(self.fstat_with_path(fd)?.stat)
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        let mut st = of.stat;
+        match &of.kind {
+            Kind::Pipe { state, .. } => {
+                let pipe = state.borrow();
+                st.st_size = pipe.bytes_available() as i64;
+                st.st_blksize = pipe.capacity() as i32;
+                st.st_ino = inode_of(&format!("pipe:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                st.st_size = state.borrow().readable_bytes(*index) as i64;
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Shm { object } => {
+                let obj = object.borrow();
+                st.st_mode = S_IFREG | obj.mode;
+                st.st_size = obj.data.len() as i64;
+                st.st_blocks = st.st_size.saturating_add(511) / 512;
+                st.st_ino = obj.ino;
+            }
+            _ => {}
+        }
+        Ok(st)
     }
 
     /// `fstatat(dirfd, path, flags)`: supports `AT_SYMLINK_NOFOLLOW`,
@@ -1438,8 +1987,12 @@ impl Vfs {
             }
             F_SETLK | F_SETLKW | F_SETLKWTIMEOUT | F_OFD_SETLK | F_OFD_SETLKW
             | F_OFD_SETLKWTIMEOUT => Ok(0),
-            F_NOCACHE | F_RDAHEAD | F_SETNOSIGPIPE | F_FULLFSYNC | F_SETPROTECTIONCLASS => Ok(0),
-            F_GETNOSIGPIPE => Ok(0),
+            F_SETNOSIGPIPE => {
+                file.borrow_mut().nosigpipe = arg != 0;
+                Ok(0)
+            }
+            F_GETNOSIGPIPE => Ok(i64::from(file.borrow().nosigpipe)),
+            F_NOCACHE | F_RDAHEAD | F_FULLFSYNC | F_SETPROTECTIONCLASS => Ok(0),
             _ => Err(err(EINVAL)),
         }
     }
@@ -1554,6 +2107,26 @@ fn synthetic_dir_stat(guest: &str) -> Stat64 {
         st_nlink: 2,
         st_ino: inode_of(guest),
         st_size: 64,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+fn synthetic_fifo_stat() -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFIFO | 0o600,
+        st_nlink: 1,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+fn synthetic_socket_stat(_sock_type: i32) -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFSOCK | 0o600,
+        st_nlink: 1,
         st_blksize: IO_BLOCK_SIZE as i32,
         ..Default::default()
     }

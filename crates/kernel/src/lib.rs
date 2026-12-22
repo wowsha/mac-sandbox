@@ -36,6 +36,7 @@
 //! conversion is the identity.
 
 pub mod abi;
+pub mod bootstrap;
 pub mod identity;
 pub mod limits;
 pub mod memory;
@@ -46,6 +47,8 @@ mod signals;
 pub mod syscalls;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_ipc;
 #[cfg(test)]
 mod tests_sysctlcs;
 mod thread;
@@ -60,6 +63,7 @@ pub use crate::abi::{
     ENOTSUP, EPERM, EPIPE, ERANGE, EROFS, ESRCH, ETIMEDOUT, SYS_EXIT, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_READ, SYS_WRITE,
 };
+pub use crate::bootstrap::BootstrapRegistry;
 pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{GuestMemory, MemoryError};
@@ -145,6 +149,9 @@ pub struct Kernel {
     pub signals: SignalState,
     /// Synthetic Mach port names handed out to the guest.
     pub ports: PortTable,
+    /// Mach bootstrap name-service registry (bootstrap_register/look_up/
+    /// check_in and MIG dispatch shapes, per user/session scope).
+    pub bootstrap: BootstrapRegistry,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
     /// Optional host-backed read-only VFS. Descriptors 0/1/2 stay console;
@@ -209,6 +216,7 @@ impl Kernel {
             thread: ThreadState::default(),
             signals: SignalState::default(),
             ports: PortTable::new(),
+            bootstrap: BootstrapRegistry::new(),
             limits: limits::default_limits(),
             vfs: None,
             shared_region_base: None,
@@ -257,6 +265,12 @@ impl Kernel {
     /// Current guest working directory in the attached VFS, if any.
     pub fn getcwd(&self) -> Option<&str> {
         self.vfs.as_ref().map(|vfs| vfs.getcwd())
+    }
+
+    /// Bootstrap namespace scope for the synthetic process (current uid,
+    /// session 0 until sessions are modelled).
+    pub fn bootstrap_scope(&self) -> bootstrap::BootstrapScope {
+        bootstrap::BootstrapScope::new(self.uid, 0)
     }
 
     /// Maps every segment of a Mach-O image into guest memory.

@@ -1,0 +1,646 @@
+//! IPC and multiplexing syscalls: pipes (42), POSIX shared memory
+//! (`shm_open` 266 / `shm_unlink` 267 / `ftruncate` 201), local sockets
+//! (`socket` 97, `socketpair` 135, `shutdown` 134, `getsockopt` 118,
+//! `setsockopt` 105), and `select` (93) / `pselect` (394) / `poll` (230).
+//!
+//! Pipes, socket pairs and shared-memory objects live in the [`Vfs`]
+//! descriptor table so they share fd numbers, `dup`/`dup2`, `fcntl`, `fstat`
+//! and `close` with host-backed files.
+//!
+//! Multiplexing never blocks indefinitely: because the kernel is
+//! single-threaded nothing can change descriptor readiness while a syscall
+//! waits, so a timed wait sleeps at most [`MAX_POLL_WAIT`] (100 ms) and then
+//! reports timeout (`0`), and a negative/infinite timeout returns `0`
+//! immediately. This is documented behavior, not a hang.
+//!
+//! [`Vfs`]: macsandbox_vfs::Vfs
+
+use std::time::Duration;
+
+use macsandbox_arch::GuestState;
+use macsandbox_vfs::ipc::FdPoll;
+
+use super::{return_error, return_value, return_value2};
+use crate::abi::*;
+use crate::limits::RLIMIT_NOFILE;
+use crate::{GuestMemory, Kernel};
+
+/// Upper bound on how long `select`/`poll` ever sleeps before reporting a
+/// timeout (single-threaded kernel: no other guest code can run meanwhile).
+const MAX_POLL_WAIT: Duration = Duration::from_millis(100);
+
+fn le_i32(bytes: &[u8], offset: usize) -> i32 {
+    let mut b = [0u8; 4];
+    if let Some(src) = bytes.get(offset..offset + 4) {
+        b.copy_from_slice(src);
+    }
+    i32::from_le_bytes(b)
+}
+
+fn le_i64(bytes: &[u8], offset: usize) -> i64 {
+    let mut b = [0u8; 8];
+    if let Some(src) = bytes.get(offset..offset + 8) {
+        b.copy_from_slice(src);
+    }
+    i64::from_le_bytes(b)
+}
+
+fn read_fd_set(memory: &GuestMemory, ptr: u64, words: usize) -> Result<Vec<u32>, u64> {
+    if words == 0 || ptr == 0 {
+        return Ok(vec![0u32; words]);
+    }
+    let len = words * 4;
+    let Some(bytes) = memory.read_bytes(ptr, len) else {
+        return Err(EFAULT);
+    };
+    let mut out = Vec::with_capacity(words);
+    for chunk in bytes.as_chunks::<4>().0 {
+        out.push(u32::from_le_bytes(*chunk));
+    }
+    Ok(out)
+}
+
+fn write_fd_set(memory: &mut GuestMemory, ptr: u64, words: &[u32]) -> Result<(), u64> {
+    if words.is_empty() || ptr == 0 {
+        return Ok(());
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    if memory.write_bytes(ptr, &bytes) {
+        Ok(())
+    } else {
+        Err(EFAULT)
+    }
+}
+
+/// `struct timeval` on LP64 Darwin: `{ i64 tv_sec; i32 tv_usec; }` padded to 16.
+fn read_timeval(memory: &GuestMemory, ptr: u64) -> Result<Option<Duration>, u64> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = memory.read_bytes(ptr, 16) else {
+        return Err(EFAULT);
+    };
+    let sec = le_i64(bytes, 0);
+    let usec = le_i32(bytes, 8);
+    if sec < 0 || !(0..1_000_000).contains(&usec) {
+        return Err(EINVAL);
+    }
+    Ok(Some(Duration::new(
+        sec as u64,
+        usec.unsigned_abs() * 1000,
+    )))
+}
+
+/// `struct timespec` on LP64 Darwin: `{ i64 tv_sec; i64 tv_nsec; }`.
+fn read_timespec(memory: &GuestMemory, ptr: u64) -> Result<Option<Duration>, u64> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = memory.read_bytes(ptr, 16) else {
+        return Err(EFAULT);
+    };
+    let sec = le_i64(bytes, 0);
+    let nsec = le_i64(bytes, 8);
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL);
+    }
+    Ok(Some(Duration::new(sec as u64, nsec as u32)))
+}
+
+fn sleep_brief(timeout: Option<Duration>) {
+    if let Some(duration) = timeout
+        && !duration.is_zero()
+    {
+        std::thread::sleep(duration.min(MAX_POLL_WAIT));
+    }
+}
+
+type SelectScan = (Vec<u32>, Vec<u32>, Vec<u32>, usize);
+
+impl Kernel {
+    // -- shared helper ------------------------------------------------------
+
+    /// Readiness of a console or VFS descriptor. Returns `None` when the
+    /// descriptor does not exist (closed / out of range).
+    fn fd_poll(&self, fd: i32) -> Option<FdPoll> {
+        if fd < 0 {
+            return None;
+        }
+        if fd < 3 {
+            return Some(FdPoll {
+                readable: fd == 0,
+                writable: fd == 1 || fd == 2,
+                hup: false,
+                err: false,
+            });
+        }
+        let vfs = self.vfs.as_ref()?;
+        vfs.poll_fd(fd).ok()
+    }
+
+    fn vfs_socket_fd(&self, fd: i32) -> Result<(), u64> {
+        if fd < 0 {
+            return Err(EBADF);
+        }
+        if fd < 3 {
+            return Err(ENOTSOCK);
+        }
+        let open = self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd));
+        if open {
+            Ok(())
+        } else {
+            Err(EBADF)
+        }
+    }
+
+    // -- pipe ---------------------------------------------------------------
+
+    /// `pipe(42)`: Darwin's `pipe` syscall takes no arguments and returns the
+    /// two descriptors as a two-word result in `x0` (read end) and `x1`
+    /// (write end); libSystem's `___pipe` wrapper stores them into `fds[2]`.
+    pub(crate) fn sys_pipe(&mut self, state: &mut GuestState) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(SYS_PIPE, state);
+            return;
+        }
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => Some(vfs.pipe()),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Some(Ok((rfd, wfd))) => {
+                return_value2(state, rfd as u32 as u64, wfd as u32 as u64);
+            }
+            Some(Err(e)) => return_error(state, e.errno()),
+            None => return_error(state, EBADF),
+        }
+    }
+
+    // -- shared memory ------------------------------------------------------
+
+    /// `shm_open(266)`: `(name, oflag, mode)`.
+    pub(crate) fn sys_shm_open(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(number, state);
+            return;
+        }
+        let name = match self.read_guest_path(state.x[0]) {
+            Ok(name) => name,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let oflag = state.x[1] as i32;
+        let mode = state.x[2] as i32;
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.shm_open(&name, oflag, mode),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(fd) => return_value(state, fd as u64),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `shm_unlink(267)`: `(name)`.
+    pub(crate) fn sys_shm_unlink(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(number, state);
+            return;
+        }
+        let name = match self.read_guest_path(state.x[0]) {
+            Ok(name) => name,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.shm_unlink(&name),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `ftruncate(201)`: `(fd, length)`. Supports POSIX shared-memory objects;
+    /// host-backed files are read-only (`EROFS`).
+    pub(crate) fn sys_ftruncate(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        let length = state.x[1] as i64;
+        if fd < 0 {
+            return_error(state, EBADF);
+            return;
+        }
+        if fd < 3 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.ftruncate(fd, length),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    // -- sockets ------------------------------------------------------------
+
+    /// `socket(97)`: `(domain, type, protocol)`. Only `AF_UNIX` stream and
+    /// datagram sockets are created (unconnected); other domains return
+    /// `EAFNOSUPPORT`.
+    pub(crate) fn sys_socket(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(number, state);
+            return;
+        }
+        let domain = state.x[0] as i32;
+        let sock_type = state.x[1] as i32;
+        let protocol = state.x[2] as i32;
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.socket(domain, sock_type, protocol),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(fd) => return_value(state, fd as u64),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `socketpair(135)`: `(domain, type, protocol, int sv[2])`.
+    pub(crate) fn sys_socketpair(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(number, state);
+            return;
+        }
+        let domain = state.x[0] as i32;
+        let sock_type = state.x[1] as i32;
+        let protocol = state.x[2] as i32;
+        let sv_ptr = state.x[3];
+        if !self.memory.is_mapped(sv_ptr, 8) {
+            return_error(state, EFAULT);
+            return;
+        }
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.socketpair(domain, sock_type, protocol),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok((fd0, fd1)) => {
+                let mut bytes = [0u8; 8];
+                bytes[0..4].copy_from_slice(&fd0.to_le_bytes());
+                bytes[4..8].copy_from_slice(&fd1.to_le_bytes());
+                if self.memory.write_bytes(sv_ptr, &bytes) {
+                    return_value(state, 0);
+                } else {
+                    if let Some(vfs) = self.vfs.as_mut() {
+                        let _ = vfs.close(fd0);
+                        let _ = vfs.close(fd1);
+                    }
+                    return_error(state, EFAULT);
+                }
+            }
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `shutdown(134)`: `(socket, how)`.
+    pub(crate) fn sys_shutdown(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        let how = state.x[1] as i32;
+        if let Err(e) = self.vfs_socket_fd(fd) {
+            return_error(state, e);
+            return;
+        }
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.shutdown(fd, how),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `setsockopt(105)`: `(socket, level, name, val, valsize)`.
+    pub(crate) fn sys_setsockopt(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        let level = state.x[1] as i32;
+        let name = state.x[2] as i32;
+        let val_ptr = state.x[3];
+        let valsize = state.x[4] as u32 as usize;
+        if let Err(e) = self.vfs_socket_fd(fd) {
+            return_error(state, e);
+            return;
+        }
+        if valsize > 256 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let value = if valsize == 0 {
+            Vec::new()
+        } else {
+            match self.memory.read_bytes(val_ptr, valsize) {
+                Some(bytes) => bytes.to_vec(),
+                None => {
+                    return_error(state, EFAULT);
+                    return;
+                }
+            }
+        };
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.setsockopt(fd, level, name, &value),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
+    }
+
+    /// `getsockopt(118)`: `(socket, level, name, val, socklen_t *avalsize)`.
+    pub(crate) fn sys_getsockopt(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        let level = state.x[1] as i32;
+        let name = state.x[2] as i32;
+        let val_ptr = state.x[3];
+        let valsize_ptr = state.x[4];
+        if let Err(e) = self.vfs_socket_fd(fd) {
+            return_error(state, e);
+            return;
+        }
+        let Some(valsize) = self.memory.read_u32(valsize_ptr) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.getsockopt_i32(fd, level, name, valsize as usize),
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        let val = match result {
+            Ok(val) => val,
+            Err(e) => {
+                return_error(state, e.errno());
+                return;
+            }
+        };
+        if !self.memory.write_u32(val_ptr, val as u32) {
+            return_error(state, EFAULT);
+            return;
+        }
+        if !self.memory.write_u32(valsize_ptr, 4) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
+    // -- select / pselect / poll -------------------------------------------
+
+    /// Reads one of the three fd_sets and evaluates readiness. Returns the
+    /// number of ready bits, or an errno (including `EBADF` for a bit naming
+    /// a closed descriptor).
+    fn select_scan(
+        &self,
+        nfds: usize,
+        reads: &[u32],
+        writes: &[u32],
+        excepts: &[u32],
+    ) -> Result<SelectScan, u64> {
+        let words = nfds.div_ceil(32);
+        let mut read_out = vec![0u32; words];
+        let mut write_out = vec![0u32; words];
+        let except_out = vec![0u32; words];
+        let mut count = 0usize;
+        for word in 0..words {
+            let base = word * 32;
+            for bit in 0..32 {
+                let fd_index = base + bit;
+                if fd_index >= nfds {
+                    break;
+                }
+                let mask = 1u32 << bit;
+                let want_read = reads.get(word).is_some_and(|w| w & mask != 0);
+                let want_write = writes.get(word).is_some_and(|w| w & mask != 0);
+                let want_except = excepts.get(word).is_some_and(|w| w & mask != 0);
+                if !want_read && !want_write && !want_except {
+                    continue;
+                }
+                let fd = fd_index as i32;
+                let Some(poll) = self.fd_poll(fd) else {
+                    return Err(EBADF);
+                };
+                if want_read && poll.readable {
+                    read_out[word] |= mask;
+                    count += 1;
+                }
+                if want_write && poll.writable {
+                    write_out[word] |= mask;
+                    count += 1;
+                }
+                // Exceptional conditions (OOB data) are never reported.
+                let _ = want_except;
+            }
+        }
+        Ok((read_out, write_out, except_out, count))
+    }
+
+    fn sys_select_common(
+        &mut self,
+        state: &mut GuestState,
+        is_pselect: bool,
+    ) {
+        let nfds_raw = state.x[0] as i32;
+        let in_ptr = state.x[1];
+        let out_ptr = state.x[2];
+        let ex_ptr = state.x[3];
+        if nfds_raw < 0 || nfds_raw as usize > FD_SETSIZE {
+            return_error(state, EINVAL);
+            return;
+        }
+        let nfds = nfds_raw as usize;
+        let timeout = if is_pselect {
+            match read_timespec(&self.memory, state.x[4]) {
+                Ok(t) => t,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            }
+        } else {
+            match read_timeval(&self.memory, state.x[4]) {
+                Ok(t) => t,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            }
+        };
+        if is_pselect && state.x[5] != 0 && self.memory.read_u32(state.x[5]).is_none() {
+            return_error(state, EFAULT);
+            return;
+        }
+        let words = nfds.div_ceil(32);
+        let reads = match read_fd_set(&self.memory, in_ptr, words) {
+            Ok(v) => v,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let writes = match read_fd_set(&self.memory, out_ptr, words) {
+            Ok(v) => v,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let excepts = match read_fd_set(&self.memory, ex_ptr, words) {
+            Ok(v) => v,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let (read_out, write_out, except_out, count) =
+            match self.select_scan(nfds, &reads, &writes, &excepts) {
+                Ok(result) => result,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            };
+        if count == 0 && timeout.is_some() {
+            sleep_brief(timeout);
+        }
+        if let Err(e) = write_fd_set(&mut self.memory, in_ptr, &read_out)
+            .and_then(|()| write_fd_set(&mut self.memory, out_ptr, &write_out))
+            .and_then(|()| write_fd_set(&mut self.memory, ex_ptr, &except_out))
+        {
+            return_error(state, e);
+            return;
+        }
+        return_value(state, count as u64);
+    }
+
+    /// `select(93)` / `select_nocancel(407)`.
+    pub(crate) fn sys_select(&mut self, state: &mut GuestState) {
+        self.sys_select_common(state, false);
+    }
+
+    /// `pselect(394)` / `pselect_nocancel(395)`.
+    pub(crate) fn sys_pselect(&mut self, state: &mut GuestState) {
+        self.sys_select_common(state, true);
+    }
+
+    /// `poll(230)` / `poll_nocancel(417)`:
+    /// `(struct pollfd *fds, nfds_t nfds, int timeout_ms)`.
+    pub(crate) fn sys_poll(&mut self, state: &mut GuestState) {
+        let fds_ptr = state.x[0];
+        let nfds = state.x[1] as u32 as usize;
+        let timeout_ms = state.x[2] as i32;
+
+        // XNU rejects nfds above the per-process limit (at least FD_SETSIZE
+        // entries are always allowed for non-root callers).
+        let nofile = self.limits[RLIMIT_NOFILE].cur as usize;
+        let limit = nofile.max(FD_SETSIZE);
+        if nfds > limit {
+            return_error(state, EINVAL);
+            return;
+        }
+        let bytes_len = nfds.saturating_mul(8);
+        if nfds > 0 && !self.memory.is_mapped(fds_ptr, bytes_len) {
+            return_error(state, EFAULT);
+            return;
+        }
+        let mut bytes = if bytes_len == 0 {
+            Vec::new()
+        } else {
+            match self.memory.read_bytes(fds_ptr, bytes_len) {
+                Some(b) => b.to_vec(),
+                None => {
+                    return_error(state, EFAULT);
+                    return;
+                }
+            }
+        };
+        let mut count = 0usize;
+        for i in 0..nfds {
+            let off = i * 8;
+            let fd = le_i32(&bytes, off);
+            let events = i16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
+            let mut revents: i16 = 0;
+            if fd >= 0 {
+                match self.fd_poll(fd) {
+                    None => {
+                        revents |= POLLNVAL;
+                        count += 1;
+                    }
+                    Some(poll) => {
+                        if poll.readable
+                            && events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND) != 0
+                        {
+                            revents |= events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND);
+                        }
+                        if poll.writable && events & (POLLOUT | POLLWRBAND) != 0 {
+                            revents |= events & (POLLOUT | POLLWRBAND);
+                        }
+                        if poll.err {
+                            revents |= POLLERR;
+                        }
+                        if poll.hup {
+                            revents |= POLLHUP;
+                        }
+                        if revents != 0 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            bytes[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
+        }
+        if count == 0 && timeout_ms > 0 {
+            sleep_brief(Some(Duration::from_millis(timeout_ms as u64)));
+        }
+        if nfds > 0 && !self.memory.write_bytes(fds_ptr, &bytes) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, count as u64);
+    }
+}

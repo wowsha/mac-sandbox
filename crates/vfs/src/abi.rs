@@ -548,3 +548,30 @@ pub fn encode_dirent64(ino: u64, seekoff: u64, dtype: u8, name: &[u8], out: &mut
 pub const GETDIRENTRIES64_EXTENDED_BUFSIZE: usize = 1024;
 /// Flag written into the trailing 4 bytes of an extended buffer at EOF.
 pub const GETDIRENTRIES64_EOF: u32 = 1 << 0;
+
+// ---------------------------------------------------------------------------
+// Sockets (bsd/sys/socket.h) — local-domain subset only
+// ---------------------------------------------------------------------------
+
+pub const AF_UNIX: i32 = 1;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+
+pub const SOL_SOCKET: i32 = 0xffff;
+pub const SO_REUSEADDR: i32 = 0x0004;
+pub const SO_KEEPALIVE: i32 = 0x0008;
+pub const SO_BROADCAST: i32 = 0x0020;
+pub const SO_LINGER: i32 = 0x0080;
+pub const SO_OOBINLINE: i32 = 0x0100;
+pub const SO_REUSEPORT: i32 = 0x0200;
+pub const SO_SNDBUF: i32 = 0x1001;
+pub const SO_RCVBUF: i32 = 0x1002;
+pub const SO_SNDTIMEO: i32 = 0x1005;
+pub const SO_RCVTIMEO: i32 = 0x1006;
+pub const SO_ERROR: i32 = 0x1007;
+pub const SO_TYPE: i32 = 0x1008;
+pub const SO_NOSIGPIPE: i32 = 0x1022;
+
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;

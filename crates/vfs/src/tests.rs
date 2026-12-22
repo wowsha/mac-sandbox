@@ -1070,3 +1070,124 @@ fn synthetic_devices() {
     assert_eq!(err_of(vfs.stat("/dev/null/child")), ENOTDIR);
     assert_eq!(err_of(vfs.readlink("/dev/null", &mut buf)), EINVAL);
 }
+
+#[test]
+fn pipes_socketpairs_shm_and_poll_readiness() {
+    let tree = TempTree::new();
+    let mut vfs = tree.vfs();
+
+    // Pipe: read/write, capacity, EOF/EPIPE, fstat and poll readiness.
+    let (r, w) = vfs.pipe().expect("pipe");
+    assert_eq!((r, w), (3, 4));
+    assert_eq!(vfs.write(w, b"abc").unwrap(), 3);
+    assert_eq!(vfs.fionread(r).unwrap(), 3);
+    assert_eq!(vfs.fstat(r).unwrap().st_mode & S_IFMT, S_IFIFO);
+    assert!(vfs.fd_path(r).is_none());
+    let mut buf = [0u8; 8];
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"abc");
+    assert_eq!(err_of(vfs.read(r, &mut buf)), EAGAIN);
+    assert_eq!(err_of(vfs.write(r, b"x")), EBADF);
+    assert_eq!(err_of(vfs.pread(r, &mut buf, 0)), ESPIPE);
+    assert_eq!(err_of(vfs.lseek(r, 0, SEEK_SET)), ESPIPE);
+    let rp = vfs.poll_fd(r).unwrap();
+    assert!(!rp.readable && !rp.writable);
+    let wp = vfs.poll_fd(w).unwrap();
+    assert!(wp.writable);
+    vfs.set_nonblock(r, true).unwrap();
+    assert_ne!(vfs.fcntl(r, F_GETFL, 0).unwrap() as i32 & O_NONBLOCK, 0);
+    vfs.set_nonblock(r, false).unwrap();
+    assert_eq!(vfs.fcntl(r, F_SETNOSIGPIPE, 1).unwrap(), 0);
+    assert_eq!(vfs.fcntl(r, F_GETNOSIGPIPE, 0).unwrap(), 1);
+    let dup = vfs.dup(w).unwrap();
+    vfs.close(w).unwrap();
+    assert_eq!(err_of(vfs.read(r, &mut buf)), EAGAIN);
+    assert_eq!(vfs.write(dup, b"xy").unwrap(), 2);
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 2);
+    vfs.close(dup).unwrap();
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 0);
+    let rp = vfs.poll_fd(r).unwrap();
+    assert!(rp.readable && rp.hup);
+    vfs.close(r).unwrap();
+    let (r2, w2) = vfs.pipe().unwrap();
+    vfs.close(r2).unwrap();
+    assert_eq!(err_of(vfs.write(w2, b"x")), EPIPE);
+    vfs.close(w2).unwrap();
+
+    // Socket pair stream semantics and unconnected socket().
+    let (s0, s1) = vfs.socketpair(AF_UNIX, SOCK_STREAM, 0).expect("pair");
+    assert_eq!(vfs.socket_type(s0).unwrap().unwrap().wire(), SOCK_STREAM);
+    assert_eq!(vfs.write(s0, b"hi").unwrap(), 2);
+    assert_eq!(vfs.read(s1, &mut buf).unwrap(), 2);
+    assert_eq!(err_of(vfs.read(s1, &mut buf)), EAGAIN);
+    let sp = vfs.poll_fd(s0).unwrap();
+    assert!(sp.writable && !sp.readable);
+    vfs.shutdown(s1, SHUT_WR).unwrap();
+    assert_eq!(vfs.read(s0, &mut buf).unwrap(), 0);
+    assert_eq!(err_of(vfs.write(s1, b"x")), EPIPE);
+    vfs.close(s0).unwrap();
+    assert_eq!(err_of(vfs.write(s1, b"x")), EPIPE);
+    vfs.close(s1).unwrap();
+
+    let (d0, d1) = vfs.socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    assert_eq!(vfs.write(d0, b"one").unwrap(), 3);
+    assert_eq!(vfs.write(d0, b"two").unwrap(), 3);
+    assert_eq!(vfs.read(d1, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"one");
+    assert_eq!(vfs.read(d1, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"two");
+    vfs.close(d0).unwrap();
+    vfs.close(d1).unwrap();
+    let (rfd, _wfd) = vfs.pipe().unwrap();
+    vfs.close(rfd).unwrap();
+    vfs.close(_wfd).unwrap();
+
+    let sock = vfs.socket(AF_UNIX, SOCK_DGRAM, 0).expect("socket");
+    assert_eq!(err_of(vfs.read(sock, &mut buf)), ENOTCONN);
+    assert_eq!(
+        vfs.getsockopt_i32(sock, SOL_SOCKET, SO_TYPE, 4).unwrap(),
+        SOCK_DGRAM
+    );
+    assert_eq!(err_of(vfs.shutdown(sock, SHUT_RD)), ENOTCONN);
+    assert_eq!(
+        err_of(vfs.socket(2, SOCK_STREAM, 0)),
+        EAFNOSUPPORT
+    );
+    assert_eq!(
+        err_of(vfs.socketpair(AF_UNIX, 99, 0)),
+        EPROTOTYPE
+    );
+    vfs.close(sock).unwrap();
+
+    // Shared memory: create/open/excl/trunc/ftruncate/write/mmap_read/unlink.
+    assert_eq!(err_of(vfs.shm_open("/x", O_RDONLY, 0)), ENOENT);
+    let fd = vfs.shm_open("/x", O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
+    assert_eq!(vfs.fcntl(fd, F_GETFD, 0).unwrap() as u32, FD_CLOEXEC);
+    assert_eq!(fd_err(vfs.shm_open("/x", O_RDWR | O_CREAT | O_EXCL, 0o600)), EEXIST);
+    let fd2 = vfs.shm_open("/x", O_RDWR, 0).unwrap();
+    vfs.ftruncate(fd, 0x4000).unwrap();
+    assert_eq!(vfs.write(fd, b"shared").unwrap(), 6);
+    let mut six = [0u8; 6];
+    assert_eq!(vfs.pread(fd2, &mut six, 0).unwrap(), 6);
+    assert_eq!(&six, b"shared");
+    let mut mapped = vec![0u8; 0x4000];
+    assert_eq!(vfs.mmap_read(fd, 0, &mut mapped).unwrap(), 0x4000);
+    assert_eq!(&mapped[..6], b"shared");
+    assert_eq!(vfs.fstat(fd).unwrap().st_size, 0x4000);
+    assert!(vfs.poll_fd(fd).unwrap().readable);
+    let trunc = vfs.shm_open("/x", O_RDWR | O_TRUNC, 0).unwrap();
+    assert_eq!(vfs.fstat(trunc).unwrap().st_size, 0);
+    vfs.close(trunc).unwrap();
+    vfs.shm_unlink("/x").unwrap();
+    assert_eq!(err_of(vfs.shm_unlink("/x")), ENOENT);
+    assert_eq!(err_of(vfs.shm_open("/x", O_RDONLY, 0)), ENOENT);
+    assert_eq!(err_of(vfs.ftruncate(fd, -1)), EINVAL);
+    assert_eq!(&six[..1], b"s");
+    vfs.close(fd2).unwrap();
+    vfs.close(fd).unwrap();
+    assert_eq!(err_of(vfs.shm_open("", O_CREAT | O_RDWR, 0o600)), EINVAL);
+    assert_eq!(
+        err_of(vfs.shm_open(&"a".repeat(32), O_CREAT | O_RDWR, 0o600)),
+        ENAMETOOLONG
+    );
+}

@@ -1228,12 +1228,13 @@ fn bsd_mmap_anon_map_jit_fixed_protect_munmap_madvise() {
     );
     assert_err(&state, EINVAL);
 
-    // File-backed mmap is not implemented: ENOSYS and counted.
+    // File-backed mmap without a VFS has no open file descriptor.
     let (_, state) = call_bsd(&mut kernel, SYS_MMAP, &[0, 0x4000, 3, MAP_PRIVATE, 3, 0]);
-    assert_err(&state, ENOSYS);
-    assert_eq!(
-        kernel.unimplemented_syscalls().get("mmap(file-backed)"),
-        Some(&1)
+    assert_err(&state, EBADF);
+    assert!(
+        !kernel
+            .unimplemented_syscalls()
+            .contains_key("mmap(file-backed)")
     );
 }
 
@@ -3771,12 +3772,19 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     assert_ok(&state, 0);
     assert_eq!(read_u32_guest(&kernel, buf), 0);
 
-    // shm_open / shm_unlink: missing read-only segment is ENOENT, creating EROFS.
+    // shm_open / shm_unlink: POSIX shared memory is in-memory; creating a
+    // new object succeeds with a descriptor, a missing name is ENOENT.
     let shm = put_cstr(&mut kernel, b"com.apple.test");
     let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[shm, 0, 0]);
     assert_err(&state, ENOENT);
     let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[shm, vabi::O_CREAT as u64, 0o600]);
-    assert_err(&state, EROFS);
+    assert!(!state.carry(), "shm_open failed: {state:?}");
+    let shm_fd = state.x[0];
+    assert!(shm_fd >= 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_UNLINK, &[shm]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[shm_fd]);
+    assert_ok(&state, 0);
     let (_, state) = call_bsd(&mut kernel, SYS_SHM_UNLINK, &[shm]);
     assert_err(&state, ENOENT);
     let empty = put_cstr(&mut kernel, b"");
@@ -3830,12 +3838,13 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
 fn pipe_round_trip_and_eof() {
     let tree = VfsTree::new();
     let mut kernel = tree.kernel();
-    let fds = map_scratch(&mut kernel, 0x4000);
+    let _fds = map_scratch(&mut kernel, 0x4000);
     let buf = map_scratch(&mut kernel, 0x4000);
-    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[fds]);
-    assert_ok(&state, 0);
-    let read_fd = read_i32_guest(&kernel, fds) as u64;
-    let write_fd = read_i32_guest(&kernel, fds + 4) as u64;
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let read_fd = state.x[0];
+    let write_fd = state.x[1];
+    assert!(read_fd >= 3 && write_fd >= 3);
     assert_ne!(read_fd, write_fd);
 
     write_guest(&mut kernel, buf, b"pipe-data");

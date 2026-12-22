@@ -70,10 +70,6 @@ impl Kernel {
                 self.sys_dup(state);
                 SyscallOutcome::Continue
             }
-            SYS_PIPE => {
-                self.sys_pipe(state);
-                SyscallOutcome::Continue
-            }
             SYS_DUP2 => {
                 self.sys_dup2(state);
                 SyscallOutcome::Continue
@@ -194,14 +190,6 @@ impl Kernel {
                 self.sys_fsgetpath(state);
                 SyscallOutcome::Continue
             }
-            SYS_SHM_OPEN => {
-                self.sys_shm_open(state);
-                SyscallOutcome::Continue
-            }
-            SYS_SHM_UNLINK => {
-                self.sys_shm_unlink(state);
-                SyscallOutcome::Continue
-            }
             SYS_MKDIR | SYS_MKDIRAT => {
                 self.sys_readonly_mkdir(state, number);
                 SyscallOutcome::Continue
@@ -217,8 +205,58 @@ impl Kernel {
                 self.sys_readonly_pair_mutation(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_FCHMOD | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES | SYS_FTRUNCATE => {
+            SYS_FCHMOD | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES => {
                 self.sys_readonly_fd_mutation(state);
+                SyscallOutcome::Continue
+            }
+
+            // -- pipes, shared memory, sockets, multiplexing (ipc.rs) --
+            SYS_PIPE => {
+                self.sys_pipe(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_OPEN => {
+                self.sys_shm_open(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_UNLINK => {
+                self.sys_shm_unlink(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_FTRUNCATE => {
+                self.sys_ftruncate(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SOCKET => {
+                self.sys_socket(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SOCKETPAIR => {
+                self.sys_socketpair(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SHUTDOWN => {
+                self.sys_shutdown(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETSOCKOPT => {
+                self.sys_setsockopt(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETSOCKOPT => {
+                self.sys_getsockopt(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SELECT | SYS_SELECT_NOCANCEL => {
+                self.sys_select(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSELECT | SYS_PSELECT_NOCANCEL => {
+                self.sys_pselect(state);
+                SyscallOutcome::Continue
+            }
+            SYS_POLL | SYS_POLL_NOCANCEL => {
+                self.sys_poll(state);
                 SyscallOutcome::Continue
             }
 
@@ -321,6 +359,14 @@ impl Kernel {
             }
             SYS_MADVISE => {
                 self.sys_madvise(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MINCORE => {
+                self.sys_mincore(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
+                self.sys_msync(state);
                 SyscallOutcome::Continue
             }
 

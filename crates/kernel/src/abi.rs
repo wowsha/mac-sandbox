@@ -65,7 +65,24 @@ pub const SYS_MADVISE: u16 = 75;
 pub const SYS_GETDTABLESIZE: u16 = 89;
 pub const SYS_DUP2: u16 = 90;
 pub const SYS_FCNTL: u16 = 92;
+pub const SYS_SELECT: u16 = 93;
 pub const SYS_FSYNC: u16 = 95;
+pub const SYS_SOCKET: u16 = 97;
+pub const SYS_SETSOCKOPT: u16 = 105;
+pub const SYS_GETSOCKOPT: u16 = 118;
+pub const SYS_SHUTDOWN: u16 = 134;
+pub const SYS_SOCKETPAIR: u16 = 135;
+pub const SYS_MSYNC: u16 = 65;
+pub const SYS_MINCORE: u16 = 78;
+pub const SYS_MSYNC_NOCANCEL: u16 = 405;
+pub const SYS_SELECT_NOCANCEL: u16 = 407;
+pub const SYS_POLL: u16 = 230;
+pub const SYS_POLL_NOCANCEL: u16 = 417;
+pub const SYS_PSELECT: u16 = 394;
+pub const SYS_PSELECT_NOCANCEL: u16 = 395;
+pub const SYS_FTRUNCATE: u16 = 201;
+pub const SYS_SHM_OPEN: u16 = 266;
+pub const SYS_SHM_UNLINK: u16 = 267;
 pub const SYS_GETTIMEOFDAY: u16 = 116;
 pub const SYS_GETRUSAGE: u16 = 117;
 pub const SYS_SETREUID: u16 = 126;
@@ -165,13 +182,10 @@ pub const SYS_FUTIMES: u16 = 139;
 pub const SYS_FCHMOD: u16 = 124;
 pub const SYS_FCHOWN: u16 = 123;
 pub const SYS_TRUNCATE: u16 = 200;
-pub const SYS_FTRUNCATE: u16 = 201;
 pub const SYS_GETATTRLIST: u16 = 220;
 pub const SYS_SETATTRLIST: u16 = 221;
 pub const SYS_FGETATTRLIST: u16 = 228;
 pub const SYS_FSETATTRLIST: u16 = 229;
-pub const SYS_SHM_OPEN: u16 = 266;
-pub const SYS_SHM_UNLINK: u16 = 267;
 pub const SYS_LCHOWN: u16 = 364;
 pub const SYS_FSGETPATH: u16 = 427;
 pub const SYS_RENAMEAT: u16 = 465;
@@ -264,9 +278,11 @@ pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
 pub const EBUSY: u64 = 16;
 pub const EEXIST: u64 = 17;
+pub const ENODEV: u64 = 19;
 pub const ENOTDIR: u64 = 20;
 pub const EISDIR: u64 = 21;
 pub const EINVAL: u64 = 22;
+pub const ENFILE: u64 = 23;
 pub const EMFILE: u64 = 24;
 pub const ENOTTY: u64 = 25;
 pub const EFBIG: u64 = 27;
@@ -276,7 +292,20 @@ pub const EROFS: u64 = 30;
 pub const EPIPE: u64 = 32;
 pub const ERANGE: u64 = 34;
 pub const EAGAIN: u64 = 35;
+pub const EINPROGRESS: u64 = 36;
+pub const EALREADY: u64 = 37;
+pub const ENOTSOCK: u64 = 38;
+pub const EMSGSIZE: u64 = 40;
+pub const EPROTOTYPE: u64 = 41;
+pub const ENOPROTOOPT: u64 = 42;
+pub const EPROTONOSUPPORT: u64 = 43;
+pub const ESOCKTNOSUPPORT: u64 = 44;
 pub const ENOTSUP: u64 = 45;
+pub const EAFNOSUPPORT: u64 = 47;
+pub const EISCONN: u64 = 56;
+pub const ENOTCONN: u64 = 57;
+pub const ESHUTDOWN: u64 = 58;
+pub const ECONNREFUSED: u64 = 61;
 pub const ETIMEDOUT: u64 = 60;
 pub const ELOOP: u64 = 62;
 pub const ENAMETOOLONG: u64 = 63;
@@ -304,9 +333,11 @@ pub fn errno_name(errno: u64) -> &'static str {
         EFAULT => "EFAULT",
         EBUSY => "EBUSY",
         EEXIST => "EEXIST",
+        ENODEV => "ENODEV",
         ENOTDIR => "ENOTDIR",
         EISDIR => "EISDIR",
         EINVAL => "EINVAL",
+        ENFILE => "ENFILE",
         EMFILE => "EMFILE",
         ENOTTY => "ENOTTY",
         EFBIG => "EFBIG",
@@ -316,7 +347,20 @@ pub fn errno_name(errno: u64) -> &'static str {
         EPIPE => "EPIPE",
         ERANGE => "ERANGE",
         EAGAIN => "EAGAIN",
+        EINPROGRESS => "EINPROGRESS",
+        EALREADY => "EALREADY",
+        ENOTSOCK => "ENOTSOCK",
+        EMSGSIZE => "EMSGSIZE",
+        EPROTOTYPE => "EPROTOTYPE",
+        ENOPROTOOPT => "ENOPROTOOPT",
+        EPROTONOSUPPORT => "EPROTONOSUPPORT",
+        ESOCKTNOSUPPORT => "ESOCKTNOSUPPORT",
         ENOTSUP => "ENOTSUP",
+        EAFNOSUPPORT => "EAFNOSUPPORT",
+        EISCONN => "EISCONN",
+        ENOTCONN => "ENOTCONN",
+        ESHUTDOWN => "ESHUTDOWN",
+        ECONNREFUSED => "ECONNREFUSED",
         ETIMEDOUT => "ETIMEDOUT",
         ELOOP => "ELOOP",
         ENAMETOOLONG => "ENAMETOOLONG",
@@ -416,6 +460,58 @@ pub const MAP_FIXED: u64 = 0x0010;
 pub const MAP_JIT: u64 = 0x0800;
 pub const MAP_ANON: u64 = 0x1000;
 pub const MAP_ANONYMOUS: u64 = MAP_ANON;
+
+/// `msync` flags (`bsd/sys/mman.h`).
+pub const MS_ASYNC: u64 = 0x0001;
+pub const MS_INVALIDATE: u64 = 0x0002;
+pub const MS_SYNC: u64 = 0x0010;
+pub const MS_KILLPAGES: u64 = 0x0004;
+pub const MS_DEACTIVATE: u64 = 0x0008;
+
+// ---------------------------------------------------------------------------
+// ioctl / poll / select / socket ABI facts (Darwin arm64)
+// ---------------------------------------------------------------------------
+
+/// `_IOR('f', 127, int)`.
+pub const FIONREAD: u64 = 0x4004_667f;
+/// `_IOW('f', 126, int)`.
+pub const FIONBIO: u64 = 0x8004_667e;
+/// `_IO('f', 1)`.
+pub const FIOCLEX: u64 = 0x2000_6601;
+/// `_IO('f', 2)`.
+pub const FIONCLEX: u64 = 0x2000_6602;
+
+/// `FD_SETSIZE` on Darwin (1024); an `fd_set` is 32 `i32` words (128 bytes).
+pub const FD_SETSIZE: usize = 1024;
+pub const FD_SET_WORDS: usize = FD_SETSIZE / 32;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLPRI: i16 = 0x0002;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+pub const POLLRDNORM: i16 = 0x0040;
+pub const POLLRDBAND: i16 = 0x0080;
+pub const POLLWRBAND: i16 = 0x0100;
+
+pub const AF_UNIX: i32 = 1;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+
+pub const SOL_SOCKET: i32 = 0xffff;
+pub const SO_SNDBUF: i32 = 0x1001;
+pub const SO_RCVBUF: i32 = 0x1002;
+pub const SO_SNDTIMEO: i32 = 0x1005;
+pub const SO_RCVTIMEO: i32 = 0x1006;
+pub const SO_ERROR: i32 = 0x1007;
+pub const SO_TYPE: i32 = 0x1008;
+pub const SO_NOSIGPIPE: i32 = 0x1022;
+pub const SO_LINGER: i32 = 0x0080;
+
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;
 
 // ---------------------------------------------------------------------------
 // Mach ports / rights
