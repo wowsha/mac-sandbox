@@ -41,9 +41,10 @@ not yet part of `main`.
 - **Rust:** stable toolchain (developed with Rust 1.98-era stable).
 - **C++ build tools:** Visual Studio 2022 with the x64 C++ toolset, plus CMake
   and Ninja (Ninja ships inside Visual Studio).
-- **Dynarmic build dependencies:** the Eden Dynarmic fork (0BSD) and Boost
-  headers 1.57+ (1.93 tested), placed under `target/work/` or pointed to by
-  `MACSANDBOX_DYNARMIC_SRC` and `MACSANDBOX_DYNARMIC_BUILD`.
+- **Dynarmic build dependencies:** the Eden Dynarmic fork (0BSD) is vendored at
+  `third_party/dynarmic` together with its submodules. Boost headers 1.57+
+  (1.93 tested) are still needed to compile it; they can be placed under
+  `target/work/boost/boost-1.93.0` (or passed to CMake directly).
 - **macOS userland:** your own extracted arm64 macOS OS tree and dyld shared
   cache (or the launcher's downloader can fetch the IPSW from Apple).
 
@@ -51,22 +52,19 @@ not yet part of `main`.
 
 ### 1. Build Dynarmic (once)
 
-Dynarmic is not vendored. Clone the Eden fork and build the A64 frontend:
-
-```sh
-git clone https://git.eden-emu.dev/eden-emu/dynarmic target/work/dynarmic-eden
-git -C target/work/dynarmic-eden submodule update --init --recursive --depth 1
-```
+Dynarmic's source (the Eden fork, 0BSD, plus its bundled permissive-licensed
+dependencies) is vendored in `third_party/dynarmic`, with any local patches in
+the same tree. You only need to compile its static libraries once:
 
 Extract Boost headers (for example `boost-1.93.0-b2-nodocs`) to
-`target/work/boost/boost-1.93.0`.
+`target/work/boost/boost-1.93.0` (header-only use).
 
 From a Visual Studio x64 developer prompt (use a toolset that has its x64
 libraries installed; 14.44 was used during development):
 
 ```bat
 call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44.35207
-cmake -S target\work\dynarmic-eden -B target\work\dynarmic-eden-build -G Ninja ^
+cmake -S third_party\dynarmic -B target\work\dynarmic-eden-build -G Ninja ^
   -DCMAKE_MAKE_PROGRAM="...\ninja.exe" ^
   -DCMAKE_BUILD_TYPE=Release ^
   -DDYNARMIC_TESTS=OFF ^
@@ -83,11 +81,13 @@ cmake --build target\work\dynarmic-eden-build --parallel
 Keep `DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF`: with it `ON`, Dynarmic's Windows
 exception handler faults while a `Jit` instance is being constructed.
 
-Override the default `target/work/` locations with:
+`crates/arch/build.rs` uses the headers in `third_party/dynarmic/src` and
+the static libraries in `target\work\dynarmic-eden-build`. Overrides:
 
-- `MACSANDBOX_DYNARMIC_SRC` — directory containing `dynarmic/`
 - `MACSANDBOX_DYNARMIC_BUILD` — CMake build directory with `dynarmic.lib` and
   the dependency libraries (`fmt`, `mcl`, `Zydis`, `Zycore`)
+- `MACSANDBOX_DYNARMIC_SRC` — alternate include root containing `dynarmic/`
+  (only needed if you replace the vendored tree)
 
 ### 2. Build macsandbox
 
@@ -229,8 +229,11 @@ limitations. Highlights:
 ## License
 
 - Everything in this repository is MIT-licensed (see `LICENSE`).
-- Dynarmic (Eden fork) is 0BSD; its license text is in
-  `third_party/dynarmic/LICENSE.txt`.
+- `third_party/dynarmic` vendors the Eden fork of Dynarmic (0BSD, see
+  `third_party/dynarmic/LICENSE.txt`) together with its bundled dependencies:
+  fmt (MIT), mcl (MIT), unordered_dense (MIT), xbyak (MIT), Zydis + Zycore
+  (MIT), biscuit (MIT) and oaknut (MIT). Each keeps its own license file in
+  its directory; local macsandbox patches are part of the same vendored tree.
 - The planned GPU sidecar will be a separate LGPL-3.0-or-later process.
 - macOS, IPSW images, and Apple binaries remain the property of Apple and are
   never distributed here.

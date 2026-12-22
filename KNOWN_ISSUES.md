@@ -96,9 +96,9 @@ during development:
 
 ## Build and Dynarmic
 
-- The Eden Dynarmic fork is not vendored. A mismatch between the built
-  libraries and the shim shows up as link errors; see `README.md` for the
-  expected `target/work/` layout and environment overrides.
+- Dynarmic is vendored in `third_party/dynarmic`. A mismatch between the
+  built libraries and the shim shows up as link errors; see `README.md` for the
+  expected `target/work/dynarmic-eden-build` layout and environment overrides.
 - Building Dynarmic with `DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=ON` faults while
   constructing the JIT on Windows; keep it `OFF`.
 - MSVC toolsets without their x64 libraries fail to link (`LIBCMT.lib` etc.);

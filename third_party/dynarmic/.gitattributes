@@ -1,0 +1,2 @@
+# Vendored third-party sources: keep bytes exactly as shipped (no EOL conversion).
+* -text

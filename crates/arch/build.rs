@@ -17,13 +17,37 @@ fn main() {
     let work_dir = shared_work_dir(&workspace_root);
 
     // Include root of the Dynarmic sources (the directory containing `dynarmic/`).
+    // The Eden fork is vendored under `third_party/dynarmic`; fall back to the
+    // older `target/work/dynarmic-eden` checkout if present.
+    let vendored_src = workspace_root
+        .join("third_party")
+        .join("dynarmic")
+        .join("src");
     let dynarmic_src = std::env::var_os("MACSANDBOX_DYNARMIC_SRC")
         .map(PathBuf::from)
-        .unwrap_or_else(|| work_dir.join("dynarmic-eden").join("src"));
+        .unwrap_or_else(|| {
+            if vendored_src.join("dynarmic").is_dir() {
+                vendored_src.clone()
+            } else {
+                work_dir.join("dynarmic-eden").join("src")
+            }
+        });
     // Directory containing the built static libraries (CMake build tree).
     let dynarmic_build = std::env::var_os("MACSANDBOX_DYNARMIC_BUILD")
         .map(PathBuf::from)
         .unwrap_or_else(|| work_dir.join("dynarmic-eden-build"));
+    if let Some(source_root) = dynarmic_src.parent().and_then(Path::parent) {
+        for rel in [
+            "CMakeLists.txt",
+            "src/dynarmic/interface",
+            "externals/xbyak/xbyak.h",
+        ] {
+            let path = source_root.join(rel);
+            if path.exists() {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
+        }
+    }
 
     let mut build = cc::Build::new();
     build
