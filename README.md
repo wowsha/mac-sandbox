@@ -1,70 +1,236 @@
 # macsandbox
 
-A user-mode sandbox that runs arm64 macOS userland on Windows (first) and Linux
-(second), without a VM. Our own Rust kernel layer answers Mach traps and BSD
-syscalls, and guest ARM64 code runs on the Eden Dynarmic A64 JIT (0BSD) through
-a small C++ shim.
+Run real **arm64 macOS userland** on an x86-64 host — without a VM.
 
-This is an early work in progress. M1 is done: a static arm64 Mach-O hello
-world runs on the Dynarmic JIT and exits through Darwin `write` / `exit`
-syscalls.
+macsandbox executes unmodified Apple Mach-O binaries and the dyld shared cache
+on a user-mode AArch64 JIT (the Eden fork of Dynarmic), while our own Rust
+kernel layer answers Mach traps, BSD syscalls, and the virtual filesystem.
+There is no XNU, no hypervisor and no Apple code in this repository: macOS
+binaries, shared caches, and disk images are supplied by you (the launcher can
+download the IPSW from Apple with your consent).
 
-## Workspace
+> **Status: early work in progress.** Real dyld boots from the shared cache and
+> basic command-line tools run (`/bin/ls`, `/bin/date`, `zsh -c ...`), but this
+> is not yet a usable macOS desktop. See [Known issues](#known-issues) and
+> [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the current gaps.
+
+## What works today
+
+- Arm64 Mach-O loader: fat/arm64e slices, segments, chained fixups, export
+  trie, symbol table.
+- Dyld shared cache support: pre-mapped unslid cache, commpage, synthetic
+  `KernelArgs`/`apple[]` startup frame, `executable_file=` identity.
+- Our own kernel layer: Mach ports/rights/messages/vouchers, BSD file and
+  process syscalls, `getattrlist`/`getattrlistbulk`, `fsgetpath`, `proc_info`
+  basics, pipes, read-only system-tree VFS with guest-only path resolution.
+- AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host `LOCK`
+  operations + `cmpxchg16b`) and pointer authentication instructions.
+- Launcher GUI (setup wizard, storage/cache/CPU settings), Apple catalog
+  acquisition (IPSW download/verification) and DMG/APFS extraction tools.
+- Verified commands with an extracted macOS 27.3 arm64 system image:
+  `/bin/ls -l /`, `/bin/date`, and `zsh -f -c 'echo hi'` all exit 0.
+
+Threads/workqueue, kqueue/ulock/psynch, signals, `fork`/`exec`/`posix_spawn`,
+networking, IOKit, and sandbox policy settings are actively being built and are
+not yet part of `main`.
+
+## Requirements
+
+- **Host:** Windows 10/11 x86-64 for now (Linux x86-64 is planned); a CPU with
+  `CMPXCHG16B` (any modern x86-64 CPU).
+- **Rust:** stable toolchain (developed with Rust 1.98-era stable).
+- **C++ build tools:** Visual Studio 2022 with the x64 C++ toolset, plus CMake
+  and Ninja (Ninja ships inside Visual Studio).
+- **Dynarmic build dependencies:** the Eden Dynarmic fork (0BSD) and Boost
+  headers 1.57+ (1.93 tested), placed under `target/work/` or pointed to by
+  `MACSANDBOX_DYNARMIC_SRC` and `MACSANDBOX_DYNARMIC_BUILD`.
+- **macOS userland:** your own extracted arm64 macOS OS tree and dyld shared
+  cache (or the launcher's downloader can fetch the IPSW from Apple).
+
+## Building
+
+### 1. Build Dynarmic (once)
+
+Dynarmic is not vendored. Clone the Eden fork and build the A64 frontend:
+
+```sh
+git clone https://git.eden-emu.dev/eden-emu/dynarmic target/work/dynarmic-eden
+git -C target/work/dynarmic-eden submodule update --init --recursive --depth 1
+```
+
+Extract Boost headers (for example `boost-1.93.0-b2-nodocs`) to
+`target/work/boost/boost-1.93.0`.
+
+From a Visual Studio x64 developer prompt (use a toolset that has its x64
+libraries installed; 14.44 was used during development):
+
+```bat
+call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44.35207
+cmake -S target\work\dynarmic-eden -B target\work\dynarmic-eden-build -G Ninja ^
+  -DCMAKE_MAKE_PROGRAM="...\ninja.exe" ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DDYNARMIC_TESTS=OFF ^
+  -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON ^
+  -DDYNARMIC_FRONTENDS=A64 ^
+  -DDYNARMIC_WARNINGS_AS_ERRORS=OFF ^
+  -DDYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF ^
+  -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON ^
+  -DBOOST_ROOT=target\work\boost\boost-1.93.0 ^
+  -DBoost_INCLUDE_DIR=target\work\boost\boost-1.93.0
+cmake --build target\work\dynarmic-eden-build --parallel
+```
+
+Keep `DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF`: with it `ON`, Dynarmic's Windows
+exception handler faults while a `Jit` instance is being constructed.
+
+Override the default `target/work/` locations with:
+
+- `MACSANDBOX_DYNARMIC_SRC` — directory containing `dynarmic/`
+- `MACSANDBOX_DYNARMIC_BUILD` — CMake build directory with `dynarmic.lib` and
+  the dependency libraries (`fmt`, `mcl`, `Zydis`, `Zycore`)
+
+### 2. Build macsandbox
+
+```sh
+cargo build --release -p macsandbox-cli -p macsandbox-launcher
+cargo build --release -p macsandbox-unpack -p macsandbox-acquisition
+```
+
+Binaries land in `target/release/`:
+
+| Binary | Purpose |
+| --- | --- |
+| `macsandbox-run` | headless command-line runner for a guest image |
+| `macsandbox-launcher` | egui setup wizard and sandbox launcher |
+| `macsandbox-unpack` | inspect/extract APFS volumes from decrypted DMG/raw images |
+| `macsandbox-acquire` | download and verify an IPSW from Apple's catalog |
+
+Run the test suite with `cargo test` (the runtime tests include Atomically
+ordered LSE stress tests, a JIT `LDXR`/`STXR` mixing test, and a two-process
+shared-memory atomics test).
+
+## Getting a macOS userland
+
+macsandbox ships **no Apple software and no binaries**. You need:
+
+1. **An OS tree** — an extracted arm64 macOS system volume containing `bin/`,
+   `usr/`, `System/`, etc.
+2. **The dyld shared cache** — the cache directory extracted from the same
+   macOS build (for example under `System/Library/dyld/`).
+
+You can obtain these from an IPSW you download from Apple:
+
+- Use the launcher's **Download** step (it fetches Apple's catalog, downloads
+  the IPSW, and verifies hashes; storage location and cache limits are
+  configurable), or
+- Use `macsandbox-acquire` and `macsandbox-unpack` manually:
+
+```sh
+macsandbox-acquire --help
+macsandbox-unpack info <decrypted.dmg>
+macsandbox-unpack extract <decrypted.dmg> --volume system --out <os-root> --prefix / --stats
+```
+
+Use only macOS software you are legally entitled to use. Nothing from Apple is
+redistributed by this project.
+
+## Using the launcher
+
+```sh
+cargo run --release -p macsandbox-launcher
+```
+
+or run `target\release\macsandbox-launcher.exe`.
+
+- The first-run **wizard** walks through storage location, disk/cache budgets,
+  CPU limits for guest threads/caches, and the macOS download.
+- The main window has tabs for **Sandboxes**, **Storage & caches**, **Download**
+  and **About**.
+- Settings are saved to `%APPDATA%\macsandbox\config.toml` (Linux/other hosts:
+  `~/.config/macsandbox/config.toml`).
+- The default data folder is under `%LOCALAPPDATA%\macsandbox\storage` and can
+  be changed to any drive/folder with enough space. The guest only ever sees
+  the sandbox data tree: host user files are never exposed to guest paths.
+
+## Using the command-line runner
+
+```sh
+# Run a real macOS binary with the dyld shared cache
+macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\ls -l /
+
+# Other verified examples
+macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\date
+macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\zsh -f -c "echo hi"
+
+# Standalone Mach-O (hello fixture)
+cargo run -p macsandbox-fixture --bin mkfixture -- target/hello.macho
+macsandbox-run target/hello.macho
+```
+
+Notes:
+
+- `<os-root>` and `<dyld-dir>` are host directories. `<main>` is the host path
+  to the Mach-O to run; the guest path is derived relative to `--userland`.
+- `--trace` prints syscalls and Mach traps the guest makes, which is useful
+  when a binary exits early or looks stuck.
+- Guest paths are resolved inside `<os-root>` only; `..` traversal is clamped
+  at the guest root and writes to the system tree return `EROFS`.
+
+## How it works
 
 | Crate | Role |
 | --- | --- |
-| `crates/arch` | `GuestState` and `Executor`, wrapping Eden Dynarmic through a C ABI shim (`cpp/`) |
-| `crates/loader` | Mach-O 64 / fat parser: segments, sections, load commands, chained fixups, export trie, symtab |
-| `crates/kernel` | Guest memory and the Darwin arm64 Mach trap + BSD syscall layer |
-| `crates/runtime` | Maps a Mach-O, runs Dynarmic, dispatches `svc` exits to the kernel |
-| `crates/cli` | `macsandbox-run` command-line runner |
-| `crates/fixture` | Builds the arm64 Mach-O hello test fixture (no clang needed) |
+| `crates/arch` | `GuestState`/`Executor` wrapping the Eden Dynarmic A64 JIT via a C ABI shim (`cpp/`); host-atomic exclusive-store callbacks |
+| `crates/runtime` | maps images and the dyld shared cache, sets up the commpage/startup stack, runs the JIT loop, emulates fallback instructions (LSE atomics, PAC/BTI) |
+| `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing |
+| `crates/kernel` | our Darwin-compatible kernel layer: Mach ports/messages/vouchers, BSD syscalls, process/thread state, timers, memory |
+| `crates/vfs` | sandboxed guest filesystem built over host directories (read-only OS tree, synthetic `/dev`) |
+| `crates/cli` | `macsandbox-run` CLI |
+| `crates/launcher` | egui launcher/settings wizard |
+| `crates/acquisition` | Apple catalog client + resumable IPSW downloader/verifier |
+| `crates/unpack` | UDIF/APFS inspector and extractor |
+| `crates/fixture` | builds a tiny arm64 Mach-O hello fixture for tests |
 
-## Build and run M1
+Guest addresses are mapped identity-style (`guest address == host address`)
+above 4 GiB; the dyld shared cache is mapped unslid; guest atomics are executed
+as native host atomics directly on guest memory.
 
-Dynarmic is built separately (see `docs/BUILDING.md`) and found under
-`target/work/` unless `MACSANDBOX_DYNARMIC_SRC` / `MACSANDBOX_DYNARMIC_BUILD`
-point elsewhere.
+## Known issues
 
-```sh
-cargo test
-cargo run -p macsandbox-fixture --bin mkfixture -- target/hello.macho
-cargo run -p macsandbox-cli -- target/hello.macho
-```
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the full list and current
+limitations. Highlights:
 
-Expected output:
+- Windows x86-64 host only; no Linux/macOS host support yet.
+- Single guest process and a single guest execution context: `fork`, `exec`,
+  `posix_spawn`, `wait4`, real guest threads, and asynchronous signal delivery
+  are not wired up in `main` yet.
+- No network stack (`socket` beyond basic stubs), no IOKit registry, no GPU /
+  Metal sidecar (`reims-vGPU` is planned as a separate LGPL process), no
+  WindowServer/launchd boot.
+- Bootstrap/XPC service lookups time out, so some libdispatch-dependent tools
+  stall or exit early.
+- Filesystem is mostly read-only in `main` (no writable `/tmp` overlay yet);
+  many advanced `fcntl`/xattr/statfs calls return `ENOTSUP`/`EROFS`.
+- CPU feature reporting is still minimal and the timebase is not yet matched
+  to Apple Silicon's 24 MHz counter — see KNOWN_ISSUES.md.
 
-```
-hello from arm64 mach-o
-```
+## Troubleshooting
 
-## Running real macOS userland (M2)
+- **`cannot read ...` when starting `macsandbox-run`:** `<main>` must be a host
+  path to the Mach-O (for example `<os-root>\bin\ls`), not `/bin/ls`.
+- **Dynarmic link/build errors:** verify `target/work/dynarmic-eden-build`
+  contains `dynarmic.lib` plus `externals/*/*.lib`, Boost headers are at the
+  configured path, and `DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF`.
+- **`ls` exits early or stalls:** run with `--trace` to see the last syscall or
+  Mach trap; tools needing bootstrap/XPC or unsupported syscalls will stop there.
+- **Windows Defender / long builds:** JIT code cache allocation is 128 MiB per
+  JIT; builds under `target/` need several GB of disk space.
 
-With an extracted macOS 27.3 userland tree and dyld shared cache on disk, the
-real dyld boots from the cache and runs `/bin/ls` (see `docs/DYLDBOOT.md`):
+## License
 
-```sh
-cargo run --release -p macsandbox-cli -- \
-  --userland <os-root> --cache-dir <dyld-dir> <os-root>/bin/ls /
-```
-
-## Current limits
-
-- Windows x86-64 host only for now. Guest memory is mapped one-to-one (guest
-  address == host address) and Dynarmic's memory callbacks dereference it
-  directly; there is no host fault handling yet.
-- The dyld shared cache is pre-mapped unslid (slide 0). Mach IPC/vouchers,
-  `getattrlist`/`getattrlistbulk`, threads, signal delivery and page-fault
-  handling are still incomplete, so `ls` modes that need them (e.g. `-l`) do
-  not work yet.
-- Other crates: `crates/vfs` (read-only host-directory VFS), `crates/launcher`
-  (egui setup wizard/launcher, `docs/LAUNCHER.md`), `crates/acquisition`
-  (Apple catalog + resumable IPSW downloader, `docs/ACQUISITION.md`),
-  `crates/unpack` (DMG/APFS userland extractor, `docs/UNPACK.md`).
-
-## Licensing
-
-- Everything of ours is MIT (`LICENSE`).
-- Dynarmic (Eden fork) is 0BSD; see `third_party/dynarmic/LICENSE.txt`.
-- The future GPU sidecar will be a separate LGPL-3.0-or-later process. macOS
-  images are downloaded from Apple by the user and never shipped.
+- Everything in this repository is MIT-licensed (see `LICENSE`).
+- Dynarmic (Eden fork) is 0BSD; its license text is in
+  `third_party/dynarmic/LICENSE.txt`.
+- The planned GPU sidecar will be a separate LGPL-3.0-or-later process.
+- macOS, IPSW images, and Apple binaries remain the property of Apple and are
+  never distributed here.
