@@ -28,6 +28,8 @@ const KERN_MIB_HV_VMM_PRESENT: i32 = 1005;
 const KERN_MIB_PROCNAME: i32 = 1006;
 const KERN_MIB_BOOTARGS: i32 = 1007;
 const KERN_MIB_LOCKDOWN_MODE_STATE: i32 = 1008;
+const KERN_MIB_IOSSUPPORTVERSION: i32 = 1009;
+const KERN_MIB_OSVARIANT_STATUS: i32 = 1010;
 
 const HW_MIB_CPUTYPE: i32 = 1000;
 const HW_MIB_CPUSUBTYPE: i32 = 1001;
@@ -39,6 +41,7 @@ const HW_MIB_LOGICALCPU_MAX: i32 = 1006;
 const HW_MIB_PHYSICALCPU_MAX: i32 = 1007;
 const HW_MIB_CPU64BIT_CAPABLE: i32 = 1008;
 const HW_MIB_OPTIONAL_ARM64: i32 = 1009;
+const HW_MIB_EPHEMERAL_STORAGE: i32 = 1010;
 
 /// Synthetic child of the top-level 0 (`sysctl`) node for
 /// `sysctl.proc_translated`.
@@ -328,18 +331,55 @@ impl Kernel {
     /// * `CS_OPS_PIDOFFSET` (6): writes the 64-bit Mach-O slice offset (0).
     /// * `CS_OPS_CDHASH` (5): writes a deterministic 20-byte synthetic cdhash
     ///   derived from the executable path and pid; requires `usersize == 20`.
+    /// * `CS_OPS_ENTITLEMENTS_BLOB` (7), `CS_OPS_DER_ENTITLEMENTS_BLOB` (16),
+    ///   and `CS_OPS_BLOB` (10): copy an 8-byte zero generic-blob header (no
+    ///   entitlements/signature blob is attached).
+    /// * `CS_OPS_IDENTITY` (11) and `CS_OPS_TEAMID` (14): no identity/team id
+    ///   is attached (`ENOENT` after validating the header size).
+    /// * `CS_OPS_VALIDATION_CATEGORY` (17): writes `PLATFORM` (1).
     ///
-    /// Other ops (entitlements blobs, team id, validation category, mark/set
-    /// operations) return `ENOTSUP` and are counted as `csops(ops=N)`.
+    /// Other ops (mark/set operations, clear flags) return `ENOTSUP` and are
+    /// counted as `csops(ops=N)`.
     pub(crate) fn sys_csops(&mut self, state: &mut GuestState) {
+        self.csops_internal(state, false);
+    }
+
+    /// `csops_audittoken(170)`: `(pid, ops, useraddr, usersize, audittoken)`.
+    /// The audit token must match the current process (pid and idversion).
+    pub(crate) fn sys_csops_audittoken(&mut self, state: &mut GuestState) {
+        self.csops_internal(state, true);
+    }
+
+    fn csops_internal(&mut self, state: &mut GuestState, audittoken: bool) {
         let pid = state.x[0] as i32;
         let ops = state.x[1] as u32;
         let useraddr = state.x[2];
         let usersize = state.x[3];
-
+        let token_ptr = state.x[4];
+        if audittoken && token_ptr == 0 {
+            return_error(state, EINVAL);
+            return;
+        }
         if pid != 0 && pid != self.pid {
             return_error(state, ESRCH);
             return;
+        }
+        if audittoken {
+            if token_ptr == 0 {
+                return_error(state, EINVAL);
+                return;
+            }
+            let Some(bytes) = self.memory.read_bytes(token_ptr, 32) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let token_pid = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            let token_version =
+                u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+            if token_pid != self.pid as u32 || token_version != 1 {
+                return_error(state, ESRCH);
+                return;
+            }
         }
 
         match ops {
@@ -369,6 +409,59 @@ impl Kernel {
                 }
                 let digest = self.synthetic_cdhash();
                 if !self.memory.write_bytes(useraddr, &digest) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, 0);
+            }
+            CS_OPS_CDHASH_WITH_INFO => {
+                if usersize != (CS_CDHASH_LEN + 1) as u64 {
+                    return_error(state, EINVAL);
+                    return;
+                }
+                if useraddr == 0 {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                let digest = self.synthetic_cdhash();
+                let mut out = [0u8; CS_CDHASH_LEN + 1];
+                out[..CS_CDHASH_LEN].copy_from_slice(&digest);
+                out[CS_CDHASH_LEN] = 0; // SHA-1 cdhash type
+                if !self.memory.write_bytes(useraddr, &out) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, 0);
+            }
+            CS_OPS_ENTITLEMENTS_BLOB | CS_OPS_DER_ENTITLEMENTS_BLOB | CS_OPS_BLOB => {
+                if usersize < 8 {
+                    return_error(state, ERANGE);
+                    return;
+                }
+                if useraddr == 0 || !self.memory.write_bytes(useraddr, &[0u8; 8]) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, 0);
+            }
+            CS_OPS_IDENTITY | CS_OPS_TEAMID => {
+                if usersize < 8 {
+                    return_error(state, ERANGE);
+                    return;
+                }
+                if (self.cs_flags & (CS_VALID | 0x1000_0000)) == 0 {
+                    // CS_DEBUGGED: 0x10000000
+                    return_error(state, EINVAL);
+                    return;
+                }
+                return_error(state, ENOENT);
+            }
+            CS_OPS_VALIDATION_CATEGORY => {
+                if useraddr == 0
+                    || !self
+                        .memory
+                        .write_u32(useraddr, CS_VALIDATION_CATEGORY_PLATFORM)
+                {
                     return_error(state, EFAULT);
                     return;
                 }
@@ -420,6 +513,33 @@ impl Kernel {
             }
             _ => return_error(state, ENOSYS),
         }
+    }
+
+    /// Deterministic synthetic executable UUID derived from pid and path.
+    fn synthetic_uuid(&self) -> [u8; 16] {
+        let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                state ^= b as u64;
+                state = state.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&self.pid.to_le_bytes());
+        mix(self.exec_path.as_bytes());
+        let mut out = [0u8; 16];
+        let mut x = state;
+        for chunk in out.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let bytes = z.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        out[6] = (out[6] & 0x0f) | 0x40;
+        out[8] = (out[8] & 0x3f) | 0x80;
+        out
     }
 
     /// Deterministic pseudo-hash for the synthetic code directory hash: FNV-1a
@@ -569,6 +689,28 @@ impl Kernel {
                 }
                 return_value(state, 0);
             }
+            PROC_PIDUNIQIDENTIFIERINFO => {
+                if buffersize < 56 {
+                    return_error(state, ENOMEM);
+                    return;
+                }
+                if buffer == 0 {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                let mut out = [0u8; 56];
+                let uuid = self.synthetic_uuid();
+                out[0..16].copy_from_slice(&uuid);
+                out[16..24].copy_from_slice(&(self.pid as u64).to_le_bytes());
+                out[24..32].copy_from_slice(&(self.ppid as u64).to_le_bytes());
+                out[32..36].copy_from_slice(&1i32.to_le_bytes()); // p_idversion
+                out[36..40].copy_from_slice(&1i32.to_le_bytes()); // p_orig_ppidversion
+                if !self.memory.write_bytes(buffer, &out) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, 0);
+            }
             _ => {
                 let key = format!("proc_info(flavor={flavor})");
                 self.note_unimplemented(TrapKind::Bsd, SYS_PROC_INFO as i64, key, state, None);
@@ -605,6 +747,8 @@ impl Kernel {
             "kern.nx" => &[CTL_KERN, KERN_NX_PROTECTION],
             "kern.osversion" => &[CTL_KERN, KERN_OSVERSION],
             "kern.osproductversion" => &[CTL_KERN, KERN_MIB_OSPRODUCTVERSION],
+            "kern.iossupportversion" => &[CTL_KERN, KERN_MIB_IOSSUPPORTVERSION],
+            "kern.osvariant_status" => &[CTL_KERN, KERN_MIB_OSVARIANT_STATUS],
             "kern.dyld_flags" => &[CTL_KERN, KERN_MIB_DYLD_FLAGS],
             "kern.tcsm_enable" => &[CTL_KERN, KERN_MIB_TSCM_ENABLE],
             "kern.tcsm_available" => &[CTL_KERN, KERN_MIB_TSCM_AVAILABLE],
@@ -644,6 +788,7 @@ impl Kernel {
             "hw.physicalcpu_max" => &[CTL_HW, HW_MIB_PHYSICALCPU_MAX],
             "hw.cpu64bit_capable" => &[CTL_HW, HW_MIB_CPU64BIT_CAPABLE],
             "hw.optional.arm64" => &[CTL_HW, HW_MIB_OPTIONAL_ARM64],
+            "hw.ephemeral_storage" => &[CTL_HW, HW_MIB_EPHEMERAL_STORAGE],
             // sysctl (top-level 0) and machdep
             "sysctl.proc_translated" => &[0, SYSCTL_MIB_PROC_TRANSLATED],
             "machdep.cpu.brand_string" => &[CTL_MACHDEP, MACHDEP_MIB_CPU_BRAND_STRING],
@@ -677,6 +822,8 @@ impl Kernel {
             [CTL_KERN, KERN_NX_PROTECTION] => sysctl_i32(1),
             [CTL_KERN, KERN_OSVERSION] => sysctl_string(OS_BUILD_VERSION),
             [CTL_KERN, KERN_MIB_OSPRODUCTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
+            [CTL_KERN, KERN_MIB_IOSSUPPORTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
+            [CTL_KERN, KERN_MIB_OSVARIANT_STATUS] => sysctl_u64(0),
             [CTL_KERN, KERN_MIB_DYLD_FLAGS] => sysctl_u64(DYLD_FLAGS_DISABLE_PAGE_IN_LINKING),
             [CTL_KERN, KERN_MIB_TSCM_ENABLE]
             | [CTL_KERN, KERN_MIB_TSCM_AVAILABLE]
@@ -716,6 +863,7 @@ impl Kernel {
             | [CTL_HW, HW_MIB_LOGICALCPU_MAX]
             | [CTL_HW, HW_MIB_PHYSICALCPU_MAX] => sysctl_i32(1),
             [CTL_HW, HW_MIB_CPU64BIT_CAPABLE] | [CTL_HW, HW_MIB_OPTIONAL_ARM64] => sysctl_i32(1),
+            [CTL_HW, HW_MIB_EPHEMERAL_STORAGE] => sysctl_i32(0),
             [0, SYSCTL_MIB_PROC_TRANSLATED] => sysctl_i32(0),
             [CTL_MACHDEP, MACHDEP_MIB_CPU_BRAND_STRING] => {
                 sysctl_string("Apple arm64 (macsandbox)")

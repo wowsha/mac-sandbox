@@ -119,6 +119,39 @@ pub struct DirEntries {
     pub eof: bool,
 }
 
+/// Resolved guest path plus its synthetic metadata snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathStat {
+    /// Canonical guest path of the resolved object.
+    pub guest_path: String,
+    /// Synthetic `struct stat64` fields for the object.
+    pub stat: Stat64,
+}
+
+/// One directory entry with metadata, used by `getattrlistbulk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirAttrEntry {
+    /// Index of the entry in the directory's underlying entry list (the
+    /// cookie stored in the open file description after consuming it).
+    pub raw_index: usize,
+    /// Entry name without any leading path.
+    pub name: String,
+    /// Full guest path of the entry (`/dir/name`).
+    pub guest_path: String,
+    /// Guest path of the containing directory.
+    pub parent_path: String,
+    /// Metadata snapshot for the entry (symlinks are not followed).
+    pub stat: Stat64,
+}
+
+fn resolved_guest(resolved: &Resolved) -> &str {
+    match resolved {
+        Resolved::Host { guest, .. }
+        | Resolved::Dev { guest, .. }
+        | Resolved::DevDir { guest } => guest,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DevKind {
     Null,
@@ -211,10 +244,37 @@ struct DirEntryItem {
     dtype: u8,
 }
 
+/// Shared state between the two ends of a synthetic pipe.
+struct PipeState {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+#[derive(Clone)]
+struct PipeEnd {
+    state: Rc<RefCell<PipeState>>,
+    write: bool,
+}
+
 enum Kind {
     File(fs::File),
     Dir(Vec<DirEntryItem>),
     Dev(DevKind),
+    Pipe(PipeEnd),
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Kind::Pipe(end) = &self.kind {
+            let mut state = end.state.borrow_mut();
+            if end.write {
+                state.writers = state.writers.saturating_sub(1);
+            } else {
+                state.readers = state.readers.saturating_sub(1);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -222,6 +282,7 @@ enum ReadTarget {
     File,
     Dir,
     Dev(DevKind),
+    Pipe,
 }
 
 /// An open file description: offset, status flags, and object identity are
@@ -247,6 +308,7 @@ impl OpenFile {
             Kind::File(_) => ReadTarget::File,
             Kind::Dir(_) => ReadTarget::Dir,
             Kind::Dev(dev) => ReadTarget::Dev(*dev),
+            Kind::Pipe(_) => ReadTarget::Pipe,
         }
     }
 }
@@ -267,6 +329,7 @@ pub struct Vfs {
     /// Open descriptors; numbers start at [`FIRST_FD`].
     fds: BTreeMap<i32, FdEntry>,
     rng_state: u64,
+    next_anon_inode: u64,
 }
 
 impl Vfs {
@@ -286,6 +349,7 @@ impl Vfs {
             cwd: "/".to_string(),
             fds: BTreeMap::new(),
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
+            next_anon_inode: 1,
         }
     }
 
@@ -760,6 +824,64 @@ impl Vfs {
         Ok(fd)
     }
 
+    /// Creates an anonymous pipe: returns `(read_fd, write_fd)` backed by a
+    /// shared in-memory byte stream.
+    pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
+        let state = Rc::new(RefCell::new(PipeState {
+            buf: VecDeque::new(),
+            readers: 1,
+            writers: 1,
+        }));
+        let ino = 0x7069_7065_0000_0000 | self.next_anon_inode;
+        self.next_anon_inode = self.next_anon_inode.wrapping_add(1);
+        let stat = Stat64 {
+            st_dev: ROOT_DEV,
+            st_mode: S_IFIFO | 0o600,
+            st_nlink: 1,
+            st_ino: ino,
+            st_blksize: IO_BLOCK_SIZE as i32,
+            ..Default::default()
+        };
+        let read_fd = self.alloc_fd_from(FIRST_FD)?;
+        self.fds.insert(
+            read_fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(OpenFile {
+                    kind: Kind::Pipe(PipeEnd {
+                        state: Rc::clone(&state),
+                        write: false,
+                    }),
+                    offset: 0,
+                    flags: O_RDONLY,
+                    guest_path: "/pipe".to_string(),
+                    stat,
+                })),
+                fd_flags: 0,
+            },
+        );
+        let write_fd = match self.alloc_fd_from(FIRST_FD) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.fds.remove(&read_fd);
+                return Err(e);
+            }
+        };
+        self.fds.insert(
+            write_fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(OpenFile {
+                    kind: Kind::Pipe(PipeEnd { state, write: true }),
+                    offset: 0,
+                    flags: O_WRONLY,
+                    guest_path: "/pipe".to_string(),
+                    stat,
+                })),
+                fd_flags: 0,
+            },
+        );
+        Ok((read_fd, write_fd))
+    }
+
     /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
     /// file description once its last descriptor is closed).
     pub fn close(&mut self, fd: i32) -> Result<(), VfsError> {
@@ -832,6 +954,23 @@ impl Vfs {
         if offset < 0 {
             return Err(err(EINVAL));
         }
+        if let Kind::Pipe(end) = &of.kind {
+            if !advance {
+                return Err(err(ESPIPE));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let mut state = end.state.borrow_mut();
+            let n = buf.len().min(state.buf.len());
+            for slot in &mut buf[..n] {
+                *slot = state.buf.pop_front().expect("pipe byte");
+            }
+            if n == 0 && state.writers > 0 {
+                return Err(err(EAGAIN));
+            }
+            return Ok(n);
+        }
         match of.read_target() {
             ReadTarget::Dir => Err(err(EISDIR)),
             ReadTarget::File => {
@@ -855,6 +994,7 @@ impl Vfs {
                 self.fill_dev(dev, buf)?;
                 Ok(buf.len())
             }
+            ReadTarget::Pipe => Err(err(ESPIPE)),
         }
     }
 
@@ -890,10 +1030,22 @@ impl Vfs {
         if of.access_mode() == O_RDONLY {
             return Err(err(EBADF));
         }
+        if let Kind::Pipe(end) = &of.kind {
+            if !end.write {
+                return Err(err(EBADF));
+            }
+            let mut state = end.state.borrow_mut();
+            if state.readers == 0 {
+                return Err(err(EPIPE));
+            }
+            state.buf.extend(data.iter().copied());
+            return Ok(data.len());
+        }
         match of.kind {
             Kind::Dev(_) => Ok(data.len()),
             Kind::Dir(_) => Err(err(EISDIR)),
             Kind::File(_) => Err(err(EROFS)),
+            Kind::Pipe(_) => Err(err(EBADF)),
         }
     }
 
@@ -903,6 +1055,9 @@ impl Vfs {
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
         let file = self.file_of(fd)?;
         let mut of = file.borrow_mut();
+        if let Kind::Pipe(_) = &of.kind {
+            return Err(err(ESPIPE));
+        }
         let size = match &of.kind {
             Kind::Dir(entries) => entries.len() as i64,
             _ => of.stat.st_size,
@@ -915,6 +1070,7 @@ impl Vfs {
                     _ => Err(err(EINVAL)),
                 };
             }
+            ReadTarget::Pipe => return Err(err(ESPIPE)),
             _ => match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
@@ -977,23 +1133,57 @@ impl Vfs {
 
     // -- metadata syscalls --------------------------------------------------
 
+    /// Resolves `path` relative to the cwd and returns both its canonical
+    /// guest path and metadata snapshot.
+    pub fn stat_with_path(&self, path: &str, follow_final: bool) -> Result<PathStat, VfsError> {
+        let base = Self::split_guest(&self.cwd);
+        let resolved = self.resolve(&base, path, follow_final, false)?;
+        Ok(PathStat {
+            guest_path: resolved_guest(&resolved).to_string(),
+            stat: self.stat_for_resolved(&resolved),
+        })
+    }
+
+    /// Resolves `path` relative to `dirfd` and returns both its canonical
+    /// guest path and metadata snapshot.
+    pub fn stat_at_with_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<PathStat, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
+        Ok(PathStat {
+            guest_path: resolved_guest(&resolved).to_string(),
+            stat: self.stat_for_resolved(&resolved),
+        })
+    }
+
+    /// Metadata snapshot and guest path of an open descriptor.
+    pub fn fstat_with_path(&self, fd: i32) -> Result<PathStat, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(PathStat {
+            guest_path: of.guest_path.clone(),
+            stat: of.stat,
+        })
+    }
+
     /// `stat(path)`: follows a final symlink.
     pub fn stat(&self, path: &str) -> Result<Stat64, VfsError> {
-        let resolved = self.resolve_from_cwd(path, true)?;
-        Ok(self.stat_for_resolved(&resolved))
+        Ok(self.stat_with_path(path, true)?.stat)
     }
 
     /// `lstat(path)`: does not follow a final symlink.
     pub fn lstat(&self, path: &str) -> Result<Stat64, VfsError> {
-        let resolved = self.resolve_from_cwd(path, false)?;
-        Ok(self.stat_for_resolved(&resolved))
+        Ok(self.stat_with_path(path, false)?.stat)
     }
 
     /// `fstat(fd)`: metadata snapshot of an open descriptor.
     pub fn fstat(&self, fd: i32) -> Result<Stat64, VfsError> {
-        let file = self.file_of(fd)?;
-        let st = file.borrow().stat;
-        Ok(st)
+        Ok(self.fstat_with_path(fd)?.stat)
     }
 
     /// `fstatat(dirfd, path, flags)`: supports `AT_SYMLINK_NOFOLLOW`,
@@ -1002,11 +1192,93 @@ impl Vfs {
         if flags & AT_FDONLY != 0 {
             return self.fstat(dirfd);
         }
-        let base = self.base_from_dirfd(dirfd, path)?;
         let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY != 0;
-        let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
-        Ok(self.stat_for_resolved(&resolved))
+        Ok(self.stat_at_with_path(dirfd, path, follow_final, no_follow_any)?.stat)
+    }
+
+    /// Directory entries with metadata starting at the descriptor's current
+    /// cookie. `.` and `..` are omitted. Returns the entries and the starting
+    /// cookie; the caller advances the descriptor via `lseek(..., SEEK_SET)`.
+    pub fn dir_attr_entries(&self, fd: i32) -> Result<(Vec<DirAttrEntry>, i64), VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        if of.access_mode() == O_WRONLY {
+            return Err(err(EBADF));
+        }
+        let Kind::Dir(entries) = &of.kind else {
+            return Err(err(ENOTDIR));
+        };
+        if of.offset < 0 {
+            return Err(err(EINVAL));
+        }
+        let start = of.offset;
+        let parent = of.guest_path.clone();
+        let mut out = Vec::new();
+        for (index, ent) in entries.iter().enumerate() {
+            if (index as i64) < start || ent.name == "." || ent.name == ".." {
+                continue;
+            }
+            let guest = join_guest(&parent, &ent.name);
+            let Ok(resolved) = self.resolve(&[], &guest, false, false) else {
+                continue;
+            };
+            out.push(DirAttrEntry {
+                raw_index: index,
+                name: ent.name.clone(),
+                guest_path: guest,
+                parent_path: parent.clone(),
+                stat: self.stat_for_resolved(&resolved),
+            });
+        }
+        Ok((out, start))
+    }
+
+    /// Returns the guest path whose synthetic inode number equals `ino`, or
+    /// `None` when no path in the tree has that identity. Used by fsgetpath.
+    pub fn path_for_inode(&self, ino: u64) -> Option<String> {
+        if ino == inode_of("/") {
+            return Some("/".to_string());
+        }
+        if ino == inode_of("/dev") {
+            return Some("/dev".to_string());
+        }
+        for dev in DevKind::SORTED {
+            let path = format!("/dev/{}", dev.name());
+            if ino == inode_of(&path) {
+                return Some(path);
+            }
+        }
+        fn walk(host: &Path, guest: &str, ino: u64, depth: u32) -> Option<String> {
+            if depth > 64 {
+                return None;
+            }
+            let Ok(rd) = fs::read_dir(host) else {
+                return None;
+            };
+            let mut entries: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+            entries.sort_by_key(|ent| ent.file_name());
+            for ent in entries {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = join_guest(guest, &name);
+                if inode_of(&child) == ino {
+                    return Some(child);
+                }
+                let Ok(meta) = fs::symlink_metadata(ent.path()) else {
+                    continue;
+                };
+                if meta.file_type().is_dir()
+                    && let Some(found) = walk(&ent.path(), &child, ino, depth + 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        walk(&self.root, "/", ino, 0)
     }
 
     fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {

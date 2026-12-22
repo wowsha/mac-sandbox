@@ -83,7 +83,7 @@ impl Kernel {
     /// Reads a NUL-terminated guest path. Returns `EFAULT` when the string
     /// crosses unmapped memory and `ENAMETOOLONG` when it reaches
     /// `PATH_MAX` without a terminator.
-    fn read_guest_path(&self, addr: u64) -> Result<String, u64> {
+    pub(crate) fn read_guest_path(&self, addr: u64) -> Result<String, u64> {
         if addr == 0 {
             return Err(EFAULT);
         }
@@ -225,6 +225,37 @@ impl Kernel {
             Ok(newfd) => return_value(state, newfd as u64),
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
+    }
+
+    /// `pipe(42)`: `(int fildes[2])`; creates an in-memory pipe and writes
+    /// the two 32-bit descriptor numbers.
+    pub(crate) fn sys_pipe(&mut self, state: &mut GuestState) {
+        let fdp = state.x[0];
+        if fdp == 0 {
+            return_error(state, EFAULT);
+            return;
+        }
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, ENOSYS);
+            return;
+        };
+        let (read_fd, write_fd) = match vfs.pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                return_error(state, errno_from_vfs(e));
+                return;
+            }
+        };
+        let mut out = [0u8; 8];
+        out[0..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(write_fd as u32).to_le_bytes());
+        if !self.memory.write_bytes(fdp, &out) {
+            let _ = vfs.close(read_fd);
+            let _ = vfs.close(write_fd);
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
     }
 
     /// `dup2(90)`.
@@ -964,5 +995,321 @@ impl Kernel {
     /// `getdtablesize(89)`: the soft `RLIMIT_NOFILE` limit.
     pub(crate) fn sys_getdtablesize(&mut self, state: &mut GuestState) {
         return_value(state, self.limits[RLIMIT_NOFILE].cur);
+    }
+
+    // -- fsgetpath / posix shm / policy hooks -------------------------------
+
+    /// `fsgetpath(427)`: `(char *buf, size_t bufsize, fsid_t *fsid,
+    /// uint64_t objid)`. Resolves the synthetic VFS identity to a canonical
+    /// guest path, writes it NUL-terminated, and returns the length including
+    /// the NUL. Returns `ENOENT` for an unknown identity.
+    pub(crate) fn sys_fsgetpath(&mut self, state: &mut GuestState) {
+        let buf = state.x[0];
+        let bufsize = state.x[1];
+        let fsid_ptr = state.x[2];
+        let objid = state.x[3];
+        if bufsize == 0 || bufsize > 8192 {
+            return_error(state, EINVAL);
+            return;
+        }
+        if fsid_ptr == 0 || bufsize < 2 {
+            if fsid_ptr == 0 {
+                return_error(state, EFAULT);
+            } else {
+                return_error(state, ENOSPC);
+            }
+            return;
+        }
+        let Some(fsid_bytes) = self.memory.read_bytes(fsid_ptr, 8) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let fsid0 = i32::from_le_bytes([
+            fsid_bytes[0],
+            fsid_bytes[1],
+            fsid_bytes[2],
+            fsid_bytes[3],
+        ]);
+        if fsid0 != ROOT_DEV {
+            return_error(state, ENOENT);
+            return;
+        }
+        let path = self
+            .vfs
+            .as_ref()
+            .and_then(|vfs| vfs.path_for_inode(objid));
+        let Some(path) = path else {
+            return_error(state, ENOENT);
+            return;
+        };
+        let mut bytes = path.into_bytes();
+        bytes.push(0);
+        let needed = bytes.len() as u64;
+        if needed > bufsize {
+            return_error(state, ENOSPC);
+            return;
+        }
+        if !self.memory.write_bytes(buf, &bytes) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, needed);
+    }
+
+    fn validate_pshm_name(&self, addr: u64) -> Result<String, u64> {
+        let name = self.read_guest_path(addr)?;
+        if name.is_empty() {
+            return Err(EINVAL);
+        }
+        if name.len() > 31 {
+            return Err(ENAMETOOLONG);
+        }
+        Ok(name)
+    }
+
+    /// `shm_open(266)`: `(const char *name, int oflag, int mode)`. The
+    /// sandbox has no writable POSIX shared-memory namespace, so opening an
+    /// existing object reports `ENOENT` and creating one reports `EROFS`.
+    pub(crate) fn sys_shm_open(&mut self, state: &mut GuestState) {
+        let name = match self.validate_pshm_name(state.x[0]) {
+            Ok(name) => name,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let _ = name;
+        let oflag = state.x[1] as i32;
+        let acc = oflag & vabi::O_ACCMODE;
+        if acc == vabi::O_ACCMODE {
+            return_error(state, EINVAL);
+            return;
+        }
+        if oflag & vabi::O_CREAT != 0 {
+            return_error(state, EROFS);
+        } else {
+            return_error(state, ENOENT);
+        }
+    }
+
+    /// `shm_unlink(267)`.
+    pub(crate) fn sys_shm_unlink(&mut self, state: &mut GuestState) {
+        if let Err(e) = self.validate_pshm_name(state.x[0]) {
+            return_error(state, e);
+            return;
+        }
+        return_error(state, ENOENT);
+    }
+
+    /// `crossarch_trap(38)`: `(uint32_t name)`. The only valid namespace is
+    /// Rosetta (0), which is unavailable in this user-mode kernel.
+    pub(crate) fn sys_crossarch_trap(&mut self, state: &mut GuestState) {
+        let name = state.x[0] as u32;
+        if name > 0 {
+            return_error(state, EINVAL);
+        } else {
+            return_error(state, ENOTSUP);
+        }
+    }
+
+    /// `__mac_syscall(381)`: `(char *policy, int call, user_addr_t arg)`.
+    /// No MAC policy modules are loaded, matching XNU's `ENOPOLICY` result.
+    pub(crate) fn sys_mac_syscall(&mut self, state: &mut GuestState) {
+        let policy = match self.read_guest_path(state.x[0]) {
+            Ok(policy) => policy,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        if policy.len() >= 64 {
+            return_error(state, ENAMETOOLONG);
+            return;
+        }
+        return_error(state, ENOPOLICY);
+    }
+
+    // -- read-only VFS mutation replies -------------------------------------
+
+    fn readonly_path_arg_addr(number: u16) -> u64 {
+        match number {
+            SYS_MKDIRAT | SYS_FCHMODAT | SYS_FCHOWNAT | SYS_UNLINKAT | SYS_MKFIFOAT
+            | SYS_MKNODAT => 1,
+            _ => 0,
+        }
+    }
+
+    /// `mkdir(136)` / `mkdirat(475)` on the read-only VFS: validate the path
+    /// pointer, then report `EROFS`.
+    pub(crate) fn sys_readonly_mkdir(&mut self, state: &mut GuestState, number: u16) {
+        let addr = usize::try_from(Self::readonly_path_arg_addr(number))
+            .ok()
+            .and_then(|i| state.x.get(i).copied())
+            .unwrap_or(0);
+        if let Err(e) = self.read_guest_path(addr) {
+            return_error(state, e);
+            return;
+        }
+        return_error(state, EROFS);
+    }
+
+    /// Path-based metadata/mutation syscalls that always fail `EROFS` on the
+    /// read-only tree after the path argument has been copied in.
+    pub(crate) fn sys_readonly_path_mutation(&mut self, state: &mut GuestState, number: u16) {
+        let addr = usize::try_from(Self::readonly_path_arg_addr(number))
+            .ok()
+            .and_then(|i| state.x.get(i).copied())
+            .unwrap_or(0);
+        if let Err(e) = self.read_guest_path(addr) {
+            return_error(state, e);
+            return;
+        }
+        return_error(state, EROFS);
+    }
+
+    /// Rename/link/symlink family: copy in both path arguments, then `EROFS`.
+    pub(crate) fn sys_readonly_pair_mutation(&mut self, state: &mut GuestState, number: u16) {
+        let (first, second) = match number {
+            SYS_RENAMEAT | SYS_RENAMEATX_NP => (state.x[1], state.x[3]),
+            SYS_LINKAT => (state.x[1], state.x[3]),
+            SYS_SYMLINKAT => (state.x[0], state.x[2]),
+            _ => (state.x[0], state.x[1]),
+        };
+        if let Err(e) = self.read_guest_path(first) {
+            return_error(state, e);
+            return;
+        }
+        if let Err(e) = self.read_guest_path(second) {
+            return_error(state, e);
+            return;
+        }
+        return_error(state, EROFS);
+    }
+
+    /// Descriptor-based mutation syscalls (`fchmod`, `fchown`, `fchflags`,
+    /// `futimes`, `ftruncate`): validate the descriptor then `EROFS`.
+    pub(crate) fn sys_readonly_fd_mutation(&mut self, state: &mut GuestState) {
+        let fd = state.x[0] as i32;
+        if fd < 0 {
+            return_error(state, EBADF);
+            return;
+        }
+        if fd >= 3 {
+            let open = self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd));
+            if !open {
+                return_error(state, EBADF);
+                return;
+            }
+        }
+        return_error(state, EROFS);
+    }
+
+    /// `stat_extended`/`stat64_extended`/`lstat_extended`/`lstat64_extended`:
+    /// stat the path and report "no extended security blob" by writing zero
+    /// to the `xsecurity_size` output pointer.
+    pub(crate) fn sys_stat_extended(&mut self, state: &mut GuestState, follow: bool) {
+        let xsecurity = state.x[2];
+        let size_ptr = state.x[3];
+        self.sys_stat_path(state, follow);
+        if state.carry() {
+            return;
+        }
+        if xsecurity != 0 && (size_ptr == 0 || !self.memory.write_u64(size_ptr, 0)) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
+    /// `fstat_extended(281)` / `fstat64_extended(343)`.
+    pub(crate) fn sys_fstat_extended(&mut self, state: &mut GuestState) {
+        let xsecurity = state.x[2];
+        let size_ptr = state.x[3];
+        self.sys_fstat(state);
+        if state.carry() {
+            return;
+        }
+        if xsecurity != 0 && (size_ptr == 0 || !self.memory.write_u64(size_ptr, 0)) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
+    /// `listxattr(240)` / `flistxattr(241)`: no file in the synthetic tree
+    /// carries extended attributes, so the list is empty (0 bytes).
+    pub(crate) fn sys_listxattr(&mut self, state: &mut GuestState, fd_variant: bool) {
+        if fd_variant {
+            let fd = state.x[0] as i32;
+            if fd < 0 || (fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd))) {
+                return_error(state, EBADF);
+                return;
+            }
+        } else {
+            let options = state.x[3] as i32;
+            let path = match self.read_guest_path(state.x[0]) {
+                Ok(path) => path,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            };
+            let follow = options & 1 == 0;
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.stat_with_path(&path, follow),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            if let Err(e) = result {
+                return_error(state, e.errno());
+                return;
+            }
+        }
+        return_value(state, 0);
+    }
+
+    /// `getxattr(234)` / `fgetxattr(235)`: no extended attributes exist.
+    pub(crate) fn sys_getxattr(&mut self, state: &mut GuestState, fd_variant: bool) {
+        if fd_variant {
+            let fd = state.x[0] as i32;
+            if fd < 0 || (fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd))) {
+                return_error(state, EBADF);
+                return;
+            }
+        } else {
+            let path = match self.read_guest_path(state.x[0]) {
+                Ok(path) => path,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            };
+            let name = match self.read_guest_path(state.x[1]) {
+                Ok(name) => name,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            };
+            let _ = name;
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.stat_with_path(&path, true),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            if let Err(e) = result {
+                return_error(state, e.errno());
+                return;
+            }
+        }
+        return_error(state, ENOATTR);
+    }
+
+    /// `setxattr`/`removexattr` on the read-only tree: validate the path then
+    /// report `EROFS`.
+    pub(crate) fn sys_readonly_xattr_path(&mut self, state: &mut GuestState, _number: u16) {
+        if let Err(e) = self.read_guest_path(state.x[0]) {
+            return_error(state, e);
+            return;
+        }
+        return_error(state, EROFS);
     }
 }

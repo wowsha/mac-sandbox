@@ -23,6 +23,7 @@
 //! * [`time`]   – `gettimeofday`, timebase info, `mach_wait_until`
 //! * [`vm`]     – `mmap`/`munmap`/`mprotect`/`madvise` and Mach VM traps
 
+pub mod attrlist;
 pub mod bsd;
 pub mod fs;
 pub mod mach;
