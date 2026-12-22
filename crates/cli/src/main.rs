@@ -20,7 +20,7 @@ use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_runtime::{
     LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
 };
-use macsandbox_vfs::Vfs;
+use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
 const USAGE: &str = "usage:\n  macsandbox-run [--trace] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] <path-to-main> [args...]";
 
@@ -193,8 +193,9 @@ fn run_userland(options: &Options) -> ExitCode {
     let mut argv = vec![guest_path.clone()];
     argv.extend(options.positional.iter().skip(1).cloned());
     let header_addr = macho.preferred_load_address();
-    let spec = LaunchSpec::new(guest_path, argv, Vec::new(), header_addr)
+    let mut spec = LaunchSpec::new(guest_path.clone(), argv, Vec::new(), header_addr)
         .with_ptrauth_disabled(!macho.is_arm64e());
+    spec.executable_file = Some((ROOT_DEV as u64, inode_of(&guest_path)));
 
     let result = sandbox.start_dyld_in_cache(
         mapped.dyld_entry,

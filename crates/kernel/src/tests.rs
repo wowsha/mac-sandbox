@@ -2741,3 +2741,613 @@ fn file_syscalls_without_vfs_fail_cleanly() {
     kernel.memory.unmap(buf, 0x4000).unwrap();
     kernel.memory.unmap(statbuf, 0x4000).unwrap();
 }
+
+
+// ---------------------------------------------------------------------------
+// getattrlist / getattrlistbulk / fsgetpath / csops_audittoken / proc_info 17
+// ---------------------------------------------------------------------------
+
+use crate::syscalls::attrlist::*;
+use macsandbox_vfs::ROOT_DEV;
+
+fn write_attrlist(
+    kernel: &mut Kernel,
+    addr: u64,
+    common: u32,
+    vol: u32,
+    dir: u32,
+    file: u32,
+    fork: u32,
+) {
+    let mut bytes = [0u8; 24];
+    bytes[0..2].copy_from_slice(&5u16.to_le_bytes());
+    bytes[4..8].copy_from_slice(&common.to_le_bytes());
+    bytes[8..12].copy_from_slice(&vol.to_le_bytes());
+    bytes[12..16].copy_from_slice(&dir.to_le_bytes());
+    bytes[16..20].copy_from_slice(&file.to_le_bytes());
+    bytes[20..24].copy_from_slice(&fork.to_le_bytes());
+    write_guest(kernel, addr, &bytes);
+}
+
+fn read_attrref(kernel: &Kernel, field_addr: u64) -> (String, u32, i32) {
+    let off = read_u32_guest(kernel, field_addr) as i32;
+    let len = read_u32_guest(kernel, field_addr + 4);
+    let data_addr = (field_addr as i64 + off as i64) as u64;
+    let bytes = if len == 0 {
+        Vec::new()
+    } else {
+        read_bytes_guest(kernel, data_addr, len as usize)
+    };
+    let text = String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned();
+    (text, len, off)
+}
+
+#[test]
+fn getattrlist_packs_common_attributes_and_volume_attributes() {
+    let tree = VfsTree::new();
+    tree.write("hello.txt", b"hello");
+    tree.mkdir("sub");
+    let mut kernel = tree.kernel();
+
+    let path = put_cstr(&mut kernel, b"/hello.txt");
+    let alist = map_scratch(&mut kernel, 0x4000);
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let common = ATTR_CMN_RETURNED_ATTRS
+        | ATTR_CMN_ERROR
+        | ATTR_CMN_NAME
+        | ATTR_CMN_DEVID
+        | ATTR_CMN_FSID
+        | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_OBJTAG
+        | ATTR_CMN_OBJID
+        | ATTR_CMN_FILEID
+        | ATTR_CMN_PARENTID
+        | ATTR_CMN_OWNERID
+        | ATTR_CMN_GRPID
+        | ATTR_CMN_ACCESSMASK
+        | ATTR_CMN_FLAGS
+        | ATTR_CMN_CRTIME
+        | ATTR_CMN_MODTIME
+        | ATTR_CMN_CHGTIME
+        | ATTR_CMN_ACCTIME
+        | ATTR_CMN_FNDRINFO
+        | ATTR_CMN_USERACCESS;
+    write_attrlist(&mut kernel, alist, common, 0, 0, 0, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLIST,
+        &[path, alist, buf, 1024, 0],
+    );
+    assert_ok(&state, 0);
+
+    let stat = kernel.vfs.as_ref().unwrap().stat("/hello.txt").unwrap();
+    let total = read_u32_guest(&kernel, buf) as usize;
+    assert!((24..=1024).contains(&total));
+    // Returned attribute set immediately follows the length word.
+    let returned_common = read_u32_guest(&kernel, buf + 4);
+    assert_ne!(returned_common & ATTR_CMN_RETURNED_ATTRS, 0);
+    assert_ne!(returned_common & ATTR_CMN_NAME, 0);
+    assert_ne!(returned_common & ATTR_CMN_OBJTYPE, 0);
+    assert_ne!(returned_common & ATTR_CMN_FILEID, 0);
+
+    let body = buf + 24;
+    let mut p = body;
+    assert_eq!(read_u32_guest(&kernel, p), 0); // ERROR
+    p += 4;
+    let (name, name_len, name_off) = read_attrref(&kernel, p);
+    assert_eq!(name, "hello.txt");
+    assert_eq!(name_len, 10);
+    assert!(name_off > 0);
+    p += 8;
+    assert_eq!(read_u32_guest(&kernel, p), ROOT_DEV as u32);
+    p += 4;
+    let fsid = read_bytes_guest(&kernel, p, 8);
+    assert_eq!(&fsid[0..4], &ROOT_DEV.to_le_bytes());
+    assert_eq!(&fsid[4..8], &[0, 0, 0, 0]);
+    p += 8;
+    assert_eq!(read_u32_guest(&kernel, p), 1); // VREG
+    p += 4;
+    assert_eq!(read_u32_guest(&kernel, p), 25); // VT_APFS
+    p += 4;
+    assert_eq!(read_u64_guest(&kernel, p), stat.st_ino); // OBJID
+    p += 8;
+    // CRTIME, MODTIME, CHGTIME, ACCTIME: 16-byte timespecs.
+    p += 64;
+    // FNDRINFO 32 zero bytes.
+    assert!(read_bytes_guest(&kernel, p, 32).iter().all(|&b| b == 0));
+    p += 32;
+    assert_eq!(read_u32_guest(&kernel, p), 0); // OWNERID
+    p += 4;
+    assert_eq!(read_u32_guest(&kernel, p), 0); // GRPID
+    p += 4;
+    assert_eq!(read_u32_guest(&kernel, p), stat.st_mode as u32); // ACCESSMASK
+    p += 4;
+    assert_eq!(read_u32_guest(&kernel, p), stat.st_flags);
+    p += 4;
+    // USERACCESS: regular file with read permission.
+    let ua = read_u32_guest(&kernel, p);
+    assert_ne!(ua & 4, 0);
+    p += 4;
+    assert_eq!(read_u64_guest(&kernel, p), stat.st_ino); // FILEID
+    p += 8;
+    assert_eq!(read_u64_guest(&kernel, p), macsandbox_vfs::inode_of("/")); // PARENTID
+
+    // fgetattrlist on the open descriptor.
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, 0, 0]);
+    assert_ok(&state, 3);
+    write_attrlist(&mut kernel, alist, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE, 0, 0, 0, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_FGETATTRLIST, &[3, alist, buf, 1024, 0]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf + 24), 1); // OBJTYPE VREG
+    let (_, state) = call_bsd(&mut kernel, SYS_FGETATTRLIST, &[99, alist, buf, 1024, 0]);
+    assert_err(&state, EBADF);
+
+    // Invalid bitmapcount, missing RETURNED_ATTRS for PACK_INVAL_ATTRS, and
+    // unknown volume bits are rejected.
+    write_guest(&mut kernel, alist, &[0u8; 24]);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[path, alist, buf, 1024, 0]);
+    assert_err(&state, EINVAL);
+    write_attrlist(&mut kernel, alist, ATTR_CMN_NAME, 0, 0, 0, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLIST,
+        &[path, alist, buf, 1024, FSOPT_PACK_INVAL_ATTRS],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[path, alist, buf, 3, 0]);
+    assert_err(&state, ERANGE);
+
+    // Volume attributes on "/".
+    let root = put_cstr(&mut kernel, b"/");
+    let vol = ATTR_VOL_FSTYPENAME
+        | ATTR_VOL_FSTYPE
+        | ATTR_VOL_NAME
+        | ATTR_VOL_MOUNTPOINT
+        | ATTR_VOL_MOUNTFLAGS
+        | ATTR_VOL_SIZE
+        | ATTR_VOL_SPACEFREE
+        | ATTR_VOL_SPACEAVAIL
+        | ATTR_VOL_IOBLOCKSIZE
+        | ATTR_VOL_FSTYPE;
+    write_attrlist(
+        &mut kernel,
+        alist,
+        ATTR_CMN_RETURNED_ATTRS,
+        vol,
+        0,
+        0,
+        0,
+    );
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLIST,
+        &[root, alist, buf, 1024, 0],
+    );
+    assert_ok(&state, 0);
+    let total = read_u32_guest(&kernel, buf) as usize;
+    let out = read_bytes_guest(&kernel, buf, total);
+    assert!(out.windows(4).any(|w| w == b"apfs"));
+    assert!(out.windows(1).any(|w| w == b"/"));
+    let returned_vol = read_u32_guest(&kernel, buf + 8);
+    assert_ne!(returned_vol & ATTR_VOL_FSTYPENAME, 0);
+    assert_ne!(returned_vol & ATTR_VOL_MOUNTFLAGS, 0);
+
+    // getattrlistat relative to a directory fd.
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, 0, 0]);
+    assert_ok(&state, 4);
+    let sub = put_cstr(&mut kernel, b"/sub");
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[sub, vabi::O_DIRECTORY as u64, 0]);
+    assert_ok(&state, 5);
+    let rel = put_cstr(&mut kernel, b"../hello.txt");
+    write_attrlist(&mut kernel, alist, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME, 0, 0, 0, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLISTAT,
+        &[5, rel, alist, buf, 1024, 0],
+    );
+    assert_ok(&state, 0);
+    let (got_name, _, _) = read_attrref(&kernel, buf + 24);
+    assert_eq!(got_name, "hello.txt");
+}
+
+#[test]
+fn getattrlistbulk_enumerates_entries_with_alignment_and_cookies() {
+    let tree = VfsTree::new();
+    tree.write("alpha", b"12345");
+    tree.mkdir("sub");
+    tree.write("sub/inner", b"x");
+    let mut kernel = tree.kernel();
+
+    let dir_path = put_cstr(&mut kernel, b"/");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[dir_path, (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64, 0],
+    );
+    assert_ok(&state, 3);
+
+    let alist = map_scratch(&mut kernel, 0x4000);
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let common = ATTR_CMN_RETURNED_ATTRS
+        | ATTR_CMN_ERROR
+        | ATTR_CMN_NAME
+        | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_OBJTAG
+        | ATTR_CMN_OBJID
+        | ATTR_CMN_FILEID
+        | ATTR_CMN_OWNERID
+        | ATTR_CMN_ACCESSMASK
+        | ATTR_CMN_FLAGS;
+    write_attrlist(
+        &mut kernel,
+        alist,
+        common,
+        0,
+        0,
+        ATTR_FILE_LINKCOUNT | ATTR_FILE_TOTALSIZE,
+        0,
+    );
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLISTBULK,
+        &[3, alist, buf, 512, FSOPT_PACK_INVAL_ATTRS],
+    );
+    assert_ok(&state, 3); // alpha + synthetic dev + sub
+    let mut off = 0u64;
+    let mut names = Vec::new();
+    for (expected_type, expected_tag) in [(1u32, 25u32), (2, 18), (2, 25)] {
+        let len = read_u32_guest(&kernel, buf + off) as usize;
+        assert!(len.is_multiple_of(8), "bulk record length {len} must be 8-byte aligned");
+        let returned = read_u32_guest(&kernel, buf + off + 4);
+        assert_ne!(returned & ATTR_CMN_RETURNED_ATTRS, 0);
+        assert_ne!(returned & ATTR_CMN_NAME, 0);
+        assert_ne!(returned & ATTR_CMN_OBJTYPE, 0);
+        let rec = buf + off;
+        assert_eq!(read_u32_guest(&kernel, rec + 24), 0); // ERROR
+        let (name, name_len, name_off) = read_attrref(&kernel, rec + 28);
+        assert_eq!(name_len as usize, name.len() + 1);
+        assert!(name_off > 0);
+        names.push(name);
+        // OBJTYPE at +36, OBJTAG at +40, OBJID at +44.
+        assert_eq!(read_u32_guest(&kernel, rec + 36), expected_type);
+        assert_eq!(read_u32_guest(&kernel, rec + 40), expected_tag);
+        let expected_ino = if expected_type == 2 && expected_tag == 18 {
+            macsandbox_vfs::inode_of("/dev")
+        } else {
+            0
+        };
+        if expected_ino != 0 {
+            assert_eq!(read_u64_guest(&kernel, rec + 44), expected_ino);
+        }
+        off += len as u64;
+    }
+    assert_eq!(
+        names,
+        vec!["alpha".to_string(), "dev".to_string(), "sub".to_string()]
+    );
+
+    // At EOF the next call returns 0.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLISTBULK,
+        &[3, alist, buf, 512, FSOPT_PACK_INVAL_ATTRS],
+    );
+    assert_ok(&state, 0);
+
+    // Missing mandatory NAME/RETURNED_ATTRS fails EINVAL; tiny buffer ERANGE.
+    write_attrlist(&mut kernel, alist, ATTR_CMN_NAME, 0, 0, 0, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLISTBULK,
+        &[3, alist, buf, 512, FSOPT_PACK_INVAL_ATTRS],
+    );
+    assert_err(&state, EINVAL);
+    write_attrlist(&mut kernel, alist, ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS, 0, 0, 0, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_LSEEK,
+        &[3, 0, vabi::SEEK_SET as u64],
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_GETATTRLISTBULK,
+        &[3, alist, buf, 32, FSOPT_PACK_INVAL_ATTRS],
+    );
+    assert_err(&state, ERANGE);
+}
+
+#[test]
+fn fsgetpath_maps_vfs_identity_and_reports_unknown_ids() {
+    let tree = VfsTree::new();
+    tree.write("dir/file.txt", b"x");
+    tree.mkdir("empty");
+    let mut kernel = tree.kernel();
+    let st = kernel.vfs.as_ref().unwrap().lstat("/dir/file.txt").unwrap();
+    let st_empty = kernel.vfs.as_ref().unwrap().lstat("/empty").unwrap();
+
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let fsid = map_scratch(&mut kernel, 0x4000);
+    let mut fsid_bytes = [0u8; 8];
+    fsid_bytes[0..4].copy_from_slice(&macsandbox_vfs::ROOT_DEV.to_le_bytes());
+    write_guest(&mut kernel, fsid, &fsid_bytes);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FSGETPATH,
+        &[buf, 1024, fsid, st.st_ino],
+    );
+    assert_ok(&state, "/dir/file.txt".len() as u64 + 1);
+    let got = read_bytes_guest(&kernel, buf, "/dir/file.txt".len() + 1);
+    assert_eq!(got, b"/dir/file.txt\0");
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FSGETPATH,
+        &[buf, 4, fsid, st_empty.st_ino],
+    );
+    assert_err(&state, ENOSPC);
+
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 1024, fsid, 0xdeadbeef]);
+    assert_err(&state, ENOENT);
+    let bad_fsid = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, bad_fsid, &[1u8, 0, 0, 0, 0, 0, 0, 0]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_FSGETPATH,
+        &[buf, 1024, bad_fsid, st.st_ino],
+    );
+    assert_err(&state, ENOENT);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 1024, 0, st.st_ino]);
+    assert_err(&state, EFAULT);
+}
+
+#[test]
+fn csops_audittoken_blobs_and_proc_info_uniqid() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1234, 1, "/bin/ls");
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let token = map_scratch(&mut kernel, 0x4000);
+
+    // Audit token: 8 u32; val[5] = pid, val[7] = idversion (1).
+    let mut tbytes = [0u8; 32];
+    tbytes[20..24].copy_from_slice(&1234u32.to_le_bytes());
+    tbytes[28..32].copy_from_slice(&1u32.to_le_bytes());
+    write_guest(&mut kernel, token, &tbytes);
+
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[1234, CS_OPS_STATUS as u64, buf, 4, token],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf), CS_VALID | CS_PLATFORM_BINARY);
+
+    // Null token is EINVAL; bad pointer is EFAULT; mismatched token ESRCH.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[1234, CS_OPS_STATUS as u64, buf, 4, 0],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[1234, CS_OPS_STATUS as u64, buf, 4, 0x10],
+    );
+    assert_err(&state, EFAULT);
+    let bad_token = map_scratch(&mut kernel, 0x4000);
+    let mut bad = tbytes;
+    bad[20..24].copy_from_slice(&999u32.to_le_bytes());
+    write_guest(&mut kernel, bad_token, &bad);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[1234, CS_OPS_STATUS as u64, buf, 4, bad_token],
+    );
+    assert_err(&state, ESRCH);
+
+    // DER entitlements blob copies an 8-byte zero header.
+    write_guest(&mut kernel, buf, &[0xAA; 32]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_DER_ENTITLEMENTS_BLOB as u64, buf, 64],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, buf, 8), vec![0u8; 8]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_DER_ENTITLEMENTS_BLOB as u64, buf, 4],
+    );
+    assert_err(&state, ERANGE);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_ENTITLEMENTS_BLOB as u64, buf, 8],
+    );
+    assert_ok(&state, 0);
+    // Validation category is PLATFORM (1).
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_VALIDATION_CATEGORY as u64, buf, 4],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf), 1);
+
+    // proc_info flavor 17: proc_uniqidentifierinfo (56 bytes).
+    let alist = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[2, 1234, PROC_PIDUNIQIDENTIFIERINFO as u64, 0, buf, 56],
+    );
+    assert_ok(&state, 0);
+    let first = read_bytes_guest(&kernel, buf, 56);
+    let uuid = &first[0..16];
+    assert!(uuid.iter().any(|&b| b != 0));
+    assert_eq!(&first[16..24], &1234u64.to_le_bytes());
+    assert_eq!(&first[24..32], &1u64.to_le_bytes());
+    assert_eq!(&first[32..36], &1i32.to_le_bytes());
+    assert_eq!(&first[36..40], &1i32.to_le_bytes());
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[2, 0, PROC_PIDUNIQIDENTIFIERINFO as u64, 0, buf, 56],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, buf, 56), first);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_PROC_INFO,
+        &[2, 1234, PROC_PIDUNIQIDENTIFIERINFO as u64, 0, buf, 55],
+    );
+    assert_err(&state, ENOMEM);
+    let _ = alist;
+}
+
+#[test]
+fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
+    let tree = VfsTree::new();
+    tree.write("file.txt", b"data");
+    let mut kernel = tree.kernel();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let lenp = map_scratch(&mut kernel, 0x4000);
+
+    // __mac_syscall: no policy loaded -> ENOPOLICY.
+    let sandbox = put_cstr(&mut kernel, b"Sandbox");
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[sandbox, 2, buf]);
+    assert_err(&state, ENOPOLICY);
+    let amfi = put_cstr(&mut kernel, b"AMFI");
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, buf]);
+    assert_err(&state, ENOPOLICY);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[0, 0, 0]);
+    assert_err(&state, EFAULT);
+
+    // crossarch_trap: Rosetta namespace mapped to ENOTSUP; invalid EINVAL.
+    let (_, state) = call_bsd(&mut kernel, SYS_CROSSARCH_TRAP, &[0]);
+    assert_err(&state, ENOTSUP);
+    let (_, state) = call_bsd(&mut kernel, SYS_CROSSARCH_TRAP, &[1]);
+    assert_err(&state, EINVAL);
+
+    // New sysctl names.
+    write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(
+        &mut kernel,
+        "kern.iossupportversion",
+        buf,
+        lenp,
+        0,
+        0,
+    );
+    assert_ok(&state, 0);
+    let n = read_u64_guest(&kernel, lenp) as usize;
+    assert_eq!(read_bytes_guest(&kernel, buf, n), b"27.3\0");
+    write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(
+        &mut kernel,
+        "kern.osvariant_status",
+        buf,
+        lenp,
+        0,
+        0,
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, buf), 0);
+    write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
+    let (_, state) = sysctl_by_name(
+        &mut kernel,
+        "hw.ephemeral_storage",
+        buf,
+        lenp,
+        0,
+        0,
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, buf), 0);
+
+    // shm_open / shm_unlink: missing read-only segment is ENOENT, creating EROFS.
+    let shm = put_cstr(&mut kernel, b"com.apple.test");
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[shm, 0, 0]);
+    assert_err(&state, ENOENT);
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[shm, vabi::O_CREAT as u64, 0o600]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_UNLINK, &[shm]);
+    assert_err(&state, ENOENT);
+    let empty = put_cstr(&mut kernel, b"");
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[empty, 0, 0]);
+    assert_err(&state, EINVAL);
+    let long = put_cstr(&mut kernel, &[b'a'; 40]);
+    let (_, state) = call_bsd(&mut kernel, SYS_SHM_OPEN, &[long, 0, 0]);
+    assert_err(&state, ENAMETOOLONG);
+
+    // Read-only VFS mutations.
+    let newdir = put_cstr(&mut kernel, b"/newdir");
+    let (_, state) = call_bsd(&mut kernel, SYS_MKDIR, &[newdir, 0o755]);
+    assert_err(&state, EROFS);
+    let file = put_cstr(&mut kernel, b"/file.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[file]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(&mut kernel, SYS_RMDIR, &[file]);
+    assert_err(&state, EROFS);
+    let other = put_cstr(&mut kernel, b"/renamed");
+    let (_, state) = call_bsd(&mut kernel, SYS_RENAME, &[file, other]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[file, 0, 0]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_FCHMOD, &[3, 0o644]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(&mut kernel, SYS_TRUNCATE, &[file, 0]);
+    assert_err(&state, EROFS);
+
+    // xattr list/get are empty; lstat64_extended writes zero xsecurity_size.
+    let (_, state) = call_bsd(&mut kernel, SYS_LISTXATTR, &[file, 0, 0, 1]);
+    assert_ok(&state, 0);
+    let attrname = put_cstr(&mut kernel, b"com.apple.test");
+    let (_, state) = call_bsd(&mut kernel, SYS_GETXATTR, &[file, attrname, buf, 16, 0, 0]);
+    assert_err(&state, ENOATTR);
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+    let size_ptr = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, size_ptr, &[0xFFu8; 8]);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_LSTAT64_EXTENDED,
+        &[file, statbuf, buf, size_ptr],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, size_ptr), 0);
+    let st = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/file.txt"));
+}
+
+
+#[test]
+fn pipe_round_trip_and_eof() {
+    let tree = VfsTree::new();
+    let mut kernel = tree.kernel();
+    let fds = map_scratch(&mut kernel, 0x4000);
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[fds]);
+    assert_ok(&state, 0);
+    let read_fd = read_i32_guest(&kernel, fds) as u64;
+    let write_fd = read_i32_guest(&kernel, fds + 4) as u64;
+    assert_ne!(read_fd, write_fd);
+
+    write_guest(&mut kernel, buf, b"pipe-data");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[write_fd, buf, 9]);
+    assert_ok(&state, 9);
+    let dst = buf + 0x100;
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[read_fd, dst, 16]);
+    assert_ok(&state, 9);
+    assert_eq!(read_bytes_guest(&kernel, dst, 9), b"pipe-data");
+
+    // Closing the write end yields EOF on the read end.
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[write_fd]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[read_fd, dst, 16]);
+    assert_ok(&state, 0);
+    // lseek on a pipe is ESPIPE.
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[read_fd, 0, 0]);
+    assert_err(&state, ESPIPE);
+}

@@ -69,6 +69,10 @@ impl Kernel {
                 self.sys_dup(state);
                 SyscallOutcome::Continue
             }
+            SYS_PIPE => {
+                self.sys_pipe(state);
+                SyscallOutcome::Continue
+            }
             SYS_DUP2 => {
                 self.sys_dup2(state);
                 SyscallOutcome::Continue
@@ -117,6 +121,42 @@ impl Kernel {
                 self.sys_fstatat(state);
                 SyscallOutcome::Continue
             }
+            SYS_STAT_EXTENDED | SYS_STAT64_EXTENDED => {
+                self.sys_stat_extended(state, true);
+                SyscallOutcome::Continue
+            }
+            SYS_LSTAT_EXTENDED | SYS_LSTAT64_EXTENDED => {
+                self.sys_stat_extended(state, false);
+                SyscallOutcome::Continue
+            }
+            SYS_FSTAT_EXTENDED | SYS_FSTAT64_EXTENDED => {
+                self.sys_fstat_extended(state);
+                SyscallOutcome::Continue
+            }
+            SYS_LISTXATTR => {
+                self.sys_listxattr(state, false);
+                SyscallOutcome::Continue
+            }
+            SYS_FLISTXATTR => {
+                self.sys_listxattr(state, true);
+                SyscallOutcome::Continue
+            }
+            SYS_GETXATTR => {
+                self.sys_getxattr(state, false);
+                SyscallOutcome::Continue
+            }
+            SYS_FGETXATTR => {
+                self.sys_getxattr(state, true);
+                SyscallOutcome::Continue
+            }
+            SYS_SETXATTR | SYS_REMOVEXATTR => {
+                self.sys_readonly_xattr_path(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_FSETXATTR | SYS_FREMOVEXATTR => {
+                self.sys_readonly_fd_mutation(state);
+                SyscallOutcome::Continue
+            }
             SYS_GETDIRENTRIES => {
                 self.sys_getdirentries(state);
                 SyscallOutcome::Continue
@@ -131,6 +171,53 @@ impl Kernel {
             }
             SYS_FSTATFS64 => {
                 self.sys_fstatfs64(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETATTRLIST => {
+                self.sys_getattrlist(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FGETATTRLIST => {
+                self.sys_fgetattrlist(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETATTRLISTAT => {
+                self.sys_getattrlistat(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETATTRLISTBULK => {
+                self.sys_getattrlistbulk(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FSGETPATH => {
+                self.sys_fsgetpath(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_OPEN => {
+                self.sys_shm_open(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_UNLINK => {
+                self.sys_shm_unlink(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MKDIR | SYS_MKDIRAT => {
+                self.sys_readonly_mkdir(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_RMDIR | SYS_UNLINK | SYS_UNLINKAT | SYS_CHMOD | SYS_FCHMODAT
+            | SYS_CHOWN | SYS_FCHOWNAT | SYS_LCHOWN | SYS_CHFLAGS | SYS_MKFIFO
+            | SYS_MKFIFOAT | SYS_MKNOD | SYS_MKNODAT | SYS_UTIMES | SYS_TRUNCATE => {
+                self.sys_readonly_path_mutation(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEATX_NP | SYS_LINK | SYS_LINKAT
+            | SYS_SYMLINK | SYS_SYMLINKAT => {
+                self.sys_readonly_pair_mutation(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_FCHMOD | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES | SYS_FTRUNCATE => {
+                self.sys_readonly_fd_mutation(state);
                 SyscallOutcome::Continue
             }
 
@@ -273,6 +360,18 @@ impl Kernel {
                 self.sys_csops(state);
                 SyscallOutcome::Continue
             }
+            SYS_CSOPS_AUDITTOKEN => {
+                self.sys_csops_audittoken(state);
+                SyscallOutcome::Continue
+            }
+            SYS_CROSSARCH_TRAP => {
+                self.sys_crossarch_trap(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MAC_SYSCALL => {
+                self.sys_mac_syscall(state);
+                SyscallOutcome::Continue
+            }
             SYS_CSRCTL => {
                 self.sys_csrctl(state);
                 SyscallOutcome::Continue
@@ -312,13 +411,6 @@ impl Kernel {
                 // Deliberately unavailable: libobjc treats ENOSYS as "feature
                 // off" and falls back to its normal breakpoint path.
                 self.unimplemented_bsd(SYS_OBJC_BP_ASSIST_CFG_NP, state)
-            }
-            SYS_GETATTRLISTBULK => {
-                // libc's fts uses getattrlistbulk when available and only
-                // falls back to getdirentries on ENOTSUP (not ENOSYS).
-                let _ = self.unimplemented_bsd(SYS_GETATTRLISTBULK, state);
-                return_error(state, ENOTSUP);
-                SyscallOutcome::Continue
             }
 
             // -- thread / pthread registration (thread.rs) --
