@@ -191,17 +191,23 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_MKDIR | SYS_MKDIRAT => {
-                self.sys_readonly_mkdir(state, number);
+                self.sys_mkdir(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_RMDIR | SYS_UNLINK | SYS_UNLINKAT | SYS_CHMOD | SYS_FCHMODAT
-            | SYS_CHOWN | SYS_FCHOWNAT | SYS_LCHOWN | SYS_CHFLAGS | SYS_MKFIFO
-            | SYS_MKFIFOAT | SYS_MKNOD | SYS_MKNODAT | SYS_UTIMES | SYS_TRUNCATE => {
+            SYS_RMDIR | SYS_UNLINK | SYS_UNLINKAT => {
+                self.sys_unlink(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEATX_NP => {
+                self.sys_rename(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_CHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_FCHOWNAT | SYS_LCHOWN | SYS_CHFLAGS
+            | SYS_MKFIFO | SYS_MKFIFOAT | SYS_MKNOD | SYS_MKNODAT | SYS_UTIMES | SYS_TRUNCATE => {
                 self.sys_readonly_path_mutation(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEATX_NP | SYS_LINK | SYS_LINKAT
-            | SYS_SYMLINK | SYS_SYMLINKAT => {
+            SYS_LINK | SYS_LINKAT | SYS_SYMLINK | SYS_SYMLINKAT => {
                 self.sys_readonly_pair_mutation(state, number);
                 SyscallOutcome::Continue
             }

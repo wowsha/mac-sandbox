@@ -250,6 +250,9 @@ pub const MACH_THREAD_SWITCH: u32 = 61;
 pub const MACH_CLOCK_SLEEP_TRAP: u32 = 62;
 pub const MACH_HOST_CREATE_VOUCHER: u32 = 70;
 pub const MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
+/// Notification message id for a dead send/send-once right.
+pub const MACH_NOTIFY_DEAD_NAME: i32 = 0x48;
+
 pub const MACH_PORT_TYPE: u32 = 76;
 pub const MACH_PORT_REQUEST_NOTIFICATION: u32 = 77;
 pub const MACH_TIMEBASE_INFO: u32 = 89;
@@ -533,6 +536,7 @@ pub const MACH_PORT_TYPE_RECEIVE: u32 = 1 << 17;
 pub const MACH_PORT_TYPE_SEND_ONCE: u32 = 1 << 18;
 pub const MACH_PORT_TYPE_PORT_SET: u32 = 1 << 19;
 pub const MACH_PORT_TYPE_DEAD_NAME: u32 = 1 << 20;
+pub const MACH_PORT_TYPE_DNREQUEST: u32 = 0x8000_0000;
 pub const MACH_PORT_TYPE_SEND_RECEIVE: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE;
 
 pub const MACH_PORT_QLIMIT_ZERO: u32 = 0;

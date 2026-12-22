@@ -4,7 +4,11 @@
 //! `/private`, ...) from a host root directory (the extracted macOS system
 //! tree). The base tree is strictly read-only: opens requesting write access
 //! to host-backed files fail with `EROFS`. A small synthetic `/dev` provides
-//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
+//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`. A separate
+//! writable scratch overlay maps `/tmp` and `/private/tmp` (and
+//! `/private/var/tmp` / `/var/tmp`) to a host scratch directory and is
+//! enabled by default for [`Vfs::new`]; use [`Vfs::without_tmp`] for a
+//! strictly read-only mount.
 //!
 //! * File descriptors are allocated from 3 upward; 0/1/2 are reserved for the
 //!   kernel's console streams.
@@ -48,6 +52,8 @@ pub const ROOT_DEV: i32 = 0x0100_0001;
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 /// Nominal block size reported in `st_blksize` and used for `st_blocks`.
 const IO_BLOCK_SIZE: i64 = 4096;
+/// Overlay root, canonical guest prefix, and remaining path components.
+type OverlayTarget = (PathBuf, &'static str, Vec<String>);
 
 /// An error carrying a Darwin errno value (see [`abi`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,16 +91,21 @@ fn map_io_error(e: &io::Error) -> u64 {
         // Host errnos that coincide with Darwin's for the common cases.
         match code {
             2 => return ENOENT,
+            5 => return EACCES,
             13 => return EACCES,
             17 => return EEXIST,
             20 => return ENOTDIR,
             21 => return EISDIR,
-            22 => return EINVAL,
             28 => return ENOSPC,
             30 => return EROFS,
             39 => return ENAMETOOLONG,
             40 => return ELOOP,
+            66 => return ENOTEMPTY,
             78 => return ENOSYS,
+            145 => return ENOTEMPTY,
+            183 => return EEXIST,
+            206 => return ENAMETOOLONG,
+            267 => return ENOTDIR,
             _ => {}
         }
     }
@@ -148,9 +159,9 @@ pub struct DirAttrEntry {
 
 fn resolved_guest(resolved: &Resolved) -> &str {
     match resolved {
-        Resolved::Host { guest, .. }
-        | Resolved::Dev { guest, .. }
-        | Resolved::DevDir { guest } => guest,
+        Resolved::Host { guest, .. } | Resolved::Dev { guest, .. } | Resolved::DevDir { guest } => {
+            guest
+        }
     }
 }
 
@@ -312,6 +323,9 @@ struct OpenFile {
     stat: Stat64,
     /// `F_SETNOSIGPIPE` / `SO_NOSIGPIPE` state (per open file description).
     nosigpipe: bool,
+    /// True for descriptors opened for writing in the writable `/tmp`
+    /// overlay; host-tree files stay read-only (`EROFS` on write).
+    writable: bool,
 }
 
 impl OpenFile {
@@ -405,6 +419,13 @@ pub struct Vfs {
     /// POSIX shared-memory name namespace (`shm_open`/`shm_unlink`).
     shm_objects: BTreeMap<String, Rc<RefCell<ShmObject>>>,
     next_shm_ino: u64,
+    /// Host directory backing the writable `/tmp` and `/private/tmp`
+    /// overlay (default-on for [`Vfs::new`]).
+    tmp_root: Option<PathBuf>,
+    /// Host directory backing `/private/var/tmp` (and `/var/tmp`).
+    var_tmp_root: Option<PathBuf>,
+    /// Scratch directory created by [`Vfs::new`] and removed on drop.
+    auto_tmp: Option<PathBuf>,
 }
 
 impl Vfs {
@@ -412,6 +433,81 @@ impl Vfs {
     /// The root is canonicalized when possible; the host tree is never
     /// modified.
     pub fn new(base_dir: PathBuf) -> Self {
+        // Default-on writable scratch overlay for /tmp, /private/tmp and
+        // /private/var/tmp. A unique directory under the host temp dir backs
+        // it and is removed when the VFS is dropped.
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "macsandbox-tmp-{}-{}-{}-{}",
+            std::process::id(),
+            id,
+            nanos,
+            std::process::id()
+        ));
+        let mut vfs = Self::new_inner(base_dir, None, None);
+        if prepare_scratch_root(&dir).is_ok() {
+            vfs.tmp_root = Some(dir.join("tmp"));
+            vfs.var_tmp_root = Some(dir.join("var-tmp"));
+            vfs.auto_tmp = Some(dir);
+        }
+        vfs
+    }
+
+    /// Creates a VFS rooted at `base_dir` with the writable overlay backed
+    /// by caller-provided scratch directory `scratch_dir` (created if
+    /// missing; the caller owns its lifetime). `/tmp` maps to
+    /// `scratch_dir/tmp` and `/private/var/tmp` to `scratch_dir/var-tmp`.
+    pub fn new_with_tmp(base_dir: PathBuf, scratch_dir: PathBuf) -> Self {
+        if prepare_scratch_root(&scratch_dir).is_err() {
+            return Self::new_inner(base_dir, None, None);
+        }
+        Self::new_inner(
+            base_dir,
+            Some(scratch_dir.join("tmp")),
+            Some(scratch_dir.join("var-tmp")),
+        )
+    }
+
+    /// Creates a strictly read-only VFS rooted at `base_dir` (no writable
+    /// `/tmp` overlay).
+    pub fn without_tmp(base_dir: PathBuf) -> Self {
+        Self::new_inner(base_dir, None, None)
+    }
+
+    /// Attaches or detaches the writable `/tmp` overlay at runtime.
+    pub fn set_tmp_overlay(&mut self, scratch_dir: Option<PathBuf>) {
+        if let Some(old) = self.auto_tmp.take() {
+            let _ = fs::remove_dir_all(old);
+        }
+        match scratch_dir {
+            Some(dir) if prepare_scratch_root(&dir).is_ok() => {
+                self.tmp_root = Some(dir.join("tmp"));
+                self.var_tmp_root = Some(dir.join("var-tmp"));
+                self.auto_tmp = None;
+            }
+            _ => {
+                self.tmp_root = None;
+                self.var_tmp_root = None;
+                self.auto_tmp = None;
+            }
+        }
+    }
+
+    /// Host directory currently backing the writable `/tmp` overlay.
+    pub fn tmp_root(&self) -> Option<&Path> {
+        self.tmp_root.as_deref()
+    }
+
+    fn new_inner(
+        base_dir: PathBuf,
+        tmp_root: Option<PathBuf>,
+        var_tmp_root: Option<PathBuf>,
+    ) -> Self {
         let root = fs::canonicalize(&base_dir).unwrap_or(base_dir);
         let addr = &root as *const PathBuf as usize as u64;
         let now = SystemTime::now()
@@ -426,6 +522,9 @@ impl Vfs {
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
             shm_objects: BTreeMap::new(),
             next_shm_ino: 0x5348_4d00_0000_0000,
+            tmp_root,
+            var_tmp_root,
+            auto_tmp: None,
         }
     }
 
@@ -542,6 +641,119 @@ impl Vfs {
             .ok_or(err(EBADF))
     }
 
+    // -- writable /tmp overlay ----------------------------------------------
+
+    /// Maps an absolute guest component list to an overlay root, canonical
+    /// guest prefix, and remaining components, when it lies under `/tmp`,
+    /// `/private/tmp`, `/private/var/tmp` or `/var/tmp`.
+    fn overlay_for_absolute(&self, abs: &[String]) -> Option<OverlayTarget> {
+        let root = self.tmp_root.as_ref()?;
+        let comps: Vec<&str> = abs.iter().map(String::as_str).collect();
+        if comps.first() == Some(&"tmp") {
+            return Some((root.clone(), "/tmp", abs[1..].to_vec()));
+        }
+        if comps.len() >= 2 && comps[0] == "private" && comps[1] == "tmp" {
+            return Some((root.clone(), "/tmp", abs[2..].to_vec()));
+        }
+        let var = self.var_tmp_root.as_ref()?;
+        if comps.len() >= 3 && comps[0] == "private" && comps[1] == "var" && comps[2] == "tmp" {
+            return Some((var.clone(), "/private/var/tmp", abs[3..].to_vec()));
+        }
+        if comps.len() >= 2 && comps[0] == "var" && comps[1] == "tmp" {
+            return Some((var.clone(), "/private/var/tmp", abs[2..].to_vec()));
+        }
+        None
+    }
+
+    fn overlay_target(&self, base: &[String], path: &str) -> Option<OverlayTarget> {
+        if path.is_empty() || path.len() >= MAXPATHLEN || path.as_bytes().contains(&0) {
+            return None;
+        }
+        let mut comps: Vec<String> = if path.starts_with('/') {
+            Vec::new()
+        } else {
+            base.to_vec()
+        };
+        for part in path.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                comps.pop();
+                continue;
+            }
+            comps.push(part.to_string());
+        }
+        self.overlay_for_absolute(&comps)
+    }
+
+    fn host_for_overlay(&self, guest: &str) -> Option<PathBuf> {
+        let (prefix, root) = if guest == "/tmp" || guest.starts_with("/tmp/") {
+            ("/tmp", self.tmp_root.as_ref()?)
+        } else {
+            ("/private/var/tmp", self.var_tmp_root.as_ref()?)
+        };
+        if !(guest == prefix || guest.starts_with(&format!("{prefix}/"))) {
+            return None;
+        }
+        let rest = &guest[prefix.len()..];
+        let mut host = root.clone();
+        for comp in rest.split('/').filter(|c| !c.is_empty()) {
+            host.push(comp);
+        }
+        Some(host)
+    }
+
+    fn overlay_parts(&self, dirfd: i32, path: &str) -> Result<Option<OverlayTarget>, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        Ok(self.overlay_target(&base, path))
+    }
+
+    fn resolve_overlay(
+        &self,
+        host_root: &Path,
+        prefix: &'static str,
+        rel: &[String],
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<Resolved, VfsError> {
+        let mut host = host_root.to_path_buf();
+        for (index, comp) in rel.iter().enumerate() {
+            Self::validate_component(comp)?;
+            host.push(comp);
+            if index + 1 < rel.len() {
+                let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(err(if meta.file_type().is_symlink() {
+                        ELOOP
+                    } else {
+                        ENOTDIR
+                    }));
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+        let is_symlink = meta.file_type().is_symlink();
+        if is_symlink && (no_follow_any || follow_final) {
+            // Traversing symlinks inside the writable scratch overlay is not
+            // supported yet; the guest cannot create them through the
+            // supported syscall subset.
+            return Err(err(ELOOP));
+        }
+        let kind = host_kind(&meta);
+        let guest = if rel.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/{}", rel.join("/"))
+        };
+        Ok(Resolved::Host {
+            host,
+            guest,
+            meta,
+            kind,
+        })
+    }
+
     // -- path helpers -------------------------------------------------------
 
     fn split_guest(path: &str) -> Vec<String> {
@@ -642,6 +854,9 @@ impl Vfs {
         }
         if path.len() >= MAXPATHLEN {
             return Err(err(ENAMETOOLONG));
+        }
+        if let Some((host_root, prefix, rel)) = self.overlay_target(base, path) {
+            return self.resolve_overlay(&host_root, prefix, &rel, follow_final, no_follow_any);
         }
         let mut cur: Vec<String> = if path.starts_with('/') {
             Vec::new()
@@ -799,7 +1014,9 @@ impl Vfs {
                 });
             }
         } else {
-            let host = self.host_path(comps);
+            let host = self
+                .host_for_overlay(guest)
+                .unwrap_or_else(|| self.host_path(comps));
             let rd = fs::read_dir(&host).map_err(io_err)?;
             let mut names: Vec<String> = Vec::new();
             for ent in rd {
@@ -888,6 +1105,7 @@ impl Vfs {
                 guest_path: "pipe".to_string(),
                 stat,
                 nosigpipe: false,
+                writable: false,
             }
         };
         self.fds.insert(
@@ -933,6 +1151,7 @@ impl Vfs {
             guest_path: "socket".to_string(),
             stat: synthetic_socket_stat(kind.wire()),
             nosigpipe: false,
+            writable: false,
         };
         self.fds.insert(
             fd,
@@ -979,6 +1198,7 @@ impl Vfs {
                 guest_path: "socket".to_string(),
                 stat: synthetic_socket_stat(kind.wire()),
                 nosigpipe: false,
+                writable: false,
             };
             self.fds.insert(
                 fd,
@@ -1157,6 +1377,7 @@ impl Vfs {
             guest_path: format!("shm:{name}"),
             stat,
             nosigpipe: false,
+            writable: false,
         };
         self.fds.insert(
             fd,
@@ -1253,6 +1474,30 @@ impl Vfs {
         self.open_resolved(&base, path, flags)
     }
 
+    fn create_overlay_file(&self, root: &Path, rel: &[String]) -> Result<(), VfsError> {
+        let Some((name, parent_comps)) = rel.split_last() else {
+            return Err(err(EISDIR));
+        };
+        Self::validate_component(name)?;
+        let mut parent = root.to_path_buf();
+        for comp in parent_comps {
+            Self::validate_component(comp)?;
+            parent.push(comp);
+        }
+        let meta = fs::symlink_metadata(&parent).map_err(io_err)?;
+        if !meta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let host = parent.join(name);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&host)
+            .map_err(io_err)?;
+        Ok(())
+    }
+
     fn open_resolved(&mut self, base: &[String], path: &str, flags: i32) -> Result<i32, VfsError> {
         let accmode = flags & O_ACCMODE;
         if accmode == O_ACCMODE {
@@ -1261,10 +1506,18 @@ impl Vfs {
         let write_intent = accmode != O_RDONLY;
         let no_follow_any = flags & O_NOFOLLOW_ANY != 0;
         let follow_final = flags & O_NOFOLLOW == 0;
+        let overlay = self.overlay_target(base, path);
+        let is_overlay = overlay.is_some();
 
         let resolved = match self.resolve(base, path, follow_final, no_follow_any) {
             Ok(r) => r,
-            Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => return Err(err(EROFS)),
+            Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => {
+                if let Some((root, _, rel)) = &overlay {
+                    self.create_overlay_file(root, rel)?;
+                    return self.open_resolved(base, path, flags);
+                }
+                return Err(err(EROFS));
+            }
             Err(e) => return Err(e),
         };
 
@@ -1299,7 +1552,7 @@ impl Vfs {
             if is_dir {
                 return Err(err(EISDIR));
             }
-            if !is_dev {
+            if !is_dev && !is_overlay {
                 return Err(err(EROFS));
             }
         }
@@ -1307,13 +1560,15 @@ impl Vfs {
             if is_dir {
                 return Err(err(EISDIR));
             }
-            return Err(err(EROFS));
+            if !is_overlay {
+                return Err(err(EROFS));
+            }
         }
         if flags & O_DIRECTORY != 0 && !is_dir {
             return Err(err(ENOTDIR));
         }
 
-        let stat = self.stat_for_resolved(&resolved);
+        let mut stat = self.stat_for_resolved(&resolved);
         let (kind, guest_path) = match resolved {
             Resolved::Host {
                 host, guest, kind, ..
@@ -1324,7 +1579,30 @@ impl Vfs {
                     (Kind::Dir(entries), guest)
                 }
                 HostKind::File | HostKind::Other => {
-                    let file = fs::File::open(&host).map_err(io_err)?;
+                    let mut opts = fs::OpenOptions::new();
+                    match accmode {
+                        O_RDONLY => {
+                            opts.read(true);
+                        }
+                        O_WRONLY => {
+                            opts.write(true);
+                        }
+                        O_RDWR => {
+                            opts.read(true).write(true);
+                        }
+                        _ => return Err(err(EINVAL)),
+                    }
+                    if is_overlay && flags & O_TRUNC != 0 && accmode != O_RDONLY {
+                        opts.truncate(true);
+                    }
+                    let file = opts.open(&host).map_err(io_err)?;
+                    if is_overlay {
+                        // O_TRUNC or an existing file's current size must be
+                        // reflected in the descriptor's fstat snapshot.
+                        if let Ok(meta) = fs::metadata(&host) {
+                            stat = stat_from_host(&guest, &meta, host_kind(&meta));
+                        }
+                    }
                     (Kind::File(file), guest)
                 }
                 HostKind::Symlink => return Err(err(ELOOP)),
@@ -1364,6 +1642,7 @@ impl Vfs {
                     guest_path,
                     stat,
                     nosigpipe: false,
+                    writable: is_overlay,
                 })),
                 fd_flags,
             },
@@ -1524,13 +1803,15 @@ impl Vfs {
         self.read_from(fd, buf, offset, false)
     }
 
-    /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices,
-    /// buffers bytes for pipes and sockets, and writes to shared-memory
-    /// objects. Fails with `EBADF` on read-only descriptors and `EROFS` for
-    /// host-backed files.
+    /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices
+    /// and writable `/tmp` overlay files; fails with `EBADF` on read-only
+    /// descriptors, `EROFS` for read-only host files, and `EPIPE` on a pipe
+    /// with no readers. Pipes hold up to 16 KiB; sockets and shared-memory
+    /// objects accept bytes in memory.
     pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, VfsError> {
         let file = self.file_of(fd)?;
-        let mut of = file.borrow_mut();
+        let mut guard = file.borrow_mut();
+        let of = &mut *guard;
         if of.access_mode() == O_RDONLY {
             return Err(err(EBADF));
         }
@@ -1538,7 +1819,32 @@ impl Vfs {
         match source {
             WriteSource::Dev => Ok(data.len()),
             WriteSource::Dir => Err(err(EISDIR)),
-            WriteSource::File => Err(err(EROFS)),
+            WriteSource::File => {
+                if !of.writable {
+                    return Err(err(EROFS));
+                }
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                let Kind::File(host) = &of.kind else {
+                    return Err(err(EIO));
+                };
+                let offset = if of.flags & O_APPEND != 0 {
+                    of.stat.st_size.max(0)
+                } else {
+                    of.offset
+                };
+                if offset < 0 {
+                    return Err(err(EINVAL));
+                }
+                let n = write_file_at(host, data, offset as u64).map_err(io_err)?;
+                of.offset = offset.saturating_add(n as i64);
+                if of.stat.st_size < of.offset {
+                    of.stat.st_size = of.offset;
+                    of.stat.st_blocks = of.stat.st_size.saturating_add(511) / 512;
+                }
+                Ok(n)
+            }
             WriteSource::Shm(object) => {
                 let mut obj = object.borrow_mut();
                 if of.flags & O_APPEND != 0 {
@@ -1743,7 +2049,9 @@ impl Vfs {
         }
         let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY != 0;
-        Ok(self.stat_at_with_path(dirfd, path, follow_final, no_follow_any)?.stat)
+        Ok(self
+            .stat_at_with_path(dirfd, path, follow_final, no_follow_any)?
+            .stat)
     }
 
     /// Directory entries with metadata starting at the descriptor's current
@@ -1798,6 +2106,12 @@ impl Vfs {
                 return Some(path);
             }
         }
+        if self.tmp_root.is_some() && ino == inode_of("/tmp") {
+            return Some("/tmp".to_string());
+        }
+        if self.var_tmp_root.is_some() && ino == inode_of("/private/var/tmp") {
+            return Some("/private/var/tmp".to_string());
+        }
         fn walk(host: &Path, guest: &str, ino: u64, depth: u32) -> Option<String> {
             if depth > 64 {
                 return None;
@@ -1827,10 +2141,25 @@ impl Vfs {
             }
             None
         }
+        if let Some(root) = &self.tmp_root
+            && let Some(found) = walk(root, "/tmp", ino, 0)
+        {
+            return Some(found);
+        }
+        if let Some(root) = &self.var_tmp_root
+            && let Some(found) = walk(root, "/private/var/tmp", ino, 0)
+        {
+            return Some(found);
+        }
         walk(&self.root, "/", ino, 0)
     }
 
-    fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
+    fn check_access(
+        &self,
+        resolved: &Resolved,
+        amode: i32,
+        overlay_writable: bool,
+    ) -> Result<(), VfsError> {
         if amode & !(R_OK | W_OK | X_OK) != 0 {
             return Err(err(EINVAL));
         }
@@ -1844,8 +2173,9 @@ impl Vfs {
         }
         if amode & W_OK != 0 {
             // Host-backed objects live on the read-only tree; only synthetic
-            // devices accept writes.
-            if !matches!(resolved, Resolved::Dev { .. }) || mode & 0o222 == 0 {
+            // devices and the writable /tmp overlay accept writes.
+            let writable = matches!(resolved, Resolved::Dev { .. }) || overlay_writable;
+            if !writable || mode & 0o222 == 0 {
                 return Err(err(EACCES));
             }
         }
@@ -1853,10 +2183,12 @@ impl Vfs {
     }
 
     /// `access(path, amode)`: checks existence plus read/execute bits; write
-    /// access is denied (`EACCES`) for host-backed objects.
+    /// access is denied (`EACCES`) for host-backed objects outside `/tmp`.
     pub fn access(&self, path: &str, amode: i32) -> Result<(), VfsError> {
-        let resolved = self.resolve_from_cwd(path, true)?;
-        self.check_access(&resolved, amode)
+        let base = Self::split_guest(&self.cwd);
+        let overlay = self.overlay_target(&base, path).is_some();
+        let resolved = self.resolve(&base, path, true, false)?;
+        self.check_access(&resolved, amode, overlay)
     }
 
     /// `faccessat(dirfd, path, amode, flags)`: like [`Self::access`] relative
@@ -1869,8 +2201,9 @@ impl Vfs {
         _flags: i32,
     ) -> Result<(), VfsError> {
         let base = self.base_from_dirfd(dirfd, path)?;
+        let overlay = self.overlay_target(&base, path).is_some();
         let resolved = self.resolve(&base, path, true, false)?;
-        self.check_access(&resolved, amode)
+        self.check_access(&resolved, amode, overlay)
     }
 
     fn readlink_resolved(&self, resolved: &Resolved, out: &mut [u8]) -> Result<usize, VfsError> {
@@ -2006,6 +2339,156 @@ impl Vfs {
             Err(err(EBADF))
         }
     }
+
+    // -- writable /tmp overlay mutations ------------------------------------
+
+    /// Resolves the host path of an overlay target, validating every
+    /// component. Returns `None` when `path` is outside the overlay.
+    fn overlay_parent_and_name(
+        &self,
+        dirfd: i32,
+        path: &str,
+    ) -> Result<Option<(PathBuf, String)>, VfsError> {
+        let Some((root, _, rel)) = self.overlay_parts(dirfd, path)? else {
+            return Ok(None);
+        };
+        let Some((name, parent_comps)) = rel.split_last() else {
+            return Ok(Some((root, String::new())));
+        };
+        Self::validate_component(name)?;
+        let mut parent = root;
+        for comp in parent_comps {
+            Self::validate_component(comp)?;
+            parent.push(comp);
+        }
+        Ok(Some((parent, name.clone())))
+    }
+
+    /// `mkdir`/`mkdirat` in the writable `/tmp` overlay (`EROFS` elsewhere).
+    pub fn mkdir(&mut self, dirfd: i32, path: &str) -> Result<(), VfsError> {
+        let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
+            return Err(err(EROFS));
+        };
+        if name.is_empty() {
+            return Err(err(EEXIST));
+        }
+        let pmeta = fs::symlink_metadata(&parent).map_err(io_err)?;
+        if !pmeta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let host = parent.join(&name);
+        match fs::symlink_metadata(&host) {
+            Ok(_) => return Err(err(EEXIST)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        fs::create_dir(&host).map_err(io_err)?;
+        Ok(())
+    }
+
+    /// `unlink`/`unlinkat`/`rmdir` in the writable `/tmp` overlay. With
+    /// `remove_dir`, removes an empty directory; otherwise removes a file
+    /// (directories fail `EPERM` like Darwin's `unlink(2)`).
+    pub fn unlink(&mut self, dirfd: i32, path: &str, remove_dir: bool) -> Result<(), VfsError> {
+        let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
+            return Err(err(EROFS));
+        };
+        if name.is_empty() {
+            return Err(err(EPERM));
+        }
+        let host = parent.join(&name);
+        let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+        let is_dir = meta.file_type().is_dir();
+        if remove_dir {
+            if !is_dir {
+                return Err(err(ENOTDIR));
+            }
+            fs::remove_dir(&host).map_err(io_err)?;
+        } else {
+            if is_dir {
+                return Err(err(EPERM));
+            }
+            fs::remove_file(&host).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    /// `rename`/`renameat`/`renameatx_np`: both endpoints must be inside the
+    /// writable `/tmp` overlay. Supports basic replacement and
+    /// `RENAME_EXCL`; `RENAME_SWAP` and `RENAME_NOFOLLOW_ANY` are rejected.
+    pub fn rename(
+        &mut self,
+        olddirfd: i32,
+        oldpath: &str,
+        newdirfd: i32,
+        newpath: &str,
+        flags: i32,
+    ) -> Result<(), VfsError> {
+        const RENAME_SWAP: i32 = 0x2;
+        const RENAME_EXCL: i32 = 0x4;
+        const RENAME_NOFOLLOW_ANY: i32 = 0x10;
+        if flags & !(RENAME_SWAP | RENAME_EXCL | RENAME_NOFOLLOW_ANY) != 0 {
+            return Err(err(EINVAL));
+        }
+        let Some((old_parent, old_name)) = self.overlay_parent_and_name(olddirfd, oldpath)? else {
+            return Err(err(EROFS));
+        };
+        let Some((new_parent, new_name)) = self.overlay_parent_and_name(newdirfd, newpath)? else {
+            return Err(err(EROFS));
+        };
+        if flags & RENAME_SWAP != 0 || flags & RENAME_NOFOLLOW_ANY != 0 {
+            return Err(err(ENOTSUP));
+        }
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(err(EBUSY));
+        }
+        let old_host = old_parent.join(&old_name);
+        let new_host = new_parent.join(&new_name);
+        let old_meta = fs::symlink_metadata(&old_host).map_err(io_err)?;
+        let new_parent_meta = fs::symlink_metadata(&new_parent).map_err(io_err)?;
+        if !new_parent_meta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let dest_exists = fs::symlink_metadata(&new_host).is_ok();
+        if dest_exists && flags & RENAME_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        if dest_exists && old_meta.file_type().is_dir() {
+            let new_meta = fs::symlink_metadata(&new_host).map_err(io_err)?;
+            if new_meta.file_type().is_dir() {
+                // On Windows rename cannot replace an existing directory.
+                if fs::rename(&old_host, &new_host).is_err() {
+                    fs::remove_dir(&new_host).map_err(io_err)?;
+                    fs::rename(&old_host, &new_host).map_err(io_err)?;
+                }
+                return Ok(());
+            }
+            return Err(err(ENOTDIR));
+        }
+        if let Err(e) = fs::rename(&old_host, &new_host) {
+            if dest_exists && !old_meta.file_type().is_dir() {
+                fs::remove_file(&new_host).map_err(|_| io_err(e))?;
+                fs::rename(&old_host, &new_host).map_err(io_err)?;
+            } else {
+                return Err(io_err(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Vfs {
+    fn drop(&mut self) {
+        if let Some(dir) = self.auto_tmp.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Creates a scratch root with separate `tmp` and `var-tmp` backing dirs.
+fn prepare_scratch_root(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root.join("tmp"))?;
+    fs::create_dir_all(root.join("var-tmp"))
 }
 
 // ---------------------------------------------------------------------------
@@ -2313,4 +2796,16 @@ fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usiz
 fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buf, offset)
+}
+
+#[cfg(unix)]
+fn write_file_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_file_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
 }

@@ -87,6 +87,9 @@ struct MachMsgCall {
     /// header is read from guest memory.
     packed_header: Option<MachMsgHeader>,
     desc_count: Option<u32>,
+    /// Timeout argument in milliseconds (0 with the TIMEOUT options means
+    /// the operation expires immediately).
+    timeout: u32,
 }
 
 fn msg_bits_remote(bits: u32) -> u32 {
@@ -115,12 +118,12 @@ fn is_kobject_id(id: i32) -> bool {
 /// Requested format-0 trailer size from `MACH_RCV_TRAILER_ELEMENTS(options)`.
 fn requested_trailer_size(options: u64) -> usize {
     match ((options >> 24) & 0xf) as u32 {
-        0 => 8,   // mach_msg_trailer_t
-        1 => 12,  // seqno
-        2 => 20,  // security token
-        3 => 52,  // audit token
-        4 => 60,  // context
-        7 => 68,  // mac trailer
+        0 => 8,  // mach_msg_trailer_t
+        1 => 12, // seqno
+        2 => 20, // security token
+        3 => 52, // audit token
+        4 => 60, // context
+        7 => 68, // mac trailer
         _ => 8,
     }
 }
@@ -148,6 +151,7 @@ impl Kernel {
             MACH_PORT_CONSTRUCT => self.mach_port_construct(state),
             MACH_PORT_DESTRUCT => self.mach_port_destruct(state),
             MACH_PORT_TYPE => self.mach_port_type(state),
+            MACH_PORT_REQUEST_NOTIFICATION => self.mach_port_request_notification(state),
             MACH_REPLY_PORT => {
                 let name = self.ports.allocate_receive(PortKind::ReplyPort);
                 return_mach(state, name as u64);
@@ -280,11 +284,9 @@ impl Kernel {
             return_mach(state, KERN_INVALID_TASK);
             return;
         }
-        let kr = self.ports.insert_right(
-            state.x[1] as u32,
-            state.x[2] as u32,
-            state.x[3] as u32,
-        );
+        let kr = self
+            .ports
+            .insert_right(state.x[1] as u32, state.x[2] as u32, state.x[3] as u32);
         return_mach(state, kr);
     }
 
@@ -339,11 +341,9 @@ impl Kernel {
             return_mach(state, KERN_INVALID_TASK);
             return;
         }
-        let kr = self.ports.destruct(
-            state.x[1] as u32,
-            state.x[2] as i32,
-            state.x[3],
-        );
+        let kr = self
+            .ports
+            .destruct(state.x[1] as u32, state.x[2] as i32, state.x[3]);
         return_mach(state, kr);
     }
 
@@ -368,6 +368,40 @@ impl Kernel {
         }
     }
 
+    /// `_kernelrpc_mach_port_request_notification_trap` (-77):
+    /// `(task, name, msgid, sync, notify, notifyPoly, previous*)`. Only
+    /// `MACH_NOTIFY_DEAD_NAME` is modeled; the notify right is not consumed
+    /// until the notification is delivered (kept simple for one task).
+    fn mach_port_request_notification(&mut self, state: &mut GuestState) {
+        if !self.is_self_task(state.x[0]) {
+            return_mach(state, KERN_INVALID_TASK);
+            return;
+        }
+        let name = state.x[1] as u32;
+        let msgid = state.x[2] as i32;
+        let _sync = state.x[3] as u32;
+        let notify = state.x[4] as u32;
+        let notify_poly = state.x[5] as u32;
+        let previous_ptr = state.x[6];
+        if previous_ptr != 0 && !self.memory.is_mapped(previous_ptr, 4) {
+            return_mach(state, KERN_INVALID_ADDRESS);
+            return;
+        }
+        match self
+            .ports
+            .request_dead_name_notification(name, msgid, notify, notify_poly)
+        {
+            Ok(previous) => {
+                if previous_ptr != 0 && !self.memory.write_u32(previous_ptr, previous) {
+                    return_mach(state, KERN_INVALID_ADDRESS);
+                    return;
+                }
+                return_mach(state, KERN_SUCCESS);
+            }
+            Err(kr) => return_mach(state, kr),
+        }
+    }
+
     // -- vouchers ------------------------------------------------------------
 
     /// `host_create_mach_voucher_trap` (-70): `(host, recipes, recipes_size,
@@ -378,8 +412,8 @@ impl Kernel {
         let recipes_size = state.x[2] as i32;
         let voucher_out = state.x[3];
 
-        let host_ok = host == HOST_SELF_PORT
-            || matches!(self.ports.kind(host), Some(PortKind::Host));
+        let host_ok =
+            host == HOST_SELF_PORT || matches!(self.ports.kind(host), Some(PortKind::Host));
         if !host_ok {
             return_mach(state, MACH_SEND_INVALID_DEST);
             return;
@@ -495,6 +529,7 @@ impl Kernel {
             rcv_ptr: state.x[0],
             packed_header: None,
             desc_count: None,
+            timeout: state.x[5] as u32,
         };
         let kr = self.do_mach_msg(call, state);
         return_mach(state, kr);
@@ -513,6 +548,7 @@ impl Kernel {
             rcv_ptr: if rcv_msg != 0 { rcv_msg } else { state.x[0] },
             packed_header: None,
             desc_count: None,
+            timeout: state.x[5] as u32,
         };
         let kr = self.do_mach_msg(call, state);
         return_mach(state, kr);
@@ -548,6 +584,7 @@ impl Kernel {
                 id,
             }),
             desc_count: Some(desc_count),
+            timeout: state.x[7] as u32,
         };
         let kr = self.do_mach_msg(packets, state);
         return_mach(state, kr);
@@ -560,6 +597,7 @@ impl Kernel {
         if !send && !rcv {
             return MACH_MSG_SUCCESS;
         }
+        let pending_signal = self.signals.pending & !self.signals.mask != 0;
 
         // Vector calls: unwrap the mach_msg_vector_t at `data`.
         if call.options & MACH64_MSG_VECTOR != 0 {
@@ -610,9 +648,7 @@ impl Kernel {
                 return MACH_SEND_INVALID_HEADER;
             }
             let remote_disp = msg_bits_remote(h.bits);
-            if !(MACH_MSG_TYPE_MOVE_RECEIVE..=MACH_MSG_TYPE_MAKE_SEND_ONCE)
-                .contains(&remote_disp)
-            {
+            if !(MACH_MSG_TYPE_MOVE_RECEIVE..=MACH_MSG_TYPE_MAKE_SEND_ONCE).contains(&remote_disp) {
                 return MACH_SEND_INVALID_HEADER;
             }
             let local_disp = msg_bits_local(h.bits);
@@ -703,10 +739,14 @@ impl Kernel {
             };
             let mut bytes = raw.to_vec();
             bytes[..24].copy_from_slice(&h.encode());
-            let send_timeout = call.options & MACH_SEND_TIMEOUT != 0;
-            let kr = self
-                .ports
-                .enqueue_message(h.remote, remote_disp, bytes, send_timeout);
+            let kr = self.ports.enqueue_message(
+                h.remote,
+                remote_disp,
+                bytes,
+                call.options,
+                call.timeout,
+                pending_signal,
+            );
             if kr != KERN_SUCCESS {
                 return kr;
             }
@@ -721,7 +761,14 @@ impl Kernel {
             } else {
                 call.data
             };
-            return self.receive_message(call.rcv_name, rcv_ptr, call.rcv_size, call.options);
+            return self.receive_message(
+                call.rcv_name,
+                rcv_ptr,
+                call.rcv_size,
+                call.options,
+                call.timeout,
+                pending_signal,
+            );
         }
         KERN_SUCCESS
     }
@@ -732,6 +779,8 @@ impl Kernel {
         rcv_ptr: u64,
         rcv_size: u32,
         options: u64,
+        timeout: u32,
+        pending_signal: bool,
     ) -> u64 {
         if rcv_name == MACH_PORT_NULL || !self.ports.is_valid(rcv_name) {
             return MACH_RCV_INVALID_NAME;
@@ -751,6 +800,17 @@ impl Kernel {
             if self.ports.receive_dead(rcv_name) {
                 return MACH_RCV_PORT_DIED;
             }
+            // Nothing can enqueue a message while this single-threaded guest
+            // handles the trap, so waiting would only deadlock. Report the
+            // same status XNU produces when a wait ends via timeout or an
+            // unmasked pending signal. A zero timeout expires immediately,
+            // before signals are checked (matching ipc_mqueue_receive).
+            if options & MACH_RCV_TIMEOUT != 0 && timeout == 0 {
+                return MACH_RCV_TIMED_OUT;
+            }
+            if options & MACH_RCV_INTERRUPT != 0 && pending_signal {
+                return MACH_RCV_INTERRUPTED;
+            }
             return MACH_RCV_TIMED_OUT;
         };
         let msg_size = message.bytes.len();
@@ -760,6 +820,22 @@ impl Kernel {
         if msg_size > rcv_size as usize {
             if options & MACH_RCV_LARGE != 0 {
                 self.ports.requeue_object(message.object_id, message.bytes);
+                // XNU patches the required size into msgh_size (and with
+                // MACH_RCV_LARGE_IDENTITY the receiver name into
+                // msgh_local_port) before returning MACH_RCV_TOO_LARGE.
+                if rcv_ptr != 0
+                    && rcv_size >= 8
+                    && !self.memory.write_u32(rcv_ptr + 4, msg_size as u32)
+                {
+                    return MACH_RCV_INVALID_DATA;
+                }
+                if options & MACH_RCV_LARGE_IDENTITY != 0
+                    && rcv_ptr != 0
+                    && rcv_size >= 16
+                    && !self.memory.write_u32(rcv_ptr + 12, rcv_name)
+                {
+                    return MACH_RCV_INVALID_DATA;
+                }
             }
             return MACH_RCV_TOO_LARGE;
         }
@@ -778,10 +854,7 @@ impl Kernel {
         // in msgh_remote_port and the destination send right in
         // msgh_local_port, exactly like XNU's ipc_kmsg_copyout_header().
         let received = MachMsgHeader {
-            bits: other
-                | local_disp
-                | (remote_disp << 8)
-                | (voucher_disp << 16),
+            bits: other | local_disp | (remote_disp << 8) | (voucher_disp << 16),
             size: msg_size as u32,
             remote: original.local,
             local: if original.remote != 0 {
@@ -852,17 +925,14 @@ impl Kernel {
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
-                4822 => self.complete_mach_vm_deferred_reclamation_allocate(
-                    data, send_size, rcv_size,
-                ),
+                4822 => {
+                    self.complete_mach_vm_deferred_reclamation_allocate(data, send_size, rcv_size)
+                }
                 8000 | 8001 => self.complete_simple_success_reply(data, rcv_size, msg_id),
                 _ => {
                     // Unknown MIG routine: answer with a generic MIG error
                     // reply (MIG_BAD_ID) so the caller does not stall.
-                    if data == 0
-                        || rcv_size < 36
-                        || !self.memory.is_mapped(data, 36)
-                    {
+                    if data == 0 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
                         let detail = format!(
                             "id={msg_id} data={data:#x} send_size={send_size} rcv_size={rcv_size}"
                         );
@@ -905,11 +975,7 @@ impl Kernel {
                 }
             }
         };
-        Some(if known {
-            KERN_SUCCESS
-        } else {
-            KERN_FAILURE
-        })
+        Some(if known { KERN_SUCCESS } else { KERN_FAILURE })
     }
 
     // -- synthetic MIG replies ----------------------------------------------

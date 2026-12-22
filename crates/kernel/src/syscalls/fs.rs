@@ -1056,20 +1056,13 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         };
-        let fsid0 = i32::from_le_bytes([
-            fsid_bytes[0],
-            fsid_bytes[1],
-            fsid_bytes[2],
-            fsid_bytes[3],
-        ]);
+        let fsid0 =
+            i32::from_le_bytes([fsid_bytes[0], fsid_bytes[1], fsid_bytes[2], fsid_bytes[3]]);
         if fsid0 != ROOT_DEV {
             return_error(state, ENOENT);
             return;
         }
-        let path = self
-            .vfs
-            .as_ref()
-            .and_then(|vfs| vfs.path_for_inode(objid));
+        let path = self.vfs.as_ref().and_then(|vfs| vfs.path_for_inode(objid));
         let Some(path) = path else {
             return_error(state, ENOENT);
             return;
@@ -1116,18 +1109,103 @@ impl Kernel {
         }
     }
 
-    /// `mkdir(136)` / `mkdirat(475)` on the read-only VFS: validate the path
-    /// pointer, then report `EROFS`.
-    pub(crate) fn sys_readonly_mkdir(&mut self, state: &mut GuestState, number: u16) {
-        let addr = usize::try_from(Self::readonly_path_arg_addr(number))
-            .ok()
-            .and_then(|i| state.x.get(i).copied())
-            .unwrap_or(0);
-        if let Err(e) = self.read_guest_path(addr) {
-            return_error(state, e);
+    /// `mkdir(136)` / `mkdirat(475)`: allowed only inside the writable
+    /// `/tmp` overlay; the host-backed system tree stays `EROFS`.
+    pub(crate) fn sys_mkdir(&mut self, state: &mut GuestState, number: u16) {
+        let (dirfd, addr) = if number == SYS_MKDIRAT {
+            (state.x[0] as i32, state.x[1])
+        } else {
+            (vabi::AT_FDCWD, state.x[0])
+        };
+        let path = match self.read_guest_path(addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
             return;
+        };
+        match vfs.mkdir(dirfd, &path) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
         }
-        return_error(state, EROFS);
+    }
+
+    /// `unlink(10)` / `rmdir(137)` / `unlinkat(472)`: allowed only inside
+    /// the writable `/tmp` overlay (`unlinkat` with `AT_REMOVEDIR` acts like
+    /// `rmdir`); the system tree stays `EROFS`.
+    pub(crate) fn sys_unlink(&mut self, state: &mut GuestState, number: u16) {
+        let (dirfd, addr, remove_dir) = match number {
+            SYS_RMDIR => (vabi::AT_FDCWD, state.x[0], true),
+            SYS_UNLINK => (vabi::AT_FDCWD, state.x[0], false),
+            _ => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32 & vabi::AT_REMOVEDIR != 0,
+            ),
+        };
+        let path = match self.read_guest_path(addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
+            return;
+        };
+        match vfs.unlink(dirfd, &path, remove_dir) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
+    }
+
+    /// `rename(128)` / `renameat(465)` / `renameatx_np(488)`: both paths
+    /// must be inside the writable `/tmp` overlay, otherwise `EROFS`.
+    pub(crate) fn sys_rename(&mut self, state: &mut GuestState, number: u16) {
+        let (oldfd, old_addr, newfd, new_addr, flags) = match number {
+            SYS_RENAME => (vabi::AT_FDCWD, state.x[0], vabi::AT_FDCWD, state.x[1], 0),
+            SYS_RENAMEAT => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32,
+                state.x[3],
+                0,
+            ),
+            _ => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32,
+                state.x[3],
+                state.x[4] as i32,
+            ),
+        };
+        let old_path = match self.read_guest_path(old_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let new_path = match self.read_guest_path(new_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
+            return;
+        };
+        match vfs.rename(oldfd, &old_path, newfd, &new_path, flags) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
     }
 
     /// Path-based metadata/mutation syscalls that always fail `EROFS` on the

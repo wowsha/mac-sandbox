@@ -813,7 +813,12 @@ fn mach_port_bookkeeping_traps() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_PORT_INSERT_RIGHT,
-        &[task, port as u64, port as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
     );
     assert_eq!(state.x[0], KERN_SUCCESS);
     let (_, state) = call_mach(&mut kernel, MACH_PORT_INSERT_RIGHT, &[task, 0x7777, 0, 0]);
@@ -880,7 +885,12 @@ fn mach_port_bookkeeping_traps() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_PORT_MOD_REFS,
-        &[task, port as u64, MACH_PORT_RIGHT_SEND as u64, (-1i64) as u64],
+        &[
+            task,
+            port as u64,
+            MACH_PORT_RIGHT_SEND as u64,
+            (-1i64) as u64,
+        ],
     );
     assert_eq!(state.x[0], KERN_SUCCESS);
     let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
@@ -1847,7 +1857,12 @@ fn mach_msg_send_receive_roundtrip_and_errors() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_PORT_INSERT_RIGHT,
-        &[task, port as u64, port as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
     );
     assert_eq!(state.x[0], KERN_SUCCESS);
     let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
@@ -1883,15 +1898,7 @@ fn mach_msg_send_receive_roundtrip_and_errors() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_MSG_TRAP,
-        &[
-            rcv,
-            MACH_RCV_MSG,
-            0,
-            (size + 8) as u64,
-            port as u64,
-            0,
-            0,
-        ],
+        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, port as u64, 0, 0],
     );
     assert_eq!(state.x[0], MACH_MSG_SUCCESS);
     let rbits = read_u32_guest(&kernel, rcv);
@@ -1974,15 +1981,7 @@ fn mach_msg_send_receive_roundtrip_and_errors() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_MSG_TRAP,
-        &[
-            rcv,
-            MACH_RCV_MSG | MACH_RCV_LARGE,
-            0,
-            16,
-            port as u64,
-            0,
-            0,
-        ],
+        &[rcv, MACH_RCV_MSG | MACH_RCV_LARGE, 0, 16, port as u64, 0, 0],
     );
     assert_eq!(state.x[0], MACH_RCV_TOO_LARGE);
     let (_, state) = call_mach(
@@ -2091,7 +2090,12 @@ fn mach_reply_ports_send_and_receive_roundtrip() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_PORT_INSERT_RIGHT,
-        &[task, dest as u64, dest as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
+        &[
+            task,
+            dest as u64,
+            dest as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
     );
     assert_eq!(state.x[0], KERN_SUCCESS);
 
@@ -2293,7 +2297,15 @@ fn mach_construct_vouchers_and_mach_msg2() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_MSG_TRAP,
-        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, constructed as u64, 0, 0],
+        &[
+            rcv,
+            MACH_RCV_MSG,
+            0,
+            (size + 8) as u64,
+            constructed as u64,
+            0,
+            0,
+        ],
     );
     assert_eq!(state.x[0], MACH_MSG_SUCCESS);
     assert_eq!(read_i32_guest(&kernel, rcv + 20), 601);
@@ -3221,7 +3233,6 @@ fn file_syscalls_without_vfs_fail_cleanly() {
     kernel.memory.unmap(statbuf, 0x4000).unwrap();
 }
 
-
 // ---------------------------------------------------------------------------
 // getattrlist / getattrlistbulk / fsgetpath / csops_audittoken / proc_info 17
 // ---------------------------------------------------------------------------
@@ -3292,11 +3303,7 @@ fn getattrlist_packs_common_attributes_and_volume_attributes() {
         | ATTR_CMN_FNDRINFO
         | ATTR_CMN_USERACCESS;
     write_attrlist(&mut kernel, alist, common, 0, 0, 0, 0);
-    let (_, state) = call_bsd(
-        &mut kernel,
-        SYS_GETATTRLIST,
-        &[path, alist, buf, 1024, 0],
-    );
+    let (_, state) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[path, alist, buf, 1024, 0]);
     assert_ok(&state, 0);
 
     let stat = kernel.vfs.as_ref().unwrap().stat("/hello.txt").unwrap();
@@ -3354,7 +3361,15 @@ fn getattrlist_packs_common_attributes_and_volume_attributes() {
     // fgetattrlist on the open descriptor.
     let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, 0, 0]);
     assert_ok(&state, 3);
-    write_attrlist(&mut kernel, alist, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE, 0, 0, 0, 0);
+    write_attrlist(
+        &mut kernel,
+        alist,
+        ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_OBJTYPE,
+        0,
+        0,
+        0,
+        0,
+    );
     let (_, state) = call_bsd(&mut kernel, SYS_FGETATTRLIST, &[3, alist, buf, 1024, 0]);
     assert_ok(&state, 0);
     assert_eq!(read_u32_guest(&kernel, buf + 24), 1); // OBJTYPE VREG
@@ -3388,20 +3403,8 @@ fn getattrlist_packs_common_attributes_and_volume_attributes() {
         | ATTR_VOL_SPACEAVAIL
         | ATTR_VOL_IOBLOCKSIZE
         | ATTR_VOL_FSTYPE;
-    write_attrlist(
-        &mut kernel,
-        alist,
-        ATTR_CMN_RETURNED_ATTRS,
-        vol,
-        0,
-        0,
-        0,
-    );
-    let (_, state) = call_bsd(
-        &mut kernel,
-        SYS_GETATTRLIST,
-        &[root, alist, buf, 1024, 0],
-    );
+    write_attrlist(&mut kernel, alist, ATTR_CMN_RETURNED_ATTRS, vol, 0, 0, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[root, alist, buf, 1024, 0]);
     assert_ok(&state, 0);
     let total = read_u32_guest(&kernel, buf) as usize;
     let out = read_bytes_guest(&kernel, buf, total);
@@ -3418,7 +3421,15 @@ fn getattrlist_packs_common_attributes_and_volume_attributes() {
     let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[sub, vabi::O_DIRECTORY as u64, 0]);
     assert_ok(&state, 5);
     let rel = put_cstr(&mut kernel, b"../hello.txt");
-    write_attrlist(&mut kernel, alist, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME, 0, 0, 0, 0);
+    write_attrlist(
+        &mut kernel,
+        alist,
+        ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME,
+        0,
+        0,
+        0,
+        0,
+    );
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_GETATTRLISTAT,
@@ -3476,7 +3487,10 @@ fn getattrlistbulk_enumerates_entries_with_alignment_and_cookies() {
     let mut names = Vec::new();
     for (expected_type, expected_tag) in [(1u32, 25u32), (2, 18), (2, 25)] {
         let len = read_u32_guest(&kernel, buf + off) as usize;
-        assert!(len.is_multiple_of(8), "bulk record length {len} must be 8-byte aligned");
+        assert!(
+            len.is_multiple_of(8),
+            "bulk record length {len} must be 8-byte aligned"
+        );
         let returned = read_u32_guest(&kernel, buf + off + 4);
         assert_ne!(returned & ATTR_CMN_RETURNED_ATTRS, 0);
         assert_ne!(returned & ATTR_CMN_NAME, 0);
@@ -3521,12 +3535,16 @@ fn getattrlistbulk_enumerates_entries_with_alignment_and_cookies() {
         &[3, alist, buf, 512, FSOPT_PACK_INVAL_ATTRS],
     );
     assert_err(&state, EINVAL);
-    write_attrlist(&mut kernel, alist, ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS, 0, 0, 0, 0);
-    let (_, state) = call_bsd(
+    write_attrlist(
         &mut kernel,
-        SYS_LSEEK,
-        &[3, 0, vabi::SEEK_SET as u64],
+        alist,
+        ATTR_CMN_NAME | ATTR_CMN_RETURNED_ATTRS,
+        0,
+        0,
+        0,
+        0,
     );
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
     assert_ok(&state, 0);
     let (_, state) = call_bsd(
         &mut kernel,
@@ -3550,20 +3568,12 @@ fn fsgetpath_maps_vfs_identity_and_reports_unknown_ids() {
     let mut fsid_bytes = [0u8; 8];
     fsid_bytes[0..4].copy_from_slice(&macsandbox_vfs::ROOT_DEV.to_le_bytes());
     write_guest(&mut kernel, fsid, &fsid_bytes);
-    let (_, state) = call_bsd(
-        &mut kernel,
-        SYS_FSGETPATH,
-        &[buf, 1024, fsid, st.st_ino],
-    );
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 1024, fsid, st.st_ino]);
     assert_ok(&state, "/dir/file.txt".len() as u64 + 1);
     let got = read_bytes_guest(&kernel, buf, "/dir/file.txt".len() + 1);
     assert_eq!(got, b"/dir/file.txt\0");
 
-    let (_, state) = call_bsd(
-        &mut kernel,
-        SYS_FSGETPATH,
-        &[buf, 4, fsid, st_empty.st_ino],
-    );
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 4, fsid, st_empty.st_ino]);
     assert_err(&state, ENOSPC);
 
     let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 1024, fsid, 0xdeadbeef]);
@@ -3716,10 +3726,13 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let buf = map_scratch(&mut kernel, 0x4000);
     let lenp = map_scratch(&mut kernel, 0x4000);
 
-    // __mac_syscall: Sandbox check-style calls are permissive (0); AMFI and
-    // unknown policies report ENOPOLICY.
+    // __mac_syscall: Sandbox check-style calls are permissive (0);
+    // Quarantine calls 80..=83 are permissive; AMFI and unknown policies
+    // report ENOPOLICY.
     let sandbox = put_cstr(&mut kernel, b"Sandbox");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[sandbox, 2, buf]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[sandbox, 99, buf]);
     assert_ok(&state, 0);
     let quarantine = put_cstr(&mut kernel, b"Quarantine");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[quarantine, 80, buf]);
@@ -3727,6 +3740,9 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let amfi = put_cstr(&mut kernel, b"AMFI");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, buf]);
     assert_err(&state, ENOPOLICY);
+    let unknown = put_cstr(&mut kernel, b"Quarantine");
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[unknown, 80, buf]);
+    assert_ok(&state, 0);
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[0, 0, 0]);
     assert_err(&state, EFAULT);
 
@@ -3738,37 +3754,16 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
 
     // New sysctl names.
     write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
-    let (_, state) = sysctl_by_name(
-        &mut kernel,
-        "kern.iossupportversion",
-        buf,
-        lenp,
-        0,
-        0,
-    );
+    let (_, state) = sysctl_by_name(&mut kernel, "kern.iossupportversion", buf, lenp, 0, 0);
     assert_ok(&state, 0);
     let n = read_u64_guest(&kernel, lenp) as usize;
     assert_eq!(read_bytes_guest(&kernel, buf, n), b"27.3\0");
     write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
-    let (_, state) = sysctl_by_name(
-        &mut kernel,
-        "kern.osvariant_status",
-        buf,
-        lenp,
-        0,
-        0,
-    );
+    let (_, state) = sysctl_by_name(&mut kernel, "kern.osvariant_status", buf, lenp, 0, 0);
     assert_ok(&state, 0);
     assert_eq!(read_u64_guest(&kernel, buf), 0);
     write_guest(&mut kernel, lenp, &64u64.to_le_bytes());
-    let (_, state) = sysctl_by_name(
-        &mut kernel,
-        "hw.ephemeral_storage",
-        buf,
-        lenp,
-        0,
-        0,
-    );
+    let (_, state) = sysctl_by_name(&mut kernel, "hw.ephemeral_storage", buf, lenp, 0, 0);
     assert_ok(&state, 0);
     assert_eq!(read_u32_guest(&kernel, buf), 0);
 
@@ -3833,7 +3828,6 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/file.txt"));
 }
 
-
 #[test]
 fn pipe_round_trip_and_eof() {
     let tree = VfsTree::new();
@@ -3863,4 +3857,922 @@ fn pipe_round_trip_and_eof() {
     // lseek on a pipe is ESPIPE.
     let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[read_fd, 0, 0]);
     assert_err(&state, ESPIPE);
+}
+
+#[test]
+fn mach_msg_roundtrips_do_not_leak_port_names_rights_or_objects() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    let base_names = kernel.ports.dynamic_count();
+    let base_names_total = kernel.ports.name_count();
+    let base_rights = kernel.ports.total_rights();
+    let base_objects = kernel.ports.object_count();
+    assert_eq!(base_names, 1);
+    assert_eq!(base_names_total, 4);
+    assert_eq!(base_rights, 5);
+    assert_eq!(base_objects, 4);
+
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let size = 32u32;
+    for i in 0..2500i32 {
+        let id = 9000 + i;
+        write_header(
+            &mut kernel,
+            msg,
+            MACH_MSG_TYPE_COPY_SEND,
+            size,
+            port,
+            0,
+            0,
+            id,
+        );
+        write_guest(&mut kernel, msg + 24, &(i as u64).to_le_bytes());
+        let out = if i % 2 == 0 {
+            let (_, state) = call_mach(
+                &mut kernel,
+                MACH_MSG_TRAP,
+                &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+            );
+            assert_eq!(state.x[0], MACH_MSG_SUCCESS, "send iter {i}");
+            let (_, state) = call_mach(
+                &mut kernel,
+                MACH_MSG_TRAP,
+                &[rcv, MACH_RCV_MSG, 0, 40, port as u64, 0, 0],
+            );
+            assert_eq!(state.x[0], MACH_MSG_SUCCESS, "recv iter {i}");
+            rcv
+        } else {
+            // mach_msg2_trap combined send+receive in the same buffer.
+            let x2 = ((size as u64) << 32) | u64::from(MACH_MSG_TYPE_COPY_SEND);
+            let x3 = u64::from(port);
+            let x4 = (id as u32 as u64) << 32;
+            let x5 = u64::from(port) << 32; // rcv_name high, desc_count 0
+            let x6 = 40u64; // rcv_size in low half
+            let (_, state) = call_mach(
+                &mut kernel,
+                MACH_MSG2_TRAP,
+                &[msg, MACH_SEND_MSG | MACH_RCV_MSG, x2, x3, x4, x5, x6, 0],
+            );
+            assert_eq!(state.x[0], MACH_MSG_SUCCESS, "msg2 iter {i}");
+            msg
+        };
+        assert_eq!(read_u32_guest(&kernel, out + 4), size);
+        assert_eq!(read_i32_guest(&kernel, out + 20), id);
+        assert_eq!(read_u64_guest(&kernel, out + 24), i as u64);
+        if i % 250 == 0 {
+            assert_eq!(kernel.ports.dynamic_count(), base_names);
+            assert_eq!(kernel.ports.total_rights(), base_rights);
+            assert_eq!(kernel.ports.object_count(), base_objects);
+            assert_eq!(kernel.ports.queued_messages(port), 0);
+        }
+    }
+    assert_eq!(kernel.ports.dynamic_count(), base_names);
+    assert_eq!(kernel.ports.name_count(), base_names_total);
+    assert_eq!(kernel.ports.total_rights(), base_rights);
+    assert_eq!(kernel.ports.object_count(), base_objects);
+    assert_eq!(kernel.ports.queued_messages(port), 0);
+
+    // Dropping the send right then the receive right leaves only the three
+    // pinned self ports.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(kernel.ports.dynamic_count(), 0);
+    assert_eq!(kernel.ports.name_count(), 3);
+    assert_eq!(kernel.ports.total_rights(), 3);
+    assert_eq!(kernel.ports.object_count(), 3);
+}
+
+#[test]
+fn mach_port_death_converts_send_rights_and_notifies_dead_name_once() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let prev_cell = map_scratch(&mut kernel, 0x4000);
+
+    // Receive+send port R.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let rport = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[
+            task,
+            rport as u64,
+            rport as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    // Bump the send right count to three.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, rport as u64, MACH_PORT_RIGHT_SEND as u64, 2],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // Notify port N (receive right only).
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let notify = read_u32_guest(&kernel, cell);
+
+    write_guest(&mut kernel, prev_cell, &0xAAAA_AAAAu32.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_REQUEST_NOTIFICATION,
+        &[
+            task,
+            rport as u64,
+            MACH_NOTIFY_DEAD_NAME as u64,
+            0,
+            notify as u64,
+            MACH_MSG_TYPE_MAKE_SEND_ONCE as u64,
+            prev_cell,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, prev_cell), 0);
+    // The DNREQUEST type bit is visible while the request is armed.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, rport as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(
+        read_u32_guest(&kernel, cell),
+        MACH_PORT_TYPE_SEND_RECEIVE | MACH_PORT_TYPE_DNREQUEST
+    );
+
+    // Destroying the receive right turns the three send refs into a dead name.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, rport as u64, MACH_PORT_RIGHT_RECEIVE as u64, !0u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, rport as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_DEAD_NAME);
+
+    // Sending to the dead name fails with MACH_SEND_INVALID_DEST.
+    let msg = map_scratch(&mut kernel, 0x4000);
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        24,
+        rport,
+        0,
+        0,
+        1,
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, 24, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_INVALID_DEST);
+    // Receiving from the dead name is invalid.
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, rport as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_INVALID_NAME);
+
+    // Exactly one dead-name notification arrived on N.
+    assert_eq!(kernel.ports.queued_messages(notify), 1);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, notify as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, rcv + 4), 36);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), MACH_NOTIFY_DEAD_NAME);
+    assert_eq!(read_u32_guest(&kernel, rcv + 12), notify);
+    assert_eq!(read_u32_guest(&kernel, rcv + 32), rport);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, notify as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    assert_eq!(kernel.ports.queued_messages(notify), 0);
+
+    // The dead name carries all three send refs.
+    for _ in 0..2 {
+        let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, rport as u64]);
+        assert_eq!(state.x[0], KERN_SUCCESS);
+        let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, rport as u64, cell]);
+        assert_eq!(state.x[0], KERN_SUCCESS);
+        assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_DEAD_NAME);
+    }
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, rport as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, rport as u64, cell]);
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, rport as u64]);
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
+    // Clean up the notify port.
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, notify as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(kernel.ports.dynamic_count(), 0);
+    assert_eq!(kernel.ports.total_rights(), 3);
+    assert_eq!(kernel.ports.object_count(), 3);
+}
+
+#[test]
+fn mach_msg_rcv_large_requeues_and_reports_required_size() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let size = 48u32; // 24-byte header + 24-byte body
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        port,
+        0,
+        0,
+        4242,
+    );
+    let body: Vec<u8> = (0..24u8).collect();
+    write_guest(&mut kernel, msg + 24, &body);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(kernel.ports.queued_messages(port), 1);
+
+    // Too-small buffer with MACH_RCV_LARGE: reports required size and keeps
+    // the message queued.
+    write_guest(&mut kernel, rcv, &[0xAAu8; 32]);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG | MACH_RCV_LARGE, 0, 16, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TOO_LARGE);
+    assert_eq!(read_u32_guest(&kernel, rcv + 4), size);
+    assert_eq!(read_u32_guest(&kernel, rcv), 0xAAAA_AAAA);
+    assert_eq!(kernel.ports.queued_messages(port), 1);
+
+    // With MACH_RCV_LARGE_IDENTITY the receiver name is patched into
+    // msgh_local_port as well.
+    write_guest(&mut kernel, rcv, &[0xAAu8; 32]);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_LARGE | MACH_RCV_LARGE_IDENTITY,
+            0,
+            16,
+            port as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TOO_LARGE);
+    assert_eq!(read_u32_guest(&kernel, rcv + 4), size);
+    assert_eq!(read_u32_guest(&kernel, rcv + 12), port);
+    assert_eq!(kernel.ports.queued_messages(port), 1);
+
+    // Big-enough second receive succeeds with the queued message intact.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 56, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), 4242);
+    assert_eq!(read_bytes_guest(&kernel, rcv + 24, 24), body);
+    assert_eq!(kernel.ports.queued_messages(port), 0);
+}
+
+#[test]
+fn mach_msg_timeouts_and_pending_signal_interrupts() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    // Separate always-empty receive port for timeout/interrupt receive tests.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let empty = read_u32_guest(&kernel, cell);
+
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+
+    // Empty receive: explicit zero timeout and a tiny 1 ms timeout both
+    // expire immediately with MACH_RCV_TIMED_OUT (never hang).
+    let start = Instant::now();
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+            0,
+            32,
+            empty as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+            0,
+            32,
+            empty as u64,
+            1,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+    // Fill the default 5-message queue.
+    for id in 1..=5i32 {
+        write_header(
+            &mut kernel,
+            msg,
+            MACH_MSG_TYPE_COPY_SEND,
+            24,
+            port,
+            0,
+            0,
+            id,
+        );
+        let (_, state) = call_mach(
+            &mut kernel,
+            MACH_MSG_TRAP,
+            &[msg, MACH_SEND_MSG, 24, 0, 0, 0, 0],
+        );
+        assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    }
+    // Full queue: timeout=0 and timeout=1ms report MACH_SEND_TIMED_OUT;
+    // without the timeout option the non-blocking model reports NO_BUFFER.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT, 24, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_TIMED_OUT);
+    let start = Instant::now();
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG | MACH_SEND_TIMEOUT, 24, 0, 0, 0, 1],
+    );
+    assert_eq!(state.x[0], MACH_SEND_TIMED_OUT);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, 24, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_NO_BUFFER);
+
+    // Mark SIGUSR1 (30) pending: an unmasked pending signal interrupts a
+    // non-zero timeout wait, a masked one does not, and timeout==0 wins.
+    let pid = kernel.pid as u64;
+    let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[pid, 30, 0]);
+    assert_ok(&state, 0);
+    assert_ne!(kernel.signals.pending, 0);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_INTERRUPT | MACH_RCV_TIMEOUT,
+            0,
+            32,
+            empty as u64,
+            1,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_INTERRUPTED);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_INTERRUPT | MACH_RCV_TIMEOUT,
+            0,
+            32,
+            empty as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    kernel.signals.mask |= 1 << 29;
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_INTERRUPT | MACH_RCV_TIMEOUT,
+            0,
+            32,
+            empty as u64,
+            1,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    kernel.signals.mask = 0;
+    // Full queue + pending signal + MACH_SEND_INTERRUPT -> INTERRUPTED.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG | MACH_SEND_INTERRUPT, 24, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_INTERRUPTED);
+    // The signal remains pending (delivery is a later milestone).
+    assert_ne!(kernel.signals.pending, 0);
+}
+
+#[test]
+fn pipe_eof_epipe_dup_dup2_and_capacity_semantics() {
+    let tree = VfsTree::new();
+    let mut kernel = tree.kernel();
+    let _fds = map_scratch(&mut kernel, 0x4000);
+    let buf = map_scratch(&mut kernel, 0x8000);
+    let dst = buf + 0x4000;
+
+    // Basic round trip + EOF after last writer closes.
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r1 = state.x[0];
+    let w1 = state.x[1];
+    write_guest(&mut kernel, buf, b"abc");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w1, buf, 3]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w1]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r1, dst, 8]);
+    assert_ok(&state, 3);
+    assert_eq!(read_bytes_guest(&kernel, dst, 3), b"abc");
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r1, dst, 8]);
+    assert_ok(&state, 0);
+
+    // Write with no readers -> EPIPE.
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r2 = state.x[0];
+    let w2 = state.x[1];
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[r2]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, buf, b"x");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w2, buf, 1]);
+    assert_err(&state, EPIPE);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w2]);
+    assert_ok(&state, 0);
+
+    // dup() shares the pipe end: closing one descriptor keeps the pipe alive
+    // until the last descriptor for that open file description closes.
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r3 = state.x[0];
+    let w3 = state.x[1];
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP, &[w3]);
+    assert!(!state.carry());
+    assert!(state.x[0] >= 3);
+    let w4 = state.x[0];
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w3]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, buf, b"dup ok");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w4, buf, 6]);
+    assert_ok(&state, 6);
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP, &[r3]);
+    assert!(!state.carry());
+    assert!(state.x[0] >= 3);
+    let r4 = state.x[0];
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[r3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r4, dst, 16]);
+    assert_ok(&state, 6);
+    assert_eq!(read_bytes_guest(&kernel, dst, 6), b"dup ok");
+    // Closing the last read descriptor makes writes fail with EPIPE.
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[r4]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w4, buf, 1]);
+    assert_err(&state, EPIPE);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w4]);
+    assert_ok(&state, 0);
+
+    // dup2() to an explicit descriptor also shares the open file description.
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r5 = state.x[0];
+    let w5 = state.x[1];
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP2, &[w5, 50]);
+    assert_ok(&state, 50);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w5]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_DUP2, &[r5, 51]);
+    assert_ok(&state, 51);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[r5]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, buf, b"dup2");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[50, buf, 4]);
+    assert_ok(&state, 4);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[51, dst, 16]);
+    assert_ok(&state, 4);
+    assert_eq!(read_bytes_guest(&kernel, dst, 4), b"dup2");
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[51]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[50, buf, 1]);
+    assert_err(&state, EPIPE);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[50]);
+    assert_ok(&state, 0);
+
+    // 16 KiB pipe capacity: full writes get EAGAIN; a write that partially
+    // fits returns the accepted prefix; blocking waits cannot happen in the
+    // single-threaded kernel and also surface as EAGAIN.
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r6 = state.x[0];
+    let w6 = state.x[1];
+    write_guest(&mut kernel, buf, &[0x5Au8; 16384]);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w6, buf, 16384]);
+    assert_ok(&state, 16384);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w6, buf, 1]);
+    assert_err(&state, EAGAIN);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r6, dst, 100]);
+    assert_ok(&state, 100);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w6, buf, 150]);
+    assert_ok(&state, 100);
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[w6, buf, 1]);
+    assert_err(&state, EAGAIN);
+
+    // Empty pipe with a live writer returns EAGAIN (non-blocking model);
+    // after the writer closes it returns 0 (EOF).
+    let (_, state) = call_bsd(&mut kernel, SYS_PIPE, &[]);
+    assert!(!state.carry(), "pipe failed: {state:?}");
+    let r7 = state.x[0];
+    let w7 = state.x[1];
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r7, dst, 8]);
+    assert_err(&state, EAGAIN);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[w7]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[r7, dst, 8]);
+    assert_ok(&state, 0);
+}
+
+#[test]
+fn executable_file_ids_match_stat_and_fsgetpath_roundtrip() {
+    let tree = VfsTree::new();
+    tree.mkdir("bin");
+    tree.write("bin/ls", b"fake macho");
+    let mut kernel = tree.kernel();
+
+    // The launcher emits executable_file=0x{ROOT_DEV:x},0x{inode_of(path):x};
+    // stat64 must report the same (st_dev, st_ino) and fsgetpath must map
+    // that identity back to the canonical path.
+    let st = kernel.vfs.as_ref().unwrap().stat("/bin/ls").unwrap();
+    assert_eq!(st.st_dev, macsandbox_vfs::ROOT_DEV);
+    assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/bin/ls"));
+
+    let path = put_cstr(&mut kernel, b"/bin/ls");
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[path, statbuf]);
+    assert_ok(&state, 0);
+    let gst = read_stat64_guest(&kernel, statbuf);
+    let objid = macsandbox_vfs::inode_of("/bin/ls");
+    assert_eq!(gst.st_dev, macsandbox_vfs::ROOT_DEV);
+    assert_eq!(gst.st_ino, objid);
+
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let fsid_buf = map_scratch(&mut kernel, 0x4000);
+    let mut fsid_bytes = [0u8; 8];
+    fsid_bytes[0..4].copy_from_slice(&macsandbox_vfs::ROOT_DEV.to_le_bytes());
+    write_guest(&mut kernel, fsid_buf, &fsid_bytes);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 128, fsid_buf, objid]);
+    assert_ok(&state, 8);
+    assert_eq!(read_bytes_guest(&kernel, buf, 8), b"/bin/ls\0");
+}
+
+#[test]
+fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
+    let tree = VfsTree::new();
+    tree.mkdir("bin");
+    tree.write("bin/tool", b"run");
+    let mut kernel = tree.kernel();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let statbuf = map_scratch(&mut kernel, 0x4000);
+
+    // Create, write, stat and read /tmp/new.txt.
+    let p_new = put_cstr(&mut kernel, b"/tmp/new.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[
+            p_new,
+            (vabi::O_WRONLY | vabi::O_CREAT | vabi::O_TRUNC) as u64,
+            0o644,
+        ],
+    );
+    assert_ok(&state, 3);
+    write_guest(&mut kernel, buf, b"hello tmp");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[3, buf, 9]);
+    assert_ok(&state, 9);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p_new, statbuf]);
+    assert_ok(&state, 0);
+    let st = read_stat64_guest(&kernel, statbuf);
+    assert_eq!(st.st_mode & vabi::S_IFMT, vabi::S_IFREG);
+    assert_eq!(st.st_size, 9);
+    assert_eq!(st.st_dev, macsandbox_vfs::ROOT_DEV);
+    assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/tmp/new.txt"));
+
+    // /private/tmp is the same overlay file.
+    let p_private = put_cstr(&mut kernel, b"/private/tmp/new.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_private, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 32]);
+    assert_ok(&state, 9);
+    assert_eq!(read_bytes_guest(&kernel, buf, 9), b"hello tmp");
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+
+    // rename from /tmp to /private/tmp crosses the alias to the same root.
+    let p_old = put_cstr(&mut kernel, b"/tmp/new.txt");
+    let p_new2 = put_cstr(&mut kernel, b"/private/tmp/moved.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_RENAME, &[p_old, p_new2]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p_old, statbuf]);
+    assert_err(&state, ENOENT);
+    let p_moved = put_cstr(&mut kernel, b"/tmp/moved.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p_moved, statbuf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_size, 9);
+    // fsgetpath maps the overlay inode back to the canonical path.
+    let fsid_buf = map_scratch(&mut kernel, 0x4000);
+    let mut fsid_bytes = [0u8; 8];
+    fsid_bytes[0..4].copy_from_slice(&macsandbox_vfs::ROOT_DEV.to_le_bytes());
+    write_guest(&mut kernel, fsid_buf, &fsid_bytes);
+    let objid = macsandbox_vfs::inode_of("/tmp/moved.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 128, fsid_buf, objid]);
+    assert_ok(&state, "/tmp/moved.txt".len() as u64 + 1);
+    assert_eq!(
+        read_bytes_guest(&kernel, buf, "/tmp/moved.txt".len() + 1),
+        b"/tmp/moved.txt\0"
+    );
+
+    // mkdir, create inside it, fstat updates after write, lseek/read,
+    // O_APPEND, O_TRUNC and directory enumeration.
+    let p_sub = put_cstr(&mut kernel, b"/tmp/sub");
+    let (_, state) = call_bsd(&mut kernel, SYS_MKDIR, &[p_sub, 0o755]);
+    assert_ok(&state, 0);
+    let p_a = put_cstr(&mut kernel, b"/tmp/sub/a.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[
+            p_a,
+            (vabi::O_RDWR | vabi::O_CREAT | vabi::O_TRUNC) as u64,
+            0o644,
+        ],
+    );
+    assert_ok(&state, 3);
+    write_guest(&mut kernel, buf, b"abc");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[3, buf, 3]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_FSTAT64, &[3, statbuf]);
+    assert_ok(&state, 0);
+    assert_eq!(read_stat64_guest(&kernel, statbuf).st_size, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_LSEEK, &[3, 0, vabi::SEEK_SET as u64]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 8]);
+    assert_ok(&state, 3);
+    assert_eq!(read_bytes_guest(&kernel, buf, 3), b"abc");
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+
+    let p_dir = put_cstr(&mut kernel, b"/tmp/sub");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_dir, (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64, 0],
+    );
+    assert_ok(&state, 3);
+    let dirbuf = map_scratch(&mut kernel, 0x4000);
+    let pos = dirbuf + 0x2000;
+    let (_, state) = call_bsd(&mut kernel, SYS_GETDIRENTRIES64, &[3, dirbuf, 2048, pos]);
+    let bytes = state.x[0] as usize;
+    assert!(!state.carry());
+    let entries = parse_dirents_simple(&read_bytes_guest(&kernel, dirbuf, bytes));
+    let names: Vec<&str> = entries.iter().map(|e| e.3.as_str()).collect();
+    assert_eq!(names, vec![".", "..", "a.txt"]);
+    assert_eq!(entries[2].0, macsandbox_vfs::inode_of("/tmp/sub/a.txt"));
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+
+    // O_APPEND and O_TRUNC on the overlay file.
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_a, (vabi::O_WRONLY | vabi::O_APPEND) as u64, 0],
+    );
+    assert_ok(&state, 3);
+    write_guest(&mut kernel, buf, b"Z");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[3, buf, 1]);
+    assert_ok(&state, 1);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[p_a, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 8]);
+    assert_ok(&state, 4);
+    assert_eq!(read_bytes_guest(&kernel, buf, 4), b"abcZ");
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_a, (vabi::O_WRONLY | vabi::O_TRUNC) as u64, 0],
+    );
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[p_a, vabi::O_RDONLY as u64, 0]);
+    assert_ok(&state, 3);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 8]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+
+    // /private/var/tmp (and /var/tmp alias) work too.
+    let p_var = put_cstr(&mut kernel, b"/private/var/tmp/v");
+    let (_, state) = call_bsd(&mut kernel, SYS_MKDIR, &[p_var, 0o755]);
+    assert_ok(&state, 0);
+    let p_vx = put_cstr(&mut kernel, b"/var/tmp/v/x");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_vx, (vabi::O_WRONLY | vabi::O_CREAT) as u64, 0o644],
+    );
+    assert_ok(&state, 3);
+    write_guest(&mut kernel, buf, b"ok");
+    let (_, state) = call_bsd(&mut kernel, SYS_WRITE, &[3, buf, 2]);
+    assert_ok(&state, 2);
+    let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&state, 0);
+    let p_canon = put_cstr(&mut kernel, b"/private/var/tmp/v/x");
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p_canon, statbuf]);
+    assert_ok(&state, 0);
+    assert_eq!(
+        read_stat64_guest(&kernel, statbuf).st_ino,
+        macsandbox_vfs::inode_of("/private/var/tmp/v/x")
+    );
+
+    // unlink/rmdir semantics inside the overlay.
+    let p_dir_path = put_cstr(&mut kernel, b"/tmp/sub");
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[p_dir_path]);
+    assert_err(&state, EPERM);
+    let p_rmdir = put_cstr(&mut kernel, b"/tmp/sub");
+    let (_, state) = call_bsd(&mut kernel, SYS_RMDIR, &[p_rmdir]);
+    assert_err(&state, ENOTEMPTY);
+    let p_a_path = put_cstr(&mut kernel, b"/tmp/sub/a.txt");
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[p_a_path]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[p_a_path]);
+    assert_err(&state, ENOENT);
+    let (_, state) = call_bsd(&mut kernel, SYS_RMDIR, &[p_rmdir]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_RMDIR, &[p_rmdir]);
+    assert_err(&state, ENOENT);
+
+    // access(W_OK) succeeds for /tmp and fails for the system tree.
+    let p_tmp = put_cstr(&mut kernel, b"/tmp");
+    let (_, state) = call_bsd(&mut kernel, SYS_ACCESS, &[p_tmp, vabi::W_OK as u64]);
+    assert_ok(&state, 0);
+    let p_bin = put_cstr(&mut kernel, b"/bin");
+    let (_, state) = call_bsd(&mut kernel, SYS_ACCESS, &[p_bin, vabi::W_OK as u64]);
+    assert_err(&state, EACCES);
+
+    // The system tree remains read-only: create/mkdir/unlink/rename EROFS.
+    let p_bin_new = put_cstr(&mut kernel, b"/bin/new");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[p_bin_new, (vabi::O_WRONLY | vabi::O_CREAT) as u64, 0o644],
+    );
+    assert_err(&state, EROFS);
+    let p_usr_x = put_cstr(&mut kernel, b"/usr/x");
+    let (_, state) = call_bsd(&mut kernel, SYS_MKDIR, &[p_usr_x, 0o755]);
+    assert_err(&state, EROFS);
+    let p_tool = put_cstr(&mut kernel, b"/bin/tool");
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[p_tool]);
+    assert_err(&state, EROFS);
+    let p_hijack = put_cstr(&mut kernel, b"/bin/hijack");
+    let (_, state) = call_bsd(&mut kernel, SYS_RENAME, &[p_moved, p_hijack]);
+    assert_err(&state, EROFS);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p_moved, statbuf]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[p_moved]);
+    assert_ok(&state, 0);
+
+    // Opt-out constructor keeps /tmp read-only as well.
+    let mut read_only = Kernel::with_vfs(Vfs::without_tmp(tree.root.clone()));
+    let p_ro = put_cstr(&mut read_only, b"/tmp/ro.txt");
+    let (_, state) = call_bsd(
+        &mut read_only,
+        SYS_OPEN,
+        &[p_ro, (vabi::O_WRONLY | vabi::O_CREAT) as u64, 0o644],
+    );
+    assert_err(&state, EROFS);
+    let p_ro_dir = put_cstr(&mut read_only, b"/tmp/rodir");
+    let (_, state) = call_bsd(&mut read_only, SYS_MKDIR, &[p_ro_dir, 0o755]);
+    assert_err(&state, EROFS);
 }
