@@ -73,9 +73,12 @@ impl Kernel {
         return_value(state, self.thread.thread_id);
     }
 
-    /// `thread_selfusage(482)`: no CPU accounting yet; returns 0.
+    /// `thread_selfusage(482)`: CPU time consumed by this thread in timebase
+    /// ticks. The kernel clock is nanosecond based (timebase {1,1}), so the
+    /// value is synthetic CPU time in nanoseconds; it is always non-zero
+    /// because WebKit asserts on a zero result.
     pub(crate) fn sys_thread_selfusage(&mut self, state: &mut GuestState) {
-        return_value(state, 0);
+        return_value(state, self.absolute_time_ns());
     }
 
     /// `swtch_pri` (-59), `swtch` (-60), `thread_switch` (-61): yielding is an

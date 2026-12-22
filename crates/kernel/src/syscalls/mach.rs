@@ -172,6 +172,12 @@ impl Kernel {
             // -- activity id / task queries --
             MACH_GENERATE_ACTIVITY_ID => self.mach_generate_activity_id(state),
             MACH_PID_FOR_TASK => self.mach_pid_for_task(state),
+            super::ext_abi::MACH_TASK_FOR_PID => {
+                self.handle_task_for_pid_trap(state, false);
+            }
+            super::ext_abi::MACH_TASK_NAME_FOR_PID => {
+                self.handle_task_for_pid_trap(state, true);
+            }
 
             // -- yield / PFZ --
             MACH_SWTCH_PRI | MACH_SWTCH | MACH_THREAD_SWITCH => {
@@ -810,6 +816,13 @@ impl Kernel {
                 trailer[12..16].copy_from_slice(&0u32.to_le_bytes());
                 trailer[16..20].copy_from_slice(&1u32.to_le_bytes());
             }
+            if elements >= 3 && trailer.len() >= 52 {
+                // Sender's audit token: 8 u32s from the shared identity helper.
+                let token = self.identity.audit_token_bytes(
+                    self.pid, self.uid, self.euid, self.gid, self.egid,
+                );
+                trailer[20..52].copy_from_slice(&token);
+            }
             let _ = self
                 .memory
                 .write_bytes(rcv_ptr + msg_size as u64, &trailer);
@@ -1144,16 +1157,9 @@ impl Kernel {
             if rcv_size < reply_size {
                 return false;
             }
-            let token: [u32; 8] = [
-                0xffff_ffff,
-                self.euid,
-                self.egid,
-                self.uid,
-                self.gid,
-                self.pid as u32,
-                100_000,
-                1,
-            ];
+            let token: [u32; 8] =
+                self.identity
+                    .audit_token(self.pid, self.uid, self.euid, self.gid, self.egid);
             let mut reply = vec![0u8; reply_size as usize];
             reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
             reply[4..8].copy_from_slice(&reply_size.to_le_bytes());

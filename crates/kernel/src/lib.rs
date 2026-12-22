@@ -36,6 +36,7 @@
 //! conversion is the identity.
 
 pub mod abi;
+pub mod identity;
 pub mod limits;
 pub mod memory;
 mod names;
@@ -45,6 +46,8 @@ mod signals;
 pub mod syscalls;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_sysctlcs;
 mod thread;
 
 use std::collections::BTreeMap;
@@ -57,6 +60,7 @@ pub use crate::abi::{
     ENOTSUP, EPERM, EPIPE, ERANGE, EROFS, ESRCH, ETIMEDOUT, SYS_EXIT, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_READ, SYS_WRITE,
 };
+pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{GuestMemory, MemoryError};
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
@@ -130,6 +134,9 @@ pub struct Kernel {
     pub usrstack: u64,
     /// Code-signing flags returned by `csops(CS_OPS_STATUS)`.
     pub cs_flags: u32,
+    /// Shared security/identity tables: audit sessions/tokens, personas,
+    /// coalitions, entitlements and task-for-pid policy.
+    pub identity: IdentityState,
 
     // -- shared per-process state (future runtime threads/signals/VFS) --
     /// Current thread state: TSD base, thread id, pthread registration.
@@ -198,6 +205,7 @@ impl Kernel {
             process_name: "guest".to_string(),
             usrstack: abi::DEFAULT_USRSTACK,
             cs_flags: abi::DEFAULT_CS_FLAGS,
+            identity: IdentityState::new(),
             thread: ThreadState::default(),
             signals: SignalState::default(),
             ports: PortTable::new(),

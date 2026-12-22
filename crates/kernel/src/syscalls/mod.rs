@@ -25,10 +25,14 @@
 
 pub mod attrlist;
 pub mod bsd;
+pub mod codesign;
+pub mod ext_abi;
 pub mod fs;
 pub mod mach;
+pub mod policy;
 pub mod proc;
 pub mod signal;
+pub mod sysctl;
 pub mod thread;
 pub mod time;
 pub mod vm;

@@ -10,6 +10,7 @@ use macsandbox_arch::GuestState;
 
 use super::{TrapKind, bsd_syscall_name, return_error, return_value};
 use crate::abi::*;
+use crate::syscalls::ext_abi as eabi;
 use crate::{Kernel, SyscallOutcome};
 
 impl Kernel {
@@ -435,6 +436,204 @@ impl Kernel {
             //    the runtime attached one, ENOENT otherwise. --
             SYS_SHARED_REGION_CHECK_NP => {
                 self.sys_shared_region_check_np(state);
+                SyscallOutcome::Continue
+            }
+
+            // -- syscall identity, policy, audit, personas, coalitions (policy.rs) --
+            eabi::SYS_SETTID => {
+                self.sys_settid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_GETTID => {
+                self.sys_gettid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_IDENTITYSVC => {
+                self.sys_identitysvc(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SETTID_WITH_PID => {
+                self.sys_settid_with_pid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDIT => {
+                self.sys_audit(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDITON => {
+                self.sys_auditon(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_GETAUDIT_ADDR => {
+                self.sys_getaudit_addr(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SETAUDIT_ADDR => {
+                self.sys_setaudit_addr(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDITCTL => {
+                self.sys_auditctl(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_FILE => {
+                self.sys_mac_get_set_path(state, false);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_SET_FILE => {
+                self.sys_mac_get_set_path(state, true);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_LINK => {
+                self.sys_mac_get_set_path(state, false);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_SET_LINK => {
+                self.sys_mac_get_set_path(state, true);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_PROC => {
+                self.sys_mac_get_set_proc(state, false);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_SET_PROC => {
+                self.sys_mac_get_set_proc(state, true);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_FD => {
+                self.sys_mac_get_set_fd(state, false);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_SET_FD => {
+                self.sys_mac_get_set_fd(state, true);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_PID => {
+                self.sys_mac_get_pid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_MOUNT => {
+                self.sys_mac_mount(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GET_MOUNT => {
+                self.sys_mac_get_mount(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MAC_GETFSSTAT => {
+                self.sys_mac_getfsstat(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDIT_SESSION_SELF => {
+                self.sys_audit_session_self(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDIT_SESSION_JOIN => {
+                self.sys_audit_session_join(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_AUDIT_SESSION_PORT => {
+                self.sys_audit_session_port(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PID_SUSPEND | eabi::SYS_PID_RESUME | eabi::SYS_PID_HIBERNATE => {
+                self.sys_pid_suspend_family(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PID_SHUTDOWN_SOCKETS => {
+                self.sys_pid_shutdown_sockets(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_KAS_INFO => {
+                self.sys_kas_info(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MEMORYSTATUS_CONTROL => {
+                self.sys_memorystatus_control(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_USRCTL => {
+                self.sys_usrctl(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PROC_RLIMIT_CONTROL => {
+                self.sys_proc_rlimit_control(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_TELEMETRY => {
+                self.sys_telemetry(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PROC_UUID_POLICY => {
+                self.sys_proc_uuid_policy(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_MEMORYSTATUS_GET_LEVEL => {
+                self.sys_memorystatus_get_level(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SYSTEM_OVERRIDE => {
+                self.sys_system_override(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_COALITION => {
+                self.sys_coalition(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_COALITION_INFO => {
+                self.sys_coalition_info(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PROC_TRACE_LOG => {
+                self.sys_proc_trace_log(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_THREAD_SELFCOUNTS => {
+                self.sys_thread_selfcounts(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PERSONA => {
+                self.sys_persona(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_WORK_INTERVAL_CTL => {
+                self.sys_work_interval_ctl(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_COALITION_LEDGER => {
+                self.sys_coalition_ledger(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
+                self.sys_shared_region_map_and_slide_2_np(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_TASK_INSPECT_FOR_PID | eabi::SYS_TASK_READ_FOR_PID => {
+                self.sys_task_inspect_or_read_for_pid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_COALITION_POLICY_SET => {
+                self.sys_coalition_policy(state, true);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_COALITION_POLICY_GET => {
+                self.sys_coalition_policy(state, false);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_KDEBUG_TYPEFILTER => {
+                self.sys_kdebug_typefilter(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_REBOOT => {
+                self.sys_reboot(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_LEDGER => {
+                self.sys_ledger(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_PROCESS_POLICY => {
+                self.sys_process_policy(state);
                 SyscallOutcome::Continue
             }
 

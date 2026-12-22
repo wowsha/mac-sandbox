@@ -1,0 +1,1184 @@
+//! Sysctl engine: `sysctl` (202), `sysctlbyname` (274), `sysctlnametomib`.
+//!
+//! Covers XNU's name-to-MIB node `[0, 3]`, the name/next enumeration nodes
+//! `[0, 1]`/`[0, 2]`, and the `kern.*`, `hw.*`, `machdep.cpu.*`, `vm.*`,
+//! `security.mac.amfi.*`, `net.link.generic.system.ifcount`, `user.*` and
+//! process-inspection entries described in spec §12.
+//!
+//! Identity profile (VirtualMac2,1): `hw.model`/`hw.target`/`hw.product` =
+//! `VirtualMac2,1`, `hw.cputype` = ARM64, `hw.cpusubtype` = 2, `hw.cpufamily`
+//! = 0x2876f5b5, `kern.hv_vmm_present` = 1, one CPU, 8 GiB, 16 KiB pages, 128
+//! byte cache lines. The kernel clock is nanosecond-based (`mach_timebase_info`
+//! is `{1,1}`, see `syscalls::time`), so `hw.tbfrequency` = 1 GHz and
+//! `thread_selfusage` ticks are nanoseconds; this supersedes the 24 MHz
+//! counter mentioned in the spec and is kept consistent between the timebase
+//! trap and sysctls.
+//!
+//! ARM optional features are advertised to match the JIT: LSE atomics
+//! (`FEAT_LSE`, deprecated `armv8_1_atomics`) and pointer authentication
+//! (`FEAT_PAuth`, emulated by the runtime PAC helpers) are 1; every other
+//! `FEAT_*`/`armv8_*` feature is 0. Unknown feature names return `ENOENT`.
+//!
+//! Output semantics follow BSD `oldp`/`oldlenp`: `oldp == NULL` is a size
+//! query (`*oldlenp = needed`, success); a short buffer receives the prefix,
+//! `*oldlenp` is set to the full needed size, and `ENOMEM` is returned.
+//! Absent names/MIBs return `ENOENT`. Values are read-only (writes return
+//! `EPERM`), except `kern.tfp.policy` which accepts 0 (DENY) or 2 (DEFAULT).
+
+use std::fmt::Write as _;
+
+use macsandbox_arch::GuestState;
+
+use super::{TrapKind, return_error, return_value};
+use crate::Kernel;
+use crate::abi::*;
+
+// Existing synthetic OID_AUTO second-level IDs (kept stable).
+pub(crate) const KERN_MIB_OSPRODUCTVERSION: i32 = 1000;
+pub(crate) const KERN_MIB_DYLD_FLAGS: i32 = 1001;
+pub(crate) const KERN_MIB_TSCM_ENABLE: i32 = 1002;
+pub(crate) const KERN_MIB_TSCM_AVAILABLE: i32 = 1003;
+pub(crate) const KERN_MIB_SECURE_KERNEL: i32 = 1004;
+pub(crate) const KERN_MIB_HV_VMM_PRESENT: i32 = 1005;
+pub(crate) const KERN_MIB_PROCNAME: i32 = 1006;
+pub(crate) const KERN_MIB_BOOTARGS: i32 = 1007;
+pub(crate) const KERN_MIB_LOCKDOWN_MODE_STATE: i32 = 1008;
+pub(crate) const KERN_MIB_IOSSUPPORTVERSION: i32 = 1009;
+pub(crate) const KERN_MIB_OSVARIANT_STATUS: i32 = 1010;
+pub(crate) const KERN_MIB_MONOTONICCLOCK_USECS: i32 = 1011;
+pub(crate) const KERN_MIB_WQ_MAX_THREADS: i32 = 1012;
+pub(crate) const KERN_MIB_WQ_MAX_CONSTRAINED_THREADS: i32 = 1013;
+pub(crate) const KERN_MIB_AMFI_DEVELOPER_MODE: i32 = 1014;
+pub(crate) const KERN_MIB_AMFI_UNSIGNED_POLICY: i32 = 1015;
+pub(crate) const KERN_MIB_UUID: i32 = 1016;
+pub(crate) const KERN_MIB_BOOTSESSIONUUID: i32 = 1017;
+pub(crate) const KERN_MIB_WAKETIME: i32 = 1018;
+pub(crate) const KERN_MIB_OSBUILDCONFIG: i32 = 1019;
+pub(crate) const KERN_MIB_SYSV_BASE: i32 = 1200;
+
+const KERN_ARGMAX: i32 = 8;
+const KERN_MAXVNODES: i32 = 5;
+const KERN_HOSTID: i32 = 11;
+const KERN_IPC: i32 = 32;
+const KERN_PROC_MIB: i32 = 14;
+const KERN_SYSV: i32 = 42;
+const KERN_PROCARGS: i32 = 38;
+const KERN_PROCARGS2: i32 = 49;
+const KERN_TFP: i32 = 61;
+const KERN_SPECULATIVE_READS: i32 = 64;
+const KERN_TFP_POLICY: i32 = 1;
+const CTL_NET: i32 = 4;
+
+const KERN_PROC_ALL: i32 = 0;
+const KERN_PROC_PID: i32 = 1;
+const KERN_PROC_UID: i32 = 5;
+const KERN_PROC_RUID: i32 = 6;
+/// Historical BSD `kern.proc.pathname` sub-command (current process path).
+const KERN_PROC_PATHNAME: i32 = 12;
+const CTL_VM: i32 = 2;
+const CTL_USER: i32 = 8;
+const VM_LOADAVG: i32 = 2;
+const VM_SWAPUSAGE: i32 = 5;
+
+const HW_MIB_CPUTYPE: i32 = 1000;
+const HW_MIB_CPUSUBTYPE: i32 = 1001;
+const HW_MIB_CPUFAMILY: i32 = 1002;
+const HW_MIB_ACTIVECPU: i32 = 1003;
+const HW_MIB_LOGICALCPU: i32 = 1004;
+const HW_MIB_PHYSICALCPU: i32 = 1005;
+const HW_MIB_LOGICALCPU_MAX: i32 = 1006;
+const HW_MIB_PHYSICALCPU_MAX: i32 = 1007;
+const HW_MIB_CPU64BIT_CAPABLE: i32 = 1008;
+const HW_MIB_OPTIONAL_ARM64: i32 = 1009;
+const HW_MIB_EPHEMERAL_STORAGE: i32 = 1010;
+const HW_MIB_PAGESIZE32: i32 = 1011;
+const HW_MIB_FLOATINGPOINT: i32 = 1012;
+const HW_MIB_NPERFLEVELS: i32 = 1299;
+const HW_MIB_OPTIONAL_ARM_FEAT: i32 = 1100;
+const HW_MIB_OPTIONAL_ARMV8: i32 = 1200;
+const HW_MIB_PERFLEVEL0: i32 = 1300;
+const HW_MIB_PERFLEVEL1: i32 = 1400;
+const HW_L3CACHESIZE: i32 = 21;
+const HW_L2SETTINGS: i32 = 19;
+
+const MACHDEP_CPU_BRAND_STRING: i32 = 1;
+const MACHDEP_CPU_CORE_COUNT: i32 = 2;
+const MACHDEP_CPU_THREAD_COUNT: i32 = 3;
+
+// Synthetic vm OID_AUTO ids.
+const VM_MIB_PAGE_FREE_COUNT: i32 = 2001;
+const VM_MIB_MEMORY_PRESSURE: i32 = 2002;
+const VM_MIB_PAGE_FREE_TARGET: i32 = 2003;
+
+// Synthetic security.mac.amfi ids are under CTL_KERN above.
+const NET_LINK_GENERIC_SYSTEM_IFCOUNT: &[i32] = &[CTL_NET, 18, 0, 1, 5];
+
+/// `hw.optional.arm.FEAT_*` names and values; must match what the JIT executes.
+/// Dynarmic emulates LSE atomics (and the runtime implements PAC helpers); the
+/// remaining extensions are not advertised.
+pub(crate) const ARM_FEATURES: &[(&str, i32)] = &[
+    ("FEAT_LSE", 1),
+    ("FEAT_LSE2", 0),
+    ("FEAT_SB", 0),
+    ("FEAT_PAuth", 1),
+    ("FEAT_PAuth2", 0),
+    ("FEAT_FPAC", 0),
+    ("FEAT_FPACCOMBINE", 0),
+    ("FEAT_AES", 0),
+    ("FEAT_PMULL", 0),
+    ("FEAT_SHA1", 0),
+    ("FEAT_SHA256", 0),
+    ("FEAT_SHA3", 0),
+    ("FEAT_SHA512", 0),
+    ("FEAT_CRC32", 0),
+    ("FEAT_FP16", 0),
+    ("FEAT_DotProd", 0),
+    ("FEAT_RDM", 0),
+    ("FEAT_FHM", 0),
+    ("FEAT_FCMA", 0),
+    ("FEAT_JSCVT", 0),
+    ("FEAT_FRINTTS", 0),
+    ("FEAT_FlagM", 0),
+    ("FEAT_FlagM2", 0),
+    ("FEAT_LRCPC", 0),
+    ("FEAT_LRCPC2", 0),
+    ("FEAT_DPB", 0),
+    ("FEAT_DPB2", 0),
+    ("FEAT_PACIMP", 0),
+    ("FEAT_SPECRES", 0),
+    ("FEAT_AFP", 0),
+    ("FEAT_DIT", 0),
+    ("FP_SyncExceptions", 0),
+    ("FEAT_ECV", 0),
+    ("FEAT_RPRES", 0),
+    ("FEAT_WFxT", 0),
+    ("FEAT_BF16", 0),
+    ("FEAT_I8MM", 0),
+    ("FEAT_CSV2", 0),
+    ("FEAT_CSV3", 0),
+    ("FEAT_SME", 0),
+    ("FEAT_SME2", 0),
+    ("SME_F32F32", 0),
+    ("SME_BI32I32", 0),
+    ("SME_B16F32", 0),
+    ("SME_F16F32", 0),
+    ("SME_I8I32", 0),
+    ("SME_F64F64", 0),
+    ("SME_I16I64", 0),
+];
+
+/// Deprecated `hw.optional.armv8_*` feature names and values.
+pub(crate) const ARMV8_FEATURES: &[(&str, i32)] = &[
+    ("armv8_1_atomics", 1),
+    ("armv8_crc32", 0),
+    ("armv8_2_fhm", 0),
+    ("armv8_2_sha512", 0),
+    ("armv8_2_sha3", 0),
+    ("armv8_3_compnum", 0),
+    ("armv8_gpi", 0),
+    ("armv8_2_fhm_alt", 0),
+];
+
+/// `hw.perflevel{0,1}.*` field names, indexed by field id.
+pub(crate) const PERF_FIELDS: &[&str] = &[
+    "physicalcpu",
+    "logicalcpu",
+    "physicalcpu_max",
+    "logicalcpu_max",
+    "l1icachesize",
+    "l1dcachesize",
+    "l2cachesize",
+    "l3cachesize",
+    "cpusperl2",
+    "cpusperl3",
+    "name",
+];
+
+/// Fixed `(name, MIB)` table. Dynamic entries (`kern.proc.*`, optional ARM
+/// features, perflevels, process args) are generated in [`all_names`].
+const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
+    // -- kern.* --
+    ("kern.ostype", &[CTL_KERN, KERN_OSTYPE]),
+    ("kern.osrelease", &[CTL_KERN, KERN_OSRELEASE]),
+    ("kern.osrevision", &[CTL_KERN, KERN_OSREV]),
+    ("kern.version", &[CTL_KERN, KERN_VERSION]),
+    ("kern.maxvnodes", &[CTL_KERN, KERN_MAXVNODES]),
+    ("kern.maxproc", &[CTL_KERN, KERN_MAXPROC]),
+    ("kern.maxfiles", &[CTL_KERN, KERN_MAXFILES]),
+    ("kern.argmax", &[CTL_KERN, KERN_ARGMAX]),
+    ("kern.securelevel", &[CTL_KERN, KERN_SECURELVL]),
+    ("kern.hostname", &[CTL_KERN, KERN_HOSTNAME]),
+    ("kern.hostid", &[CTL_KERN, KERN_HOSTID]),
+    ("kern.posix1version", &[CTL_KERN, KERN_POSIX1]),
+    ("kern.boottime", &[CTL_KERN, KERN_BOOTTIME]),
+    ("kern.waketime", &[CTL_KERN, KERN_MIB_WAKETIME]),
+    ("kern.osreldate", &[CTL_KERN, KERN_OSRELDATE]),
+    ("kern.maxfilesperproc", &[CTL_KERN, KERN_MAXFILESPERPROC]),
+    ("kern.maxprocperuid", &[CTL_KERN, KERN_MAXPROCPERUID]),
+    ("kern.ipc.maxsockbuf", &[CTL_KERN, KERN_IPC, 1]),
+    ("kern.ipc.sockbuf_waste_factor", &[CTL_KERN, KERN_IPC, 2]),
+    ("kern.ipc.somaxconn", &[CTL_KERN, KERN_IPC, 3]),
+    ("kern.ipc.max_linkhdr", &[CTL_KERN, KERN_IPC, 4]),
+    ("kern.ipc.max_protohdr", &[CTL_KERN, KERN_IPC, 5]),
+    ("kern.ipc.max_hdr", &[CTL_KERN, KERN_IPC, 6]),
+    ("kern.ipc.max_datalen", &[CTL_KERN, KERN_IPC, 7]),
+    ("kern.ipc.nmbclusters", &[CTL_KERN, KERN_IPC, 9]),
+    ("kern.procargs", &[CTL_KERN, KERN_PROCARGS]),
+    ("kern.procargs2", &[CTL_KERN, KERN_PROCARGS2]),
+    ("kern.dyld_flags", &[CTL_KERN, KERN_MIB_DYLD_FLAGS]),
+    ("kern.usrstack64", &[CTL_KERN, KERN_USRSTACK64]),
+    ("kern.usrstack", &[CTL_KERN, KERN_USRSTACK64]),
+    ("kern.nx", &[CTL_KERN, KERN_NX_PROTECTION]),
+    ("kern.tfp.policy", &[CTL_KERN, KERN_TFP, KERN_TFP_POLICY]),
+    ("kern.procname", &[CTL_KERN, KERN_MIB_PROCNAME]),
+    (
+        "kern.speculative_reads_disabled",
+        &[CTL_KERN, KERN_SPECULATIVE_READS],
+    ),
+    ("kern.osversion", &[CTL_KERN, KERN_OSVERSION]),
+    (
+        "kern.osproductversion",
+        &[CTL_KERN, KERN_MIB_OSPRODUCTVERSION],
+    ),
+    (
+        "kern.iossupportversion",
+        &[CTL_KERN, KERN_MIB_IOSSUPPORTVERSION],
+    ),
+    (
+        "kern.osvariant_status",
+        &[CTL_KERN, KERN_MIB_OSVARIANT_STATUS],
+    ),
+    ("kern.osbuildconfig", &[CTL_KERN, KERN_MIB_OSBUILDCONFIG]),
+    ("kern.tcsm_enable", &[CTL_KERN, KERN_MIB_TSCM_ENABLE]),
+    ("kern.tcsm_available", &[CTL_KERN, KERN_MIB_TSCM_AVAILABLE]),
+    ("kern.secure_kernel", &[CTL_KERN, KERN_MIB_SECURE_KERNEL]),
+    ("kern.hv_vmm_present", &[CTL_KERN, KERN_MIB_HV_VMM_PRESENT]),
+    ("kern.bootargs", &[CTL_KERN, KERN_MIB_BOOTARGS]),
+    (
+        "kern.monotonicclock_usecs",
+        &[CTL_KERN, KERN_MIB_MONOTONICCLOCK_USECS],
+    ),
+    ("kern.wq_max_threads", &[CTL_KERN, KERN_MIB_WQ_MAX_THREADS]),
+    (
+        "kern.wq_max_constrained_threads",
+        &[CTL_KERN, KERN_MIB_WQ_MAX_CONSTRAINED_THREADS],
+    ),
+    ("kern.uuid", &[CTL_KERN, KERN_MIB_UUID]),
+    (
+        "kern.bootsessionuuid",
+        &[CTL_KERN, KERN_MIB_BOOTSESSIONUUID],
+    ),
+    // kern.sysv.* (System V IPC limits; synthetic OID_AUTO ids)
+    (
+        "kern.sysv.shmmax",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE],
+    ),
+    (
+        "kern.sysv.shmmin",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 1],
+    ),
+    (
+        "kern.sysv.shmmni",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 2],
+    ),
+    (
+        "kern.sysv.shmseg",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 3],
+    ),
+    (
+        "kern.sysv.shmall",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 4],
+    ),
+    (
+        "kern.sysv.semmni",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 5],
+    ),
+    (
+        "kern.sysv.semmns",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 6],
+    ),
+    (
+        "kern.sysv.semmsl",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 7],
+    ),
+    (
+        "kern.sysv.semopm",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 8],
+    ),
+    (
+        "kern.sysv.semume",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 9],
+    ),
+    (
+        "kern.sysv.semusz",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 10],
+    ),
+    (
+        "kern.sysv.semvmx",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 11],
+    ),
+    (
+        "kern.sysv.semaem",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 12],
+    ),
+    (
+        "kern.sysv.msgmax",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 13],
+    ),
+    (
+        "kern.sysv.msgmnb",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 14],
+    ),
+    (
+        "kern.sysv.msgmni",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 15],
+    ),
+    (
+        "kern.sysv.msgssz",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 16],
+    ),
+    (
+        "kern.sysv.msgtql",
+        &[CTL_KERN, KERN_SYSV, KERN_MIB_SYSV_BASE + 17],
+    ),
+    // -- hw.* --
+    ("hw.machine", &[CTL_HW, HW_MACHINE]),
+    ("hw.model", &[CTL_HW, HW_MODEL]),
+    ("hw.ncpu", &[CTL_HW, HW_NCPU]),
+    ("hw.byteorder", &[CTL_HW, HW_BYTEORDER]),
+    ("hw.physmem", &[CTL_HW, HW_PHYSMEM]),
+    ("hw.usermem", &[CTL_HW, HW_USERMEM]),
+    ("hw.pagesize", &[CTL_HW, HW_PAGESIZE]),
+    ("hw.pagesize32", &[CTL_HW, HW_MIB_PAGESIZE32]),
+    ("hw.epoch", &[CTL_HW, HW_EPOCH]),
+    ("hw.floatingpoint", &[CTL_HW, HW_FLOATINGPT]),
+    ("hw.machinearch", &[CTL_HW, HW_MACHINE_ARCH]),
+    ("hw.vectorunit", &[CTL_HW, HW_VECTORUNIT]),
+    ("hw.cachelinesize", &[CTL_HW, HW_CACHELINE]),
+    ("hw.l1icachesize", &[CTL_HW, HW_L1ICACHESIZE]),
+    ("hw.l1dcachesize", &[CTL_HW, HW_L1DCACHESIZE]),
+    ("hw.l2settings", &[CTL_HW, HW_L2SETTINGS]),
+    ("hw.l2cachesize", &[CTL_HW, HW_L2CACHESIZE]),
+    ("hw.l3cachesize", &[CTL_HW, HW_L3CACHESIZE]),
+    ("hw.tbfrequency", &[CTL_HW, HW_TB_FREQ]),
+    ("hw.memsize", &[CTL_HW, HW_MEMSIZE]),
+    ("hw.memsize_usable", &[CTL_HW, 1020]),
+    ("hw.availcpu", &[CTL_HW, HW_AVAILCPU]),
+    ("hw.target", &[CTL_HW, HW_TARGET]),
+    ("hw.product", &[CTL_HW, HW_PRODUCT]),
+    ("hw.cputype", &[CTL_HW, HW_MIB_CPUTYPE]),
+    ("hw.cpusubtype", &[CTL_HW, HW_MIB_CPUSUBTYPE]),
+    ("hw.cpufamily", &[CTL_HW, HW_MIB_CPUFAMILY]),
+    ("hw.activecpu", &[CTL_HW, HW_MIB_ACTIVECPU]),
+    ("hw.logicalcpu", &[CTL_HW, HW_MIB_LOGICALCPU]),
+    ("hw.physicalcpu", &[CTL_HW, HW_MIB_PHYSICALCPU]),
+    ("hw.logicalcpu_max", &[CTL_HW, HW_MIB_LOGICALCPU_MAX]),
+    ("hw.physicalcpu_max", &[CTL_HW, HW_MIB_PHYSICALCPU_MAX]),
+    ("hw.cpu64bit_capable", &[CTL_HW, HW_MIB_CPU64BIT_CAPABLE]),
+    ("hw.optional.arm64", &[CTL_HW, HW_MIB_OPTIONAL_ARM64]),
+    ("hw.optional.floatingpoint", &[CTL_HW, HW_MIB_FLOATINGPOINT]),
+    ("hw.ephemeral_storage", &[CTL_HW, HW_MIB_EPHEMERAL_STORAGE]),
+    ("hw.nperflevels", &[CTL_HW, HW_MIB_NPERFLEVELS]),
+    // -- machdep.cpu.* --
+    (
+        "machdep.cpu.brand_string",
+        &[CTL_MACHDEP, MACHDEP_CPU_BRAND_STRING],
+    ),
+    (
+        "machdep.cpu.core_count",
+        &[CTL_MACHDEP, MACHDEP_CPU_CORE_COUNT],
+    ),
+    (
+        "machdep.cpu.thread_count",
+        &[CTL_MACHDEP, MACHDEP_CPU_THREAD_COUNT],
+    ),
+    // -- vm.* --
+    ("vm.loadavg", &[CTL_VM, VM_LOADAVG]),
+    ("vm.swapusage", &[CTL_VM, VM_SWAPUSAGE]),
+    ("vm.page_free_count", &[CTL_VM, VM_MIB_PAGE_FREE_COUNT]),
+    ("vm.memory_pressure", &[CTL_VM, VM_MIB_MEMORY_PRESSURE]),
+    ("vm.page_free_target", &[CTL_VM, VM_MIB_PAGE_FREE_TARGET]),
+    // -- security.mac.* --
+    (
+        "security.mac.lockdown_mode_state",
+        &[CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE],
+    ),
+    (
+        "security.mac.amfi.developer_mode_status",
+        &[CTL_KERN, KERN_MIB_AMFI_DEVELOPER_MODE],
+    ),
+    (
+        "security.mac.amfi.unsigned_code_policy",
+        &[CTL_KERN, KERN_MIB_AMFI_UNSIGNED_POLICY],
+    ),
+    ("security.mac.amfi.allow_any_signature", &[CTL_KERN, 1020]),
+    ("security.codesigning.config", &[CTL_KERN, 1021]),
+    // -- net.* --
+    (
+        "net.link.generic.system.ifcount",
+        NET_LINK_GENERIC_SYSTEM_IFCOUNT,
+    ),
+    // -- user.* --
+    ("user.cs_path", &[CTL_USER, 1]),
+    ("user.bc_base_max", &[CTL_USER, 2]),
+    ("user.bc_dim_max", &[CTL_USER, 3]),
+    ("user.bc_scale_max", &[CTL_USER, 4]),
+    ("user.bc_string_max", &[CTL_USER, 5]),
+    ("user.coll_weights_max", &[CTL_USER, 6]),
+    ("user.expr_nest_max", &[CTL_USER, 7]),
+    ("user.line_max", &[CTL_USER, 8]),
+    ("user.re_dup_max", &[CTL_USER, 9]),
+    ("user.posix2_version", &[CTL_USER, 10]),
+    ("user.posix2_c_bind", &[CTL_USER, 11]),
+    ("user.posix2_c_dev", &[CTL_USER, 12]),
+    ("user.posix2_char_term", &[CTL_USER, 13]),
+    ("user.posix2_fort_dev", &[CTL_USER, 14]),
+    ("user.posix2_fort_run", &[CTL_USER, 15]),
+    ("user.posix2_localedef", &[CTL_USER, 16]),
+    ("user.posix2_sw_dev", &[CTL_USER, 17]),
+    ("user.posix2_upe", &[CTL_USER, 18]),
+    ("user.stream_max", &[CTL_USER, 19]),
+    ("user.tzname_max", &[CTL_USER, 20]),
+];
+
+// ---------------------------------------------------------------------------
+// Value encoding helpers
+// ---------------------------------------------------------------------------
+
+fn sysctl_string(s: &str) -> Vec<u8> {
+    let mut bytes = s.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+fn sysctl_i32(v: i32) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn sysctl_u64(v: u64) -> Vec<u8> {
+    v.to_le_bytes().to_vec()
+}
+
+fn sysctl_timeval(secs: u64, usecs: u32) -> Vec<u8> {
+    let mut out = vec![0u8; 16];
+    out[0..8].copy_from_slice(&secs.to_le_bytes());
+    out[8..12].copy_from_slice(&usecs.to_le_bytes());
+    out
+}
+
+/// Formats 16 UUID bytes as the uppercase canonical string (`37` bytes with NUL).
+fn uuid_string(uuid: &[u8; 16]) -> String {
+    let mut s = String::with_capacity(36);
+    for (i, b) in uuid.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            s.push('-');
+        }
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Name / MIB resolution
+// ---------------------------------------------------------------------------
+
+fn perflevel_mib(name: &str) -> Option<Vec<i32>> {
+    let rest = name.strip_prefix("hw.perflevel")?;
+    let (level, rest) = if let Some(r) = rest.strip_prefix('0') {
+        (0, r)
+    } else {
+        let r = rest.strip_prefix('1')?;
+        (1, r)
+    };
+    let field = rest.strip_prefix('.')?;
+    let field_idx = PERF_FIELDS.iter().position(|f| *f == field)? as i32;
+    let base = if level == 0 {
+        HW_MIB_PERFLEVEL0
+    } else {
+        HW_MIB_PERFLEVEL1
+    };
+    Some(vec![CTL_HW, base, field_idx])
+}
+
+/// Resolves a dotted sysctl name to its MIB (dynamic entries included).
+pub(crate) fn resolve_name(name: &str) -> Option<Vec<i32>> {
+    if let Some(mib) = FIXED_SYSCTLS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, m)| m.to_vec())
+    {
+        return Some(mib);
+    }
+    if let Some(pid) = name.strip_prefix("kern.proc.pid.") {
+        let pid: i32 = pid.parse().ok()?;
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_PID, pid]);
+    }
+    if name == "kern.proc.all" {
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL]);
+    }
+    if name == "kern.proc.pathname" {
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME]);
+    }
+    if let Some(uid) = name.strip_prefix("kern.proc.uid.") {
+        let uid: i32 = uid.parse().ok()?;
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, uid]);
+    }
+    if let Some(uid) = name.strip_prefix("kern.proc.ruid.") {
+        let uid: i32 = uid.parse().ok()?;
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_RUID, uid]);
+    }
+    if let Some(rest) = name.strip_prefix("hw.optional.arm.")
+        && let Some(idx) = ARM_FEATURES.iter().position(|(f, _)| *f == rest)
+    {
+        return Some(vec![CTL_HW, HW_MIB_OPTIONAL_ARM_FEAT + idx as i32]);
+    }
+    if let Some(rest) = name.strip_prefix("hw.optional.")
+        && let Some(idx) = ARMV8_FEATURES.iter().position(|(f, _)| *f == rest)
+    {
+        return Some(vec![CTL_HW, HW_MIB_OPTIONAL_ARMV8 + idx as i32]);
+    }
+    perflevel_mib(name)
+}
+
+/// Builds every `(name, MIB)` pair for enumeration (`{0,1}` reverse lookup and
+/// `{0,2}` next-MIB traversal), including process-specific entries.
+fn all_names(kernel: &Kernel) -> Vec<(String, Vec<i32>)> {
+    let mut out: Vec<(String, Vec<i32>)> = FIXED_SYSCTLS
+        .iter()
+        .map(|(n, m)| ((*n).to_string(), m.to_vec()))
+        .collect();
+    out.push((
+        format!("kern.proc.pid.{}", kernel.pid),
+        vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_PID, kernel.pid],
+    ));
+    out.push((
+        "kern.proc.all".to_string(),
+        vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL],
+    ));
+    out.push((
+        format!("kern.proc.uid.{}", kernel.uid),
+        vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, kernel.uid as i32],
+    ));
+    out.push((
+        format!("kern.proc.uid.{}", kernel.euid),
+        vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, kernel.euid as i32],
+    ));
+    for (idx, (feat, _)) in ARM_FEATURES.iter().enumerate() {
+        out.push((
+            format!("hw.optional.arm.{feat}"),
+            vec![CTL_HW, HW_MIB_OPTIONAL_ARM_FEAT + idx as i32],
+        ));
+    }
+    for (idx, (feat, _)) in ARMV8_FEATURES.iter().enumerate() {
+        out.push((
+            format!("hw.optional.{feat}"),
+            vec![CTL_HW, HW_MIB_OPTIONAL_ARMV8 + idx as i32],
+        ));
+    }
+    for (level, base) in [(0, HW_MIB_PERFLEVEL0), (1, HW_MIB_PERFLEVEL1)] {
+        for (field_idx, field) in PERF_FIELDS.iter().enumerate() {
+            out.push((
+                format!("hw.perflevel{level}.{field}"),
+                vec![CTL_HW, base, field_idx as i32],
+            ));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// kinfo_proc / procargs2 synthesis
+// ---------------------------------------------------------------------------
+
+/// Size of LP64 `struct kinfo_proc` (`user64_kinfo_proc`) on arm64.
+pub(crate) const KINFO_PROC_SIZE: usize = 648;
+
+fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_i32(buf: &mut [u8], off: usize, value: i32) {
+    buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(buf: &mut [u8], off: usize, value: u64) {
+    buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_i16(buf: &mut [u8], off: usize, value: i16) {
+    buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_cstr(buf: &mut [u8], off: usize, max: usize, value: &str) {
+    let bytes = value.as_bytes();
+    let len = bytes.len().min(max.saturating_sub(1));
+    buf[off..off + len].copy_from_slice(&bytes[..len]);
+}
+
+impl Kernel {
+    /// Builds the LP64 `struct kinfo_proc` (648 bytes) for the synthetic
+    /// process at the offsets of XNU's `user64_kinfo_proc`.
+    pub(crate) fn synthetic_kinfo_proc(&self) -> [u8; KINFO_PROC_SIZE] {
+        let mut out = [0u8; KINFO_PROC_SIZE];
+        let boot = self.boot_time();
+        // kp_proc (user64_extern_proc), offsets relative to 0.
+        put_u64(&mut out, 0, boot.as_secs());
+        put_u32(&mut out, 8, boot.subsec_micros());
+        put_u64(&mut out, 16, 0); // p_vmspace
+        put_u64(&mut out, 24, 0); // p_sigacts
+        put_u32(&mut out, 32, 0x0000_0004); // P_LP64
+        out[36] = SRUN as u8; // p_stat
+        put_i32(&mut out, 40, self.pid);
+        put_i32(&mut out, 44, 0); // p_oppid
+        put_u64(&mut out, 64, 0); // exit_thread
+        put_i32(&mut out, 72, 0); // p_debugger
+        put_u32(&mut out, 112, 0); // p_swtime
+        put_i32(&mut out, 192, 0); // p_traceflag
+        put_i32(&mut out, 208, 0); // p_siglist
+        put_i32(&mut out, 224, 1); // p_holdcnt
+        out[240] = 0; // p_priority
+        out[241] = 0; // p_usrpri
+        out[242] = 0; // p_nice
+        put_cstr(&mut out, 243, MAXCOMLEN + 1, &self.process_name);
+        put_u64(&mut out, 264, self.pgid as u64); // p_pgrp
+        // kp_eproc starts at 296.
+        const EPROC: usize = 296;
+        put_u64(&mut out, EPROC, 0); // e_paddr
+        put_u64(&mut out, EPROC + 8, 0); // e_sess
+        // e_pcred at EPROC + 16.
+        let pcred = EPROC + 16;
+        put_u64(&mut out, pcred + 72, 0); // pc_ucred
+        put_u32(&mut out, pcred + 80, self.uid);
+        put_u32(&mut out, pcred + 84, self.svuid);
+        put_u32(&mut out, pcred + 88, self.gid);
+        put_u32(&mut out, pcred + 92, self.svgid);
+        put_i32(&mut out, pcred + 96, 1); // p_refcnt
+        // e_ucred at EPROC + 120.
+        let ucred = EPROC + 120;
+        put_i32(&mut out, ucred, 1); // cr_ref
+        put_u32(&mut out, ucred + 4, self.euid);
+        put_i16(&mut out, ucred + 8, 1); // cr_ngroups
+        put_u32(&mut out, ucred + 12, self.gid); // cr_groups[0]
+        // e_vm at EPROC + 200 (aligned 8, 64 bytes).
+        let vm = EPROC + 200;
+        let mapped = self.memory.total_mapped_bytes();
+        let pages = (mapped / GUEST_PAGE_SIZE) as i32;
+        put_i32(&mut out, vm, 1); // vm_refcnt
+        put_u64(&mut out, vm + 8, 0); // vm_shm
+        put_i32(&mut out, vm + 16, pages); // vm_rssize
+        put_i32(&mut out, vm + 20, pages); // vm_swrss
+        put_i32(&mut out, vm + 24, 0); // vm_tsize
+        put_i32(&mut out, vm + 28, pages); // vm_dsize
+        put_i32(&mut out, vm + 32, 0); // vm_ssize
+        put_u64(&mut out, vm + 40, 0); // vm_taddr
+        put_u64(&mut out, vm + 48, 0); // vm_daddr
+        put_u64(&mut out, vm + 56, self.usrstack); // vm_maxsaddr
+        // e_ppid.. etc at EPROC + 264.
+        put_i32(&mut out, EPROC + 264, self.ppid); // e_ppid
+        put_i32(&mut out, EPROC + 268, self.pgid); // e_pgid
+        put_i32(&mut out, EPROC + 272, 0); // e_jobc
+        put_i32(&mut out, EPROC + 276, -1); // e_tdev (NODEV)
+        put_i32(&mut out, EPROC + 280, self.pgid); // e_tpgid
+        put_u64(&mut out, EPROC + 288, 0); // e_tsess
+        put_cstr(&mut out, EPROC + 320, 12, &self.process_name); // e_login
+        out
+    }
+
+    /// Builds the `kern.procargs2` payload for the current process: `argc`,
+    /// then the executable path, argv strings (one synthesized `process_name`
+    /// entry), and a terminating empty environment.
+    pub(crate) fn synthetic_procargs2(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&1i32.to_le_bytes()); // argc
+        out.extend_from_slice(self.exec_path.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(self.process_name.as_bytes());
+        out.push(0);
+        // Empty environment terminator.
+        out.push(0);
+        out
+    }
+
+    /// Formats the synthetic boot UUID string (37 bytes with NUL).
+    fn boot_uuid_string(&self) -> String {
+        let mut u = self.synthetic_uuid();
+        // Keep the synthetic UUID stable but distinguish boot session.
+        u[15] ^= 0x5a;
+        uuid_string(&u)
+    }
+}
+
+impl Kernel {
+    // -----------------------------------------------------------------------
+    // Lookup
+    // -----------------------------------------------------------------------
+
+    /// Looks up a MIB value. `Err(ENOENT)` for unknown entries.
+    fn sysctl_lookup_mib(&self, mib: &[i32]) -> Result<Vec<u8>, u64> {
+        // Dynamic values first.
+        match mib {
+            [CTL_HW, base, field] if *base == HW_MIB_PERFLEVEL0 || *base == HW_MIB_PERFLEVEL1 => {
+                let level = usize::from(*base == HW_MIB_PERFLEVEL1);
+                return Ok(match *field {
+                    0..=3 => sysctl_i32(if level == 0 { 1 } else { 0 }),
+                    4 => sysctl_i32(if level == 0 { 131072 } else { 0 }),
+                    5 => sysctl_i32(if level == 0 { 65536 } else { 0 }),
+                    6 => sysctl_i32(if level == 0 { 4 * 1024 * 1024 } else { 0 }),
+                    7 | 9 => sysctl_i32(0),
+                    8 => sysctl_i32(if level == 0 { 1 } else { 0 }),
+                    10 => sysctl_string(if level == 0 {
+                        "Performance"
+                    } else {
+                        "Efficiency"
+                    }),
+                    _ => return Err(ENOENT),
+                });
+            }
+            [CTL_HW, mib_id]
+                if *mib_id >= HW_MIB_OPTIONAL_ARM_FEAT
+                    && *mib_id < HW_MIB_OPTIONAL_ARM_FEAT + ARM_FEATURES.len() as i32 =>
+            {
+                let idx = (*mib_id - HW_MIB_OPTIONAL_ARM_FEAT) as usize;
+                return ARM_FEATURES
+                    .get(idx)
+                    .map(|(_, v)| sysctl_i32(*v))
+                    .ok_or(ENOENT);
+            }
+            [CTL_HW, mib_id]
+                if *mib_id >= HW_MIB_OPTIONAL_ARMV8
+                    && *mib_id < HW_MIB_OPTIONAL_ARMV8 + ARMV8_FEATURES.len() as i32 =>
+            {
+                let idx = (*mib_id - HW_MIB_OPTIONAL_ARMV8) as usize;
+                return ARMV8_FEATURES
+                    .get(idx)
+                    .map(|(_, v)| sysctl_i32(*v))
+                    .ok_or(ENOENT);
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL] => {
+                return Ok(self.synthetic_kinfo_proc().to_vec());
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PID, pid] => {
+                if *pid == self.pid {
+                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                }
+                return Err(ENOENT);
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, uid] => {
+                if *uid == self.uid as i32 || *uid == self.euid as i32 {
+                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                }
+                return Ok(Vec::new());
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_RUID, uid] => {
+                if *uid == self.uid as i32 {
+                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                }
+                return Ok(Vec::new());
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME]
+            | [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME, 0] => {
+                return Ok(sysctl_string(&self.exec_path));
+            }
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME, pid] => {
+                if *pid == self.pid {
+                    return Ok(sysctl_string(&self.exec_path));
+                }
+                return Err(ENOENT);
+            }
+            [CTL_KERN, KERN_PROCARGS2] | [CTL_KERN, KERN_PROCARGS2, 0] => {
+                return Ok(self.synthetic_procargs2());
+            }
+            [CTL_KERN, KERN_PROCARGS2, pid] => {
+                if *pid == self.pid {
+                    return Ok(self.synthetic_procargs2());
+                }
+                return Err(ENOENT);
+            }
+            [CTL_KERN, KERN_PROCARGS] => {
+                return Ok(sysctl_string(&self.exec_path));
+            }
+            [CTL_KERN, KERN_TFP, KERN_TFP_POLICY] => {
+                return Ok(sysctl_i32(if self.identity.task_for_pid_deny {
+                    0
+                } else {
+                    2
+                }));
+            }
+            _ => {}
+        }
+
+        let value = match mib {
+            // -- kern.* --
+            [CTL_KERN, KERN_OSTYPE] => sysctl_string(OS_TYPE),
+            [CTL_KERN, KERN_OSRELEASE] => sysctl_string(OS_RELEASE),
+            [CTL_KERN, KERN_OSREV] => sysctl_i32(KERN_OSREVISION_VALUE),
+            [CTL_KERN, KERN_VERSION] => sysctl_string(OS_VERSION_STRING),
+            [CTL_KERN, KERN_MAXVNODES] => sysctl_i32(65536),
+            [CTL_KERN, KERN_MAXPROC] => sysctl_i32(2048),
+            [CTL_KERN, KERN_MAXFILES] => sysctl_i32(10240),
+            [CTL_KERN, KERN_ARGMAX] => sysctl_i32(1024 * 1024),
+            [CTL_KERN, KERN_SECURELVL] => sysctl_i32(0),
+            [CTL_KERN, KERN_HOSTNAME] => sysctl_string("macsandbox"),
+            [CTL_KERN, KERN_HOSTID] => sysctl_i32(0),
+            [CTL_KERN, KERN_POSIX1] => sysctl_i32(199009),
+            [CTL_KERN, KERN_BOOTTIME] => {
+                let boot = self.boot_time();
+                sysctl_timeval(boot.as_secs(), boot.subsec_micros())
+            }
+            [CTL_KERN, KERN_MIB_WAKETIME] => {
+                let boot = self.boot_time();
+                sysctl_timeval(boot.as_secs(), boot.subsec_micros())
+            }
+            [CTL_KERN, KERN_OSRELDATE] => sysctl_i32(270300),
+            [CTL_KERN, KERN_MAXFILESPERPROC] => sysctl_i32(10240),
+            [CTL_KERN, KERN_MAXPROCPERUID] => sysctl_i32(1024),
+            [CTL_KERN, KERN_IPC, 1] => sysctl_i32(8 * 1024 * 1024),
+            [CTL_KERN, KERN_IPC, 2] => sysctl_i32(8),
+            [CTL_KERN, KERN_IPC, 3] => sysctl_i32(128),
+            [CTL_KERN, KERN_IPC, 4] => sysctl_i32(32),
+            [CTL_KERN, KERN_IPC, 5] => sysctl_i32(128),
+            [CTL_KERN, KERN_IPC, 6] => sysctl_i32(160),
+            [CTL_KERN, KERN_IPC, 7] => sysctl_i32(16384),
+            [CTL_KERN, KERN_IPC, 9] => sysctl_i32(2048),
+            [CTL_KERN, KERN_USRSTACK64] => sysctl_u64(self.usrstack),
+            [CTL_KERN, KERN_NX_PROTECTION] => sysctl_i32(1),
+            [CTL_KERN, KERN_MIB_OSPRODUCTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
+            [CTL_KERN, KERN_MIB_IOSSUPPORTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
+            [CTL_KERN, KERN_MIB_OSVARIANT_STATUS] => sysctl_u64(0),
+            [CTL_KERN, KERN_MIB_OSBUILDCONFIG] => sysctl_string("RELEASE"),
+            [CTL_KERN, KERN_MIB_DYLD_FLAGS] => sysctl_u64(DYLD_FLAGS_DISABLE_PAGE_IN_LINKING),
+            [CTL_KERN, KERN_MIB_TSCM_ENABLE]
+            | [CTL_KERN, KERN_MIB_TSCM_AVAILABLE]
+            | [CTL_KERN, KERN_MIB_SECURE_KERNEL] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_HV_VMM_PRESENT] => sysctl_i32(1),
+            [CTL_KERN, KERN_MIB_PROCNAME] => sysctl_string(&self.process_name),
+            [CTL_KERN, KERN_MIB_BOOTARGS] => sysctl_string(""),
+            [CTL_KERN, KERN_MIB_MONOTONICCLOCK_USECS] => sysctl_u64(self.absolute_time_ns() / 1000),
+            [CTL_KERN, KERN_MIB_WQ_MAX_THREADS] => sysctl_i32(64),
+            [CTL_KERN, KERN_MIB_WQ_MAX_CONSTRAINED_THREADS] => sysctl_i32(16),
+            [CTL_KERN, KERN_MIB_UUID] => sysctl_string(&uuid_string(&self.synthetic_uuid())),
+            [CTL_KERN, KERN_MIB_BOOTSESSIONUUID] => sysctl_string(&self.boot_uuid_string()),
+            [CTL_KERN, KERN_OSVERSION] => sysctl_string(OS_BUILD_VERSION),
+            [CTL_KERN, KERN_SPECULATIVE_READS] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_AMFI_DEVELOPER_MODE]
+            | [CTL_KERN, KERN_MIB_AMFI_UNSIGNED_POLICY]
+            | [CTL_KERN, 1020]
+            | [CTL_KERN, 1021] => sysctl_i32(0),
+            // kern.sysv.*
+            [CTL_KERN, KERN_SYSV, id]
+                if *id >= KERN_MIB_SYSV_BASE && *id < KERN_MIB_SYSV_BASE + 20 =>
+            {
+                let idx = (*id - KERN_MIB_SYSV_BASE) as usize;
+                match idx {
+                    0 => sysctl_i32(4 * 1024 * 1024), // shmmax
+                    1 => sysctl_i32(1),               // shmmin
+                    2 => sysctl_i32(32),              // shmmni
+                    3 => sysctl_i32(8),               // shmseg
+                    4 => sysctl_i32(1024),            // shmall
+                    5 => sysctl_i32(32),              // semmni
+                    6 => sysctl_i32(128),             // semmns
+                    7 => sysctl_i32(1),               // semmsl
+                    8 => sysctl_i32(1),               // semopm
+                    9 => sysctl_i32(1),               // semume
+                    10 => sysctl_i32(1),              // semusz
+                    11 => sysctl_i32(32767),          // semvmx
+                    12 => sysctl_i32(32767),          // semaem
+                    13 => sysctl_i32(8192),           // msgmax
+                    14 => sysctl_i32(16384),          // msgmnb
+                    15 => sysctl_i32(40),             // msgmni
+                    16 => sysctl_i32(8),              // msgssz
+                    17 => sysctl_i32(40),             // msgtql
+                    _ => return Err(ENOENT),
+                }
+            }
+            // -- hw.* --
+            [CTL_HW, HW_MACHINE] => sysctl_string("arm64"),
+            [CTL_HW, HW_MODEL] => sysctl_string("VirtualMac2,1"),
+            [CTL_HW, HW_NCPU] => sysctl_i32(1),
+            [CTL_HW, HW_BYTEORDER] => sysctl_i32(1234),
+            [CTL_HW, HW_PHYSMEM] | [CTL_HW, HW_USERMEM] => sysctl_i32(0x7fff_f000),
+            [CTL_HW, HW_PAGESIZE] => sysctl_i32(GUEST_PAGE_SIZE as i32),
+            [CTL_HW, HW_MIB_PAGESIZE32] => sysctl_i32(4096),
+            [CTL_HW, HW_EPOCH] => sysctl_i32(1),
+            [CTL_HW, HW_FLOATINGPT] => sysctl_i32(1),
+            [CTL_HW, HW_MACHINE_ARCH] => sysctl_string("arm64"),
+            [CTL_HW, HW_VECTORUNIT] => sysctl_i32(1),
+            [CTL_HW, HW_CACHELINE] => sysctl_i32(128),
+            [CTL_HW, HW_L1ICACHESIZE] => sysctl_i32(131072),
+            [CTL_HW, HW_L1DCACHESIZE] => sysctl_i32(65536),
+            [CTL_HW, HW_L2SETTINGS] => sysctl_i32(0),
+            [CTL_HW, HW_L2CACHESIZE] => sysctl_i32(4 * 1024 * 1024),
+            [CTL_HW, HW_L3CACHESIZE] => sysctl_i32(0),
+            [CTL_HW, HW_TB_FREQ] => sysctl_i32(1_000_000_000),
+            [CTL_HW, HW_MEMSIZE] | [CTL_HW, 1020] => sysctl_u64(DEFAULT_MEMORY_SIZE),
+            [CTL_HW, HW_AVAILCPU] => sysctl_i32(1),
+            [CTL_HW, HW_TARGET] => sysctl_string("VirtualMac2,1"),
+            [CTL_HW, HW_PRODUCT] => sysctl_string("VirtualMac2,1"),
+            [CTL_HW, HW_MIB_CPUTYPE] => sysctl_i32(CPU_TYPE_ARM64),
+            [CTL_HW, HW_MIB_CPUSUBTYPE] => sysctl_i32(CPU_SUBTYPE_ARM64E),
+            [CTL_HW, HW_MIB_CPUFAMILY] => sysctl_i32(CPUFAMILY_ARM_COLL),
+            [CTL_HW, HW_MIB_ACTIVECPU]
+            | [CTL_HW, HW_MIB_LOGICALCPU]
+            | [CTL_HW, HW_MIB_PHYSICALCPU]
+            | [CTL_HW, HW_MIB_LOGICALCPU_MAX]
+            | [CTL_HW, HW_MIB_PHYSICALCPU_MAX]
+            | [CTL_HW, HW_MIB_NPERFLEVELS] => sysctl_i32(1),
+            [CTL_HW, HW_MIB_CPU64BIT_CAPABLE]
+            | [CTL_HW, HW_MIB_OPTIONAL_ARM64]
+            | [CTL_HW, HW_MIB_FLOATINGPOINT] => sysctl_i32(1),
+            [CTL_HW, HW_MIB_EPHEMERAL_STORAGE] => sysctl_i32(0),
+            // -- machdep.cpu.* --
+            [CTL_MACHDEP, MACHDEP_CPU_BRAND_STRING] => sysctl_string("Apple arm64 (macsandbox)"),
+            [CTL_MACHDEP, MACHDEP_CPU_CORE_COUNT] | [CTL_MACHDEP, MACHDEP_CPU_THREAD_COUNT] => {
+                sysctl_i32(1)
+            }
+            // -- vm.* --
+            [CTL_VM, VM_LOADAVG] => {
+                let mut out = vec![0u8; 24];
+                // ldavg[0..3] = 0, fscale = 2048.
+                out[12..20].copy_from_slice(&2048i64.to_le_bytes());
+                out
+            }
+            [CTL_VM, VM_SWAPUSAGE] => {
+                let mut out = vec![0u8; 32];
+                // struct xsw_usage { u64 total, avail, used; u32 pagesize; i32 encrypted; }
+                out[24..28].copy_from_slice(&(GUEST_PAGE_SIZE as u32).to_le_bytes());
+                out
+            }
+            [CTL_VM, VM_MIB_PAGE_FREE_COUNT] => {
+                sysctl_i32((AVAILABLE_MEMORY / GUEST_PAGE_SIZE) as i32)
+            }
+            [CTL_VM, VM_MIB_MEMORY_PRESSURE] => sysctl_i32(0),
+            [CTL_VM, VM_MIB_PAGE_FREE_TARGET] => sysctl_i32(1024),
+            // -- net.* --
+            [CTL_NET, 18, 0, 1, 5] => sysctl_i32(2), // lo0 + en0 stub
+            // -- user.* --
+            [CTL_USER, 1] => sysctl_string("/usr/bin:/bin:/usr/sbin:/sbin"),
+            [CTL_USER, 2] => sysctl_i32(99),
+            [CTL_USER, 3] => sysctl_i32(2048),
+            [CTL_USER, 4] => sysctl_i32(99),
+            [CTL_USER, 5] => sysctl_i32(2048),
+            [CTL_USER, 6] => sysctl_i32(2),
+            [CTL_USER, 7] => sysctl_i32(32),
+            [CTL_USER, 8] => sysctl_i32(2048),
+            [CTL_USER, 9] => sysctl_i32(255),
+            [CTL_USER, 10] => sysctl_i32(200112),
+            [CTL_USER, 11..=18] => sysctl_i32(200112),
+            [CTL_USER, 19] => sysctl_i32(20),
+            [CTL_USER, 20] => sysctl_i32(255),
+            _ => return Err(ENOENT),
+        };
+        Ok(value)
+    }
+
+    /// Copies a sysctl value out with BSD `oldp`/`oldlenp` semantics.
+    fn sysctl_out(&mut self, oldp: u64, oldlenp: u64, value: &[u8]) -> Result<(), u64> {
+        let needed = value.len() as u64;
+        if oldp == 0 {
+            if oldlenp != 0 && !self.memory.write_u64(oldlenp, needed) {
+                return Err(EFAULT);
+            }
+            return Ok(());
+        }
+        if oldlenp == 0 {
+            return Err(EFAULT);
+        }
+        let Some(oldlen) = self.memory.read_u64(oldlenp) else {
+            return Err(EFAULT);
+        };
+        let copy_len = oldlen.min(needed) as usize;
+        if copy_len > 0 && !self.memory.write_bytes(oldp, &value[..copy_len]) {
+            return Err(EFAULT);
+        }
+        if !self.memory.write_u64(oldlenp, needed) {
+            return Err(EFAULT);
+        }
+        if oldlen < needed { Err(ENOMEM) } else { Ok(()) }
+    }
+
+    /// Handles `sysctl(202)` and `sysctlbyname(274)`.
+    pub(crate) fn sysctl_syscall(&mut self, state: &mut GuestState, number: u16) {
+        if number == SYS_SYSCTLBYNAME {
+            self.sysctl_by_name(state);
+            return;
+        }
+        let name_ptr = state.x[0];
+        let namelen_raw = state.x[1];
+        let oldp = state.x[2];
+        let oldlenp = state.x[3];
+        let newp = state.x[4];
+        let newlen = state.x[5];
+
+        if namelen_raw < 2 || namelen_raw as usize > CTL_MAXNAME {
+            return_error(state, EINVAL);
+            return;
+        }
+        let namelen = namelen_raw as usize;
+        let Some(raw) = self.memory.read_bytes(name_ptr, namelen * 4) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let mib: Vec<i32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect();
+
+        // Internal name2oid node [0, 3].
+        if mib.as_slice() == [0, 3] {
+            if newp == 0 || newlen == 0 {
+                return_error(state, ENOENT);
+                return;
+            }
+            if newlen >= MAXPATHLEN as u64 {
+                return_error(state, ENAMETOOLONG);
+                return;
+            }
+            let Some(name_bytes) = self.memory.read_bytes(newp, newlen as usize) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let name_str = String::from_utf8_lossy(name_bytes);
+            let name = name_str.split('\0').next().unwrap_or("");
+            let Some(target) = resolve_name(name) else {
+                return_error(state, ENOENT);
+                return;
+            };
+            let mut value = Vec::with_capacity(target.len() * 4);
+            for id in target {
+                value.extend_from_slice(&id.to_le_bytes());
+            }
+            match self.sysctl_out(oldp, oldlenp, &value) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
+
+        // Internal name/next enumeration nodes: [0, 1, <MIB...>] and
+        // [0, 2, <MIB...>].
+        if mib.first() == Some(&0) && matches!(mib.get(1), Some(1) | Some(2)) {
+            if newp != 0 || newlen != 0 {
+                return_error(state, EPERM);
+                return;
+            }
+            let target = &mib[2..];
+            let value = if mib[1] == 1 {
+                let names = all_names(self);
+                let Some((name, _)) = names.iter().find(|(_, m)| m.as_slice() == target) else {
+                    return_error(state, ENOENT);
+                    return;
+                };
+                sysctl_string(name)
+            } else {
+                if target.is_empty() && namelen > 2 {
+                    return_error(state, EINVAL);
+                    return;
+                }
+                let names = all_names(self);
+                let prev = target.to_vec();
+                let Some((_, next)) = names.iter().find(|(_, m)| *m > prev) else {
+                    return_error(state, ENOENT);
+                    return;
+                };
+                let mut value = Vec::with_capacity(next.len() * 4);
+                for id in next {
+                    value.extend_from_slice(&id.to_le_bytes());
+                }
+                value
+            };
+            match self.sysctl_out(oldp, oldlenp, &value) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
+
+        if newp != 0 || newlen != 0 {
+            // Only kern.tfp.policy is writable (u32 0 = DENY, 2 = DEFAULT).
+            if mib.as_slice() == [CTL_KERN, KERN_TFP, KERN_TFP_POLICY] {
+                if newlen != 4 || newp == 0 {
+                    return_error(state, EINVAL);
+                    return;
+                }
+                let Some(bytes) = self.memory.read_bytes(newp, 4) else {
+                    return_error(state, EFAULT);
+                    return;
+                };
+                let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                match value {
+                    0 | 2 => {
+                        self.identity.task_for_pid_deny = value == 0;
+                        return_value(state, 0);
+                    }
+                    _ => return_error(state, EINVAL),
+                }
+                return;
+            }
+            return_error(state, EPERM);
+            return;
+        }
+
+        match self.sysctl_lookup_mib(&mib) {
+            Ok(value) => match self.sysctl_out(oldp, oldlenp, &value) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            },
+            Err(e) => return_error(state, e),
+        }
+    }
+
+    /// `sysctlbyname(274)`: `(const char *name, size_t namelen, void *old,
+    /// size_t *oldlenp, void *new, size_t newlen)`.
+    fn sysctl_by_name(&mut self, state: &mut GuestState) {
+        let name_ptr = state.x[0];
+        let namelen = state.x[1];
+        let oldp = state.x[2];
+        let oldlenp = state.x[3];
+        let newp = state.x[4];
+        let newlen = state.x[5];
+
+        if namelen >= MAXPATHLEN as u64 {
+            return_error(state, ENAMETOOLONG);
+            return;
+        }
+        if namelen == 0 {
+            return_error(state, ENOENT);
+            return;
+        }
+        let Some(name_bytes) = self.memory.read_bytes(name_ptr, namelen as usize) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let name_str = String::from_utf8_lossy(name_bytes);
+        let name = name_str.split('\0').next().unwrap_or("");
+        if newp != 0 || newlen != 0 {
+            return_error(state, EPERM);
+            return;
+        }
+        let Some(mib) = resolve_name(name) else {
+            return_error(state, ENOENT);
+            return;
+        };
+        match self.sysctl_lookup_mib(&mib) {
+            Ok(value) => match self.sysctl_out(oldp, oldlenp, &value) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            },
+            Err(e) => return_error(state, e),
+        }
+    }
+
+    /// Records a missing sysctl name for observability (used by tests/diag).
+    #[allow(dead_code)]
+    pub(crate) fn note_missing_sysctl(&mut self, name: &str, state: &GuestState) {
+        let key = format!("sysctl(name={name})");
+        self.note_unimplemented(TrapKind::Bsd, SYS_SYSCTL as i64, key, state, None);
+    }
+}

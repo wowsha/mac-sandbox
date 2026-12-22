@@ -715,7 +715,8 @@ fn bsdthread_register_ctl_and_thread_ids() {
     let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFID, &[]);
     assert_ok(&state, kernel.thread.thread_id);
     let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFUSAGE, &[]);
-    assert_ok(&state, 0);
+    assert!(!state.carry());
+    assert!(state.x[0] > 0, "thread_selfusage must never return 0");
 }
 
 #[test]
@@ -1315,13 +1316,9 @@ fn sysctl_reports_os_and_hardware_identity() {
     let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, KERN_OSTYPE], out, len_cell, out, 4);
     assert_err(&state, EPERM);
 
-    // Unknown MIB returns ENOTSUP and is counted.
+    // Unknown MIB returns ENOENT.
     let (_, state) = sysctl_call(&mut kernel, &[CTL_KERN, 9999], out, len_cell, 0, 0);
-    assert_err(&state, ENOTSUP);
-    assert_eq!(
-        kernel.unimplemented_syscalls().get("sysctl(mib=1.9999)"),
-        Some(&1)
-    );
+    assert_err(&state, ENOENT);
 
     // Bad namelen and bad pointers.
     let (_, state) = call_bsd(&mut kernel, SYS_SYSCTL, &[out, 1, 0, 0, 0, 0]);
@@ -1374,15 +1371,9 @@ fn sysctl_by_name_and_name2oid() {
         DYLD_FLAGS_DISABLE_PAGE_IN_LINKING
     );
 
-    // Unknown name returns ENOTSUP and is counted.
+    // Unknown name returns ENOENT.
     let (_, state) = sysctl_by_name(&mut kernel, "kern.no_such_sysctl", out, len_cell, 0, 0);
-    assert_err(&state, ENOTSUP);
-    assert_eq!(
-        kernel
-            .unimplemented_syscalls()
-            .get("sysctl(name=kern.no_such_sysctl)"),
-        Some(&1)
-    );
+    assert_err(&state, ENOENT);
 
     // XNU's internal name2oid MIB [0, 3] translates names to numeric MIBs.
     let mib_buf = map_scratch(&mut kernel, 0x4000);
@@ -1429,7 +1420,7 @@ fn sysctl_by_name_and_name2oid() {
     assert_ok(&state, 0);
     assert_eq!(read_u32_guest(&kernel, out) as i32, CPU_TYPE_ARM64);
 
-    // Unknown name through name2oid is ENOTSUP.
+    // Unknown name through name2oid is ENOENT.
     write_guest(&mut kernel, name_buf, b"kern.bogus");
     write_u64_guest(&mut kernel, len_cell, CTL_MAXNAME as u64 * 4);
     let (_, state) = sysctl_call(
@@ -1440,7 +1431,7 @@ fn sysctl_by_name_and_name2oid() {
         name_buf,
         b"kern.bogus".len() as u64,
     );
-    assert_err(&state, ENOTSUP);
+    assert_err(&state, ENOENT);
 }
 
 // ---------------------------------------------------------------------------
@@ -2383,7 +2374,7 @@ fn unimplemented_calls_are_counted_with_stable_names() {
         (360, "bsdthread_create"),
         (361, "bsdthread_terminate"),
         (515, "ulock_wait"),
-        (536, "shared_region_map_and_slide_2_np"),
+        (51, "acct"),
         (550, "map_with_linking_np"),
     ] {
         let (_, state) = call_bsd(&mut kernel, num, &[]);
@@ -3633,27 +3624,49 @@ fn csops_audittoken_blobs_and_proc_info_uniqid() {
     );
     assert_err(&state, ESRCH);
 
-    // DER entitlements blob copies an 8-byte zero header.
-    write_guest(&mut kernel, buf, &[0xAA; 32]);
+    // DER entitlements blob is a real CS_GenericBlob (magic 0xfade7172).
+    write_guest(&mut kernel, buf, &[0xAA; 64]);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_CSOPS,
         &[0, CS_OPS_DER_ENTITLEMENTS_BLOB as u64, buf, 64],
     );
     assert_ok(&state, 0);
-    assert_eq!(read_bytes_guest(&kernel, buf, 8), vec![0u8; 8]);
+    let der = read_bytes_guest(&kernel, buf, 8);
+    assert_eq!(&der[0..4], &[0xfa, 0xde, 0x71, 0x72]);
+    assert_eq!(u32::from_be_bytes([der[4], der[5], der[6], der[7]]), 10);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_CSOPS,
         &[0, CS_OPS_DER_ENTITLEMENTS_BLOB as u64, buf, 4],
     );
     assert_err(&state, ERANGE);
+    // Entitlements blob: small buffer yields the length header + ERANGE; a
+    // 64-byte buffer yields the CSMAGIC_EMBEDDED_ENTITLEMENTS plist blob.
+    write_guest(&mut kernel, buf, &[0xAA; 64]);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_CSOPS,
         &[0, CS_OPS_ENTITLEMENTS_BLOB as u64, buf, 8],
     );
+    assert_err(&state, ERANGE);
+    let header = read_bytes_guest(&kernel, buf, 8);
+    // Short-buffer header follows XNU's fakeheader: zero magic placeholder and
+    // the big-endian total blob length.
+    assert_eq!(&header[0..4], &[0, 0, 0, 0]);
+    let blob_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    assert!(blob_len > 8);
+    let ent_blob_len = blob_len;
+    let ent_out = map_scratch(&mut kernel, 1024);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_CSOPS,
+        &[0, CS_OPS_ENTITLEMENTS_BLOB as u64, ent_out, 1024],
+    );
     assert_ok(&state, 0);
+    let blob = read_bytes_guest(&kernel, ent_out, ent_blob_len);
+    assert_eq!(&blob[0..4], &[0xfa, 0xde, 0x71, 0x71]);
+    assert!(blob.windows(6).any(|w| w == b"<plist"));
     // Validation category is PLATFORM (1).
     let (_, state) = call_bsd(
         &mut kernel,
@@ -3702,10 +3715,14 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let buf = map_scratch(&mut kernel, 0x4000);
     let lenp = map_scratch(&mut kernel, 0x4000);
 
-    // __mac_syscall: no policy loaded -> ENOPOLICY.
+    // __mac_syscall: Sandbox check-style calls are permissive (0); AMFI and
+    // unknown policies report ENOPOLICY.
     let sandbox = put_cstr(&mut kernel, b"Sandbox");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[sandbox, 2, buf]);
-    assert_err(&state, ENOPOLICY);
+    assert_ok(&state, 0);
+    let quarantine = put_cstr(&mut kernel, b"Quarantine");
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[quarantine, 80, buf]);
+    assert_ok(&state, 0);
     let amfi = put_cstr(&mut kernel, b"AMFI");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, buf]);
     assert_err(&state, ENOPOLICY);

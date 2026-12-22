@@ -1113,26 +1113,10 @@ impl Kernel {
     }
 
     /// `__mac_syscall(381)`: `(char *policy, int call, user_addr_t arg)`.
-    /// No MAC policy modules are loaded, matching XNU's `ENOPOLICY` result.
+    /// Delegates to the policy dispatcher in [`super::policy`] (Sandbox
+    /// permissive, Quarantine calls 80..=83 permissive, AMFI ENOPOLICY).
     pub(crate) fn sys_mac_syscall(&mut self, state: &mut GuestState) {
-        let policy = match self.read_guest_path(state.x[0]) {
-            Ok(policy) => policy,
-            Err(e) => {
-                return_error(state, e);
-                return;
-            }
-        };
-        if self.trace {
-            eprintln!(
-                "[mac_syscall] policy={policy:?} call={} arg={:#x}",
-                state.x[1], state.x[2]
-            );
-        }
-        if policy.len() >= 64 {
-            return_error(state, ENAMETOOLONG);
-            return;
-        }
-        return_error(state, ENOPOLICY);
+        self.policy_mac_syscall(state);
     }
 
     // -- read-only VFS mutation replies -------------------------------------
