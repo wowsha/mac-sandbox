@@ -15,6 +15,10 @@
 #include <new>
 #include <optional>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 #include <xbyak/xbyak.h>
 
 #include "dynarmic/interface/A64/a64.h"
@@ -35,6 +39,78 @@ inline void *host_ptr(VAddr vaddr) {
 
 inline const void *host_cptr(VAddr vaddr) {
     return reinterpret_cast<const void *>(static_cast<std::uintptr_t>(vaddr));
+}
+
+// Exclusive stores (STXR/STLXR/STXP) are host atomics: the compare and the
+// store must be one atomic instruction so they are atomic with respect to
+// other exclusive stores and with the LSE atomics emulated in Rust
+// (`lse_atomics.rs`), which apply the same host atomic instructions directly
+// to guest memory. A plain load/compare/store here would race with both.
+
+bool ExclusiveStore8(void *p, std::uint8_t expected, std::uint8_t value) {
+#if defined(_MSC_VER)
+    char old = _InterlockedCompareExchange8(static_cast<volatile char *>(p),
+                                            static_cast<char>(value),
+                                            static_cast<char>(expected));
+    return static_cast<std::uint8_t>(old) == expected;
+#else
+    return __atomic_compare_exchange_n(static_cast<std::uint8_t *>(p), &expected, value,
+                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+}
+
+bool ExclusiveStore16(void *p, std::uint16_t expected, std::uint16_t value) {
+#if defined(_MSC_VER)
+    short old = _InterlockedCompareExchange16(static_cast<volatile short *>(p),
+                                              static_cast<short>(value),
+                                              static_cast<short>(expected));
+    return static_cast<std::uint16_t>(old) == expected;
+#else
+    return __atomic_compare_exchange_n(static_cast<std::uint16_t *>(p), &expected, value,
+                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+}
+
+bool ExclusiveStore32(void *p, std::uint32_t expected, std::uint32_t value) {
+#if defined(_MSC_VER)
+    long old = _InterlockedCompareExchange(static_cast<volatile long *>(p),
+                                           static_cast<long>(value),
+                                           static_cast<long>(expected));
+    return static_cast<std::uint32_t>(old) == expected;
+#else
+    return __atomic_compare_exchange_n(static_cast<std::uint32_t *>(p), &expected, value,
+                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+}
+
+bool ExclusiveStore64(void *p, std::uint64_t expected, std::uint64_t value) {
+#if defined(_MSC_VER)
+    __int64 old = _InterlockedCompareExchange64(static_cast<volatile __int64 *>(p),
+                                                static_cast<__int64>(value),
+                                                static_cast<__int64>(expected));
+    return static_cast<std::uint64_t>(old) == expected;
+#else
+    return __atomic_compare_exchange_n(static_cast<std::uint64_t *>(p), &expected, value,
+                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+}
+
+bool ExclusiveStore128(void *p, std::uint64_t expected_lo, std::uint64_t expected_hi,
+                       std::uint64_t value_lo, std::uint64_t value_hi) {
+#if defined(_MSC_VER)
+    __int64 comparand[2] = {static_cast<__int64>(expected_lo),
+                            static_cast<__int64>(expected_hi)};
+    return _InterlockedCompareExchange128(static_cast<volatile __int64 *>(p),
+                                          static_cast<__int64>(value_hi),
+                                          static_cast<__int64>(value_lo),
+                                          comparand) != 0;
+#else
+    unsigned __int128 expected =
+        (static_cast<unsigned __int128>(expected_hi) << 64) | expected_lo;
+    unsigned __int128 desired = (static_cast<unsigned __int128>(value_hi) << 64) | value_lo;
+    return __atomic_compare_exchange_n(static_cast<unsigned __int128 *>(p), &expected, desired,
+                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
 }
 
 class ShimCallbacks final : public UserCallbacks {
@@ -168,61 +244,54 @@ public:
         std::memcpy(host_ptr(vaddr), value.data(), 16);
     }
 
-    // Exclusive stores: single-threaded compare-and-write. They return true
-    // when the store completed and false when the reservation was lost.
+    // Exclusive stores: host atomic compare-exchange. They return true when
+    // the store completed and false when the reservation was lost (the word
+    // no longer held `expected`). Unaligned reservations fault like the
+    // alignment fault real exclusive instructions raise.
 
     bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value,
                                std::uint8_t expected) override {
-        auto *p = static_cast<std::uint8_t *>(host_ptr(vaddr));
-        if (*p == expected) {
-            *p = value;
-            return true;
+        if (vaddr < MIN_GUEST_ADDR) {
+            RecordFault(vaddr);
+            return false;
         }
-        return false;
+        return ExclusiveStore8(host_ptr(vaddr), expected, value);
     }
 
     bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value,
                                 std::uint16_t expected) override {
-        std::uint16_t current = 0;
-        std::memcpy(&current, host_cptr(vaddr), 2);
-        if (current == expected) {
-            std::memcpy(host_ptr(vaddr), &value, 2);
-            return true;
+        if (vaddr < MIN_GUEST_ADDR || (vaddr & 1) != 0) {
+            RecordFault(vaddr);
+            return false;
         }
-        return false;
+        return ExclusiveStore16(host_ptr(vaddr), expected, value);
     }
 
     bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value,
                                 std::uint32_t expected) override {
-        std::uint32_t current = 0;
-        std::memcpy(&current, host_cptr(vaddr), 4);
-        if (current == expected) {
-            std::memcpy(host_ptr(vaddr), &value, 4);
-            return true;
+        if (vaddr < MIN_GUEST_ADDR || (vaddr & 3) != 0) {
+            RecordFault(vaddr);
+            return false;
         }
-        return false;
+        return ExclusiveStore32(host_ptr(vaddr), expected, value);
     }
 
     bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value,
                                 std::uint64_t expected) override {
-        std::uint64_t current = 0;
-        std::memcpy(&current, host_cptr(vaddr), 8);
-        if (current == expected) {
-            std::memcpy(host_ptr(vaddr), &value, 8);
-            return true;
+        if (vaddr < MIN_GUEST_ADDR || (vaddr & 7) != 0) {
+            RecordFault(vaddr);
+            return false;
         }
-        return false;
+        return ExclusiveStore64(host_ptr(vaddr), expected, value);
     }
 
     bool MemoryWriteExclusive128(VAddr vaddr, Vector value,
                                  Vector expected) override {
-        Vector current{};
-        std::memcpy(current.data(), host_cptr(vaddr), 16);
-        if (current == expected) {
-            std::memcpy(host_ptr(vaddr), value.data(), 16);
-            return true;
+        if (vaddr < MIN_GUEST_ADDR || (vaddr & 15) != 0) {
+            RecordFault(vaddr);
+            return false;
         }
-        return false;
+        return ExclusiveStore128(host_ptr(vaddr), expected[0], expected[1], value[0], value[1]);
     }
 
     // --- execution events -------------------------------------------------
@@ -459,6 +528,35 @@ void dyn_shim_clear_cache(DynShim *shim) {
 void dyn_shim_invalidate_cache_range(DynShim *shim, std::uint64_t start,
                                       std::uint64_t length) {
     if (shim && shim->jit) shim->jit->InvalidateCacheRange(start, static_cast<std::size_t>(length));
+}
+
+// Test hook: runs the exclusive-store callback paths (the same code STXR/STXP
+// reaches) against identity-mapped guest memory at `vaddr`. Returns 1 if the
+// store completed, 0 if the reservation was lost, -1 for an invalid size.
+int dyn_shim_test_exclusive_store(std::uint64_t vaddr, std::uint32_t size,
+                                  std::uint64_t value_lo, std::uint64_t value_hi,
+                                  std::uint64_t expected_lo, std::uint64_t expected_hi) {
+    ShimCallbacks callbacks;
+    switch (size) {
+    case 1:
+        return callbacks.MemoryWriteExclusive8(vaddr, static_cast<std::uint8_t>(value_lo),
+                                               static_cast<std::uint8_t>(expected_lo)) ? 1 : 0;
+    case 2:
+        return callbacks.MemoryWriteExclusive16(vaddr, static_cast<std::uint16_t>(value_lo),
+                                                static_cast<std::uint16_t>(expected_lo)) ? 1 : 0;
+    case 4:
+        return callbacks.MemoryWriteExclusive32(vaddr, static_cast<std::uint32_t>(value_lo),
+                                                static_cast<std::uint32_t>(expected_lo)) ? 1 : 0;
+    case 8:
+        return callbacks.MemoryWriteExclusive64(vaddr, value_lo, expected_lo) ? 1 : 0;
+    case 16: {
+        Vector value{value_lo, value_hi};
+        Vector expected{expected_lo, expected_hi};
+        return callbacks.MemoryWriteExclusive128(vaddr, value, expected) ? 1 : 0;
+    }
+    default:
+        return -1;
+    }
 }
 
 }  // extern "C"

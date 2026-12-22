@@ -49,6 +49,35 @@ unsafe extern "C" {
 
     fn dyn_shim_clear_cache(shim: *mut DynShim);
     fn dyn_shim_invalidate_cache_range(shim: *mut DynShim, start: u64, length: u64);
+
+    fn dyn_shim_test_exclusive_store(
+        vaddr: u64,
+        size: u32,
+        value_lo: u64,
+        value_hi: u64,
+        expected_lo: u64,
+        expected_hi: u64,
+    ) -> i32;
+}
+
+/// Test hook for the shim's exclusive-store callbacks (the path guest
+/// `STXR`/`STXP` instructions take). Runs the callback for `size` bytes at the
+/// identity-mapped guest address `vaddr` and returns whether the store
+/// completed. Not part of the sandbox's run-time API.
+#[doc(hidden)]
+pub fn test_exclusive_store(
+    vaddr: u64,
+    size: u32,
+    value_lo: u64,
+    value_hi: u64,
+    expected_lo: u64,
+    expected_hi: u64,
+) -> bool {
+    let result = unsafe {
+        dyn_shim_test_exclusive_store(vaddr, size, value_lo, value_hi, expected_lo, expected_hi)
+    };
+    assert!(result >= 0, "test_exclusive_store: unsupported size {size}");
+    result == 1
 }
 
 const HALT_SVC: u32 = 1;

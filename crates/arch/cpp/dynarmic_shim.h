@@ -53,6 +53,12 @@ uint64_t dyn_shim_last_fault_pc(const DynShim *shim);
 void dyn_shim_clear_cache(DynShim *shim);
 void dyn_shim_invalidate_cache_range(DynShim *shim, uint64_t start, uint64_t length);
 
+/* Test hook: invoke the exclusive-store callbacks directly. Returns 1 when
+   the store completed, 0 when the reservation was lost, -1 for a bad size. */
+int dyn_shim_test_exclusive_store(uint64_t vaddr, uint32_t size, uint64_t value_lo,
+                                  uint64_t value_hi, uint64_t expected_lo,
+                                  uint64_t expected_hi);
+
 #ifdef __cplusplus
 }
 #endif

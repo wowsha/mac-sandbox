@@ -2,65 +2,40 @@
 //! `pac.rs`: CAS/CASP, LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN,
 //! SWP and LDAPR.
 //!
-//! The guest runtime is single-threaded today, but libdispatch and libpthread
-//! use these instructions as locks and reference counts, and one emulated
-//! instruction is a read-modify-write sequence in the host. If two guest
-//! threads ever execute LSE instructions concurrently, plain accesses would
-//! lose updates. Every emulated operation therefore takes a lock striped by
-//! the 16-byte block holding the address. All naturally aligned accesses of
-//! up to 8 bytes — and a 16-byte `CASP` pair — touch at most one stripe;
-//! an unaligned multi-byte access can cross into the next stripe and the
-//! locks are taken in ascending stripe order to avoid deadlock.
+//! Every operation is a host atomic applied directly to guest memory:
 //!
-//! The mutex acquire/release also supplies the ordering the instructions'
-//! acquire/release bits ask for (we treat every emulated operation as fully
-//! ordered, which is a valid implementation of the weaker orderings).
+//! * 1, 2, 4 and 8 bytes use Rust's `AtomicU8`/`AtomicU16`/`AtomicU32`/
+//!   `AtomicU64`, which lower to `LOCK`-prefixed x86-64 instructions.
+//! * 16-byte `CASP` uses `core::arch::x86_64::cmpxchg16b` (`LOCK CMPXCHG16B`).
+//!
+//! Using real host atomics on the guest bytes (rather than a host lock around
+//! an emulated read-modify-write) matters because guest code reaches the same
+//! memory through other paths that do not take any lock:
+//!
+//! * Ordinary guest loads and stores are emitted by the JIT as plain host
+//!   accesses. A plain store landing between a locked RMW's load and store
+//!   would be overwritten by the stale value, which real hardware never does.
+//! * `LDXR`/`STXR` go through the Dynarmic shim's exclusive-store callbacks,
+//!   which are themselves host compare-exchange operations.
+//! * Two guest processes sharing memory (once the multi-process supervisor
+//!   exists; tested today with two host processes mapping one shared region)
+//!   would not share a process-local lock at all, while host atomics live in
+//!   the shared bytes.
+//!
+//! All RMW operations use sequentially consistent ordering; x86 `LOCK`
+//! operations are already full barriers, so this is at least as strong as any
+//! acquire/release combination the instruction's A/R bits request (`CAS`/`RMW`
+//! with neither bit set is stronger than required, which is a valid
+//! implementation). `LDAPR` is implemented as an acquire load.
+//!
+//! Atomic instructions require naturally aligned addresses: 1/2/4/8-byte
+//! accesses aligned to their size, 8-byte `CASP` W pairs aligned to 8 bytes
+//! and 16-byte `CASP` X pairs aligned to 16 bytes. `pac.rs` validates both the
+//! range and the alignment against guest memory before calling (an unaligned
+//! LSE access is an alignment fault on the emulated hardware), so these
+//! functions must only be called with that guarantee.
 
-use std::sync::{Mutex, MutexGuard};
-
-/// Number of lock stripes; must be a power of two.
-const STRIPES: usize = 256;
-
-static LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
-
-fn lock_stripe(index: usize) -> MutexGuard<'static, ()> {
-    match LOCKS[index].lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
-fn stripe_index(addr: usize) -> usize {
-    (addr >> 4) & (STRIPES - 1)
-}
-
-/// Locks every stripe that `[addr, addr + len)` touches (at most two for
-/// `len <= 16`), in ascending stripe order.
-fn lock_range(
-    addr: usize,
-    len: usize,
-) -> (MutexGuard<'static, ()>, Option<MutexGuard<'static, ()>>) {
-    debug_assert!(len >= 1 && len <= 16);
-    let first = stripe_index(addr);
-    let last = stripe_index(addr + (len - 1));
-    if first == last {
-        (lock_stripe(first), None)
-    } else if first < last {
-        let a = lock_stripe(first);
-        let b = lock_stripe(last);
-        (a, Some(b))
-    } else {
-        let a = lock_stripe(last);
-        let b = lock_stripe(first);
-        (b, Some(a))
-    }
-}
-
-/// Number of bytes accessed for an A64 `size` field (0=8, 1=16, 2=32, 3=64).
-#[inline]
-pub(crate) fn size_bytes(size: u32) -> usize {
-    1usize << size
-}
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 #[inline]
 pub(crate) fn mask_for(size: u32) -> u64 {
@@ -79,61 +54,166 @@ fn sign_extend(value: u64, size: u32) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
-/// Plain little-endian load of `size` bytes from a guest address. The caller
-/// holds the stripe lock for the range, and the address was validated against
-/// guest memory before the call.
+/// Result of applying RMW operation `opc` (0..=7; anything else is SWP) to
+/// `old` with `operand`, at access size `size`. Used for the CAS loops of the
+/// min/max operations and as the reference model in tests.
 #[inline]
-unsafe fn load(ptr: *const u8, size: u32) -> u64 {
-    unsafe {
-        match size {
-            0 => u64::from(std::ptr::read_unaligned(ptr)),
-            1 => u64::from(std::ptr::read_unaligned(ptr.cast::<u16>())),
-            2 => u64::from(std::ptr::read_unaligned(ptr.cast::<u32>())),
-            _ => std::ptr::read_unaligned(ptr.cast::<u64>()),
+fn rmw_result(old: u64, opc: u32, operand: u64, size: u32) -> u64 {
+    let mask = mask_for(size);
+    let old = old & mask;
+    let operand = operand & mask;
+    let result = match opc {
+        0x0 => old.wrapping_add(operand),
+        0x1 => old & !operand,
+        0x2 => old ^ operand,
+        0x3 => old | operand,
+        0x4 => {
+            if sign_extend(old, size) >= sign_extend(operand, size) {
+                old
+            } else {
+                operand
+            }
         }
-    }
+        0x5 => {
+            if sign_extend(old, size) <= sign_extend(operand, size) {
+                old
+            } else {
+                operand
+            }
+        }
+        0x6 => old.max(operand),
+        0x7 => old.min(operand),
+        _ => operand, // 0x8 SWP: store the operand, return the old value.
+    };
+    result & mask
 }
 
-/// Plain little-endian store of `size` bytes to a guest address.
-#[inline]
-unsafe fn store(ptr: *mut u8, size: u32, value: u64) {
-    unsafe {
-        match size {
-            0 => std::ptr::write_unaligned(ptr, value as u8),
-            1 => std::ptr::write_unaligned(ptr.cast::<u16>(), value as u16),
-            2 => std::ptr::write_unaligned(ptr.cast::<u32>(), value as u32),
-            _ => std::ptr::write_unaligned(ptr.cast::<u64>(), value),
+macro_rules! atomic_cas {
+    ($atomic:ty, $ty:ty, $addr:expr, $compare:expr, $new:expr) => {{
+        // SAFETY: the caller guarantees `addr` is aligned for `$atomic` and
+        // that the bytes are valid, writable guest memory.
+        let atom = unsafe { &*$addr.cast::<$atomic>() };
+        match atom.compare_exchange(
+            $compare as $ty,
+            $new as $ty,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => u64::from($compare as $ty),
+            Err(old) => u64::from(old),
         }
-    }
+    }};
+}
+
+macro_rules! atomic_rmw {
+    ($atomic:ty, $ty:ty, $addr:expr, $size:expr, $opc:expr, $operand:expr) => {{
+        // SAFETY: same contract as `atomic_cas!`.
+        let atom = unsafe { &*$addr.cast::<$atomic>() };
+        let operand = $operand as $ty;
+        let old: $ty = match $opc {
+            0x0 => atom.fetch_add(operand, Ordering::SeqCst),
+            0x1 => atom.fetch_and(!operand, Ordering::SeqCst),
+            0x2 => atom.fetch_xor(operand, Ordering::SeqCst),
+            0x3 => atom.fetch_or(operand, Ordering::SeqCst),
+            0x8 => atom.swap(operand, Ordering::SeqCst),
+            opc => {
+                let mut current = atom.load(Ordering::SeqCst);
+                loop {
+                    let next =
+                        rmw_result(u64::from(current), opc, u64::from(operand), $size) as $ty;
+                    match atom.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break current,
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        };
+        u64::from(old)
+    }};
 }
 
 /// Compare-and-swap: if `*addr == compare` store `new`, returning the old
 /// value. B/H/W/X (`size` 0..=3).
 ///
 /// # Safety
-/// `addr .. addr + 1 << size` must be readable and writable for the duration
-/// of the call, and no other guest thread may access those bytes outside
-/// these helpers.
+/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
+/// be valid, writable guest memory for the duration of the call.
 pub(crate) unsafe fn cas(addr: *mut u8, size: u32, compare: u64, new: u64) -> u64 {
     let mask = mask_for(size);
     let compare = compare & mask;
     let new = new & mask;
-    let _guards = lock_range(addr as usize, size_bytes(size));
-    unsafe {
-        let old = load(addr, size) & mask;
-        if old == compare {
-            store(addr, size, new);
-        }
-        old
+    match size {
+        0 => atomic_cas!(AtomicU8, u8, addr, compare, new),
+        1 => atomic_cas!(AtomicU16, u16, addr, compare, new),
+        2 => atomic_cas!(AtomicU32, u32, addr, compare, new),
+        _ => atomic_cas!(AtomicU64, u64, addr, compare, new),
     }
 }
 
+#[inline]
+fn pack_pair(lo: u64, hi: u64) -> u128 {
+    (u128::from(hi) << 64) | u128::from(lo)
+}
+
+#[inline]
+fn unpack_pair(value: u128) -> (u64, u64) {
+    (value as u64, (value >> 64) as u64)
+}
+
+/// 16-byte atomic compare-and-exchange returning the old pair. x86-64 uses
+/// `LOCK CMPXCHG16B`; the caller guarantees 16-byte alignment.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn cas16(addr: *mut u8, compare: u128, new: u128) -> u128 {
+    // `u128` is stored little-endian: the low 64 bits are at `addr`, matching
+    // CMPXCHG16B's RDX:RAX / memory layout.
+    unsafe {
+        std::arch::x86_64::cmpxchg16b(
+            addr.cast::<u128>(),
+            compare,
+            new,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+    }
+}
+
+/// Non-x86-64 fallback so other hosts still build; not atomic against plain
+/// guest stores, so only x86-64 hosts are supported for running guests.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn cas16(addr: *mut u8, compare: u128, new: u128) -> u128 {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = match LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut old = [0u8; 16];
+    unsafe {
+        std::ptr::copy_nonoverlapping(addr, old.as_mut_ptr(), 16);
+    }
+    let current = u128::from_le_bytes(old);
+    if current == compare {
+        unsafe {
+            std::ptr::copy_nonoverlapping(new.to_le_bytes().as_ptr(), addr, 16);
+        }
+    }
+    current
+}
+
 /// Compare-and-swap a register pair (CASP). `pair64` selects two 64-bit
-/// registers and a 128-bit memory pair (CASP); otherwise two 32-bit registers
-/// and a 64-bit memory pair (CASP W). Returns the pair of old memory values.
+/// registers and a 128-bit memory pair (CASP X, 16-byte aligned); otherwise
+/// two 32-bit registers and a 64-bit memory pair (CASP W, 8-byte aligned).
+/// Returns the pair of old memory values.
 ///
 /// # Safety
-/// Same contract as [`cas`] for `2 << 2` (W pair) or 16 (X pair) bytes.
+/// `addr` must be aligned to 16 bytes (X) or 8 bytes (W) and the whole pair
+/// must be valid, writable guest memory.
 pub(crate) unsafe fn casp(
     addr: *mut u8,
     pair64: bool,
@@ -142,23 +222,21 @@ pub(crate) unsafe fn casp(
     new_lo: u64,
     new_hi: u64,
 ) -> (u64, u64) {
-    let size = if pair64 { 3 } else { 2 };
-    let width = size_bytes(size);
-    let mask = mask_for(size);
-    let compare_lo = compare_lo & mask;
-    let compare_hi = compare_hi & mask;
-    let new_lo = new_lo & mask;
-    let new_hi = new_hi & mask;
-    let _guards = lock_range(addr as usize, width * 2);
-    unsafe {
-        let second = addr.wrapping_add(width);
-        let old_lo = load(addr, size) & mask;
-        let old_hi = load(second, size) & mask;
-        if old_lo == compare_lo && old_hi == compare_hi {
-            store(addr, size, new_lo);
-            store(second, size, new_hi);
-        }
-        (old_lo, old_hi)
+    if pair64 {
+        let compare = pack_pair(compare_lo, compare_hi);
+        let new = pack_pair(new_lo, new_hi);
+        unpack_pair(unsafe { cas16(addr, compare, new) })
+    } else {
+        const MASK: u64 = 0xffff_ffff;
+        let compare = (compare_lo & MASK) | ((compare_hi & MASK) << 32);
+        let new = (new_lo & MASK) | ((new_hi & MASK) << 32);
+        // SAFETY: CASP W requires 8-byte alignment, guaranteed by the caller.
+        let atom = unsafe { &*addr.cast::<AtomicU64>() };
+        let old = match atom.compare_exchange(compare, new, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => compare,
+            Err(old) => old,
+        };
+        (old & MASK, (old >> 32) & MASK)
     }
 }
 
@@ -166,50 +244,32 @@ pub(crate) unsafe fn casp(
 /// memory value. B/H/W/X (`size` 0..=3).
 ///
 /// # Safety
-/// Same contract as [`cas`].
+/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
+/// be valid, writable guest memory for the duration of the call.
 pub(crate) unsafe fn rmw(addr: *mut u8, size: u32, opc: u32, operand: u64) -> u64 {
-    let mask = mask_for(size);
-    let operand = operand & mask;
-    let _guards = lock_range(addr as usize, size_bytes(size));
-    unsafe {
-        let old = load(addr, size) & mask;
-        let new_value = match opc {
-            0x0 => old.wrapping_add(operand),
-            0x1 => old & !operand,
-            0x2 => old ^ operand,
-            0x3 => old | operand,
-            0x4 => {
-                if sign_extend(old, size) >= sign_extend(operand, size) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            0x5 => {
-                if sign_extend(old, size) <= sign_extend(operand, size) {
-                    old
-                } else {
-                    operand
-                }
-            }
-            0x6 => old.max(operand),
-            0x7 => old.min(operand),
-            _ => operand, // 0x8 SWP: store the operand, return the old value.
-        } & mask;
-        store(addr, size, new_value);
-        old
+    let operand = operand & mask_for(size);
+    match size {
+        0 => atomic_rmw!(AtomicU8, u8, addr, size, opc, operand),
+        1 => atomic_rmw!(AtomicU16, u16, addr, size, opc, operand),
+        2 => atomic_rmw!(AtomicU32, u32, addr, size, opc, operand),
+        _ => atomic_rmw!(AtomicU64, u64, addr, size, opc, operand),
     }
 }
 
 /// Ordered load (LDAPR/LDAPRB/LDAPRH).
 ///
 /// # Safety
-/// `addr .. addr + 1 << size` must be readable for the duration of the call.
-/// Callers that read shared mutable state must do so only through these
-/// helpers (or other code holding the same stripe locks).
+/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
+/// be valid, readable guest memory for the duration of the call.
 pub(crate) unsafe fn ldapr(addr: *const u8, size: u32) -> u64 {
-    let _guards = lock_range(addr as usize, size_bytes(size));
-    unsafe { load(addr, size) }
+    unsafe {
+        match size {
+            0 => u64::from((&*addr.cast::<AtomicU8>()).load(Ordering::Acquire)),
+            1 => u64::from((&*addr.cast::<AtomicU16>()).load(Ordering::Acquire)),
+            2 => u64::from((&*addr.cast::<AtomicU32>()).load(Ordering::Acquire)),
+            _ => (&*addr.cast::<AtomicU64>()).load(Ordering::Acquire),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -219,12 +279,12 @@ mod tests {
 
     const THREADS: usize = 8;
 
-    /// Stress tests each spawn several threads that spin on shared stripes;
+    /// Stress tests each spawn several threads that spin on shared memory;
     /// run them one at a time so they do not starve each other on a loaded
     /// machine (the test harness would otherwise run them in parallel).
-    static STRESS_SERIAL: Mutex<()> = Mutex::new(());
+    static STRESS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn stress_serial() -> MutexGuard<'static, ()> {
+    fn stress_serial() -> std::sync::MutexGuard<'static, ()> {
         match STRESS_SERIAL.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -238,6 +298,14 @@ mod tests {
             .unwrap_or(1)
             .clamp(1, 64);
         (8_000 / divisor) * scale
+    }
+
+    fn stress_scale() -> usize {
+        std::env::var("LSE_STRESS_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, 64)
     }
 
     fn spawn_all<F, R>(threads: usize, f: F) -> Vec<thread::JoinHandle<R>>
@@ -309,7 +377,7 @@ mod tests {
                 // a genuinely atomic CASP).
                 unsafe {
                     let c = counter_addr as *mut u64;
-                    *c = *c + 1;
+                    *c += 1;
                 }
                 // Release: CASP (1,0) -> (0,0) must succeed.
                 let (lo, hi) = unsafe { casp(p, true, 1, 0, 0, 0) };
@@ -345,7 +413,7 @@ mod tests {
                 }
                 unsafe {
                     let c = counter_addr as *mut u64;
-                    *c = *c + 1;
+                    *c += 1;
                 }
                 let (lo, hi) = unsafe { casp(p, false, 1, 0, 0, 0) };
                 assert_eq!((lo, hi), (1, 0));
@@ -366,7 +434,10 @@ mod tests {
         const TOTAL: u64 = 1_000_000;
         #[repr(align(16))]
         struct Pair([u64; 2]);
-        let pair = Box::leak(Box::new(Pair([TOTAL, 0])));
+        // Keep both halves far from zero: with 8 threads advancing at
+        // different rates, a thread that needs to move a token out of the
+        // empty half after the others have finished would wait forever.
+        let pair = Box::leak(Box::new(Pair([TOTAL / 2, TOTAL - TOTAL / 2])));
         let addr = pair as *const Pair as usize;
         let per_thread = iters(40);
         let handles = spawn_all(THREADS, move |i| {
@@ -438,7 +509,7 @@ mod tests {
         // multiset over all threads is uniform.
         let mem8 = Box::leak(Box::new([0u64; 2]));
         let base8 = mem8.as_mut_ptr() as usize;
-        let per_thread8 = iters(20); // THREADS * per_thread8 <= 64*256 safety not required for wrap, keep small
+        let per_thread8 = iters(20);
         let handles = spawn_all(THREADS, move |_| {
             let mut counts = [0u32; 256];
             let p = base8 as *mut u8;
@@ -459,8 +530,7 @@ mod tests {
         assert_eq!(mem8[0].to_le_bytes()[0], (total8 % 256) as u8);
         let full_cycles = total8 / 256;
         for (v, n) in counts.iter().enumerate() {
-            let expected = full_cycles
-                + if (v as u64) < total8 % 256 { 1 } else { 0 };
+            let expected = full_cycles + if (v as u64) < total8 % 256 { 1 } else { 0 };
             assert_eq!(u64::from(*n), expected, "byte value {v} visited {n} times");
         }
 
@@ -507,8 +577,6 @@ mod tests {
                     rmw((addr + 16) as *mut u8, 3, 2, mask); // LDEOR
                 }
             }
-            // Toggle every bit of the 4th word twice (overall) via XOR pairs:
-            // each thread toggles bits 0..64 in pairs below.
         });
         for h in handles {
             h.join().unwrap();
@@ -529,7 +597,7 @@ mod tests {
         }
         assert_eq!(toggled, expected, "LDEOR parity mismatch");
 
-        // LDAND? There is no LDAND; sweep signed/unsigned min/max instead.
+        // Signed/unsigned min/max.
         #[repr(align(16))]
         struct Mm([u64; 4]);
         let mm = Box::leak(Box::new(Mm([
@@ -558,9 +626,6 @@ mod tests {
             h.join().unwrap();
         }
         // Recompute expected extreme values from the same schedule.
-        // Slot initial values: umin starts at u64::MAX, umax at 0, smax at 0
-        // (all operands below are negative, so LDSMAX leaves 0), smin at -1
-        // (u64::MAX as i64, which the negative operands will beat).
         let (mut umin, mut umax, mut smax, mut smin) = (u64::MAX, 0u64, 0i64, -1i64);
         for t in 0..THREADS {
             let v_unsigned = ((t as u64 + 1) * 0x0123_4567_89ab_cdef) ^ 0x5a5a_5a5a_5a5a_5a5a;
@@ -613,8 +678,7 @@ mod tests {
         for h in handles {
             total_swaps += h.join().unwrap();
         }
-        // The first exchange by each... actually only one thread sees 0
-        // (the very first SWP overall); all other swaps see a magic.
+        // Only one swap (the very first SWP overall) sees the initial 0.
         assert_eq!(total_swaps, (THREADS * per_thread) as u64 - 1);
         assert!(MAGICS.contains(&slot[0]));
     }
@@ -646,11 +710,7 @@ mod tests {
         let writers = spawn_all(THREADS, move |_| {
             let p = addr as *mut u8;
             for _ in 0..per_thread {
-                loop {
-                    let old = unsafe { rmw(p, 3, 0, 1) }; // LDADD 1
-                    let _ = old;
-                    break;
-                }
+                let _old = unsafe { rmw(p, 3, 0, 1) }; // LDADD 1
             }
         });
         for h in writers {
@@ -661,5 +721,610 @@ mod tests {
             r.join().unwrap();
         }
         assert_eq!(slot.0[0], (THREADS * per_thread) as u64);
+    }
+
+    /// An ordinary guest store (`STR` from JIT code writes plain bytes, no
+    /// lock) must never be clobbered by an LSE read-modify-write in another
+    /// thread. LDADD 0 loads the word and writes the same value back: if it is
+    /// not a real host atomic, a plain store that lands between its load and
+    /// store gets overwritten by the stale value.
+    #[test]
+    fn plain_store_is_never_clobbered_by_lse_ldadd() {
+        let _serial = stress_serial();
+        let rounds = 2_000_000usize.saturating_mul(stress_scale());
+        #[allow(dead_code)]
+        #[repr(align(16))]
+        struct Slot([u64; 2]);
+        let slot = Box::leak(Box::new(Slot([0, 0])));
+        let addr = slot as *const Slot as usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_spinner = std::sync::Arc::clone(&stop);
+        let spinner = thread::spawn(move || {
+            let p = addr as *mut u8;
+            while !stop_spinner.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe {
+                    rmw(p, 3, 0, 0); // LDADD xzr, xzr, [x]
+                }
+            }
+        });
+        let p = addr as *mut u64;
+        for i in 1..=(rounds as u64) {
+            unsafe {
+                std::ptr::write_volatile(p, i); // ordinary STR
+                let back = std::ptr::read_volatile(p);
+                assert_eq!(back, i, "plain store at round {i} was overwritten");
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spinner.join().unwrap();
+    }
+
+    /// Same contract for plain 8-byte `CAS`: the spinner reads the word and
+    /// writes the same value back with CAS (a no-op release-style update).
+    /// A plain store landing between the CAS's load and store must not be
+    /// clobbered.
+    #[test]
+    fn plain_store_is_never_clobbered_by_lse_cas() {
+        let _serial = stress_serial();
+        let rounds = 500_000usize.saturating_mul(stress_scale());
+        #[allow(dead_code)]
+        #[repr(align(16))]
+        struct Slot([u64; 2]);
+        let slot = Box::leak(Box::new(Slot([0, 0])));
+        let addr = slot as *const Slot as usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_spinner = std::sync::Arc::clone(&stop);
+        let spinner = thread::spawn(move || {
+            let p = addr as *mut u8;
+            while !stop_spinner.load(std::sync::atomic::Ordering::Relaxed) {
+                let cur = unsafe { ldapr(addr as *const u8, 3) };
+                unsafe {
+                    cas(p, 3, cur, cur);
+                }
+            }
+        });
+        let p = addr as *mut u64;
+        for i in 1..=(rounds as u64) {
+            unsafe {
+                std::ptr::write_volatile(p, i);
+                let back = std::ptr::read_volatile(p);
+                assert_eq!(back, i, "plain store at round {i} was clobbered by CAS");
+            }
+            std::hint::spin_loop();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spinner.join().unwrap();
+    }
+
+    /// Same contract for the 16-byte CASP: a plain store into the upper half
+    /// of the pair must never be clobbered by a concurrent CASP that writes the
+    /// pair back unchanged.
+    #[test]
+    fn plain_store_is_never_clobbered_by_lse_casp() {
+        let _serial = stress_serial();
+        let rounds = 500_000usize.saturating_mul(stress_scale());
+        #[allow(dead_code)]
+        #[repr(align(16))]
+        struct Pair([u64; 2]);
+        let pair = Box::leak(Box::new(Pair([0, 0])));
+        let addr = pair as *const Pair as usize;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_spinner = std::sync::Arc::clone(&stop);
+        let spinner = thread::spawn(move || {
+            let p = addr as *mut u8;
+            while !stop_spinner.load(std::sync::atomic::Ordering::Relaxed) {
+                // Snapshot the pair, then CASP with expected == new (a write-back
+                // no-op such as a lock release).
+                let (lo, hi) = unsafe { casp(p, true, u64::MAX, u64::MAX, 0, 0) };
+                unsafe {
+                    casp(p, true, lo, hi, lo, hi);
+                }
+            }
+        });
+        let p = unsafe { (addr as *mut u64).add(1) };
+        for i in 1..=(rounds as u64) {
+            unsafe {
+                std::ptr::write_volatile(p, i);
+                let back = std::ptr::read_volatile(p);
+                assert_eq!(back, i, "plain store at round {i} was clobbered by CASP");
+            }
+            std::hint::spin_loop();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        spinner.join().unwrap();
+    }
+
+    /// Guest `LDXR`/`STXR` loops run by Dynarmic JIT threads (which reach the
+    /// C++ shim's exclusive-store callbacks) concurrently with emulated LSE
+    /// `LDADD` and `CAS` loops on the same 64-bit word: every increment must
+    /// survive. Guest memory is mapped identity-style above the shim's
+    /// minimum guest address so both paths operate on the same host bytes.
+    #[test]
+    fn lse_mixed_with_ldxr_stxr_from_jit_threads() {
+        use macsandbox_arch::{Executor, GuestState, Halt};
+        use macsandbox_kernel::GuestMemory;
+
+        let _serial = stress_serial();
+        let mut memory = GuestMemory::new();
+        let base = 0x3_0000_0000u64;
+        memory
+            .map_fixed(base, 0x4000, &[], true)
+            .expect("map identity guest memory");
+        let data_addr = base + 0x100;
+        let code_addr = base + 0x1000;
+        let code = [
+            0xC85F_7C01u32, // ldxr x1, [x0]
+            0x9100_0421,    // add x1, x1, #1
+            0xC802_7C01,    // stxr w2, x1, [x0]
+            0x35FF_FFA2,    // cbnz w2, -12 (retry if the reservation was lost)
+            0xF100_0463,    // subs x3, x3, #1
+            0x54FF_FF61,    // b.ne -20 (next increment)
+            0xD400_0001,    // svc #0
+        ];
+        for (i, word) in code.iter().enumerate() {
+            assert!(memory.write_u32(code_addr + 4 * i as u64, *word));
+        }
+        let data = memory.read_bytes_mut(data_addr, 8).unwrap().as_mut_ptr() as usize;
+        let per_thread = iters(4);
+
+        // A Dynarmic JIT instance is expensive to construct (seconds on a
+        // loaded machine), so build it on the test thread before spawning;
+        // the guest loop itself runs on its own thread concurrently with the
+        // LSE threads.
+        let mut executor = Executor::new().expect("create JIT");
+        let exec_handle = thread::spawn(move || {
+            let mut state = GuestState {
+                pc: code_addr,
+                ..Default::default()
+            };
+            state.set_reg(0, data_addr);
+            state.set_reg(3, per_thread as u64);
+            match executor.run(&mut state) {
+                Halt::Svc { imm: 0 } => {}
+                other => panic!("guest LDXR/STXR loop halted with {other:?}"),
+            }
+        });
+        let lse_handles: Vec<_> = (0..2)
+            .map(|which| {
+                thread::spawn(move || {
+                    let p = data as *mut u8;
+                    for _ in 0..per_thread {
+                        if which == 0 {
+                            unsafe {
+                                rmw(p, 3, 0, 1); // LDADD
+                            }
+                        } else {
+                            loop {
+                                let old = unsafe { ldapr(p as *const u8, 3) };
+                                let prev = unsafe { cas(p, 3, old, old.wrapping_add(1)) };
+                                if prev == old {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        lse_handles.into_iter().for_each(|h| h.join().unwrap());
+        exec_handle.join().unwrap();
+        assert_eq!(
+            memory.read_u64(data_addr).unwrap(),
+            (3 * per_thread) as u64,
+            "increments were lost between LDXR/STXR and LSE atomics"
+        );
+    }
+
+    /// The shim's exclusive-store callbacks for every width behave as a host
+    /// compare-exchange: unchanged memory on mismatch, store on match.
+    #[test]
+    fn shim_exclusive_store_callbacks_are_compare_exchanges() {
+        use macsandbox_arch::test_exclusive_store;
+        use macsandbox_kernel::GuestMemory;
+
+        let mut memory = GuestMemory::new();
+        let base = 0x3_0200_0000u64;
+        memory
+            .map_fixed(base, 0x4000, &[], true)
+            .expect("map identity guest memory");
+        let pack = |bytes: &[u8]| -> (u64, u64) {
+            let mut lo = [0u8; 8];
+            let mut hi = [0u8; 8];
+            for (i, b) in bytes.iter().enumerate() {
+                if i < 8 {
+                    lo[i] = *b;
+                } else {
+                    hi[i - 8] = *b;
+                }
+            }
+            (u64::from_le_bytes(lo), u64::from_le_bytes(hi))
+        };
+        for size in [1u32, 2, 4, 8, 16] {
+            let len = size as usize;
+            let old: Vec<u8> = (0..len).map(|i| 0x10 + i as u8).collect();
+            let new: Vec<u8> = old.iter().map(|b| b.wrapping_add(1)).collect();
+            assert!(memory.write_bytes(base, &old));
+            let (olo, ohi) = pack(&old);
+            let (nlo, nhi) = pack(&new);
+            let (wlo, whi) = (olo ^ 1, ohi);
+            assert!(
+                !test_exclusive_store(base, size, nlo, nhi, wlo, whi),
+                "size={size}: mismatched exclusive store must report failure"
+            );
+            assert_eq!(
+                memory.read_bytes(base, len).unwrap(),
+                &old[..],
+                "size={size}: mismatched exclusive store must not modify memory"
+            );
+            assert!(
+                test_exclusive_store(base, size, nlo, nhi, olo, ohi),
+                "size={size}: matching exclusive store must succeed"
+            );
+            assert_eq!(
+                memory.read_bytes(base, len).unwrap(),
+                &new[..],
+                "size={size}: matching exclusive store must write the new value"
+            );
+        }
+    }
+
+    /// 16-byte exclusive store callback (STXP's path) racing with emulated
+    /// CASP token transfers on the same 16-byte pair: no increment or
+    /// transfer may be lost or tear the pair.
+    #[test]
+    fn exclusive_16_byte_store_is_atomic_with_casp() {
+        use macsandbox_arch::test_exclusive_store;
+        use macsandbox_kernel::GuestMemory;
+
+        let _serial = stress_serial();
+        let mut memory = GuestMemory::new();
+        let base = 0x3_0300_0000u64;
+        memory
+            .map_fixed(base, 0x4000, &[], true)
+            .expect("map identity guest memory");
+        const TOTAL: u64 = 1_000_000;
+        let ptr = memory.read_bytes_mut(base, 16).unwrap();
+        ptr[..8].copy_from_slice(&(TOTAL / 2).to_le_bytes());
+        ptr[8..16].copy_from_slice(&(TOTAL - TOTAL / 2).to_le_bytes());
+        let addr = base as usize;
+        let per_thread = iters(4);
+        let handles = spawn_all(4, move |t| {
+            let p = addr as *mut u8;
+            for k in 0..per_thread {
+                if t < 2 {
+                    // LDXP/STXP-style increment of the low word via the
+                    // exclusive-store callback.
+                    loop {
+                        let (lo, hi) = unsafe { casp(p, true, u64::MAX, u64::MAX, 0, 0) };
+                        if test_exclusive_store(base, 16, lo + 1, hi, lo, hi) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                } else {
+                    // CASP token transfer between the two halves.
+                    loop {
+                        let (lo, hi) = unsafe { casp(p, true, u64::MAX, u64::MAX, 0, 0) };
+                        let (nlo, nhi) = if k % 2 == 0 {
+                            if lo == 0 {
+                                continue;
+                            }
+                            (lo - 1, hi + 1)
+                        } else {
+                            if hi == 0 {
+                                continue;
+                            }
+                            (lo + 1, hi - 1)
+                        };
+                        let (olo, ohi) = unsafe { casp(p, true, lo, hi, nlo, nhi) };
+                        if olo == lo && ohi == hi {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+        for h in handles {
+            h.join().unwrap();
+        }
+        let lo = memory.read_u64(base).unwrap();
+        let hi = memory.read_u64(base + 8).unwrap();
+        assert_eq!(
+            lo + hi,
+            TOTAL + 2 * per_thread as u64,
+            "exclusive 16-byte stores and CASP lost an update (lo={lo} hi={hi})"
+        );
+    }
+
+    #[cfg(windows)]
+    mod shm {
+        //! Minimal Windows named shared-memory mapping (pagefile-backed, no
+        //! file) used to run the LSE atomics in two host processes.
+
+        use super::*;
+        use std::ffi::c_void;
+
+        type Handle = *mut c_void;
+        const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+        const PAGE_READWRITE: u32 = 0x04;
+        const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                file: Handle,
+                attributes: *mut c_void,
+                protect: u32,
+                max_high: u32,
+                max_low: u32,
+                name: *const u16,
+            ) -> Handle;
+            fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> Handle;
+            fn MapViewOfFile(
+                mapping: Handle,
+                access: u32,
+                offset_high: u32,
+                offset_low: u32,
+                bytes: usize,
+            ) -> *mut c_void;
+            fn UnmapViewOfFile(base: *const c_void) -> i32;
+            fn CloseHandle(object: Handle) -> i32;
+        }
+
+        #[repr(C, align(16))]
+        pub(super) struct Shared {
+            pub rmw_counter: u64,
+            pub cas_counter: u64,
+            pub casp_lo: u64,
+            pub casp_hi: u64,
+            pub child_rmw_sum: u64,
+            pub child_rmw_max: u64,
+            pub _pad: [u64; 2],
+        }
+
+        fn wide(name: &str) -> Vec<u16> {
+            name.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        pub(super) struct Mapping {
+            mapping: Handle,
+            view: *mut Shared,
+        }
+
+        // The view pointer is plain shared memory operated on atomically.
+        unsafe impl Send for Mapping {}
+
+        impl Drop for Mapping {
+            fn drop(&mut self) {
+                unsafe {
+                    UnmapViewOfFile(self.view.cast::<c_void>());
+                    CloseHandle(self.mapping);
+                }
+            }
+        }
+
+        impl Mapping {
+            pub(super) fn create(name: &str, total_tokens: u64) -> Self {
+                let w = wide(name);
+                let mapping = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null_mut(),
+                        PAGE_READWRITE,
+                        0,
+                        std::mem::size_of::<Shared>() as u32,
+                        w.as_ptr(),
+                    )
+                };
+                assert!(
+                    !mapping.is_null(),
+                    "CreateFileMappingW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let view = unsafe {
+                    MapViewOfFile(
+                        mapping,
+                        FILE_MAP_ALL_ACCESS,
+                        0,
+                        0,
+                        std::mem::size_of::<Shared>(),
+                    )
+                } as *mut Shared;
+                if view.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(mapping);
+                    }
+                    panic!("MapViewOfFile failed: {err}");
+                }
+                let mapping = Self { mapping, view };
+                assert_eq!(view as usize % 16, 0, "shared view must be 16-byte aligned");
+                unsafe {
+                    std::ptr::write(
+                        view,
+                        Shared {
+                            rmw_counter: 0,
+                            cas_counter: 0,
+                            casp_lo: total_tokens / 2,
+                            casp_hi: total_tokens - total_tokens / 2,
+                            child_rmw_sum: 0,
+                            child_rmw_max: 0,
+                            _pad: [0; 2],
+                        },
+                    );
+                }
+                mapping
+            }
+
+            pub(super) fn open(name: &str) -> Self {
+                let w = wide(name);
+                let mapping = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, w.as_ptr()) };
+                assert!(
+                    !mapping.is_null(),
+                    "OpenFileMappingW failed: {}",
+                    std::io::Error::last_os_error()
+                );
+                let view = unsafe {
+                    MapViewOfFile(
+                        mapping,
+                        FILE_MAP_ALL_ACCESS,
+                        0,
+                        0,
+                        std::mem::size_of::<Shared>(),
+                    )
+                } as *mut Shared;
+                if view.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    unsafe {
+                        CloseHandle(mapping);
+                    }
+                    panic!("MapViewOfFile failed: {err}");
+                }
+                Self { mapping, view }
+            }
+
+            pub(super) fn ptr(&self) -> *mut Shared {
+                self.view
+            }
+        }
+
+        /// Runs `iters` LDADD, CAS and CASP-token-transfer operations against
+        /// the shared region; returns the sum and maximum of the old values
+        /// returned by LDADD so the caller can check they form 0..2*iters-1.
+        pub(super) fn run_workload(shared: *mut Shared, iters: usize) -> (u128, u64) {
+            let rmw_ptr = unsafe { std::ptr::addr_of_mut!((*shared).rmw_counter).cast::<u8>() };
+            let mut sum = 0u128;
+            let mut max = 0u64;
+            for _ in 0..iters {
+                let old = unsafe { rmw(rmw_ptr, 3, 0, 1) };
+                sum += u128::from(old);
+                max = max.max(old);
+            }
+
+            let cas_ptr = unsafe { std::ptr::addr_of_mut!((*shared).cas_counter).cast::<u8>() };
+            for _ in 0..iters {
+                loop {
+                    let old = unsafe { ldapr(cas_ptr.cast_const(), 3) };
+                    let prev = unsafe { cas(cas_ptr, 3, old, old.wrapping_add(1)) };
+                    if prev == old {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+
+            let casp_ptr = unsafe { std::ptr::addr_of_mut!((*shared).casp_lo).cast::<u8>() };
+            for k in 0..iters {
+                loop {
+                    let (lo, hi) = unsafe { casp(casp_ptr, true, u64::MAX, u64::MAX, 0, 0) };
+                    let (nlo, nhi) = if k % 2 == 0 {
+                        if lo == 0 {
+                            continue;
+                        }
+                        (lo - 1, hi + 1)
+                    } else {
+                        if hi == 0 {
+                            continue;
+                        }
+                        (lo + 1, hi - 1)
+                    };
+                    let (olo, ohi) = unsafe { casp(casp_ptr, true, lo, hi, nlo, nhi) };
+                    if olo == lo && ohi == hi {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            (sum, max)
+        }
+    }
+
+    /// Child half of [`lse_atomics_shared_across_processes`]: attaches to the
+    /// named shared region and runs the workload on it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "spawned as a child process by lse_atomics_shared_across_processes"]
+    fn shared_memory_child_worker() {
+        let name = std::env::var("MACSANDBOX_LSE_SHM_NAME").expect("child: shared memory name");
+        let iters: usize = std::env::var("MACSANDBOX_LSE_SHM_ITERS")
+            .expect("child: iteration count")
+            .parse()
+            .expect("child: iteration count is a number");
+        let mapping = shm::Mapping::open(&name);
+        let (sum, max) = shm::run_workload(mapping.ptr(), iters);
+        // The result fields are only read by the parent after this process
+        // exits, so a plain write is sufficient.
+        unsafe {
+            (*mapping.ptr()).child_rmw_sum = sum as u64;
+            (*mapping.ptr()).child_rmw_max = max;
+        }
+    }
+
+    /// Two host processes operating on one shared memory region with LSE
+    /// atomics: `LDADD`, `CAS` and 16-byte `CASP` must not lose a single
+    /// update across process boundaries (a process-local lock would).
+    #[cfg(windows)]
+    #[test]
+    fn lse_atomics_shared_across_processes() {
+        let _serial = stress_serial();
+        let iters = (200_000usize.saturating_mul(stress_scale())) & !1;
+        let name = format!(
+            "Local\\macsandbox-lse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let total_tokens = 4 * iters as u64;
+        let mapping = shm::Mapping::create(&name, total_tokens);
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "lse_atomics::tests::shared_memory_child_worker",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("MACSANDBOX_LSE_SHM_NAME", &name)
+            .env("MACSANDBOX_LSE_SHM_ITERS", iters.to_string())
+            .spawn()
+            .expect("spawn child test process");
+        let (parent_sum, parent_max) = shm::run_workload(mapping.ptr(), iters);
+        let status = child.wait().expect("wait for child test process");
+        assert!(status.success(), "child test process failed: {status:?}");
+
+        let s = mapping.ptr();
+        let (rmw, cas, lo, hi, child_sum, child_max) = unsafe {
+            (
+                (*s).rmw_counter,
+                (*s).cas_counter,
+                (*s).casp_lo,
+                (*s).casp_hi,
+                (*s).child_rmw_sum,
+                (*s).child_rmw_max,
+            )
+        };
+        let total = (2 * iters) as u64;
+        assert_eq!(rmw, total, "LDADD lost updates across processes");
+        assert_eq!(cas, total, "CAS lost updates across processes");
+        assert_eq!(
+            lo + hi,
+            total_tokens,
+            "CASP pair broke across processes (lo={lo} hi={hi})"
+        );
+        assert_eq!(
+            parent_max.max(child_max),
+            total - 1,
+            "LDADD old values must cover 0..total-1 exactly once"
+        );
+        assert_eq!(
+            parent_sum + u128::from(child_sum),
+            u128::from(total - 1) * u128::from(total) / 2,
+            "LDADD old values across both processes must be 0..total-1 exactly once"
+        );
     }
 }

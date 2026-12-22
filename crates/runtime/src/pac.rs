@@ -6,11 +6,12 @@
 //! (CAS/CASP/LDADD/.../SWP/LDAPR) and the ARMv8.3 PAuth extension, so
 //! reaching either produces an interpreter fallback.
 //!
-//! LSE atomics are executed through [`crate::lse_atomics`], which makes every
-//! emulated operation atomic across guest threads (striped host locks keyed by
-//! address; the lock ordering also supplies the acquire/release semantics).
-//! All accesses are validated against [`GuestMemory`] and fault instead of
-//! touching unmapped host memory.
+//! LSE atomics are executed through [`crate::lse_atomics`], which applies host
+//! atomics directly to guest memory (x86-64 `LOCK` operations for 1–8 bytes
+//! and `cmpxchg16b` for 16-byte `CASP`), so they are atomic with respect to
+//! plain guest stores, `LDXR`/`STXR` and other processes sharing the memory.
+//! All accesses are validated for range and natural alignment against
+//! [`GuestMemory`] and fault instead of touching unmapped host memory.
 //!
 //! For PAuth, our model treats pointer signatures as opaque bits that are
 //! never checked:
@@ -150,13 +151,18 @@ fn write_sized(
     Ok(())
 }
 
-/// Validates `[addr, addr + bytes)` against guest memory and returns a raw
-/// pointer for the atomic helpers (which lock the matching stripe(s)).
+/// Validates `[addr, addr + bytes)` against guest memory and requires `addr`
+/// to be `bytes`-aligned (host atomics, like the guest's LSE instructions,
+/// require natural alignment). Returns a raw pointer for the atomic helpers.
 fn checked_ptr(
     memory: &mut GuestMemory,
     addr: u64,
     bytes: usize,
 ) -> Result<*mut u8, EmulateOutcome> {
+    debug_assert!(bytes.is_power_of_two());
+    if addr & (bytes as u64 - 1) != 0 {
+        return Err(EmulateOutcome::MemoryFault(addr));
+    }
     let slice = memory
         .read_bytes_mut(addr, bytes)
         .ok_or(EmulateOutcome::MemoryFault(addr))?;
@@ -229,8 +235,14 @@ fn emulate_inner(
             return Err(EmulateOutcome::Unsupported);
         }
         let width_bytes = if pair64 { 8u64 } else { 4u64 };
+        let pair_bytes = if pair64 { 16usize } else { 8usize };
         let mask = mask_for(size);
         let addr = base_addr(state, rn);
+        // CASP is one host atomic over the whole pair: 16-byte aligned for
+        // X (16-byte pair), 8-byte aligned for W (8-byte pair).
+        if addr & (pair_bytes as u64 - 1) != 0 {
+            return Err(EmulateOutcome::MemoryFault(addr));
+        }
         let cmp_lo = state.reg(rs) & mask;
         let cmp_hi = state.reg(rs + 1) & mask;
         let new_lo = state.reg(t) & mask;
@@ -1097,10 +1109,12 @@ mod tests {
             EmulateOutcome::MemoryFault(addr)
         );
 
-        // CASP: second half crosses the end of the mapping.
+        // CASP alignment: a misaligned pair at the end of the mapping faults
+        // on alignment at the pair address (16-aligned X pairs cannot
+        // straddle a page-aligned mapping end, and an 8-aligned W pair fits
+        // exactly in the last 8 bytes).
         let (mut memory, base) = test_memory();
-        for &pair64 in &[false, true] {
-            let width = if pair64 { 8u64 } else { 4u64 };
+        for &(pair64, width) in &[(false, 4u64), (true, 8u64)] {
             let cross = base + 0x4000 - width;
             let mut state = GuestState {
                 pc: PC,
@@ -1110,11 +1124,30 @@ mod tests {
             let word = enc_casp(pair64, false, false, 2, 9, 4);
             assert_eq!(
                 emulate(&mut state, &mut memory, word),
-                EmulateOutcome::MemoryFault(cross + width),
-                "pair64={pair64}"
+                EmulateOutcome::MemoryFault(cross),
+                "misaligned CASP at mapping edge pair64={pair64}"
             );
             assert_eq!(state.pc, PC);
         }
+        let edge = base + 0x4000 - 8;
+        write_sized(&mut memory, edge, 3, 0).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(9, edge);
+        state.set_reg(6, 0);
+        state.set_reg(7, 0);
+        state.set_reg(2, 0x1111_2222);
+        state.set_reg(3, 0x3333_4444);
+        let word = enc_casp(false, false, false, 6, 9, 2);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, edge, 3).unwrap(), 0x3333_4444_1111_2222);
+        assert_eq!((state.reg(6), state.reg(7)), (0, 0));
+        assert_eq!(state.pc, PC + 4);
 
         // Address arithmetic wrapping past the top of the address space does
         // not panic; the wrapped second half is simply unmapped.
@@ -1128,6 +1161,118 @@ mod tests {
             emulate(&mut state, &mut memory, word),
             EmulateOutcome::MemoryFault(u64::MAX - 3)
         );
+    }
+
+    #[test]
+    fn unaligned_lse_atomics_fault_like_hardware() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        // Seed a recognizable pattern so we can prove nothing was written.
+        for i in 0..4u64 {
+            write_sized(&mut memory, addr + i * 8, 3, 0x1111_2222_3333_4444).unwrap();
+        }
+        // CAS X / H at a misaligned address: alignment fault, no store.
+        for (size, off) in [(3u32, 4u64), (1, 1)] {
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, addr + off);
+            st.set_reg(3, 0x1111_2222_3333_4444);
+            st.set_reg(4, 0xdead_beef);
+            let word = enc_cas(size, false, false, 3, 5, 4);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr + off),
+                "CAS size={size} off={off}"
+            );
+            assert_eq!(st.pc, PC);
+        }
+
+        // Atomic RMW H/X at misaligned addresses.
+        for (size, off) in [(1u32, 1u64), (3, 4)] {
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, addr + off);
+            let word = enc_rmw(size, 0, false, false, 1, 5, 2);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr + off),
+                "RMW size={size} off={off}"
+            );
+            assert_eq!(st.pc, PC);
+        }
+
+        // LDAPR X at a 4-byte-only aligned address.
+        {
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, addr + 4);
+            let word = enc_ldapr(3, 5, 4);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr + 4)
+            );
+        }
+
+        // CASP W requires 8-byte alignment (an address aligned only to 4 is
+        // a fault); CASP X requires 16-byte alignment.
+        for (pair64, off) in [(false, 4u64), (true, 8u64)] {
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(9, addr + off);
+            st.set_reg(2, 0x2222_3333_4444_5555);
+            st.set_reg(3, 0x2222_3333_4444_5555);
+            let word = enc_casp(pair64, false, false, 2, 9, 4);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr + off),
+                "CASP pair64={pair64} off={off}"
+            );
+            assert_eq!(st.pc, PC);
+        }
+
+        // The aligned bytes were never modified by the faulting operations.
+        for i in 0..4u64 {
+            assert_eq!(
+                read_sized(&memory, addr + i * 8, 3).unwrap(),
+                0x1111_2222_3333_4444,
+                "faulting atomics must not store at offset {i}"
+            );
+        }
+
+        // Aligned accesses narrower than 8 bytes at odd offsets are fine:
+        // CAS H at addr + 2 and RMW B at addr + 1.
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr + 2);
+        st.set_reg(3, 0x2222);
+        st.set_reg(4, 0x7777);
+        let word = enc_cas(1, false, false, 3, 5, 4);
+        // Memory at addr+2 is 0x3333, so the CAS mismatches and returns it.
+        assert_eq!(
+            emulate(&mut st, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(st.reg(3), 0x3333);
+        assert_eq!(read_sized(&memory, addr + 2, 1).unwrap(), 0x3333);
+        // Now match and store.
+        st.set_reg(3, 0x3333);
+        let word = enc_cas(1, false, false, 3, 5, 4);
+        st.pc = PC;
+        assert_eq!(
+            emulate(&mut st, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr + 2, 1).unwrap(), 0x7777);
     }
 
     #[test]

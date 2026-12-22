@@ -8,5 +8,7 @@ pub mod state;
 
 mod dynarmic;
 
+#[doc(hidden)]
+pub use dynarmic::test_exclusive_store;
 pub use dynarmic::{ExecError, Executor, Halt};
 pub use state::GuestState;
