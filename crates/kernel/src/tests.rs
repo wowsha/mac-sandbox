@@ -812,11 +812,17 @@ fn mach_port_bookkeeping_traps() {
     let (_, state) = call_mach(
         &mut kernel,
         MACH_PORT_INSERT_RIGHT,
-        &[task, port as u64, port as u64, port as u64],
+        &[task, port as u64, port as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
     );
     assert_eq!(state.x[0], KERN_SUCCESS);
     let (_, state) = call_mach(&mut kernel, MACH_PORT_INSERT_RIGHT, &[task, 0x7777, 0, 0]);
     assert_eq!(state.x[0], KERN_INVALID_NAME);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[task, port as u64, port as u64, 99],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_VALUE);
 
     // port_type reports SEND|RECEIVE for known names.
     let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
@@ -865,10 +871,25 @@ fn mach_port_bookkeeping_traps() {
     );
     assert_eq!(state.x[0], KERN_INVALID_NAME);
 
-    // deallocate releases the allocated name.
+    // deallocate releases one send ref; the receive right remains. Destroying
+    // the receive right removes the name. Unknown names are reported.
     let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
     assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(kernel.ports.is_valid(port));
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, port as u64, MACH_PORT_RIGHT_SEND as u64, (-1i64) as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_RECEIVE);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DESTRUCT, &[task, port as u64, 0, 0]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
     assert!(!kernel.ports.is_valid(port));
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
+    assert_eq!(state.x[0], KERN_INVALID_NAME);
 
     // Wrong task port is rejected.
     let (_, state) = call_mach(&mut kernel, MACH_PORT_ALLOCATE, &[0x999, 1, cell]);
@@ -1794,87 +1815,554 @@ fn os_fault_with_payload_terminates_with_sigsegv_status() {
 }
 
 // ---------------------------------------------------------------------------
-// Mach message stubs and observability
+// Mach IPC: messages, rights, vouchers
 // ---------------------------------------------------------------------------
 
-#[test]
-fn mach_msg_stubs_report_failure_and_decode_requests() {
-    let mut kernel = Kernel::new();
-    let msg = map_scratch(&mut kernel, 0x4000);
-
-    // mach_msg_header_t: bits, size, remote, local, voucher, id.
+#[allow(clippy::too_many_arguments)]
+fn write_header(
+    kernel: &mut Kernel,
+    addr: u64,
+    bits: u32,
+    size: u32,
+    remote: u32,
+    local: u32,
+    voucher: u32,
+    id: i32,
+) {
     let mut header = [0u8; 24];
-    header[0..4].copy_from_slice(&0x0000_0013u32.to_le_bytes());
-    header[4..8].copy_from_slice(&40u32.to_le_bytes());
-    header[8..12].copy_from_slice(&TASK_SELF_PORT.to_le_bytes());
-    header[12..16].copy_from_slice(&0u32.to_le_bytes());
-    header[16..20].copy_from_slice(&0u32.to_le_bytes());
-    header[20..24].copy_from_slice(&4242i32.to_le_bytes());
-    write_guest(&mut kernel, msg, &header);
+    header[0..4].copy_from_slice(&bits.to_le_bytes());
+    header[4..8].copy_from_slice(&size.to_le_bytes());
+    header[8..12].copy_from_slice(&remote.to_le_bytes());
+    header[12..16].copy_from_slice(&local.to_le_bytes());
+    header[16..20].copy_from_slice(&voucher.to_le_bytes());
+    header[20..24].copy_from_slice(&id.to_le_bytes());
+    write_guest(kernel, addr, &header);
+}
 
-    let (_, state) = call_mach(&mut kernel, MACH_MSG_TRAP, &[msg, 0, 40, 0, 0, 0, 0]);
-    assert_eq!(state.x[0], KERN_FAILURE);
-    assert!(!state.carry());
-    assert_eq!(
-        kernel.unimplemented_syscalls().get("mach_msg_trap"),
-        Some(&1)
+#[test]
+fn mach_msg_send_receive_roundtrip_and_errors() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
     );
-    let last = kernel.last_unimplemented().expect("recorded call");
-    assert_eq!(last.kind, TrapKind::Mach);
-    assert_eq!(last.number, 31);
-    assert_eq!(last.args[0], msg);
-    let detail = last.detail.as_deref().unwrap_or("");
-    assert!(detail.contains("remote=0x203"), "detail: {detail}");
-    assert!(detail.contains("id=4242"), "detail: {detail}");
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[task, port as u64, port as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, port as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_SEND_RECEIVE);
 
-    // Second call increments the counter; overwrite trap is separate.
-    let _ = call_mach(&mut kernel, MACH_MSG_TRAP, &[msg, 1, 0, 0, 0, 0, 0]);
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let size = 40u32;
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        port,
+        0,
+        0,
+        4242,
+    );
+    write_guest(&mut kernel, msg + 24, b"body1234");
+
+    // Simple send.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert!(!state.carry());
+
+    // Receive: header ports are swapped on copyout and a trailing format-0
+    // trailer is written when the buffer has room.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG,
+            0,
+            (size + 8) as u64,
+            port as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let rbits = read_u32_guest(&kernel, rcv);
+    assert_eq!(rbits & MACH_MSGH_BITS_REMOTE_MASK, 0);
     assert_eq!(
-        kernel.unimplemented_syscalls().get("mach_msg_trap"),
-        Some(&2)
+        (rbits & MACH_MSGH_BITS_LOCAL_MASK) >> 8,
+        MACH_MSG_TYPE_COPY_SEND
+    );
+    assert_eq!(read_u32_guest(&kernel, rcv + 4), size);
+    assert_eq!(read_u32_guest(&kernel, rcv + 8), 0); // original local port
+    assert_eq!(read_u32_guest(&kernel, rcv + 12), port);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), 4242);
+    assert_eq!(read_bytes_guest(&kernel, rcv + 24, 8), b"body1234");
+    // mach_msg_trailer_t { type = 0, size = 8 }.
+    assert_eq!(read_u32_guest(&kernel, rcv + 40), 0);
+    assert_eq!(read_u32_guest(&kernel, rcv + 44), 8);
+
+    // Invalid destination / memory / size.
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        0x7777,
+        0,
+        0,
+        1,
     );
     let (_, state) = call_mach(
         &mut kernel,
-        MACH_MSG_OVERWRITE_TRAP,
-        &[msg, 1, 40, 128, 0, 0, 0, msg],
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
     );
-    assert_eq!(state.x[0], KERN_FAILURE);
+    assert_eq!(state.x[0], MACH_SEND_INVALID_DEST);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[0, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_INVALID_MEMORY);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, 16, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_SEND_MSG_TOO_SMALL);
+
+    // Empty receive and invalid receive name.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 128, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 128, 0x7777, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_INVALID_NAME);
+
+    // RCV_LARGE leaves a too-large message queued; without it the message is
+    // dropped.
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        port,
+        0,
+        0,
+        77,
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv,
+            MACH_RCV_MSG | MACH_RCV_LARGE,
+            0,
+            16,
+            port as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TOO_LARGE);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), 77);
+
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        port,
+        0,
+        0,
+        78,
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 16, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TOO_LARGE);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, port as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_RCV_TIMED_OUT);
+
+    // mach_msg_overwrite writes the received message into a separate buffer.
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        port,
+        0,
+        0,
+        99,
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let overwrite = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_OVERWRITE_TRAP,
+        &[
+            msg,
+            MACH_RCV_MSG,
+            0,
+            (size + 8) as u64,
+            port as u64,
+            0,
+            0,
+            overwrite,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, overwrite + 20), 99);
+}
+
+#[test]
+fn mach_reply_ports_send_and_receive_roundtrip() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+
+    // mach_reply_port returns a receive-only port; special reply port returns
+    // receive+send.
+    let (_, state) = call_mach(&mut kernel, MACH_REPLY_PORT, &[]);
+    let reply = state.x[0] as u32;
+    assert!(kernel.ports.is_valid(reply));
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, reply as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_RECEIVE);
+
+    let (_, state) = call_mach(&mut kernel, MACH_THREAD_GET_SPECIAL_REPLY_PORT, &[]);
+    let special = state.x[0] as u32;
+    assert!(kernel.ports.is_valid(special));
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, special as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_SEND_RECEIVE);
+
+    // A destination port with receive+send.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let dest = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[task, dest as u64, dest as u64, MACH_MSG_TYPE_MAKE_SEND as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let size = 32u32;
+    let bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8);
+    write_header(&mut kernel, msg, bits, size, dest, reply, 0, 501);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[msg, MACH_SEND_MSG, size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    // Receive on dest; the reply port appears in msgh_remote_port.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, dest as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, rcv + 8), reply);
     assert_eq!(
-        kernel
-            .unimplemented_syscalls()
-            .get("mach_msg_overwrite_trap"),
-        Some(&1)
+        read_u32_guest(&kernel, rcv) & MACH_MSGH_BITS_REMOTE_MASK,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE
     );
 
-    // mach_msg2_trap: 8 packed arguments.
+    // Send a reply to the reply port (the kernel-created send-once right).
+    let reply_buf = map_scratch(&mut kernel, 0x4000);
+    write_header(
+        &mut kernel,
+        reply_buf,
+        MACH_MSG_TYPE_MOVE_SEND_ONCE,
+        32,
+        reply,
+        0,
+        0,
+        502,
+    );
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[reply_buf, MACH_SEND_MSG, 32, 0, 0, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 40, reply as u64, 0, 0],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), 502);
+}
+
+#[test]
+fn mach_construct_vouchers_and_mach_msg2() {
+    let mut kernel = Kernel::new();
+    let task = TASK_SELF_PORT as u64;
+    let cell = map_scratch(&mut kernel, 0x4000);
+
+    // construct with MPO_INSERT_SEND_RIGHT + MPO_QLIMIT.
+    let opts = map_scratch(&mut kernel, 0x4000);
+    write_guest(
+        &mut kernel,
+        opts,
+        &(MPO_INSERT_SEND_RIGHT | MPO_QLIMIT).to_le_bytes(),
+    );
+    write_guest(&mut kernel, opts + 4, &2u32.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_CONSTRUCT,
+        &[task, opts, 0xfeed, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let constructed = read_u32_guest(&kernel, cell);
+    assert!(kernel.ports.is_valid(constructed));
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_TYPE,
+        &[task, constructed as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_SEND_RECEIVE);
+
+    // Port set membership.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_PORT_SET as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let pset = read_u32_guest(&kernel, cell);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_MEMBER,
+        &[task, constructed as u64, pset as u64],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOVE_MEMBER,
+        &[task, constructed as u64, 0],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // host_create_mach_voucher_trap (-70).
+    let recipes = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, recipes, &[0u8; 16]);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_HOST_CREATE_VOUCHER,
+        &[HOST_SELF_PORT as u64, recipes, 16, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let voucher = read_u32_guest(&kernel, cell);
+    assert!(kernel.ports.is_valid(voucher));
+    assert!(kernel.ports.is_voucher(voucher));
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_TYPE, &[task, voucher as u64, cell]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, cell), MACH_PORT_TYPE_SEND);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_MOD_REFS,
+        &[task, voucher as u64, MACH_PORT_RIGHT_SEND as u64, 1],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // Voucher trap validation.
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_HOST_CREATE_VOUCHER,
+        &[0x7777, recipes, 16, cell],
+    );
+    assert_eq!(state.x[0], MACH_SEND_INVALID_DEST);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_HOST_CREATE_VOUCHER,
+        &[HOST_SELF_PORT as u64, recipes, (-1i64) as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_HOST_CREATE_VOUCHER,
+        &[HOST_SELF_PORT as u64, recipes, 6000, cell],
+    );
+    assert_eq!(state.x[0] as i32, MIG_ARRAY_TOO_LARGE);
+
+    // mach_voucher_extract_attr_recipe (-72): synthetic voucher has size 0.
+    let size_cell = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, size_cell, &64u32.to_le_bytes());
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VOUCHER_EXTRACT_ATTR_RECIPE,
+        &[voucher as u64, 7, recipes, size_cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, size_cell), 0);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_VOUCHER_EXTRACT_ATTR_RECIPE,
+        &[0x7777, 7, recipes, size_cell],
+    );
+    assert_eq!(state.x[0], MACH_SEND_INVALID_DEST);
+
+    // mach_msg2_trap normal send using packed header fields.
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let rcv = map_scratch(&mut kernel, 0x4000);
+    let size = 32u32;
+    write_header(
+        &mut kernel,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        size,
+        constructed,
+        0,
+        0,
+        601,
+    );
+    let x2 = ((size as u64) << 32) | u64::from(MACH_MSG_TYPE_COPY_SEND);
+    let x3 = constructed as u64;
+    let x4 = 601u64 << 32;
+    let x5 = (constructed as u64) << 32; // rcv_name = constructed, desc_count 0
+    let x6 = 0u64; // rcv_size
     let (_, state) = call_mach(
         &mut kernel,
         MACH_MSG2_TRAP,
         &[
             msg,
-            0x11,
-            0x0000_0028_0000_0013,
-            0x0000_0000_0000_0203,
-            7,
-            0,
-            0x1000,
+            MACH_SEND_MSG | MACH64_SEND_MQ_CALL,
+            x2,
+            x3,
+            x4,
+            x5,
+            x6,
             0,
         ],
     );
-    assert_eq!(state.x[0], KERN_FAILURE);
-    assert_eq!(
-        kernel.unimplemented_syscalls().get("mach_msg2_trap"),
-        Some(&1)
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, constructed as u64, 0, 0],
     );
-    let last = kernel.last_unimplemented().expect("recorded call");
-    let detail = last.detail.as_deref().unwrap_or("");
-    assert!(detail.contains("options=0x11"), "detail: {detail}");
-    assert!(detail.contains("remote=0x203"), "detail: {detail}");
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, rcv + 20), 601);
 
-    assert_eq!(kernel.unimplemented_total(), 4);
-    let report = kernel.format_unimplemented_report();
-    assert!(report.contains("mach_msg_trap: 2\n"));
-    assert!(report.contains("mach_msg2_trap: 1\n"));
+    // mach_msg2 kobject call id 412 (host_get_special_port) returns a port
+    // descriptor for HOST_PORT.
+    let kbuf = map_scratch(&mut kernel, 0x4000);
+    write_guest(&mut kernel, kbuf, &[0u8; 0x100]);
+    write_guest(&mut kernel, kbuf + 28, &1u8.to_le_bytes()); // NDR int_rep
+    write_guest(&mut kernel, kbuf + 32, &(-1i32).to_le_bytes()); // node
+    write_guest(&mut kernel, kbuf + 36, &1u32.to_le_bytes()); // HOST_PORT
+    let bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8);
+    let x2 = (40u64 << 32) | u64::from(bits);
+    let x3 = u64::from(HOST_SELF_PORT);
+    let x4 = 412u64 << 32;
+    let x6 = 48u64;
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[
+            kbuf,
+            MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL,
+            x2,
+            x3,
+            x4,
+            0,
+            x6,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, kbuf), 0x8000_0012);
+    assert_eq!(read_u32_guest(&kernel, kbuf + 4), 40);
+    assert_eq!(read_i32_guest(&kernel, kbuf + 20), 512);
+    assert_eq!(read_u32_guest(&kernel, kbuf + 24), 1);
+    assert_eq!(read_u32_guest(&kernel, kbuf + 28), HOST_SELF_PORT);
+    assert_eq!(read_u32_guest(&kernel, kbuf + 36), 17u32 << 16);
+
+    // mach_msg2 kobject call id 222 (host_create_mach_voucher).
+    write_guest(&mut kernel, kbuf, &[0u8; 0x100]);
+    let x4 = 222u64 << 32;
+    let x2 = (40u64 << 32) | u64::from(bits);
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[
+            kbuf,
+            MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL,
+            x2,
+            x3,
+            x4,
+            0,
+            x6,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, kbuf + 20), 322);
+    let voucher2 = read_u32_guest(&kernel, kbuf + 28);
+    assert!(kernel.ports.is_voucher(voucher2));
+    assert_eq!(kernel.unimplemented_total(), 0);
 }
 
 #[test]
@@ -1918,7 +2406,6 @@ fn unimplemented_calls_are_counted_with_stable_names() {
             MACH_PORT_GET_ATTRIBUTES,
             "_kernelrpc_mach_port_get_attributes_trap",
         ),
-        (MACH_HOST_CREATE_VOUCHER, "host_create_mach_voucher_trap"),
         (MACH_IOKIT_USER_CLIENT, "iokit_user_client_trap"),
     ] {
         let (_, state) = call_mach(&mut kernel, trap, &[0; 8]);
