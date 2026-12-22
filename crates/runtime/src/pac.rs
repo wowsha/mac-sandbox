@@ -1,9 +1,17 @@
-//! Emulation of the arm64e pointer-authentication and pointer-auth load/store
-//! instructions that the Eden Dynarmic frontend leaves undecoded (its decoder
-//! tables comment out the ARMv8.3 PAuth extension, so reaching one produces an
-//! interpreter fallback).
+//! Emulation of arm64 fallback instructions that the Eden Dynarmic frontend
+//! leaves undecoded: ARMv8.1 LSE atomic memory operations and the arm64e
+//! pointer-authentication and pointer-auth load/store instructions.
 //!
-//! Our model treats pointer signatures as opaque bits that are never checked:
+//! Dynarmic's decoder tables comment out both the ARMv8.1 LSE atomics
+//! (CAS/CASP/LDADD/.../SWP/LDAPR) and the ARMv8.3 PAuth extension, so
+//! reaching either produces an interpreter fallback.
+//!
+//! LSE atomics run on a single guest thread, so acquire/release/sequential
+//! ordering bits decode but need no barriers. All accesses go through
+//! [`GuestMemory`] and fault instead of touching unmapped host memory.
+//!
+//! For PAuth, our model treats pointer signatures as opaque bits that are
+//! never checked:
 //!
 //! * Sign instructions (`PACIA`/`PACDA`/`PAC*` hint forms and `PACGA`) are
 //!   no-ops on pointer registers: a plain address stays plain.
@@ -39,6 +47,7 @@ const CODE_PTR_MASK: u64 = 0x0080_7FFF_FFFF_FFFF;
 const DATA_PTR_MASK: u64 = 0xFF80_7FFF_FFFF_FFFF;
 
 /// Result of emulating one fallback instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmulateOutcome {
     Emulated,
     MemoryFault(u64),
@@ -150,38 +159,109 @@ fn sign_extend(value: u64, size: u32) -> i64 {
     ((value << shift) as i64) >> shift
 }
 
+fn base_addr(state: &GuestState, n: u8) -> u64 {
+    if n == 31 { state.sp } else { state.reg(n) }
+}
+
 fn emulate_inner(
     state: &mut GuestState,
     memory: &mut GuestMemory,
     word: u32,
 ) -> Result<&'static str, EmulateOutcome> {
-    // --- LSE atomic memory operations (LDADD/LDCLR/.../SWP/LDAPR) ----------
-    // Encoding: size | 111000 | A | R | 1 | Rs | opc[4] | 0 | 0 | Rn | Rt.
-    // LDAPR shares the space with opc = 1100 (bits 15..12).  Bits 11..10 are
-    // zero for both RMW and LDAPR, which distinguishes them from LDRAA (whose
-    // bit 10 is fixed to 1).
+    // --- ARMv8.1 LSE atomic memory operations ------------------------------
+    // Encodings (A = acquire in bit 22, R = release in bit 15; both are
+    // no-ops with a single guest thread but must decode):
+    //   CAS/CASP: size | 001000 | 1 | A | 1 | Rs | R | 11111 | Rn | Rt
+    //             size=00/01 are CASB/CASH (bit 31=0), 10/11 are CAS W/X,
+    //             and bit 23 distinguishes CAS (1) from CASP (0).
+    //   LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP/LDAPR:
+    //             size | 111000 | A | R | 1 | Rs | opc | 0 | 0 | Rn | Rt
+    //             opc = 0..7 RMW operations, 8 = SWP, 12 = LDAPR.
+
+    // CASB/CASH/CAS W/CAS X (bit 23 set, bits 29:24 = 001000).
+    let cas_size = if (word & 0xbfa0_7c00) == 0x88a0_7c00 {
+        // CAS W (z=0) / CAS X (z=1): bit 30 selects W/X with bit 31 fixed.
+        Some(2 + ((word >> 30) & 1))
+    } else if (word & 0xbfa0_7c00) == 0x08a0_7c00 {
+        // CASB (bit 30=0) / CASH (bit 30=1).
+        Some((word >> 30) & 1)
+    } else {
+        None
+    };
+    if let Some(size) = cas_size {
+        let rs = ((word >> 16) & 31) as u8;
+        let rn = ((word >> 5) & 31) as u8;
+        let t = (word & 31) as u8;
+        let addr = base_addr(state, rn);
+        let mask = mask_for(size);
+        let compare = state.reg(rs) & mask;
+        let new_value = state.reg(t) & mask;
+        let old = read_sized(memory, addr, size)? & mask;
+        if old == compare {
+            write_sized(memory, addr, size, new_value)?;
+        }
+        state.set_reg(rs, old);
+        state.pc = state.pc.wrapping_add(4);
+        return Ok("CAS");
+    }
+
+    // CASP (bit 23 clear): compare/store a pair of registers. z=0 uses a pair
+    // of 32-bit W registers and a 64-bit memory pair; z=1 uses two 64-bit
+    // register pairs and 128-bit memory. Rs and Rt must be even.
+    if (word & 0xbfa0_7c00) == 0x0820_7c00 {
+        let pair64 = (word >> 30) & 1 != 0;
+        let size = if pair64 { 3 } else { 2 };
+        let rs = ((word >> 16) & 31) as u8;
+        let rn = ((word >> 5) & 31) as u8;
+        let t = (word & 31) as u8;
+        if rs & 1 != 0 || t & 1 != 0 {
+            return Err(EmulateOutcome::Unsupported);
+        }
+        let width_bytes = if pair64 { 8u64 } else { 4u64 };
+        let mask = mask_for(size);
+        let addr = base_addr(state, rn);
+        let second_addr = addr.wrapping_add(width_bytes);
+        let old_lo = read_sized(memory, addr, size)? & mask;
+        let old_hi = read_sized(memory, second_addr, size)? & mask;
+        let cmp_lo = state.reg(rs) & mask;
+        let cmp_hi = state.reg(rs + 1) & mask;
+        let new_lo = state.reg(t) & mask;
+        let new_hi = state.reg(t + 1) & mask;
+        if old_lo == cmp_lo && old_hi == cmp_hi {
+            write_sized(memory, addr, size, new_lo)?;
+            write_sized(memory, second_addr, size, new_hi)?;
+        }
+        state.set_reg(rs, old_lo);
+        state.set_reg(rs + 1, old_hi);
+        state.pc = state.pc.wrapping_add(4);
+        return Ok(if pair64 { "CASP" } else { "CASP (W)" });
+    }
+
+    // Atomic RMW operations, SWP, and LDAPR.
     if (word & 0x3f20_0c00) == 0x3820_0000 {
         let size = (word >> 30) & 3;
-        let rs = (word >> 16) & 31;
+        let rs = ((word >> 16) & 31) as u8;
         let opc = (word >> 12) & 0xf;
-        let n = (word >> 5) & 31;
-        let t = word & 31;
-        let addr = if n == 31 {
-            state.sp
-        } else {
-            state.reg(n as u8)
-        };
+        let n = ((word >> 5) & 31) as u8;
+        let t = (word & 31) as u8;
+        let addr = base_addr(state, n);
+
         if opc == 0xc {
-            // LDAPR (and byte/halfword forms)
-            let value = read_sized(memory, addr, size)?;
-            if t != 31 {
-                state.set_reg(t as u8, value);
+            // LDAPR{<B/H>}: ordered load; requires Rs field = 11111.
+            if (word & 0x3fff_fc00) != 0x38bf_c000 {
+                return Err(EmulateOutcome::Unsupported);
             }
+            let value = read_sized(memory, addr, size)?;
+            state.set_reg(t, value);
             state.pc = state.pc.wrapping_add(4);
             return Ok("LDAPR");
         }
+        if !(0x0..=0x8).contains(&opc) {
+            return Err(EmulateOutcome::Unsupported);
+        }
+
         let mask = mask_for(size);
-        let operand = state.reg(rs as u8) & mask;
+        let operand = state.reg(rs) & mask;
         let old = read_sized(memory, addr, size)? & mask;
         let new_value = match opc {
             0x0 => old.wrapping_add(operand),
@@ -204,49 +284,15 @@ fn emulate_inner(
             }
             0x6 => old.max(operand),
             0x7 => old.min(operand),
-            0x8 => operand,
-            _ => return Err(EmulateOutcome::Unsupported),
+            0x8 => operand, // SWP: store Rs, return old in Rt.
+            _ => unreachable!(),
         } & mask;
         write_sized(memory, addr, size, new_value)?;
-        if t != 31 {
-            state.set_reg(t as u8, old);
-        }
+        state.set_reg(t, old);
         state.pc = state.pc.wrapping_add(4);
-        return Ok("atomic RMW");
+        return Ok(if opc == 0x8 { "SWP" } else { "atomic RMW" });
     }
 
-    // --- LSE compare-and-swap (CAS/CASB/CASH) ------------------------------
-    let cas_size = if matches(word, "1z0010001L1sssssp11111nnnnnttttt") {
-        Some(if (word >> 30) & 1 == 0 { 2 } else { 3 })
-    } else if matches(word, "000010001L1sssssp11111nnnnnttttt") {
-        Some(0)
-    } else if matches(word, "010010001L1sssssp11111nnnnnttttt") {
-        Some(1)
-    } else {
-        None
-    };
-    if let Some(size) = cas_size {
-        let rs = (word >> 16) & 31;
-        let n = (word >> 5) & 31;
-        let t = word & 31;
-        let addr = if n == 31 {
-            state.sp
-        } else {
-            state.reg(n as u8)
-        };
-        let mask = mask_for(size);
-        let compare = state.reg(rs as u8) & mask;
-        let new_value = state.reg(t as u8) & mask;
-        let old = read_sized(memory, addr, size)? & mask;
-        if old == compare {
-            write_sized(memory, addr, size, new_value)?;
-        }
-        if rs != 31 {
-            state.set_reg(rs as u8, old);
-        }
-        state.pc = state.pc.wrapping_add(4);
-        return Ok("CAS");
-    }
     // --- LDRAA / LDRAB -----------------------------------------------------
     if matches(word, "11111000MS1iiiiiiiiiW1nnnnnttttt") {
         let m = (word >> 23) & 1 != 0;
@@ -386,4 +432,730 @@ fn emulate_inner(
     }
 
     Err(EmulateOutcome::Unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use macsandbox_arch::GuestState;
+    use macsandbox_kernel::GuestMemory;
+
+    const PC: u64 = 0x1_0000_0000;
+
+    fn test_memory() -> (GuestMemory, u64) {
+        let mut memory = GuestMemory::new();
+        let base = memory.map_anon(0x4000, 0).expect("map test page");
+        (memory, base)
+    }
+
+    fn enc_rmw(size: u32, opc: u32, acquire: bool, release: bool, rs: u8, rn: u8, rt: u8) -> u32 {
+        (size << 30)
+            | (0b111000 << 24)
+            | ((acquire as u32) << 23)
+            | ((release as u32) << 22)
+            | (1 << 21)
+            | ((rs as u32) << 16)
+            | ((opc & 0xf) << 12)
+            | ((rn as u32) << 5)
+            | (rt as u32)
+    }
+
+    fn enc_cas(size: u32, acquire: bool, release: bool, rs: u8, rn: u8, rt: u8) -> u32 {
+        (size << 30)
+            | (0b001000 << 24)
+            | (1 << 23)
+            | ((acquire as u32) << 22)
+            | (1 << 21)
+            | ((rs as u32) << 16)
+            | ((release as u32) << 15)
+            | (0b11111 << 10)
+            | ((rn as u32) << 5)
+            | (rt as u32)
+    }
+
+    fn enc_casp(pair64: bool, acquire: bool, release: bool, rs: u8, rn: u8, rt: u8) -> u32 {
+        ((pair64 as u32) << 30)
+            | (0b001000 << 24)
+            | ((acquire as u32) << 22)
+            | (1 << 21)
+            | ((rs as u32) << 16)
+            | ((release as u32) << 15)
+            | (0b11111 << 10)
+            | ((rn as u32) << 5)
+            | (rt as u32)
+    }
+
+    fn enc_ldapr(size: u32, rn: u8, rt: u8) -> u32 {
+        (size << 30)
+            | (0b111000 << 24)
+            | (1 << 23)
+            | (1 << 21)
+            | (0b11111 << 16)
+            | (0b1100 << 12)
+            | ((rn as u32) << 5)
+            | (rt as u32)
+    }
+
+    fn ref_rmw(opc: u32, old: u64, operand: u64, size: u32) -> u64 {
+        let mask = mask_for(size);
+        let old = old & mask;
+        let operand = operand & mask;
+        let bits = 8u32 << size;
+        let sext = |value: u64| -> i64 {
+            if bits == 64 {
+                value as i64
+            } else if value & (1u64 << (bits - 1)) != 0 {
+                (value | !mask) as i64
+            } else {
+                value as i64
+            }
+        };
+        let result = match opc {
+            0x0 => old.wrapping_add(operand),
+            0x1 => old & !operand,
+            0x2 => old ^ operand,
+            0x3 => old | operand,
+            0x4 => {
+                if sext(old) >= sext(operand) {
+                    old
+                } else {
+                    operand
+                }
+            }
+            0x5 => {
+                if sext(old) <= sext(operand) {
+                    old
+                } else {
+                    operand
+                }
+            }
+            0x6 => old.max(operand),
+            0x7 => old.min(operand),
+            0x8 => operand,
+            _ => panic!("bad ref opc"),
+        };
+        result & mask
+    }
+
+    #[test]
+    fn cas_all_sizes_and_orders() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        let target = 0x0123_4567_89ab_cdefu64;
+        let other = 0xfedc_ba98_7654_3210u64;
+        let replacement = 0xa5a5_5a5a_dead_beefu64;
+
+        for size in 0..=3 {
+            let mask = mask_for(size);
+            let old = target & mask;
+            let new = replacement & mask;
+            let other = other & mask;
+
+            for &acquire in &[false, true] {
+                for &release in &[false, true] {
+                    let word = enc_cas(size, acquire, release, 3, 5, 4);
+
+                    // Match: store Rt, return old memory in Rs (zero-extended).
+                    write_sized(&mut memory, addr, size, old).unwrap();
+                    let mut state = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    state.set_reg(5, addr);
+                    state.set_reg(3, old | !mask);
+                    state.set_reg(4, new | !mask);
+                    assert_eq!(
+                        emulate(&mut state, &mut memory, word),
+                        EmulateOutcome::Emulated,
+                        "size={size} acquire={acquire} release={release}"
+                    );
+                    assert_eq!(read_sized(&memory, addr, size).unwrap(), new);
+                    assert_eq!(state.reg(3), old, "size={size}: old zero-extended into Rs");
+                    assert_eq!(state.reg(4), new | !mask, "Rt must not be written");
+                    assert_eq!(state.pc, PC + 4);
+
+                    // Mismatch: memory unchanged, old memory still returned in Rs.
+                    write_sized(&mut memory, addr, size, other).unwrap();
+                    let mut state = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    state.set_reg(5, addr);
+                    state.set_reg(3, old | !mask);
+                    state.set_reg(4, new | !mask);
+                    assert_eq!(
+                        emulate(&mut state, &mut memory, word),
+                        EmulateOutcome::Emulated
+                    );
+                    assert_eq!(read_sized(&memory, addr, size).unwrap(), other);
+                    assert_eq!(
+                        state.reg(3),
+                        other,
+                        "size={size}: failure returns old zero-extended"
+                    );
+                    assert_eq!(state.reg(4), new | !mask);
+                    assert_eq!(state.pc, PC + 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cas_sp_and_register_31_aliases() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        // Rn=31 reads SP as the base address.
+        write_sized(&mut memory, addr, 2, 0x1111_2222).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            sp: addr,
+            ..Default::default()
+        };
+        state.set_reg(3, 0x1111_2222);
+        state.set_reg(4, 0x3333_4444);
+        let word = enc_cas(2, false, false, 3, 31, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 2).unwrap(), 0x3333_4444);
+        assert_eq!(state.reg(3), 0x1111_2222);
+        assert_eq!(state.sp, addr);
+
+        // Rt=31 stores zero (and still returns old in Rs).
+        write_sized(&mut memory, addr, 3, 0x0102_0304_0506_0708).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+        state.set_reg(3, 0x0102_0304_0506_0708);
+        let word = enc_cas(3, true, true, 3, 5, 31);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 3).unwrap(), 0);
+        assert_eq!(state.reg(3), 0x0102_0304_0506_0708);
+
+        // Rs=31 compares against zero and discards the old value.
+        write_sized(&mut memory, addr, 2, 0).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+        state.set_reg(4, 0xdead_beef);
+        let word = enc_cas(2, false, false, 31, 5, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 2).unwrap(), 0xdead_beef);
+        assert_eq!(state.pc, PC + 4);
+
+        // Rs=31 mismatch leaves memory untouched.
+        write_sized(&mut memory, addr, 2, 0x1234_5678).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+        state.set_reg(4, 0xdead_beef);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 2).unwrap(), 0x1234_5678);
+    }
+
+    #[test]
+    fn casp_w_and_x_pairs_all_orders() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        for &pair64 in &[false, true] {
+            let (size, width) = if pair64 { (3, 8u64) } else { (2, 4u64) };
+            let mask = mask_for(size);
+            let old_lo = 0x0123_4567_89ab_cdef & mask;
+            let old_hi = 0xfedc_ba98_7654_3210 & mask;
+            let new_lo = 0x1111_2222_3333_4444 & mask;
+            let new_hi = 0xaaaa_bbbb_cccc_dddd & mask;
+
+            for &acquire in &[false, true] {
+                for &release in &[false, true] {
+                    let word = enc_casp(pair64, acquire, release, 6, 9, 2);
+
+                    // Equal pair: store Rt pair, return old pair in Rs pair.
+                    write_sized(&mut memory, addr, size, old_lo).unwrap();
+                    write_sized(&mut memory, addr + width, size, old_hi).unwrap();
+                    let mut state = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    state.set_reg(9, addr);
+                    state.set_reg(6, old_lo | !mask);
+                    state.set_reg(7, old_hi | !mask);
+                    state.set_reg(2, new_lo | !mask);
+                    state.set_reg(3, new_hi | !mask);
+                    assert_eq!(
+                        emulate(&mut state, &mut memory, word),
+                        EmulateOutcome::Emulated,
+                        "pair64={pair64} acquire={acquire} release={release}"
+                    );
+                    assert_eq!(read_sized(&memory, addr, size).unwrap(), new_lo);
+                    assert_eq!(read_sized(&memory, addr + width, size).unwrap(), new_hi);
+                    assert_eq!(
+                        state.reg(6),
+                        old_lo,
+                        "pair64={pair64}: old low zero-extended"
+                    );
+                    assert_eq!(
+                        state.reg(7),
+                        old_hi,
+                        "pair64={pair64}: old high zero-extended"
+                    );
+                    assert_eq!(state.reg(2), new_lo | !mask);
+                    assert_eq!(state.reg(3), new_hi | !mask);
+                    assert_eq!(state.pc, PC + 4);
+
+                    // Differing high word: no store, old pair returned in Rs pair.
+                    let other_hi = old_hi ^ 1;
+                    write_sized(&mut memory, addr, size, old_lo).unwrap();
+                    write_sized(&mut memory, addr + width, size, other_hi).unwrap();
+                    let mut state = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    state.set_reg(9, addr);
+                    state.set_reg(6, old_lo | !mask);
+                    state.set_reg(7, old_hi | !mask);
+                    state.set_reg(2, new_lo | !mask);
+                    state.set_reg(3, new_hi | !mask);
+                    assert_eq!(
+                        emulate(&mut state, &mut memory, word),
+                        EmulateOutcome::Emulated
+                    );
+                    assert_eq!(read_sized(&memory, addr, size).unwrap(), old_lo);
+                    assert_eq!(read_sized(&memory, addr + width, size).unwrap(), other_hi);
+                    assert_eq!(state.reg(6), old_lo);
+                    assert_eq!(state.reg(7), other_hi);
+                    assert_eq!(state.reg(2), new_lo | !mask);
+                    assert_eq!(state.reg(3), new_hi | !mask);
+                    assert_eq!(state.pc, PC + 4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn casp_odd_registers_are_unsupported() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        write_sized(&mut memory, addr, 3, 0).unwrap();
+        write_sized(&mut memory, addr + 8, 3, 0).unwrap();
+
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(9, addr);
+        for word in [
+            enc_casp(true, false, false, 3, 9, 2),
+            enc_casp(true, false, false, 2, 9, 3),
+            enc_casp(false, false, false, 7, 9, 4),
+            enc_casp(false, false, false, 4, 9, 7),
+        ] {
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Unsupported
+            );
+            assert_eq!(state.pc, PC);
+        }
+    }
+
+    #[test]
+    fn real_libsystem_casp_encoding_decodes() {
+        // 0x48387ec0 is CASP X24, X25, X0, X1, [X22].
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        let old_lo = 0x1111_2222_3333_4444u64;
+        let old_hi = 0x5555_6666_7777_8888u64;
+        let new_lo = 0x9999_aaaa_bbbb_ccccu64;
+        let new_hi = 0xdddd_eeee_ffff_0000u64;
+
+        write_sized(&mut memory, addr, 3, old_lo).unwrap();
+        write_sized(&mut memory, addr + 8, 3, old_hi).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(22, addr);
+        state.set_reg(24, old_lo);
+        state.set_reg(25, old_hi);
+        state.set_reg(0, new_lo);
+        state.set_reg(1, new_hi);
+        assert_eq!(
+            emulate(&mut state, &mut memory, 0x4838_7ec0),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 3).unwrap(), new_lo);
+        assert_eq!(read_sized(&memory, addr + 8, 3).unwrap(), new_hi);
+        assert_eq!(state.reg(24), old_lo);
+        assert_eq!(state.reg(25), old_hi);
+        assert_eq!(state.pc, PC + 4);
+    }
+
+    #[test]
+    fn rmw_all_ops_sizes_and_orders() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        for size in 0..=3 {
+            let mask = mask_for(size);
+            let bits = 8u32 << size;
+            let sign_bit = 1u64 << (bits - 1);
+            let vectors = [
+                (mask, 1),
+                (1, mask),
+                (sign_bit, 0),
+                (sign_bit, sign_bit - 1),
+                (0xa5a5_a5a5_a5a5_a5a5 & mask, 0x5a5a_5a5a_5a5a_5a5a & mask),
+            ];
+
+            for opc in 0..=7 {
+                for order in 0..4 {
+                    let acquire = order & 1 != 0;
+                    let release = order & 2 != 0;
+                    let word = enc_rmw(size, opc, acquire, release, 11, 13, 14);
+                    for (old_full, operand_full) in vectors {
+                        let old = old_full & mask;
+                        let operand = operand_full & mask;
+                        write_sized(&mut memory, addr, size, old).unwrap();
+                        let mut state = GuestState {
+                            pc: PC,
+                            ..Default::default()
+                        };
+                        state.set_reg(13, addr);
+                        state.set_reg(11, operand_full);
+                        assert_eq!(
+                            emulate(&mut state, &mut memory, word),
+                            EmulateOutcome::Emulated,
+                            "size={size} opc={opc} order={order}"
+                        );
+                        let expected = ref_rmw(opc, old, operand, size);
+                        assert_eq!(
+                            read_sized(&memory, addr, size).unwrap(),
+                            expected,
+                            "size={size} opc={opc} old={old:#x} operand={operand:#x}"
+                        );
+                        assert_eq!(
+                            state.reg(14),
+                            old,
+                            "size={size} opc={opc}: Rt gets zero-extended old"
+                        );
+                        assert_eq!(state.pc, PC + 4);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn swp_all_sizes_and_orders() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        for size in 0..=3 {
+            let mask = mask_for(size);
+            let old = 0x0123_4567_89ab_cdef & mask;
+            let new = 0xfedc_ba98_7654_3210 & mask;
+            for order in 0..4 {
+                let acquire = order & 1 != 0;
+                let release = order & 2 != 0;
+                let word = enc_rmw(size, 0x8, acquire, release, 5, 6, 7);
+                write_sized(&mut memory, addr, size, old).unwrap();
+                let mut state = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                state.set_reg(6, addr);
+                state.set_reg(5, new | !mask);
+                assert_eq!(
+                    emulate(&mut state, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "size={size} order={order}"
+                );
+                assert_eq!(read_sized(&memory, addr, size).unwrap(), new);
+                assert_eq!(state.reg(7), old, "size={size}: old zero-extended");
+                assert_eq!(state.reg(5), new | !mask);
+                assert_eq!(state.pc, PC + 4);
+
+                // Rt=31 discards the old value and still performs the store.
+                write_sized(&mut memory, addr, size, old).unwrap();
+                let word = enc_rmw(size, 0x8, acquire, release, 5, 6, 31);
+                let mut state = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                state.set_reg(6, addr);
+                state.set_reg(5, new | !mask);
+                assert_eq!(
+                    emulate(&mut state, &mut memory, word),
+                    EmulateOutcome::Emulated
+                );
+                assert_eq!(read_sized(&memory, addr, size).unwrap(), new);
+                assert_eq!(state.pc, PC + 4);
+            }
+        }
+    }
+
+    #[test]
+    fn rmw_sp_and_register_31_aliases() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        // Rn=31 uses SP; Rs=31 supplies zero; Rt=31 discards old (STADD).
+        write_sized(&mut memory, addr, 2, 0xffff_fff0).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            sp: addr,
+            ..Default::default()
+        };
+        let word = enc_rmw(2, 0x0, false, false, 31, 31, 31);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 2).unwrap(), 0xffff_fff0);
+        assert_eq!(state.pc, PC + 4);
+
+        // SWP with Rs=31 stores zero.
+        write_sized(&mut memory, addr, 3, 0x0102_0304_0506_0708).unwrap();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+        state.set_reg(7, 0xdead_beef_cafe_babe);
+        let word = enc_rmw(3, 0x8, false, false, 31, 5, 7);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(read_sized(&memory, addr, 3).unwrap(), 0);
+        assert_eq!(state.reg(7), 0x0102_0304_0506_0708);
+    }
+
+    #[test]
+    fn rmw_rt31_aliases_all_ops_and_sizes() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        for size in 0..=3 {
+            let mask = mask_for(size);
+            let old = 0x1357_9bdf_2468_ace0 & mask;
+            let operand = 0x0f0f_0f0f_f0f0_f0f0 & mask;
+            for opc in 0..=8 {
+                write_sized(&mut memory, addr, size, old).unwrap();
+                let mut state = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                state.set_reg(6, addr);
+                state.set_reg(5, operand);
+                let word = enc_rmw(size, opc, false, false, 5, 6, 31);
+                assert_eq!(
+                    emulate(&mut state, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "size={size} opc={opc}"
+                );
+                assert_eq!(
+                    read_sized(&memory, addr, size).unwrap(),
+                    ref_rmw(opc, old, operand, size)
+                );
+                assert_eq!(state.pc, PC + 4);
+            }
+        }
+    }
+
+    #[test]
+    fn ldapr_all_sizes() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        let value = 0x0123_4567_89ab_cdefu64;
+
+        for size in 0..=3 {
+            let mask = mask_for(size);
+            let expected = value & mask;
+            // Put 0xff sentinels after the addressed value to catch over-reads.
+            assert!(
+                memory.write_bytes(addr, &[0xffu8; 16]),
+                "seed sentinel bytes"
+            );
+            write_sized(&mut memory, addr, size, expected).unwrap();
+
+            let word = enc_ldapr(size, 5, 4);
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr);
+            state.set_reg(4, 0xdead_beef_dead_beef);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "LDAPR size={size}"
+            );
+            assert_eq!(state.reg(4), expected, "size={size}: zero-extended load");
+            assert_eq!(state.pc, PC + 4);
+
+            // Rt=31 discards the loaded value.
+            let word = enc_ldapr(size, 5, 31);
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr);
+            state.set_reg(4, 0x1234_5678_9abc_def0);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(4), 0x1234_5678_9abc_def0);
+            assert_eq!(state.pc, PC + 4);
+
+            // Rn=31 uses SP.
+            let word = enc_ldapr(size, 31, 4);
+            let mut state = GuestState {
+                pc: PC,
+                sp: addr,
+                ..Default::default()
+            };
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(4), expected);
+        }
+    }
+
+    #[test]
+    fn malformed_lse_reserved_opcodes_are_unsupported() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+
+        // LDAPR-shaped opcode with Rs != 11111 is unallocated.
+        for size in 0..=3 {
+            let word = enc_rmw(size, 0xc, false, false, 0, 5, 4);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Unsupported
+            );
+            assert_eq!(state.pc, PC);
+        }
+        // Reserved opcode values in the atomic RMW space.
+        for opc in [0x9, 0xa, 0xb, 0xd, 0xe, 0xf] {
+            let word = enc_rmw(2, opc, false, false, 1, 5, 2);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Unsupported
+            );
+            assert_eq!(state.pc, PC);
+        }
+    }
+
+    #[test]
+    fn lse_memory_faults_are_reported_without_panicking() {
+        let mut memory = GuestMemory::new(); // Nothing mapped at address 0.
+        let addr = 0x40u64;
+
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, addr);
+
+        // CAS
+        let word = enc_cas(2, false, false, 3, 5, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        assert_eq!(state.pc, PC);
+
+        // Atomic RMW
+        let word = enc_rmw(3, 0x0, false, false, 1, 5, 2);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        assert_eq!(state.pc, PC);
+
+        // LDAPR
+        let word = enc_ldapr(2, 5, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        assert_eq!(state.pc, PC);
+
+        // CASP: first access faults.
+        let word = enc_casp(true, false, false, 2, 5, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+
+        // CASP: second half crosses the end of the mapping.
+        let (mut memory, base) = test_memory();
+        for &pair64 in &[false, true] {
+            let width = if pair64 { 8u64 } else { 4u64 };
+            let cross = base + 0x4000 - width;
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(9, cross);
+            let word = enc_casp(pair64, false, false, 2, 9, 4);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::MemoryFault(cross + width),
+                "pair64={pair64}"
+            );
+            assert_eq!(state.pc, PC);
+        }
+
+        // Address arithmetic wrapping past the top of the address space does
+        // not panic; the wrapped second half is simply unmapped.
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(9, u64::MAX - 3);
+        let word = enc_casp(false, false, false, 2, 9, 4);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(u64::MAX - 3)
+        );
+    }
+
+    #[test]
+    fn non_lse_words_are_unchanged_unsupported() {
+        let (mut memory, _) = test_memory();
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        assert_eq!(
+            emulate(&mut state, &mut memory, 0x0000_0000),
+            EmulateOutcome::Unsupported
+        );
+        assert_eq!(state.pc, PC);
+    }
 }
