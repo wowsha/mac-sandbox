@@ -279,11 +279,18 @@ pub const KERN_NO_SPACE: u64 = 3;
 pub const KERN_INVALID_ARGUMENT: u64 = 4;
 pub const KERN_FAILURE: u64 = 5;
 pub const KERN_RESOURCE_SHORTAGE: u64 = 6;
+pub const KERN_ALREADY_IN_SET: u64 = 11;
+pub const KERN_NOT_IN_SET: u64 = 12;
+pub const KERN_NAME_EXISTS: u64 = 13;
 pub const KERN_ABORTED: u64 = 14;
 pub const KERN_INVALID_NAME: u64 = 15;
 pub const KERN_INVALID_TASK: u64 = 16;
 pub const KERN_INVALID_RIGHT: u64 = 17;
 pub const KERN_INVALID_VALUE: u64 = 18;
+pub const KERN_UREFS_OVERFLOW: u64 = 19;
+pub const KERN_INVALID_CAPABILITY: u64 = 20;
+pub const KERN_RIGHT_EXISTS: u64 = 21;
+pub const KERN_NOT_SUPPORTED: u64 = 46;
 
 /// Human-readable name for a `kern_return_t` value (for tracing only).
 pub fn kern_return_name(kr: u64) -> &'static str {
@@ -295,11 +302,18 @@ pub fn kern_return_name(kr: u64) -> &'static str {
         KERN_INVALID_ARGUMENT => "KERN_INVALID_ARGUMENT",
         KERN_FAILURE => "KERN_FAILURE",
         KERN_RESOURCE_SHORTAGE => "KERN_RESOURCE_SHORTAGE",
+        KERN_ALREADY_IN_SET => "KERN_ALREADY_IN_SET",
+        KERN_NOT_IN_SET => "KERN_NOT_IN_SET",
+        KERN_NAME_EXISTS => "KERN_NAME_EXISTS",
         KERN_ABORTED => "KERN_ABORTED",
         KERN_INVALID_NAME => "KERN_INVALID_NAME",
         KERN_INVALID_TASK => "KERN_INVALID_TASK",
         KERN_INVALID_RIGHT => "KERN_INVALID_RIGHT",
         KERN_INVALID_VALUE => "KERN_INVALID_VALUE",
+        KERN_UREFS_OVERFLOW => "KERN_UREFS_OVERFLOW",
+        KERN_INVALID_CAPABILITY => "KERN_INVALID_CAPABILITY",
+        KERN_RIGHT_EXISTS => "KERN_RIGHT_EXISTS",
+        KERN_NOT_SUPPORTED => "KERN_NOT_SUPPORTED",
         _ => "?",
     }
 }
@@ -357,7 +371,129 @@ pub const MACH_PORT_RIGHT_NUMBER: u32 = 6;
 
 pub const MACH_PORT_TYPE_SEND: u32 = 1 << 16;
 pub const MACH_PORT_TYPE_RECEIVE: u32 = 1 << 17;
+pub const MACH_PORT_TYPE_SEND_ONCE: u32 = 1 << 18;
+pub const MACH_PORT_TYPE_PORT_SET: u32 = 1 << 19;
+pub const MACH_PORT_TYPE_DEAD_NAME: u32 = 1 << 20;
 pub const MACH_PORT_TYPE_SEND_RECEIVE: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE;
+
+pub const MACH_PORT_QLIMIT_ZERO: u32 = 0;
+pub const MACH_PORT_QLIMIT_DEFAULT: u32 = 5;
+pub const MACH_PORT_QLIMIT_MAX: u32 = 1024;
+
+/// `mach_port_construct` option flags (osfmk/mach/port.h).
+pub const MPO_CONTEXT_AS_GUARD: u32 = 0x01;
+pub const MPO_QLIMIT: u32 = 0x02;
+pub const MPO_TEMPOWNER: u32 = 0x04;
+pub const MPO_IMPORTANCE_RECEIVER: u32 = 0x08;
+pub const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
+pub const MPO_STRICT: u32 = 0x20;
+pub const MPO_DENAP_RECEIVER: u32 = 0x40;
+pub const MPO_IMMOVABLE_RECEIVE: u32 = 0x80;
+pub const MPO_FILTER_MSG: u32 = 0x100;
+pub const MPO_TG_BLOCK_TRACKING: u32 = 0x200;
+pub const MPO_REPLY_PORT: u32 = 0x1000;
+pub const MPO_PROVISIONAL_REPLY_PORT: u32 = 0x4000;
+pub const MPO_ENFORCE_REPLY_PORT_SEMANTICS: u32 = 0x2000;
+
+// ---------------------------------------------------------------------------
+// Mach messages (osfmk/mach/message.h)
+// ---------------------------------------------------------------------------
+
+pub const MACH_MSG_TYPE_MOVE_RECEIVE: u32 = 16;
+pub const MACH_MSG_TYPE_MOVE_SEND: u32 = 17;
+pub const MACH_MSG_TYPE_MOVE_SEND_ONCE: u32 = 18;
+pub const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
+pub const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
+pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u32 = 21;
+
+pub const MACH_MSGH_BITS_REMOTE_MASK: u32 = 0x0000_001f;
+pub const MACH_MSGH_BITS_LOCAL_MASK: u32 = 0x0000_1f00;
+pub const MACH_MSGH_BITS_VOUCHER_MASK: u32 = 0x001f_0000;
+pub const MACH_MSGH_BITS_PORTS_MASK: u32 =
+    MACH_MSGH_BITS_REMOTE_MASK | MACH_MSGH_BITS_LOCAL_MASK | MACH_MSGH_BITS_VOUCHER_MASK;
+pub const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
+
+pub const MACH_MSG_TIMEOUT_NONE: u32 = 0;
+
+pub const MACH_MSG_OPTION_NONE: u64 = 0;
+pub const MACH_SEND_MSG: u64 = 0x0000_0001;
+pub const MACH_RCV_MSG: u64 = 0x0000_0002;
+pub const MACH_RCV_LARGE: u64 = 0x0000_0004;
+pub const MACH_RCV_LARGE_IDENTITY: u64 = 0x0000_0008;
+pub const MACH_SEND_TIMEOUT: u64 = 0x0000_0010;
+pub const MACH_SEND_OVERRIDE: u64 = 0x0000_0020;
+pub const MACH_SEND_INTERRUPT: u64 = 0x0000_0040;
+pub const MACH_SEND_NOTIFY: u64 = 0x0000_0080;
+pub const MACH_SEND_ALWAYS: u64 = 0x0001_0000;
+pub const MACH_SEND_TRAILER: u64 = 0x0002_0000;
+pub const MACH_SEND_NOIMPORTANCE: u64 = 0x0004_0000;
+pub const MACH_SEND_IMPORTANCE: u64 = 0x0008_0000;
+pub const MACH_SEND_SYNC_OVERRIDE: u64 = 0x0010_0000;
+pub const MACH_SEND_PROPAGATE_QOS: u64 = 0x0020_0000;
+pub const MACH_SEND_KERNEL: u64 = 0x0040_0000;
+pub const MACH_SEND_SYNC_BOOTSTRAP_CHECKIN: u64 = 0x0080_0000;
+pub const MACH_RCV_TIMEOUT: u64 = 0x0000_0100;
+pub const MACH_MSG_STRICT_REPLY: u64 = 0x0000_0200;
+pub const MACH_RCV_INTERRUPT: u64 = 0x0000_0400;
+pub const MACH_RCV_VOUCHER: u64 = 0x0000_0800;
+pub const MACH_RCV_GUARDED_DESC: u64 = 0x0000_1000;
+pub const MACH_RCV_SYNC_WAIT: u64 = 0x0000_4000;
+pub const MACH_RCV_SYNC_PEEK: u64 = 0x0000_8000;
+/// 64-bit-only option: message is a vector call.
+pub const MACH64_MSG_VECTOR: u64 = 0x0000_0001_0000_0000;
+/// 64-bit-only option: message targets a kernel object.
+pub const MACH64_SEND_KOBJECT_CALL: u64 = 0x0000_0002_0000_0000;
+/// 64-bit-only option: message queue call.
+pub const MACH64_SEND_MQ_CALL: u64 = 0x0000_0004_0000_0000;
+pub const MACH64_SEND_ANY: u64 = 0x0000_0008_0000_0000;
+
+pub const MACH_MSG_SUCCESS: u64 = 0x0000_0000;
+pub const MACH_SEND_IN_PROGRESS: u64 = 0x1000_0001;
+pub const MACH_SEND_INVALID_DATA: u64 = 0x1000_0002;
+pub const MACH_SEND_INVALID_DEST: u64 = 0x1000_0003;
+pub const MACH_SEND_TIMED_OUT: u64 = 0x1000_0004;
+pub const MACH_SEND_INVALID_VOUCHER: u64 = 0x1000_0005;
+pub const MACH_SEND_INTERRUPTED: u64 = 0x1000_0007;
+pub const MACH_SEND_MSG_TOO_SMALL: u64 = 0x1000_0008;
+pub const MACH_SEND_INVALID_REPLY: u64 = 0x1000_0009;
+pub const MACH_SEND_INVALID_RIGHT: u64 = 0x1000_000a;
+pub const MACH_SEND_INVALID_NOTIFY: u64 = 0x1000_000b;
+pub const MACH_SEND_INVALID_MEMORY: u64 = 0x1000_000c;
+pub const MACH_SEND_NO_BUFFER: u64 = 0x1000_000d;
+pub const MACH_SEND_TOO_LARGE: u64 = 0x1000_000e;
+pub const MACH_SEND_INVALID_TYPE: u64 = 0x1000_000f;
+pub const MACH_SEND_INVALID_HEADER: u64 = 0x1000_0010;
+pub const MACH_SEND_INVALID_TRAILER: u64 = 0x1000_0011;
+pub const MACH_SEND_INVALID_OPTIONS: u64 = 0x1000_0013;
+
+pub const MACH_RCV_IN_PROGRESS: u64 = 0x1000_4001;
+pub const MACH_RCV_INVALID_NAME: u64 = 0x1000_4002;
+pub const MACH_RCV_TIMED_OUT: u64 = 0x1000_4003;
+pub const MACH_RCV_TOO_LARGE: u64 = 0x1000_4004;
+pub const MACH_RCV_INTERRUPTED: u64 = 0x1000_4005;
+pub const MACH_RCV_PORT_CHANGED: u64 = 0x1000_4006;
+pub const MACH_RCV_INVALID_NOTIFY: u64 = 0x1000_4007;
+pub const MACH_RCV_INVALID_DATA: u64 = 0x1000_4008;
+pub const MACH_RCV_PORT_DIED: u64 = 0x1000_4009;
+pub const MACH_RCV_IN_SET: u64 = 0x1000_400a;
+pub const MACH_RCV_HEADER_ERROR: u64 = 0x1000_400b;
+pub const MACH_RCV_BODY_ERROR: u64 = 0x1000_400c;
+pub const MACH_RCV_INVALID_TYPE: u64 = 0x1000_400d;
+pub const MACH_RCV_SCATTER_SMALL: u64 = 0x1000_400e;
+pub const MACH_RCV_INVALID_TRAILER: u64 = 0x1000_400f;
+pub const MACH_RCV_INVALID_ARGUMENTS: u64 = 0x1000_4013;
+
+/// MIG errors (negative `kern_return_t` values, osfmk/mach/mig_errors.h).
+pub const MIG_TYPE_ERROR: i32 = -300;
+pub const MIG_REPLY_MISMATCH: i32 = -301;
+pub const MIG_REMOTE_ERROR: i32 = -302;
+pub const MIG_BAD_ID: i32 = -303;
+pub const MIG_BAD_ARGUMENTS: i32 = -304;
+pub const MIG_NO_REPLY: i32 = -305;
+pub const MIG_EXCEPTION: i32 = -306;
+pub const MIG_ARRAY_TOO_LARGE: i32 = -307;
+pub const MIG_SERVER_DIED: i32 = -308;
+pub const MIG_TRAILER_ERROR: i32 = -309;
 
 // ---------------------------------------------------------------------------
 // Signals (bsd/sys/signal.h)

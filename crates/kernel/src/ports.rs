@@ -1,17 +1,25 @@
-//! Synthetic Mach port-name bookkeeping.
+//! Synthetic Mach port namespace, right bookkeeping and message queues.
 //!
-//! M2 does not deliver Mach messages yet, but libSystem, libdispatch and
-//! libplatform allocate, retain and release port names during startup. This
-//! table hands out stable synthetic names for the well-known self ports and
-//! unique dynamic names for reply/special-reply ports, port allocations, and
-//! constructed ports. Message queues and port rights are a later layer.
+//! The sandbox runs one guest task in one address space, but Darwin userland
+//! (libSystem, libdispatch, libxpc, ...) still builds Mach messages and moves
+//! port rights around. This module models the task-local name namespace:
+//!
+//! * every name maps to a shared port object plus the rights held under that
+//!   name (`send`, `send_once`, `receive`, dead-name, port-set);
+//! * port objects carry a small receive queue used by the `mach_msg*` traps;
+//! * well-known self ports (host/task/thread) are pinned kernel objects;
+//! * reply/special-reply ports, vouchers, timers and constructed ports are
+//!   ordinary synthetic objects so the full `mach_port_*` trap family can
+//!   validate them.
+//!
+//! This is intentionally a minimal in-process model: there are no port
+//! destroy notifications, no port sets receiving across multiple tasks, and a
+//! receive on an empty queue never blocks (the kernel layer reports a timeout
+//! instead).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::abi::{
-    KERN_INVALID_NAME, KERN_INVALID_RIGHT, KERN_INVALID_VALUE, KERN_SUCCESS, MACH_PORT_DEAD,
-    MACH_PORT_NULL, MACH_PORT_RIGHT_DEAD_NAME, MACH_PORT_RIGHT_NUMBER, MACH_PORT_TYPE_SEND_RECEIVE,
-};
+use crate::abi::*;
 
 /// Synthetic name of the host port (`host_self_trap`, -29).
 pub const HOST_SELF_PORT: u32 = 0x0103;
@@ -20,14 +28,130 @@ pub const TASK_SELF_PORT: u32 = 0x0203;
 /// Synthetic name of the current thread port (`thread_self_trap`, -27).
 pub const THREAD_SELF_PORT: u32 = 0x0303;
 
-/// First dynamic name handed out by `allocate`.
+/// First dynamic name handed out by `allocate_*`.
 const FIRST_DYNAMIC_PORT: u32 = 0x1000;
+
+/// Default message queue limit (`MACH_PORT_QLIMIT_DEFAULT`).
+const DEFAULT_QLIMIT: u32 = 5;
+
+/// Kind of kernel object backing a port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortKind {
+    /// Plain user-created port / memory / semaphore style object.
+    Generic,
+    Host,
+    Task,
+    Thread,
+    Voucher,
+    /// `mach_reply_port` (receive right only).
+    ReplyPort,
+    /// `thread_get_special_reply_port` (receive + send right).
+    SpecialReplyPort,
+    Clock,
+    Semaphore,
+    Timer,
+    PortSet,
+}
+
+impl PortKind {
+    /// Kernel service ports that have kernel-side MIG handlers.
+    pub fn is_kernel_service(self) -> bool {
+        matches!(
+            self,
+            PortKind::Host
+                | PortKind::Task
+                | PortKind::Thread
+                | PortKind::Voucher
+                | PortKind::Clock
+                | PortKind::Semaphore
+                | PortKind::Timer
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PortObject {
+    kind: PortKind,
+    messages: VecDeque<Vec<u8>>,
+    qlimit: u32,
+    seqno: u32,
+    dead: bool,
+    guarded: bool,
+    guard: u64,
+    context: u64,
+    /// Member port object ids for a port set.
+    members: BTreeSet<u64>,
+}
+
+impl PortObject {
+    fn new(kind: PortKind, qlimit: u32) -> Self {
+        Self {
+            kind,
+            messages: VecDeque::new(),
+            qlimit,
+            seqno: 0,
+            dead: false,
+            guarded: false,
+            guard: 0,
+            context: 0,
+            members: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PortName {
+    /// Object id, or 0 for a dead name.
+    object: u64,
+    send: u32,
+    send_once: u32,
+    receive: bool,
+    port_set: bool,
+    dead_name: u32,
+    pinned: bool,
+}
+
+impl PortName {
+    fn is_empty(&self) -> bool {
+        self.object == 0 && self.dead_name == 0
+    }
+
+    fn type_bits(&self) -> u32 {
+        let mut bits = 0;
+        if self.send > 0 {
+            bits |= MACH_PORT_TYPE_SEND;
+        }
+        if self.send_once > 0 {
+            bits |= MACH_PORT_TYPE_SEND_ONCE;
+        }
+        if self.receive {
+            bits |= MACH_PORT_TYPE_RECEIVE;
+        }
+        if self.port_set {
+            bits |= MACH_PORT_TYPE_PORT_SET;
+        }
+        if self.dead_name > 0 {
+            bits |= MACH_PORT_TYPE_DEAD_NAME;
+        }
+        bits
+    }
+}
+
+/// One message returned by `dequeue_object`.
+#[derive(Debug, Clone)]
+pub struct DequeuedMessage {
+    pub bytes: Vec<u8>,
+    pub seqno: u32,
+    pub object_id: u64,
+}
 
 /// The synthetic port namespace of the process.
 #[derive(Debug, Clone)]
 pub struct PortTable {
     next_name: u32,
-    dynamic: BTreeSet<u32>,
+    next_object: u64,
+    entries: BTreeMap<u32, PortName>,
+    objects: BTreeMap<u64, PortObject>,
 }
 
 impl Default for PortTable {
@@ -38,14 +162,53 @@ impl Default for PortTable {
 
 impl PortTable {
     pub fn new() -> Self {
-        Self {
+        let mut table = Self {
             next_name: FIRST_DYNAMIC_PORT,
-            dynamic: BTreeSet::new(),
-        }
+            next_object: 1,
+            entries: BTreeMap::new(),
+            objects: BTreeMap::new(),
+        };
+        let host = table.new_object(PortKind::Host, DEFAULT_QLIMIT);
+        let task = table.new_object(PortKind::Task, DEFAULT_QLIMIT);
+        let thread = table.new_object(PortKind::Thread, DEFAULT_QLIMIT);
+        table.entries.insert(
+            HOST_SELF_PORT,
+            PortName {
+                object: host,
+                send: 1,
+                pinned: true,
+                ..PortName::default()
+            },
+        );
+        table.entries.insert(
+            TASK_SELF_PORT,
+            PortName {
+                object: task,
+                send: 1,
+                pinned: true,
+                ..PortName::default()
+            },
+        );
+        table.entries.insert(
+            THREAD_SELF_PORT,
+            PortName {
+                object: thread,
+                send: 1,
+                pinned: true,
+                ..PortName::default()
+            },
+        );
+        table
     }
 
-    /// Allocates a fresh, process-unique port name.
-    pub fn allocate(&mut self) -> u32 {
+    fn new_object(&mut self, kind: PortKind, qlimit: u32) -> u64 {
+        let id = self.next_object;
+        self.next_object = self.next_object.saturating_add(1).max(1);
+        self.objects.insert(id, PortObject::new(kind, qlimit));
+        id
+    }
+
+    fn alloc_name(&mut self) -> u32 {
         loop {
             let name = self.next_name;
             self.next_name = self.next_name.wrapping_add(1);
@@ -55,78 +218,888 @@ impl PortTable {
             if name == MACH_PORT_NULL
                 || name == MACH_PORT_DEAD
                 || is_well_known(name)
-                || self.dynamic.contains(&name)
+                || self.entries.contains_key(&name)
             {
                 continue;
             }
-            self.dynamic.insert(name);
             return name;
         }
     }
 
-    /// True for the well-known self ports and every dynamic name currently
-    /// held by the guest.
-    pub fn is_valid(&self, name: u32) -> bool {
-        is_well_known(name) || self.dynamic.contains(&name)
+    fn allocate_entry(&mut self, make_entry: impl FnOnce(u64) -> PortName, kind: PortKind) -> u32 {
+        let name = self.alloc_name();
+        let object = self.new_object(kind, DEFAULT_QLIMIT);
+        let entry = make_entry(object);
+        self.entries.insert(name, entry);
+        name
     }
 
-    /// Releases a name if it is dynamic. Unknown names and the null/dead names
-    /// are tolerated (the guest may release rights we never tracked), matching
-    /// the forgiving behavior early userland depends on.
-    pub fn deallocate(&mut self, name: u32) {
-        if !is_well_known(name) {
-            self.dynamic.remove(&name);
+    /// Allocates a fresh name with a receive right on a plain port.
+    pub fn allocate(&mut self) -> u32 {
+        self.allocate_receive(PortKind::Generic)
+    }
+
+    /// Allocates a receive right of the given kind.
+    pub fn allocate_receive(&mut self, kind: PortKind) -> u32 {
+        self.allocate_entry(
+            |object| PortName {
+                object,
+                receive: true,
+                ..PortName::default()
+            },
+            kind,
+        )
+    }
+
+    /// Allocates a send right of the given kind.
+    pub fn allocate_send_right(&mut self, kind: PortKind) -> u32 {
+        self.allocate_entry(
+            |object| PortName {
+                object,
+                send: 1,
+                ..PortName::default()
+            },
+            kind,
+        )
+    }
+
+    /// Allocates a combined receive+send right (used by special reply ports).
+    pub fn allocate_send_receive(&mut self, kind: PortKind) -> u32 {
+        self.allocate_entry(
+            |object| PortName {
+                object,
+                send: 1,
+                receive: true,
+                ..PortName::default()
+            },
+            kind,
+        )
+    }
+
+    /// Allocates a voucher send right (`host_create_mach_voucher`).
+    pub fn allocate_voucher(&mut self) -> u32 {
+        self.allocate_send_right(PortKind::Voucher)
+    }
+
+    /// Allocates a port set name.
+    pub fn allocate_port_set(&mut self) -> u32 {
+        self.allocate_entry(
+            |object| PortName {
+                object,
+                port_set: true,
+                ..PortName::default()
+            },
+            PortKind::PortSet,
+        )
+    }
+
+    /// Allocates a dead-name entry.
+    pub fn allocate_dead_name(&mut self) -> u32 {
+        let name = self.alloc_name();
+        self.entries.insert(
+            name,
+            PortName {
+                object: 0,
+                dead_name: 1,
+                ..PortName::default()
+            },
+        );
+        name
+    }
+
+    /// `mach_port_allocate`: right must be RECEIVE, PORT_SET or DEAD_NAME.
+    pub fn allocate_with_right(&mut self, right: u32) -> Result<u32, u64> {
+        match right {
+            MACH_PORT_RIGHT_RECEIVE => Ok(self.allocate_receive(PortKind::Generic)),
+            MACH_PORT_RIGHT_PORT_SET => Ok(self.allocate_port_set()),
+            MACH_PORT_RIGHT_DEAD_NAME => Ok(self.allocate_dead_name()),
+            _ => Err(KERN_INVALID_VALUE),
         }
+    }
+
+    /// Allocates `mach_port_construct` with a parsed options flag word and
+    /// guard context. Returns the new name.
+    pub fn construct_port(&mut self, flags: u32, qlimit: u32, context: u64) -> u32 {
+        let kind = match flags & 0x1dc00 {
+            MPO_REPLY_PORT => PortKind::ReplyPort,
+            MPO_PROVISIONAL_REPLY_PORT => PortKind::SpecialReplyPort,
+            _ => PortKind::Generic,
+        };
+        let limit = if flags & MPO_QLIMIT != 0 {
+            qlimit.clamp(0, MACH_PORT_QLIMIT_MAX)
+        } else {
+            DEFAULT_QLIMIT
+        };
+        let send = if flags & MPO_INSERT_SEND_RIGHT != 0 {
+            1
+        } else {
+            0
+        };
+        let bound = (flags & MPO_CONTEXT_AS_GUARD != 0).then_some(context);
+        let name = self.alloc_name();
+        let object = self.new_object(kind, limit);
+        if let Some(obj) = self.objects.get_mut(&object) {
+            if let Some(guard) = bound {
+                obj.guarded = true;
+                obj.guard = guard;
+            } else {
+                obj.context = context;
+            }
+        }
+        self.entries.insert(
+            name,
+            PortName {
+                object,
+                send,
+                receive: true,
+                ..PortName::default()
+            },
+        );
+        name
+    }
+
+    /// True for the well-known self ports and every dynamic name currently
+    /// held by the guest with at least one right.
+    pub fn is_valid(&self, name: u32) -> bool {
+        if is_well_known(name) {
+            return true;
+        }
+        self.entries.get(&name).is_some_and(|entry| !entry.is_empty())
     }
 
     /// Number of live dynamic names (diagnostics/tests).
     pub fn dynamic_count(&self) -> usize {
-        self.dynamic.len()
+        self.entries
+            .keys()
+            .filter(|name| !is_well_known(**name))
+            .count()
     }
 
-    /// `mach_port_mod_refs`: adjust user references. We do not track reference
-    /// counts per right yet; any valid name (or the null name) succeeds.
-    pub fn mod_refs(&mut self, name: u32, right: u32, delta: i32) -> u64 {
-        if right >= MACH_PORT_RIGHT_NUMBER {
-            return KERN_INVALID_RIGHT;
-        }
-        let _ = delta;
-        if name == MACH_PORT_NULL {
-            return KERN_SUCCESS;
-        }
-        if self.is_valid(name) {
-            KERN_SUCCESS
-        } else {
-            KERN_INVALID_NAME
-        }
+    /// True if the name denotes a voucher send right.
+    pub fn is_voucher(&self, name: u32) -> bool {
+        self.entries
+            .get(&name)
+            .and_then(|entry| self.objects.get(&entry.object))
+            .is_some_and(|object| object.kind == PortKind::Voucher && !object.dead)
     }
 
-    /// `mach_port_insert_right`: validate the destination name and right.
-    pub fn insert_right(&mut self, name: u32, _poly: u32, _poly_poly: u32) -> u64 {
-        if self.is_valid(name) {
-            KERN_SUCCESS
-        } else {
-            KERN_INVALID_NAME
+    /// Kind of the kernel object behind a name.
+    pub fn kind(&self, name: u32) -> Option<PortKind> {
+        let entry = self.entries.get(&name)?;
+        if entry.object == 0 {
+            return None;
         }
+        self.objects.get(&entry.object).map(|object| object.kind)
     }
 
-    /// `mach_port_allocate`: allocate a name for `right`.
-    pub fn allocate_with_right(&mut self, right: u32) -> Result<u32, u64> {
-        if right > MACH_PORT_RIGHT_DEAD_NAME {
-            return Err(KERN_INVALID_VALUE);
-        }
-        Ok(self.allocate())
+    /// True for host/task/thread/voucher/time service ports.
+    pub fn is_kernel_service(&self, name: u32) -> bool {
+        self.kind(name).is_some_and(PortKind::is_kernel_service)
+    }
+
+    /// True if this name is a pinned self port.
+    pub fn is_well_known(&self, name: u32) -> bool {
+        is_well_known(name)
+    }
+
+    pub fn has_receive(&self, name: u32) -> bool {
+        self.entries.get(&name).is_some_and(|entry| entry.receive)
+    }
+
+    pub fn has_send(&self, name: u32) -> bool {
+        self.entries.get(&name).is_some_and(|entry| entry.send > 0)
+    }
+
+    pub fn has_send_once(&self, name: u32) -> bool {
+        self.entries
+            .get(&name)
+            .is_some_and(|entry| entry.send_once > 0)
     }
 
     /// Approximate port type bits for `_kernelrpc_mach_port_type_trap`.
     pub fn port_type(&self, name: u32) -> Result<u32, u64> {
         if name == MACH_PORT_NULL {
-            Ok(0)
-        } else if self.is_valid(name) {
-            Ok(MACH_PORT_TYPE_SEND_RECEIVE)
-        } else {
-            Err(KERN_INVALID_NAME)
+            return Ok(0);
         }
+        if name == MACH_PORT_DEAD {
+            return Ok(MACH_PORT_TYPE_DEAD_NAME);
+        }
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.is_empty() {
+            return Err(KERN_INVALID_NAME);
+        }
+        Ok(entry.type_bits())
+    }
+
+    /// `mach_port_mod_refs`: adjust user references for one right.
+    pub fn mod_refs(&mut self, name: u32, right: u32, delta: i32) -> u64 {
+        if right >= MACH_PORT_RIGHT_NUMBER {
+            return KERN_INVALID_RIGHT;
+        }
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return if right == MACH_PORT_RIGHT_SEND || right == MACH_PORT_RIGHT_SEND_ONCE {
+                KERN_SUCCESS
+            } else {
+                KERN_INVALID_NAME
+            };
+        }
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if entry.pinned {
+            // Pinned self ports cannot lose their last right.
+            return KERN_SUCCESS;
+        }
+        if entry.is_empty() {
+            return KERN_INVALID_NAME;
+        }
+        let mut updated = entry.clone();
+        match right {
+            MACH_PORT_RIGHT_SEND => {
+                if updated.send == 0 {
+                    // Compatibility with userspace that adds the first send
+                    // right to a port it already owns the receive right for.
+                    if delta == 1 && updated.receive {
+                        updated.send = 1;
+                    } else {
+                        return KERN_INVALID_RIGHT;
+                    }
+                } else {
+                    let new = updated.send as i64 + delta as i64;
+                    if !(0..=u32::MAX as i64).contains(&new) {
+                        return if new < 0 {
+                            KERN_INVALID_VALUE
+                        } else {
+                            KERN_UREFS_OVERFLOW
+                        };
+                    }
+                    updated.send = new as u32;
+                }
+            }
+            MACH_PORT_RIGHT_SEND_ONCE => {
+                if updated.send_once == 0 {
+                    return KERN_INVALID_RIGHT;
+                }
+                if delta == 0 {
+                    // no-op
+                } else if delta == -1 {
+                    updated.send_once = 0;
+                } else {
+                    return KERN_INVALID_VALUE;
+                }
+            }
+            MACH_PORT_RIGHT_RECEIVE => {
+                if !updated.receive {
+                    return KERN_INVALID_RIGHT;
+                }
+                if delta == 0 {
+                    // no-op
+                } else if delta == -1 {
+                    updated.receive = false;
+                } else {
+                    return KERN_INVALID_VALUE;
+                }
+            }
+            MACH_PORT_RIGHT_PORT_SET => {
+                if !updated.port_set {
+                    return KERN_INVALID_RIGHT;
+                }
+                if delta == 0 {
+                    // no-op
+                } else if delta == -1 {
+                    updated.port_set = false;
+                } else {
+                    return KERN_INVALID_VALUE;
+                }
+            }
+            MACH_PORT_RIGHT_DEAD_NAME => {
+                if updated.dead_name == 0 {
+                    return KERN_INVALID_RIGHT;
+                }
+                let new = updated.dead_name as i64 + delta as i64;
+                if !(0..=u32::MAX as i64).contains(&new) {
+                    return KERN_INVALID_VALUE;
+                }
+                updated.dead_name = new as u32;
+            }
+            _ => return KERN_INVALID_RIGHT,
+        }
+        let object_id = updated.object;
+        let removed_receive = entry.receive && !updated.receive;
+        if updated.is_empty() && !updated.pinned {
+            self.entries.remove(&name);
+        } else {
+            self.entries.insert(name, updated);
+        }
+        if removed_receive && object_id != 0 {
+            self.destroy_object(object_id);
+        }
+        KERN_SUCCESS
+    }
+
+    /// Releases one user reference, choosing the right type the way XNU does.
+    pub fn deallocate(&mut self, name: u32) -> u64 {
+        if name == MACH_PORT_NULL {
+            return KERN_SUCCESS;
+        }
+        if name == MACH_PORT_DEAD {
+            return KERN_INVALID_NAME;
+        }
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if entry.is_empty() {
+            return KERN_INVALID_NAME;
+        }
+        if entry.pinned {
+            return KERN_SUCCESS;
+        }
+        let object_id = entry.object;
+        let mut updated = entry.clone();
+        if updated.send > 0 {
+            updated.send -= 1;
+        } else if updated.send_once > 0 {
+            updated.send_once -= 1;
+        } else if updated.dead_name > 0 {
+            updated.dead_name -= 1;
+        } else if updated.port_set {
+            updated.port_set = false;
+        } else if updated.receive {
+            updated.receive = false;
+        } else {
+            return KERN_INVALID_RIGHT;
+        }
+        let removed_receive = entry.receive && !updated.receive;
+        if updated.is_empty() {
+            self.entries.remove(&name);
+        } else {
+            self.entries.insert(name, updated);
+        }
+        if removed_receive && object_id != 0 {
+            self.destroy_object(object_id);
+        }
+        KERN_SUCCESS
+    }
+
+    /// `mach_port_insert_right`: validate both names and add/transfer the right.
+    pub fn insert_right(&mut self, name: u32, poly: u32, poly_type: u32) -> u64 {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return KERN_INVALID_VALUE;
+        }
+        let Some(poly_entry) = self.entries.get(&poly).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if poly_entry.is_empty() {
+            return KERN_INVALID_NAME;
+        }
+        if !matches!(
+            poly_type,
+            MACH_MSG_TYPE_MOVE_RECEIVE
+                | MACH_MSG_TYPE_MOVE_SEND
+                | MACH_MSG_TYPE_MOVE_SEND_ONCE
+                | MACH_MSG_TYPE_COPY_SEND
+                | MACH_MSG_TYPE_MAKE_SEND
+                | MACH_MSG_TYPE_MAKE_SEND_ONCE
+        ) {
+            return KERN_INVALID_VALUE;
+        }
+        if poly_entry.object == 0 {
+            return KERN_INVALID_CAPABILITY;
+        }
+        // Check the source holds the requested right.
+        let source_ok = match poly_type {
+            MACH_MSG_TYPE_MOVE_RECEIVE => poly_entry.receive,
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND => poly_entry.send > 0,
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => poly_entry.send_once > 0,
+            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => poly_entry.receive,
+            _ => false,
+        };
+        if !source_ok {
+            return KERN_INVALID_RIGHT;
+        }
+        let object_id = poly_entry.object;
+        let target = self.entries.get(&name).cloned();
+        match target {
+            Some(existing) => {
+                if existing.object != object_id {
+                    return if existing.dead_name > 0 {
+                        KERN_INVALID_CAPABILITY
+                    } else {
+                        KERN_NAME_EXISTS
+                    };
+                }
+                let mut updated = existing;
+                self.apply_insert_right(&mut updated, name, poly, poly_type);
+                self.entries.insert(name, updated);
+                if name != poly {
+                    self.take_source_right(poly, poly_type);
+                }
+            }
+            None => {
+                if is_well_known(name) {
+                    return KERN_INVALID_VALUE;
+                }
+                let entry = self.build_entry_for_right(object_id, poly_type);
+                self.entries.insert(name, entry);
+                if name != poly {
+                    self.take_source_right(poly, poly_type);
+                }
+            }
+        }
+        KERN_SUCCESS
+    }
+
+    fn apply_insert_right(
+        &self,
+        target: &mut PortName,
+        name: u32,
+        poly: u32,
+        poly_type: u32,
+    ) {
+        match poly_type {
+            MACH_MSG_TYPE_MOVE_RECEIVE => {
+                if name != poly {
+                    target.receive = true;
+                }
+            }
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if name != poly {
+                    target.send = target.send.saturating_add(1);
+                }
+            }
+            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                target.send = target.send.saturating_add(1);
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if name != poly {
+                    target.send_once = target.send_once.saturating_add(1);
+                }
+            }
+            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                target.send_once = target.send_once.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn build_entry_for_right(&self, object_id: u64, poly_type: u32) -> PortName {
+        let mut entry = PortName {
+            object: object_id,
+            ..PortName::default()
+        };
+        match poly_type {
+            MACH_MSG_TYPE_MOVE_RECEIVE => entry.receive = true,
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                entry.send = 1;
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                entry.send_once = 1;
+            }
+            _ => {}
+        }
+        entry
+    }
+
+    /// Consume the source right for MOVE-ish dispositions.
+    fn take_source_right(&mut self, poly: u32, poly_type: u32) {
+        let Some(entry) = self.entries.get(&poly).cloned() else {
+            return;
+        };
+        if entry.pinned {
+            return;
+        }
+        let mut updated = entry;
+        match poly_type {
+            MACH_MSG_TYPE_MOVE_RECEIVE => updated.receive = false,
+            MACH_MSG_TYPE_MOVE_SEND => updated.send = updated.send.saturating_sub(1),
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                updated.send_once = updated.send_once.saturating_sub(1);
+            }
+            _ => return,
+        }
+        if updated.is_empty() {
+            self.entries.remove(&poly);
+        } else {
+            self.entries.insert(poly, updated);
+        }
+    }
+
+    /// `mach_port_destruct`: destroy a receive right (and its name).
+    pub fn destruct(&mut self, name: u32, _srdelta: i32, guard: u64) -> u64 {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return KERN_INVALID_NAME;
+        }
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if entry.pinned {
+            return KERN_SUCCESS;
+        }
+        if !entry.receive {
+            return KERN_INVALID_RIGHT;
+        }
+        if let Some(object) = self.objects.get(&entry.object)
+            && object.guarded
+            && object.guard != guard
+        {
+            return KERN_INVALID_ARGUMENT;
+        }
+        let object_id = entry.object;
+        self.entries.remove(&name);
+        if object_id != 0 {
+            self.destroy_object(object_id);
+        }
+        KERN_SUCCESS
+    }
+
+    fn destroy_object(&mut self, object_id: u64) {
+        if let Some(object) = self.objects.get_mut(&object_id) {
+            object.dead = true;
+            object.messages.clear();
+        }
+        let names: Vec<u32> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.object == object_id)
+            .map(|(name, _)| *name)
+            .collect();
+        for name in names {
+            let Some(entry) = self.entries.get(&name).cloned() else {
+                continue;
+            };
+            if entry.pinned {
+                continue;
+            }
+            let had_send = entry.send > 0 || entry.send_once > 0;
+            let mut updated = entry;
+            updated.object = 0;
+            updated.receive = false;
+            updated.port_set = false;
+            updated.send = 0;
+            updated.send_once = 0;
+            if had_send {
+                updated.dead_name = updated.dead_name.max(1);
+            }
+            if updated.is_empty() || (updated.dead_name == 0 && updated.send == 0) {
+                self.entries.remove(&name);
+            } else {
+                self.entries.insert(name, updated);
+            }
+        }
+    }
+
+    /// Move/insert/extract members on port sets (minimal, single task).
+    pub fn move_member(&mut self, member: u32, after: u32) -> u64 {
+        if !self.is_valid(member) || (after != MACH_PORT_NULL && !self.is_valid(after)) {
+            return KERN_INVALID_NAME;
+        }
+        let Some(member_entry) = self.entries.get(&member).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if member_entry.object == 0 {
+            return KERN_INVALID_RIGHT;
+        }
+        // Remove from every port set.
+        for object in self.objects.values_mut() {
+            if object.kind == PortKind::PortSet {
+                object.members.remove(&member_entry.object);
+            }
+        }
+        if after == MACH_PORT_NULL {
+            return KERN_SUCCESS;
+        }
+        let Some(after_entry) = self.entries.get(&after).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if !after_entry.port_set {
+            // Be forgiving for callers that pass a plain port as the target.
+            return KERN_SUCCESS;
+        }
+        if !member_entry.receive {
+            return KERN_INVALID_RIGHT;
+        }
+        if let Some(pset) = self.objects.get_mut(&after_entry.object) {
+            pset.members.insert(member_entry.object);
+        }
+        KERN_SUCCESS
+    }
+
+    /// `mach_port_insert_member`.
+    pub fn insert_member(&mut self, member: u32, pset: u32) -> u64 {
+        if !self.is_valid(member) || !self.is_valid(pset) {
+            return KERN_INVALID_NAME;
+        }
+        let Some(member_entry) = self.entries.get(&member).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        let Some(pset_entry) = self.entries.get(&pset).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if !pset_entry.port_set {
+            return KERN_SUCCESS;
+        }
+        if !member_entry.receive || member_entry.object == 0 {
+            return KERN_INVALID_RIGHT;
+        }
+        if let Some(object) = self.objects.get_mut(&pset_entry.object)
+            && !object.members.insert(member_entry.object)
+        {
+            return KERN_ALREADY_IN_SET;
+        }
+        KERN_SUCCESS
+    }
+
+    /// `mach_port_extract_member`.
+    pub fn extract_member(&mut self, member: u32, pset: u32) -> u64 {
+        if !self.is_valid(member) || !self.is_valid(pset) {
+            return KERN_INVALID_NAME;
+        }
+        let Some(member_entry) = self.entries.get(&member).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        let Some(pset_entry) = self.entries.get(&pset).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if !pset_entry.port_set {
+            return KERN_SUCCESS;
+        }
+        if let Some(object) = self.objects.get_mut(&pset_entry.object)
+            && !object.members.remove(&member_entry.object)
+        {
+            return KERN_NOT_IN_SET;
+        }
+        KERN_SUCCESS
+    }
+
+    // -- message queues -----------------------------------------------------
+
+    /// Destination object id for a send to `name`, validating the held right
+    /// for the requested disposition. Returns 0 for a drop-only service port
+    /// (voucher) and `MACH_SEND_INVALID_DEST` on failure.
+    pub fn send_destination(&self, name: u32, disp: u32) -> Result<Option<u64>, u64> {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(MACH_SEND_INVALID_DEST);
+        };
+        if entry.is_empty() {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        if entry.dead_name > 0 && entry.object == 0 {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        if entry.object == 0 {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        let Some(object) = self.objects.get(&entry.object) else {
+            return Err(MACH_SEND_INVALID_DEST);
+        };
+        if object.dead {
+            return Err(MACH_SEND_INVALID_DEST);
+        }
+        if object.kind == PortKind::Voucher && !entry.pinned {
+            // Vouchers are kernel objects with a send right; there is no
+            // user receiver, but sending to one is a valid no-op/queue.
+            return Ok(None);
+        }
+        let service = object.kind.is_kernel_service();
+        match disp {
+            MACH_MSG_TYPE_MOVE_RECEIVE | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => {
+                if entry.send == 0 && !service {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if entry.send_once == 0 && !service {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+            }
+            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                if !entry.receive && !service {
+                    return Err(MACH_SEND_INVALID_DEST);
+                }
+            }
+            _ => {
+                // Unknown disposition was already rejected by the header
+                // validation.
+                return Err(MACH_SEND_INVALID_DEST);
+            }
+        }
+        if entry.send == 0 && entry.send_once == 0 && !service {
+            // A receive-only port is not a valid destination unless it is a
+            // service port.
+            if !(entry.receive
+                && matches!(
+                    object.kind,
+                    PortKind::ReplyPort | PortKind::SpecialReplyPort
+                ))
+            {
+                return Err(MACH_SEND_INVALID_DEST);
+            }
+        }
+        if !service {
+            // Ports handed out by synthetic kernel services (special ports,
+            // vouchers, ...) have no user receive name in this single-task
+            // model; sends to them are still valid and are queued/dropped.
+        }
+        Ok(Some(entry.object))
+    }
+
+    /// Consumes a send-once right used as the destination (if any) and queues
+    /// the raw message bytes on the destination object.
+    pub fn enqueue_message(
+        &mut self,
+        name: u32,
+        disp: u32,
+        bytes: Vec<u8>,
+        send_timeout: bool,
+    ) -> u64 {
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return MACH_SEND_INVALID_DEST;
+        };
+        if entry.object == 0 {
+            return MACH_SEND_INVALID_DEST;
+        }
+        let object_id = entry.object;
+        let kind = match self.objects.get(&object_id) {
+            Some(object) if !object.dead => object.kind,
+            _ => return MACH_SEND_INVALID_DEST,
+        };
+        if kind == PortKind::Voucher {
+            return KERN_SUCCESS;
+        }
+        let full = self
+            .objects
+            .get(&object_id)
+            .map(|object| object.messages.len() >= object.qlimit as usize)
+            .unwrap_or(true);
+        if full {
+            return if send_timeout {
+                MACH_SEND_TIMED_OUT
+            } else {
+                MACH_SEND_NO_BUFFER
+            };
+        }
+        if let Some(object) = self.objects.get_mut(&object_id) {
+            object.messages.push_back(bytes);
+        }
+        // MOVE_SEND_ONCE consumes a send-once right, and a send-only right
+        // whose send-once is all it has disappears after the send.
+        let consume_once = if !entry.pinned && entry.send_once > 0 {
+            disp == MACH_MSG_TYPE_MOVE_SEND_ONCE
+                || (disp != MACH_MSG_TYPE_MOVE_SEND && disp != MACH_MSG_TYPE_COPY_SEND)
+                    && entry.send == 0
+        } else {
+            false
+        };
+        if consume_once {
+            let mut updated = entry;
+            updated.send_once = updated.send_once.saturating_sub(1);
+            if updated.is_empty() {
+                self.entries.remove(&name);
+            } else {
+                self.entries.insert(name, updated);
+            }
+        }
+        KERN_SUCCESS
+    }
+
+    /// Grants the right designated by the reply-port disposition on a message
+    /// header. In a single task and single namespace the kernel-created right
+    /// lands back under the same reply-port name.
+    pub fn grant_local_disposition(&mut self, local: u32, local_disp: u32) {
+        if local == MACH_PORT_NULL || local == MACH_PORT_DEAD || local_disp == 0 {
+            return;
+        }
+        let Some(entry) = self.entries.get(&local).cloned() else {
+            return;
+        };
+        if entry.pinned {
+            return;
+        }
+        let mut updated = entry;
+        match local_disp {
+            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_COPY_SEND => {
+                if updated.send == 0 && updated.receive {
+                    updated.send = 1;
+                } else if updated.send > 0 {
+                    updated.send = updated.send.saturating_add(1);
+                } else {
+                    return;
+                }
+            }
+            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                if !updated.receive && updated.send_once == 0 {
+                    return;
+                }
+                updated.send_once = updated.send_once.saturating_add(1);
+            }
+            _ => return,
+        }
+        self.entries.insert(local, updated);
+    }
+
+    /// Objects that `rcv_name` can receive from (one for a receive right,
+    /// many for a port set).
+    pub fn receive_sources(&self, name: u32) -> Result<Vec<u64>, u64> {
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(MACH_RCV_INVALID_NAME);
+        };
+        if entry.is_empty() {
+            return Err(MACH_RCV_INVALID_NAME);
+        }
+        if entry.receive && entry.object != 0 {
+            return Ok(vec![entry.object]);
+        }
+        if entry.port_set && entry.object != 0 {
+            let Some(object) = self.objects.get(&entry.object) else {
+                return Err(MACH_RCV_INVALID_NAME);
+            };
+            return Ok(object.members.iter().copied().collect());
+        }
+        Err(MACH_RCV_INVALID_NAME)
+    }
+
+    /// True if the named receive right's object is dead.
+    pub fn receive_dead(&self, name: u32) -> bool {
+        self.entries
+            .get(&name)
+            .and_then(|entry| self.objects.get(&entry.object))
+            .is_none_or(|object| object.dead)
+    }
+
+    /// Pops the front message from an object queue.
+    pub fn dequeue_object(&mut self, object_id: u64) -> Option<DequeuedMessage> {
+        let object = self.objects.get_mut(&object_id)?;
+        let bytes = object.messages.pop_front()?;
+        object.seqno = object.seqno.wrapping_add(1);
+        let seqno = object.seqno;
+        Some(DequeuedMessage {
+            bytes,
+            seqno,
+            object_id,
+        })
+    }
+
+    /// Puts a message back at the front of an object queue (RCV_LARGE /
+    /// copyout failure).
+    pub fn requeue_object(&mut self, object_id: u64, bytes: Vec<u8>) {
+        if let Some(object) = self.objects.get_mut(&object_id) {
+            object.messages.push_front(bytes);
+            object.seqno = object.seqno.saturating_sub(1);
+        }
+    }
+
+    /// Number of queued messages on an object (diagnostics/tests).
+    pub fn queued_messages(&self, name: u32) -> usize {
+        self.entries
+            .get(&name)
+            .and_then(|entry| self.objects.get(&entry.object))
+            .map(|object| object.messages.len())
+            .unwrap_or(0)
     }
 }
 
