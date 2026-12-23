@@ -72,6 +72,8 @@ mod tests_mach_bridge;
 #[cfg(test)]
 mod tests_iokit_bridge;
 #[cfg(test)]
+mod tests_mach_xpc;
+#[cfg(test)]
 mod tests_process;
 #[cfg(test)]
 mod tests_process_host;

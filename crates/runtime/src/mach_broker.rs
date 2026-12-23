@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 
 use macsandbox_kernel::abi::{KERN_SUCCESS, MACH_SEND_INVALID_DEST};
 use macsandbox_kernel::bootstrap::{
-    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE,
-    BOOTSTRAP_SUCCESS, BOOTSTRAP_UNKNOWN_SERVICE,
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS,
+    BOOTSTRAP_UNKNOWN_SERVICE,
 };
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
-    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, OutgoingMessage, PortGid,
+    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, OolMemoryBlob, OolPortRef,
+    OolPortsArray, OutgoingMessage, PortGid,
 };
 
 /// Environment variable carrying the supervisor broker endpoint address.
@@ -43,7 +44,7 @@ const TAG_DELIVER: u8 = 0x81;
 const TAG_NODE_DIED: u8 = 0x82;
 const TAG_PORT_DIED_EV: u8 = 0x83;
 
-const MAX_FRAME: usize = 32 * 1024 * 1024;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IOKIT_WAKE_HANDLE_BASE: u32 = 0x5200_0000;
 
 fn gid_node(gid: u64) -> u32 {
@@ -163,6 +164,94 @@ fn decode_descriptors(inp: &mut WireIn) -> Option<Vec<BridgeDescriptor>> {
     Some(out)
 }
 
+fn encode_ool_memory(out: &mut WireOut, blobs: &[OolMemoryBlob]) {
+    out.u32(blobs.len() as u32);
+    for blob in blobs {
+        out.u32(blob.offset);
+        out.u8(blob.copy);
+        out.u8(blob.kind);
+        out.bytes(&blob.bytes);
+    }
+}
+
+fn decode_ool_memory(inp: &mut WireIn) -> Option<Vec<OolMemoryBlob>> {
+    let count = inp.u32()? as usize;
+    if count > 100_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(OolMemoryBlob {
+            offset: inp.u32()?,
+            copy: inp.u8()?,
+            kind: inp.u8()?,
+            bytes: inp.bytes()?,
+        });
+    }
+    Some(out)
+}
+
+fn encode_ool_ports(out: &mut WireOut, arrays: &[OolPortsArray]) {
+    out.u32(arrays.len() as u32);
+    for arr in arrays {
+        out.u32(arr.offset);
+        out.u32(arr.disposition);
+        out.u8(arr.copy);
+        out.u8(arr.kind);
+        out.u32(arr.entries.len() as u32);
+        for entry in &arr.entries {
+            match entry {
+                OolPortRef::Null => out.u8(0),
+                OolPortRef::Dead => out.u8(1),
+                OolPortRef::Gid(gid) => {
+                    out.u8(2);
+                    out.u64(*gid);
+                }
+                OolPortRef::Local(id) => {
+                    out.u8(3);
+                    out.u64(*id);
+                }
+            }
+        }
+    }
+}
+
+fn decode_ool_ports(inp: &mut WireIn) -> Option<Vec<OolPortsArray>> {
+    let count = inp.u32()? as usize;
+    if count > 100_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let offset = inp.u32()?;
+        let disposition = inp.u32()?;
+        let copy = inp.u8()?;
+        let kind = inp.u8()?;
+        let entries_len = inp.u32()? as usize;
+        if entries_len > 1_000_000 {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(entries_len);
+        for _ in 0..entries_len {
+            match inp.u8()? {
+                0 => entries.push(OolPortRef::Null),
+                1 => entries.push(OolPortRef::Dead),
+                2 => entries.push(OolPortRef::Gid(inp.u64()?)),
+                3 => entries.push(OolPortRef::Local(inp.u64()?)),
+                _ => return None,
+            }
+        }
+        out.push(OolPortsArray {
+            offset,
+            disposition,
+            copy,
+            kind,
+            entries,
+        });
+    }
+    Some(out)
+}
+
 fn encode_outgoing(msg: &OutgoingMessage) -> Vec<u8> {
     let mut out = WireOut::new();
     out.u64(msg.dest_gid);
@@ -199,6 +288,13 @@ fn encode_outgoing(msg: &OutgoingMessage) -> Vec<u8> {
     out.i32(msg.source_pid);
     out.u32(msg.source_uid);
     out.u32(msg.source_euid);
+    for value in &msg.source_audit_token {
+        out.u32(*value);
+    }
+    out.u32(msg.source_security_token[0]);
+    out.u32(msg.source_security_token[1]);
+    encode_ool_memory(&mut out, &msg.ool_memory);
+    encode_ool_ports(&mut out, &msg.ool_ports);
     out.0
 }
 
@@ -226,6 +322,13 @@ fn decode_outgoing(data: &[u8]) -> Option<OutgoingMessage> {
     let source_pid = inp.i32()?;
     let source_uid = inp.u32()?;
     let source_euid = inp.u32()?;
+    let mut source_audit_token = [0u32; 8];
+    for slot in &mut source_audit_token {
+        *slot = inp.u32()?;
+    }
+    let source_security_token = [inp.u32()?, inp.u32()?];
+    let ool_memory = decode_ool_memory(&mut inp)?;
+    let ool_ports = decode_ool_ports(&mut inp)?;
     Some(OutgoingMessage {
         dest_gid,
         dest_disposition,
@@ -236,10 +339,14 @@ fn decode_outgoing(data: &[u8]) -> Option<OutgoingMessage> {
         header_id,
         bytes,
         descriptors,
+        ool_memory,
+        ool_ports,
         move_receive_gids,
         source_pid,
         source_uid,
         source_euid,
+        source_audit_token,
+        source_security_token,
     })
 }
 
@@ -275,6 +382,13 @@ fn encode_incoming(msg: &IncomingMessage) -> Vec<u8> {
     out.i32(msg.source_pid);
     out.u32(msg.source_uid);
     out.u32(msg.source_euid);
+    for value in &msg.source_audit_token {
+        out.u32(*value);
+    }
+    out.u32(msg.source_security_token[0]);
+    out.u32(msg.source_security_token[1]);
+    encode_ool_memory(&mut out, &msg.ool_memory);
+    encode_ool_ports(&mut out, &msg.ool_ports);
     out.0
 }
 
@@ -294,6 +408,13 @@ fn decode_incoming(data: &[u8]) -> Option<IncomingMessage> {
     let source_pid = inp.i32()?;
     let source_uid = inp.u32()?;
     let source_euid = inp.u32()?;
+    let mut source_audit_token = [0u32; 8];
+    for slot in &mut source_audit_token {
+        *slot = inp.u32()?;
+    }
+    let source_security_token = [inp.u32()?, inp.u32()?];
+    let ool_memory = decode_ool_memory(&mut inp)?;
+    let ool_ports = decode_ool_ports(&mut inp)?;
     Some(IncomingMessage {
         dest_gid,
         dest_disposition,
@@ -304,9 +425,13 @@ fn decode_incoming(data: &[u8]) -> Option<IncomingMessage> {
         header_id,
         bytes,
         descriptors,
+        ool_memory,
+        ool_ports,
         source_pid,
         source_uid,
         source_euid,
+        source_audit_token,
+        source_security_token,
     })
 }
 
@@ -734,9 +859,13 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                                 header_id: msg.header_id,
                                 bytes: msg.bytes.clone(),
                                 descriptors: msg.descriptors.clone(),
+                                ool_memory: msg.ool_memory.clone(),
+                                ool_ports: msg.ool_ports.clone(),
                                 source_pid: msg.source_pid,
                                 source_uid: msg.source_uid,
                                 source_euid: msg.source_euid,
+                                source_audit_token: msg.source_audit_token,
+                                source_security_token: msg.source_security_token,
                             };
                             let mut out = WireOut::new();
                             out.u8(TAG_DELIVER);
@@ -1173,7 +1302,7 @@ impl MachBridge for MachBridgeClient {
 
     fn port_died(&mut self, gid: PortGid) {
         let mut out = WireOut::new();
-        out.u8(TAG_PORT_DIED_EV);
+        out.u8(TAG_PORT_DIED_REQ);
         out.u64(gid);
         let _ = self.async_frame(&out.0);
     }

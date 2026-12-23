@@ -2453,8 +2453,9 @@ impl Kernel {
                         false,
                     );
                 }
+                self.ports.requeue_message(msg);
             } else {
-                self.ports.requeue_object(msg.object_id, msg.bytes);
+                self.ports.requeue_message(msg);
             }
         }
         (

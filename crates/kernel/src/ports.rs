@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::abi::*;
+use crate::mach_bridge::{MessageMetadata, OolPortRef};
 
 /// Synthetic name of the host port (`host_self_trap`, -29).
 pub const HOST_SELF_PORT: u32 = 0x0103;
@@ -113,10 +114,30 @@ impl PortKind {
     }
 }
 
+/// One message queued on a port object: raw bytes plus sender metadata.
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub bytes: Vec<u8>,
+    pub metadata: MessageMetadata,
+}
+
+impl QueuedMessage {
+    pub fn new(bytes: Vec<u8>, metadata: MessageMetadata) -> Self {
+        Self { bytes, metadata }
+    }
+
+    pub fn default_metadata(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            metadata: MessageMetadata::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PortObject {
     kind: PortKind,
-    messages: VecDeque<Vec<u8>>,
+    messages: VecDeque<QueuedMessage>,
     qlimit: u32,
     seqno: u32,
     dead: bool,
@@ -204,6 +225,7 @@ pub struct DequeuedMessage {
     pub bytes: Vec<u8>,
     pub seqno: u32,
     pub object_id: u64,
+    pub metadata: MessageMetadata,
 }
 
 /// The synthetic port namespace of the process.
@@ -560,6 +582,26 @@ impl PortTable {
     pub fn object_context(&self, name: u32) -> Option<u64> {
         let entry = self.entries.get(&name)?;
         self.objects.get(&entry.object).map(|object| object.context)
+    }
+
+    /// Reads the context word stored on an object id.
+    pub fn object_context_by_id(&self, object_id: u64) -> Option<u64> {
+        self.objects.get(&object_id).map(|object| object.context)
+    }
+
+    /// Local receive-right name for an object id (the member port name when
+    /// receiving through a port set).
+    pub fn receive_name_for_object(&self, object_id: u64) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(_, entry)| entry.object == object_id && entry.receive && !entry.pinned)
+            .map(|(name, _)| *name)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find(|(_, entry)| entry.object == object_id && entry.receive)
+                    .map(|(name, _)| *name)
+            })
     }
 
     /// True if this name is a pinned self port.
@@ -1071,7 +1113,9 @@ impl PortTable {
         msg[20..24].copy_from_slice(&MACH_NOTIFY_DEAD_NAME.to_le_bytes());
         msg[28] = 1; // NDR int_rep = little endian
         msg[32..36].copy_from_slice(&dead_name.to_le_bytes());
-        object.messages.push_back(msg);
+        object
+            .messages
+            .push_back(QueuedMessage::default_metadata(msg));
     }
 
     /// Move/insert/extract members on port sets (minimal, single task).
@@ -1243,6 +1287,29 @@ impl PortTable {
         timeout: u32,
         pending_signal: bool,
     ) -> u64 {
+        self.enqueue_message_with_metadata(
+            name,
+            disp,
+            bytes,
+            MessageMetadata::default(),
+            options,
+            timeout,
+            pending_signal,
+        )
+    }
+
+    /// Enqueues a message together with its sender/descriptor metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_message_with_metadata(
+        &mut self,
+        name: u32,
+        disp: u32,
+        bytes: Vec<u8>,
+        metadata: MessageMetadata,
+        options: u64,
+        timeout: u32,
+        pending_signal: bool,
+    ) -> u64 {
         let Some(entry) = self.entries.get(&name).cloned() else {
             return MACH_SEND_INVALID_DEST;
         };
@@ -1279,7 +1346,9 @@ impl PortTable {
             };
         }
         if let Some(object) = self.objects.get_mut(&object_id) {
-            object.messages.push_back(bytes);
+            object
+                .messages
+                .push_back(QueuedMessage::new(bytes, metadata));
         }
         // MOVE_SEND_ONCE consumes a send-once right, and a send-only right
         // whose send-once is all it has disappears after the send.
@@ -1448,12 +1517,10 @@ impl PortTable {
         };
         match disposition {
             MACH_MSG_TYPE_MOVE_RECEIVE => entry.receive = true,
-            MACH_MSG_TYPE_MOVE_SEND
-            | MACH_MSG_TYPE_COPY_SEND
-            | MACH_MSG_TYPE_MAKE_SEND => entry.send = 1,
-            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
-                entry.send_once = 1
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND => {
+                entry.send = 1
             }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => entry.send_once = 1,
             _ => entry.send = 1,
         }
         self.entries.insert(name, entry);
@@ -1567,6 +1634,12 @@ impl PortTable {
     /// Validates that `name` holds the right required to transfer it with
     /// `disposition`; returns the object's global id.
     pub fn validate_transfer(&self, name: u32, disposition: u32) -> Result<u64, u64> {
+        self.validate_transfer_target(name, disposition)
+            .map(|(_, gid)| gid)
+    }
+
+    /// Like [`Self::validate_transfer`], also returning the local object id.
+    pub fn validate_transfer_target(&self, name: u32, disposition: u32) -> Result<(u64, u64), u64> {
         if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
             return Err(KERN_INVALID_NAME);
         }
@@ -1576,8 +1649,10 @@ impl PortTable {
         if entry.is_empty() || entry.object == 0 {
             return Err(KERN_INVALID_CAPABILITY);
         }
-        let object = self.objects.get(&entry.object);
-        if object.is_none_or(|object| object.dead) {
+        let Some(object) = self.objects.get(&entry.object) else {
+            return Err(KERN_INVALID_CAPABILITY);
+        };
+        if object.dead {
             return Err(KERN_INVALID_CAPABILITY);
         }
         let ok = match disposition {
@@ -1590,7 +1665,33 @@ impl PortTable {
         if !ok {
             return Err(KERN_INVALID_RIGHT);
         }
-        Ok(self.objects.get(&entry.object).map(|o| o.gid).unwrap_or(0))
+        Ok((entry.object, object.gid))
+    }
+
+    /// Materializes a transferred port reference into a local right name.
+    pub fn materialize_port_ref(
+        &mut self,
+        target: OolPortRef,
+        disposition: u32,
+    ) -> Result<u32, u64> {
+        match target {
+            OolPortRef::Null => Ok(MACH_PORT_NULL),
+            OolPortRef::Dead => Ok(MACH_PORT_DEAD),
+            OolPortRef::Gid(gid) => self.materialize_right_for_gid(gid, disposition),
+            OolPortRef::Local(object_id) => {
+                let dead = self
+                    .objects
+                    .get(&object_id)
+                    .is_none_or(|object| object.dead);
+                if dead {
+                    if disposition == MACH_MSG_TYPE_MOVE_RECEIVE {
+                        return Ok(MACH_PORT_DEAD);
+                    }
+                    return Ok(self.allocate_dead_name_with_refs(1));
+                }
+                Ok(self.allocate_right_entry(object_id, disposition))
+            }
+        }
     }
 
     /// Consumes a sender-side right after a successful cross-process message
@@ -1643,9 +1744,9 @@ impl PortTable {
                     }
                 }
             }
-            MACH_MSG_TYPE_COPY_SEND
-            | MACH_MSG_TYPE_MAKE_SEND
-            | MACH_MSG_TYPE_MAKE_SEND_ONCE => return KERN_SUCCESS,
+            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                return KERN_SUCCESS;
+            }
             _ => return KERN_INVALID_VALUE,
         }
         if updated.is_empty() {
@@ -1686,13 +1787,25 @@ impl PortTable {
 
     /// Appends a raw message to a port object's queue (delivery path).
     pub fn enqueue_object_message(&mut self, object_id: u64, bytes: Vec<u8>) -> bool {
+        self.enqueue_object_message_with_metadata(object_id, bytes, MessageMetadata::default())
+    }
+
+    /// Appends a message with sender/descriptor metadata to a port queue.
+    pub fn enqueue_object_message_with_metadata(
+        &mut self,
+        object_id: u64,
+        bytes: Vec<u8>,
+        metadata: MessageMetadata,
+    ) -> bool {
         let Some(object) = self.objects.get_mut(&object_id) else {
             return false;
         };
         if object.dead {
             return false;
         }
-        object.messages.push_back(bytes);
+        object
+            .messages
+            .push_back(QueuedMessage::new(bytes, metadata));
         true
     }
 
@@ -1744,23 +1857,36 @@ impl PortTable {
     /// Pops the front message from an object queue.
     pub fn dequeue_object(&mut self, object_id: u64) -> Option<DequeuedMessage> {
         let object = self.objects.get_mut(&object_id)?;
-        let bytes = object.messages.pop_front()?;
+        let message = object.messages.pop_front()?;
         object.seqno = object.seqno.wrapping_add(1);
         let seqno = object.seqno;
         Some(DequeuedMessage {
-            bytes,
+            bytes: message.bytes,
             seqno,
             object_id,
+            metadata: message.metadata,
         })
     }
 
     /// Puts a message back at the front of an object queue (RCV_LARGE /
-    /// copyout failure).
-    pub fn requeue_object(&mut self, object_id: u64, bytes: Vec<u8>) {
-        if let Some(object) = self.objects.get_mut(&object_id) {
-            object.messages.push_front(bytes);
+    /// copyout failure), preserving sender metadata.
+    pub fn requeue_message(&mut self, message: DequeuedMessage) {
+        if let Some(object) = self.objects.get_mut(&message.object_id) {
+            object
+                .messages
+                .push_front(QueuedMessage::new(message.bytes, message.metadata));
             object.seqno = object.seqno.saturating_sub(1);
         }
+    }
+
+    /// Raw-bytes requeue helper retained for callers without metadata.
+    pub fn requeue_object(&mut self, object_id: u64, bytes: Vec<u8>) {
+        self.requeue_message(DequeuedMessage {
+            bytes,
+            seqno: 0,
+            object_id,
+            metadata: MessageMetadata::default(),
+        });
     }
 
     /// Number of queued messages on an object (diagnostics/tests).

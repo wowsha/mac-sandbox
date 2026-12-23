@@ -21,10 +21,14 @@ use macsandbox_arch::GuestState;
 use macsandbox_iokit::{IOKIT_MIG_FIRST, IOKIT_MIG_LAST};
 
 use super::{
-    TrapKind, mach_trap_name, return_mach, trace_detail, trace_detail_enabled, write_u32,
-    write_u64,
+    TrapKind, mach_trap_name, return_mach, trace_detail, trace_detail_enabled, write_u32, write_u64,
 };
 use crate::abi::*;
+use crate::mach_bridge::{
+    BRIDGE_GID_DEAD, BRIDGE_GID_NULL, BridgeDescriptor, KERNEL_SECURITY_TOKEN, MessageMetadata,
+    OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, ParsedDescriptor, QueuedDescriptor,
+    parse_descriptors,
+};
 use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT};
 use crate::wait::{MachMsgWaitCtx, WaitContext, WaitKind, WaitWake};
 use crate::{Kernel, SyscallOutcome};
@@ -145,14 +149,49 @@ fn is_kobject_id(id: i32) -> bool {
 /// Requested format-0 trailer size from `MACH_RCV_TRAILER_ELEMENTS(options)`.
 fn requested_trailer_size(options: u64) -> usize {
     match ((options >> 24) & 0xf) as u32 {
-        0 => 8,  // mach_msg_trailer_t
-        1 => 12, // seqno
-        2 => 20, // security token
-        3 => 52, // audit token
-        4 => 60, // context
-        7 => 68, // mac trailer
-        _ => 8,
+        MACH_RCV_TRAILER_NULL => 8,    // mach_msg_trailer_t
+        MACH_RCV_TRAILER_SEQNO => 12,  // + seqno
+        MACH_RCV_TRAILER_SENDER => 20, // + security token
+        MACH_RCV_TRAILER_AUDIT => 52,  // + audit token
+        MACH_RCV_TRAILER_CTX => 60,    // + context
+        _ => 68,                       // AV / LABELS / max trailer
     }
+}
+
+/// `ipc_object_copyin_type`: converts a sender disposition to the
+/// disposition shown in the received descriptor.
+fn copyin_type(disposition: u32) -> u32 {
+    match disposition {
+        MACH_MSG_TYPE_MOVE_RECEIVE => MACH_MSG_TYPE_MOVE_RECEIVE,
+        MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => MACH_MSG_TYPE_MOVE_SEND_ONCE,
+        MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_COPY_SEND => {
+            MACH_MSG_TYPE_MOVE_SEND
+        }
+        _ => 0,
+    }
+}
+
+/// Rounds an OOL payload size up to the 16 KiB guest page size.
+fn ool_alloc_size(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
+    }
+    let page = GUEST_PAGE_SIZE as usize;
+    len.checked_add(page - 1).map(|v| v & !(page - 1))
+}
+
+const MAX_OOL_TOTAL: usize = 16 * 1024 * 1024;
+
+/// Resolved message descriptors ready for queueing or bridging.
+struct PreparedDescriptors {
+    metadata: MessageMetadata,
+    bridge_descriptors: Vec<BridgeDescriptor>,
+    /// Sender `(name, disposition)` rights to consume after acceptance.
+    consume: Vec<(u32, u32)>,
+    /// Gids whose receive right moves to the destination worker.
+    move_receive_gids: Vec<u64>,
+    /// Sender virtual ranges to deallocate after acceptance.
+    ool_unmap: Vec<(u64, u64)>,
 }
 
 impl Kernel {
@@ -783,9 +822,7 @@ impl Kernel {
             let is_iokit = (IOKIT_MIG_FIRST..=IOKIT_MIG_LAST).contains(&(h.id as u32));
             if rcv
                 && (self.ports.is_kernel_service(h.remote) || is_iokit)
-                && (call.options & MACH64_SEND_KOBJECT_CALL != 0
-                    || is_kobject_id(h.id)
-                    || is_iokit)
+                && (call.options & MACH64_SEND_KOBJECT_CALL != 0 || is_kobject_id(h.id) || is_iokit)
                 && let Some(kr) = self.handle_kobject_mig(
                     h.id,
                     h.remote,
@@ -806,8 +843,14 @@ impl Kernel {
                     .read_bytes(call.data, call.send_size as usize)
                     .map(|b| b.to_vec());
                 if let Some(raw) = bridge_raw {
-                    let handled =
-                        self.try_bridged_send(&h, &raw, desc_count, remote_disp, local_disp, voucher_disp);
+                    let handled = self.try_bridged_send(
+                        &h,
+                        &raw,
+                        desc_count,
+                        remote_disp,
+                        local_disp,
+                        voucher_disp,
+                    );
                     if let Some(kr) = handled {
                         if kr != KERN_SUCCESS {
                             return kr;
@@ -839,12 +882,34 @@ impl Kernel {
             let Some(raw) = self.memory.read_bytes(call.data, call.send_size as usize) else {
                 return MACH_SEND_INVALID_MEMORY;
             };
-            let mut bytes = raw.to_vec();
+            let raw = raw.to_vec();
+            let parsed = if h.bits & MACH_MSGH_BITS_COMPLEX != 0 {
+                match parse_descriptors(&raw, desc_count) {
+                    Ok(parsed) => parsed,
+                    Err(kr) => return kr,
+                }
+            } else {
+                Vec::new()
+            };
+            let PreparedDescriptors {
+                metadata,
+                consume,
+                ool_unmap,
+                ..
+            } = match self.prepare_descriptors(&parsed, false) {
+                Ok(prepared) => prepared,
+                Err(kr) => return kr,
+            };
+            let mut bytes = raw;
             bytes[..24].copy_from_slice(&h.encode());
-            let kr = self.ports.enqueue_message(
+            let mut metadata = metadata;
+            metadata.audit_token = self.current_audit_token();
+            metadata.security_token = KERNEL_SECURITY_TOKEN;
+            let kr = self.ports.enqueue_message_with_metadata(
                 h.remote,
                 remote_disp,
                 bytes,
+                metadata,
                 call.options,
                 call.timeout,
                 pending_signal,
@@ -855,6 +920,11 @@ impl Kernel {
             if h.local != 0 && h.local != MACH_PORT_DEAD {
                 self.ports.grant_local_disposition(h.local, local_disp);
             }
+            self.consume_sender_rights(&consume, None);
+            if remote_disp == MACH_MSG_TYPE_MOVE_SEND {
+                self.ports.consume_transfer(h.remote, remote_disp, None);
+            }
+            self.unmap_sender_ranges(&ool_unmap);
         }
 
         if rcv {
@@ -876,10 +946,246 @@ impl Kernel {
         KERN_SUCCESS
     }
 
+    /// Returns the current process's sender audit token in `audit_token_t`
+    /// word layout `(auid, euid, egid, ruid, rgid, pid, asid, pidversion)`.
+    fn current_audit_token(&mut self) -> [u32; 8] {
+        use crate::identity::{AU_DEFAUDITID, DEFAULT_AUDIT_SESSION_ID, PID_VERSION};
+        self.sync_current_process();
+        let pidversion = self
+            .processes
+            .get(self.pid)
+            .map(|rec| rec.audit.pidversion)
+            .unwrap_or(PID_VERSION);
+        // The live audit session lives in `IdentityState` (updated by
+        // setaudit_addr). A worker configured from a supervisor record may
+        // still have the default identity while carrying an inherited
+        // non-default session on its process record; prefer that record.
+        let (auid, asid) = if self.identity.audit_auid == AU_DEFAUDITID
+            && self.identity.audit_asid == DEFAULT_AUDIT_SESSION_ID
+            && let Some(rec) = self.processes.get(self.pid)
+            && (rec.audit.auid != AU_DEFAUDITID || rec.audit.asid != DEFAULT_AUDIT_SESSION_ID)
+        {
+            (rec.audit.auid, rec.audit.asid)
+        } else {
+            (self.identity.audit_auid, self.identity.audit_asid)
+        };
+        [
+            auid,
+            self.euid,
+            self.egid,
+            self.uid,
+            self.gid,
+            self.pid as u32,
+            asid,
+            pidversion,
+        ]
+    }
+
+    /// Copies OOL payloads out of sender memory and validates every port
+    /// descriptor right. `bridged` selects global port ids instead of local
+    /// object ids.
+    fn prepare_descriptors(
+        &mut self,
+        parsed: &[ParsedDescriptor],
+        bridged: bool,
+    ) -> Result<PreparedDescriptors, u64> {
+        let mut metadata = MessageMetadata::default();
+        let mut bridge_descriptors = Vec::new();
+        let mut consume = Vec::new();
+        let mut move_receive_gids = Vec::new();
+        let mut ool_unmap = Vec::new();
+        let mut total_ool = 0usize;
+
+        let port_target = |ports: &crate::ports::PortTable,
+                           name: u32,
+                           disposition: u32|
+         -> Result<(OolPortRef, Option<u64>), u64> {
+            if name == MACH_PORT_NULL {
+                return Ok((OolPortRef::Null, None));
+            }
+            if name == MACH_PORT_DEAD {
+                return Ok((OolPortRef::Dead, None));
+            }
+            let (object_id, gid) = ports
+                .validate_transfer_target(name, disposition)
+                .map_err(|_| MACH_SEND_INVALID_RIGHT)?;
+            if bridged {
+                if gid == 0 {
+                    return Err(MACH_SEND_INVALID_RIGHT);
+                }
+                Ok((OolPortRef::Gid(gid), Some(gid)))
+            } else {
+                Ok((OolPortRef::Local(object_id), None))
+            }
+        };
+
+        for desc in parsed {
+            match desc.kind {
+                crate::mach_bridge::MACH_MSG_DESC_PORT
+                | crate::mach_bridge::MACH_MSG_DESC_GUARDED_PORT => {
+                    let (target, move_gid) = port_target(&self.ports, desc.name, desc.disposition)?;
+                    if !matches!(target, OolPortRef::Null | OolPortRef::Dead) {
+                        consume.push((desc.name, desc.disposition));
+                        if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE
+                            && let Some(gid) = move_gid
+                        {
+                            move_receive_gids.push(gid);
+                        }
+                    }
+                    metadata.descriptors.push(QueuedDescriptor {
+                        offset: desc.offset as u32,
+                        descriptor_offset: desc.descriptor_offset as u32,
+                        target,
+                        disposition: desc.disposition,
+                        kind: desc.kind,
+                    });
+                    if bridged {
+                        let bridge_gid = match target {
+                            OolPortRef::Gid(gid) => gid,
+                            OolPortRef::Null => BRIDGE_GID_NULL,
+                            OolPortRef::Dead => BRIDGE_GID_DEAD,
+                            OolPortRef::Local(_) => BRIDGE_GID_DEAD,
+                        };
+                        bridge_descriptors.push(BridgeDescriptor {
+                            offset: desc.offset as u32,
+                            gid: bridge_gid,
+                            disposition: desc.disposition,
+                            kind: desc.kind,
+                        });
+                    }
+                }
+                crate::mach_bridge::MACH_MSG_DESC_OOL
+                | crate::mach_bridge::MACH_MSG_DESC_OOL_VOLATILE => {
+                    if desc.copy != MACH_MSG_PHYSICAL_COPY && desc.copy != MACH_MSG_VIRTUAL_COPY {
+                        return Err(MACH_SEND_INVALID_TYPE);
+                    }
+                    let size = desc.size as usize;
+                    total_ool = total_ool.checked_add(size).ok_or(MACH_SEND_TOO_LARGE)?;
+                    if total_ool > MAX_OOL_TOTAL {
+                        return Err(MACH_SEND_TOO_LARGE);
+                    }
+                    let bytes = if size == 0 {
+                        Vec::new()
+                    } else {
+                        let Some(src) = self.memory.read_bytes(desc.address, size) else {
+                            return Err(MACH_SEND_INVALID_MEMORY);
+                        };
+                        src.to_vec()
+                    };
+                    if desc.deallocate && size > 0 {
+                        ool_unmap.push((desc.address, size as u64));
+                    }
+                    metadata.ool_memory.push(OolMemoryBlob {
+                        offset: desc.descriptor_offset as u32,
+                        copy: desc.copy as u8,
+                        kind: desc.kind as u8,
+                        bytes,
+                    });
+                }
+                crate::mach_bridge::MACH_MSG_DESC_OOL_PORTS => {
+                    if desc.copy != MACH_MSG_PHYSICAL_COPY && desc.copy != MACH_MSG_VIRTUAL_COPY {
+                        return Err(MACH_SEND_INVALID_TYPE);
+                    }
+                    let count = desc.count as usize;
+                    let names_len = count.checked_mul(4).ok_or(MACH_SEND_TOO_LARGE)?;
+                    total_ool = total_ool
+                        .checked_add(names_len)
+                        .ok_or(MACH_SEND_TOO_LARGE)?;
+                    if total_ool > MAX_OOL_TOTAL {
+                        return Err(MACH_SEND_TOO_LARGE);
+                    }
+                    let names: Vec<u32> = if names_len == 0 {
+                        Vec::new()
+                    } else {
+                        let Some(raw) = self.memory.read_bytes(desc.address, names_len) else {
+                            return Err(MACH_SEND_INVALID_MEMORY);
+                        };
+                        let mut names = Vec::with_capacity(count);
+                        for c in raw.chunks(4) {
+                            if let [a, b, c, d] = c {
+                                names.push(u32::from_le_bytes([*a, *b, *c, *d]));
+                            }
+                        }
+                        names
+                    };
+                    let mut entries = Vec::with_capacity(names.len());
+                    for name in names {
+                        let (target, move_gid) = port_target(&self.ports, name, desc.disposition)?;
+                        if !matches!(target, OolPortRef::Null | OolPortRef::Dead) {
+                            consume.push((name, desc.disposition));
+                            if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE
+                                && let Some(gid) = move_gid
+                            {
+                                move_receive_gids.push(gid);
+                            }
+                        }
+                        entries.push(target);
+                    }
+                    if desc.deallocate && names_len > 0 {
+                        ool_unmap.push((desc.address, names_len as u64));
+                    }
+                    metadata.ool_ports.push(OolPortsArray {
+                        offset: desc.descriptor_offset as u32,
+                        disposition: desc.disposition,
+                        copy: desc.copy as u8,
+                        kind: desc.kind as u8,
+                        entries,
+                    });
+                }
+                _ => return Err(MACH_SEND_INVALID_HEADER),
+            }
+        }
+        Ok(PreparedDescriptors {
+            metadata,
+            bridge_descriptors,
+            consume,
+            move_receive_gids,
+            ool_unmap,
+        })
+    }
+
+    /// Consumes sender-side rights after a message has been accepted.
+    fn consume_sender_rights(&mut self, consume: &[(u32, u32)], receiver_node: Option<u32>) {
+        for &(name, disposition) in consume {
+            let new_owner = if disposition == MACH_MSG_TYPE_MOVE_RECEIVE {
+                receiver_node
+            } else {
+                None
+            };
+            let _ = self.ports.consume_transfer(name, disposition, new_owner);
+        }
+    }
+
+    /// Deallocates sender OOL ranges whose descriptors requested deallocate.
+    fn unmap_sender_ranges(&mut self, ranges: &[(u64, u64)]) {
+        for &(address, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let start = address & !(GUEST_PAGE_SIZE - 1);
+            let Some(end) = address.checked_add(len) else {
+                continue;
+            };
+            let Some(end) = end
+                .checked_add(GUEST_PAGE_SIZE - 1)
+                .map(|v| v & !(GUEST_PAGE_SIZE - 1))
+            else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let Ok(size) = usize::try_from(end - start) else {
+                continue;
+            };
+            let _ = self.memory.unmap(start, size);
+        }
+    }
+
     /// Handles a message whose destination port is owned by another worker.
-    /// Returns `None` when the message is purely local (the historical path
-    /// below handles it unchanged), or `Some(kr)` when it was routed through
-    /// the cross-process bridge (including synthetic bootstrap MIG replies).
+    /// Returns `None` when the message is purely local (the local path
+    /// handles it unchanged), or `Some(kr)` when it was routed through the
+    /// cross-process bridge (including synthetic bootstrap MIG replies).
     fn try_bridged_send(
         &mut self,
         h: &MachMsgHeader,
@@ -889,9 +1195,6 @@ impl Kernel {
         local_disp: u32,
         voucher_disp: u32,
     ) -> Option<u64> {
-        use crate::mach_bridge::{
-            BridgeDescriptor, OutgoingMessage, parse_port_descriptors,
-        };
         if !self.has_mach_bridge() {
             return None;
         }
@@ -912,36 +1215,15 @@ impl Kernel {
         if raw.len() > MAX_MESSAGE_SIZE as usize {
             return Some(MACH_SEND_TOO_LARGE);
         }
-        let mut bytes = raw.to_vec();
+        let bytes = raw.to_vec();
         let parsed = if h.bits & MACH_MSGH_BITS_COMPLEX != 0 {
-            match parse_port_descriptors(&bytes, desc_count) {
+            match parse_descriptors(&bytes, desc_count) {
                 Ok(parsed) => parsed,
                 Err(kr) => return Some(kr),
             }
         } else {
             Vec::new()
         };
-        // Validate and resolve inline port descriptors.
-        let mut descriptors = Vec::new();
-        let mut move_receive_gids = Vec::new();
-        for desc in &parsed {
-            if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE && desc.name == 0 {
-                return Some(MACH_SEND_INVALID_RIGHT);
-            }
-            let gid = match self.ports.validate_transfer(desc.name, desc.disposition) {
-                Ok(gid) => gid,
-                Err(_) => return Some(MACH_SEND_INVALID_RIGHT),
-            };
-            if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE {
-                move_receive_gids.push(gid);
-            }
-            descriptors.push(BridgeDescriptor {
-                offset: desc.offset as u32,
-                gid,
-                disposition: desc.disposition,
-                kind: desc.kind,
-            });
-        }
         // Resolve the reply port right.
         let reply_gid = if h.local != 0 && h.local != MACH_PORT_DEAD {
             match self.ports.validate_transfer(h.local, local_disp) {
@@ -951,11 +1233,6 @@ impl Kernel {
         } else {
             None
         };
-        if let Some(gid) = reply_gid
-            && local_disp == MACH_MSG_TYPE_MOVE_RECEIVE
-        {
-            move_receive_gids.push(gid);
-        }
         let voucher_gid = if h.voucher != 0 && h.voucher != MACH_PORT_DEAD {
             self.ports.object_gid(h.voucher).filter(|gid| *gid != 0)
         } else {
@@ -966,16 +1243,27 @@ impl Kernel {
         // consulting the broker-backed global name registry.
         let bootstrap_gid = self.task_bootstrap_gid();
         if bootstrap_gid == Some(dest_gid)
-            && let Some(kr) = self.try_synthetic_bootstrap_mig(
-                h,
-                &bytes,
-                &parsed,
-                remote_disp,
-                local_disp,
-            )
+            && let Some(kr) =
+                self.try_synthetic_bootstrap_mig(h, &bytes, &parsed, remote_disp, local_disp)
         {
             return Some(kr);
         }
+        let PreparedDescriptors {
+            metadata,
+            bridge_descriptors,
+            consume,
+            mut move_receive_gids,
+            ool_unmap,
+        } = match self.prepare_descriptors(&parsed, true) {
+            Ok(prepared) => prepared,
+            Err(kr) => return Some(kr),
+        };
+        if let Some(gid) = reply_gid
+            && local_disp == MACH_MSG_TYPE_MOVE_RECEIVE
+        {
+            move_receive_gids.push(gid);
+        }
+        let audit_token = self.current_audit_token();
         let outgoing = OutgoingMessage {
             dest_gid,
             dest_disposition: remote_disp,
@@ -985,11 +1273,15 @@ impl Kernel {
             header_bits: h.bits,
             header_id: h.id,
             bytes: bytes.clone(),
-            descriptors,
+            descriptors: bridge_descriptors,
+            ool_memory: metadata.ool_memory,
+            ool_ports: metadata.ool_ports,
             move_receive_gids,
             source_pid: self.pid,
             source_uid: self.uid,
             source_euid: self.euid,
+            source_audit_token: audit_token,
+            source_security_token: KERNEL_SECURITY_TOKEN,
         };
         if let Err(kr) = self.bridge_send(outgoing) {
             return Some(kr);
@@ -1004,18 +1296,13 @@ impl Kernel {
             self.ports.consume_transfer(h.remote, remote_disp, None);
         }
         if h.local != 0 && h.local != MACH_PORT_DEAD {
-            let new_owner = (local_disp == MACH_MSG_TYPE_MOVE_RECEIVE)
-                .then_some(receiver_node);
+            let new_owner = (local_disp == MACH_MSG_TYPE_MOVE_RECEIVE).then_some(receiver_node);
             self.ports.consume_transfer(h.local, local_disp, new_owner);
         }
-        for desc in &parsed {
-            let new_owner =
-                (desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE).then_some(receiver_node);
-            self.ports.consume_transfer(desc.name, desc.disposition, new_owner);
-        }
+        self.consume_sender_rights(&consume, Some(receiver_node));
+        self.unmap_sender_ranges(&ool_unmap);
         // Silence unused variable warnings when voucher disposition is unused.
         let _ = voucher_disp;
-        let _ = &mut bytes;
         Some(KERN_SUCCESS)
     }
 
@@ -1049,7 +1336,13 @@ impl Kernel {
         // descriptor, or is newly allocated for check-in.
         let mut checked_in_port: Option<u32> = None;
         let mut input_desc = None;
-        if let Some(desc) = descriptors.first() {
+        if let Some(desc) = descriptors.iter().find(|d| {
+            matches!(
+                d.kind,
+                crate::mach_bridge::MACH_MSG_DESC_PORT
+                    | crate::mach_bridge::MACH_MSG_DESC_GUARDED_PORT
+            )
+        }) {
             input_desc = Some(*desc);
         }
         let scope_uid = self.uid;
@@ -1057,8 +1350,7 @@ impl Kernel {
         let request = match op {
             BootstrapOp::Register => {
                 let gid = match input_desc {
-                    Some(desc) => match self.ports.validate_transfer(desc.name, desc.disposition)
-                    {
+                    Some(desc) => match self.ports.validate_transfer(desc.name, desc.disposition) {
                         Ok(gid) => gid,
                         Err(_) => return Some(MACH_SEND_INVALID_RIGHT),
                     },
@@ -1144,13 +1436,17 @@ impl Kernel {
         let status = response.status as u32;
         let with_port = (matches!(
             op,
-            BootstrapOp::LookUp | BootstrapOp::LookUp2 | BootstrapOp::CheckIn | BootstrapOp::CheckIn2
+            BootstrapOp::LookUp
+                | BootstrapOp::LookUp2
+                | BootstrapOp::CheckIn
+                | BootstrapOp::CheckIn2
         )) && status == crate::bootstrap::BOOTSTRAP_SUCCESS as u32;
         if with_port {
             let port_name = if let Some(port) = checked_in_port {
                 port
             } else if matches!(op, BootstrapOp::CheckIn | BootstrapOp::CheckIn2) {
-                self.ports.ensure_receive_for_gid(response.gid, crate::ports::PortKind::Generic)
+                self.ports
+                    .ensure_receive_for_gid(response.gid, crate::ports::PortKind::Generic)
             } else {
                 match self.ports.allocate_send_right_for_gid(response.gid) {
                     Ok(name) => name,
@@ -1203,7 +1499,8 @@ impl Kernel {
         if let Some(desc) = input_desc
             && response.status == crate::bootstrap::BOOTSTRAP_SUCCESS
         {
-            self.ports.consume_transfer(desc.name, desc.disposition, None);
+            self.ports
+                .consume_transfer(desc.name, desc.disposition, None);
         }
         // Consume a remote send / send-once destination disposition.
         if matches!(
@@ -1226,7 +1523,13 @@ impl Kernel {
             return;
         };
         if let Some(first) = sources.first() {
-            self.ports.enqueue_object_message(*first, bytes);
+            let metadata = crate::mach_bridge::MessageMetadata {
+                audit_token: self.current_audit_token(),
+                ..Default::default()
+            };
+            let _ = self
+                .ports
+                .enqueue_object_message_with_metadata(*first, bytes, metadata);
         }
     }
 
@@ -1301,7 +1604,7 @@ impl Kernel {
         }
         if msg_size > rcv_size as usize {
             if options & MACH_RCV_LARGE != 0 {
-                self.ports.requeue_object(message.object_id, message.bytes);
+                self.ports.requeue_message(message);
                 // XNU patches the required size into msgh_size (and with
                 // MACH_RCV_LARGE_IDENTITY the receiver name into
                 // msgh_local_port) before returning MACH_RCV_TOO_LARGE.
@@ -1322,65 +1625,223 @@ impl Kernel {
             return MACH_RCV_TOO_LARGE;
         }
         if rcv_ptr == 0 || !self.memory.is_mapped(rcv_ptr, msg_size) {
-            self.ports.requeue_object(message.object_id, message.bytes);
+            self.ports.requeue_message(message);
             return MACH_RCV_INVALID_DATA;
         }
-        let Some(original) = MachMsgHeader::parse(&message.bytes[..24]) else {
+        let Some(original_hdr) = MachMsgHeader::parse(&message.bytes[..24]) else {
             return MACH_RCV_HEADER_ERROR;
         };
-        let remote_disp = msg_bits_remote(original.bits);
-        let local_disp = msg_bits_local(original.bits);
-        let voucher_disp = msg_bits_voucher(original.bits);
-        let other = original.bits & !MACH_MSGH_BITS_PORTS_MASK;
+
+        // Validate descriptor offsets before doing any side effects.
+        for blob in &message.metadata.ool_memory {
+            if blob.offset as usize + 16 > msg_size {
+                return MACH_RCV_BODY_ERROR;
+            }
+        }
+        for arr in &message.metadata.ool_ports {
+            if arr.offset as usize + 16 > msg_size {
+                return MACH_RCV_BODY_ERROR;
+            }
+        }
+
+        // Allocate receiver-side guest memory for every OOL payload before
+        // materializing rights or mutating the message.
+        let mut allocated: Vec<(u64, usize)> = Vec::new();
+        let mut mem_addrs: Vec<Option<u64>> = Vec::with_capacity(message.metadata.ool_memory.len());
+        let mut port_addrs: Vec<Option<u64>> = Vec::with_capacity(message.metadata.ool_ports.len());
+        let mut alloc_failed = false;
+        for blob in &message.metadata.ool_memory {
+            let Some(alloc_size) = ool_alloc_size(blob.bytes.len()) else {
+                alloc_failed = true;
+                break;
+            };
+            if alloc_size == 0 {
+                mem_addrs.push(None);
+                continue;
+            }
+            match self.memory.map_anon(alloc_size, 0) {
+                Ok(addr) => {
+                    if !blob.bytes.is_empty() && !self.memory.write_bytes(addr, &blob.bytes) {
+                        let _ = self.memory.unmap(addr, alloc_size);
+                        alloc_failed = true;
+                        break;
+                    }
+                    allocated.push((addr, alloc_size));
+                    mem_addrs.push(Some(addr));
+                }
+                Err(_) => {
+                    alloc_failed = true;
+                    break;
+                }
+            }
+        }
+        if !alloc_failed {
+            for arr in &message.metadata.ool_ports {
+                let Some(len) = arr.entries.len().checked_mul(4) else {
+                    alloc_failed = true;
+                    break;
+                };
+                let Some(alloc_size) = ool_alloc_size(len) else {
+                    alloc_failed = true;
+                    break;
+                };
+                if alloc_size == 0 {
+                    port_addrs.push(None);
+                    continue;
+                }
+                match self.memory.map_anon(alloc_size, 0) {
+                    Ok(addr) => {
+                        allocated.push((addr, alloc_size));
+                        port_addrs.push(Some(addr));
+                    }
+                    Err(_) => {
+                        alloc_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if alloc_failed {
+            for (addr, size) in allocated {
+                let _ = self.memory.unmap(addr, size);
+            }
+            self.ports.requeue_message(message);
+            return MACH_RCV_BODY_ERROR;
+        }
+
+        let crate::ports::DequeuedMessage {
+            bytes: mut out,
+            seqno,
+            object_id,
+            metadata,
+        } = message;
+        let remote_disp = msg_bits_remote(original_hdr.bits);
+        let local_disp = msg_bits_local(original_hdr.bits);
+        let voucher_disp = msg_bits_voucher(original_hdr.bits);
+        let other = original_hdr.bits & !MACH_MSGH_BITS_PORTS_MASK;
+
+        // Reply port right.
+        let mut reply_name = original_hdr.local;
+        if let Some((target, disposition)) = metadata.reply {
+            reply_name = self
+                .ports
+                .materialize_port_ref(target, disposition)
+                .unwrap_or(MACH_PORT_DEAD);
+            out[12..16].copy_from_slice(&reply_name.to_le_bytes());
+        }
+
+        // Inline port / guarded-port descriptors.
+        for desc in &metadata.descriptors {
+            let name = self
+                .ports
+                .materialize_port_ref(desc.target, desc.disposition)
+                .unwrap_or(MACH_PORT_DEAD);
+            let name_off = desc.offset as usize;
+            let disp_off = desc.descriptor_offset as usize + 10;
+            if name_off + 4 <= out.len() {
+                out[name_off..name_off + 4].copy_from_slice(&name.to_le_bytes());
+            }
+            if disp_off < out.len() {
+                out[disp_off] = copyin_type(desc.disposition) as u8;
+            }
+        }
+
+        // Out-of-line memory descriptors: rewrite to receiver mappings.
+        for (blob, addr) in metadata.ool_memory.iter().zip(mem_addrs.iter()) {
+            let off = blob.offset as usize;
+            let mapped = addr.unwrap_or(0);
+            let deallocate = u8::from(blob.copy == MACH_MSG_VIRTUAL_COPY as u8);
+            out[off..off + 8].copy_from_slice(&mapped.to_le_bytes());
+            out[off + 8] = deallocate;
+            out[off + 9] = blob.copy;
+            out[off + 10] = 0;
+            out[off + 11] = blob.kind;
+            out[off + 12..off + 16].copy_from_slice(&(blob.bytes.len() as u32).to_le_bytes());
+        }
+
+        // Out-of-line port arrays: materialize rights and write names into
+        // receiver guest memory.
+        for (arr, addr) in metadata.ool_ports.iter().zip(port_addrs.iter()) {
+            let off = arr.offset as usize;
+            let count = arr.entries.len();
+            let mut raw = Vec::with_capacity(count * 4);
+            for entry in &arr.entries {
+                let name = self
+                    .ports
+                    .materialize_port_ref(*entry, arr.disposition)
+                    .unwrap_or(MACH_PORT_DEAD);
+                raw.extend_from_slice(&name.to_le_bytes());
+            }
+            let mapped = addr.unwrap_or(0);
+            if let Some(mapped) = addr
+                && !raw.is_empty()
+            {
+                let _ = self.memory.write_bytes(*mapped, &raw);
+            }
+            out[off..off + 8].copy_from_slice(&mapped.to_le_bytes());
+            out[off + 8] = 1; // deallocate
+            out[off + 9] = MACH_MSG_VIRTUAL_COPY as u8;
+            out[off + 10] = copyin_type(arr.disposition) as u8;
+            out[off + 11] = crate::mach_bridge::MACH_MSG_DESC_OOL_PORTS as u8;
+            out[off + 12..off + 16].copy_from_slice(&(count as u32).to_le_bytes());
+        }
+
         // Copyout swaps the two port fields: the receiver gets the reply port
         // in msgh_remote_port and the destination send right in
         // msgh_local_port, exactly like XNU's ipc_kmsg_copyout_header().
+        let dest_name = self
+            .ports
+            .receive_name_for_object(object_id)
+            .or_else(|| (original_hdr.remote != 0).then_some(original_hdr.remote))
+            .unwrap_or(rcv_name);
         let received = MachMsgHeader {
             bits: other | local_disp | (remote_disp << 8) | (voucher_disp << 16),
             size: msg_size as u32,
-            remote: original.local,
-            local: if original.remote != 0 {
-                original.remote
-            } else {
-                rcv_name
-            },
-            voucher: original.voucher,
-            id: original.id,
+            remote: reply_name,
+            local: dest_name,
+            voucher: original_hdr.voucher,
+            id: original_hdr.id,
         };
-        let mut out = message.bytes;
         out[..24].copy_from_slice(&received.encode());
         if !self.memory.write_bytes(rcv_ptr, &out) {
-            self.ports.requeue_object(message.object_id, out);
+            for (addr, size) in allocated {
+                let _ = self.memory.unmap(addr, size);
+            }
             return MACH_RCV_INVALID_DATA;
         }
+
+        // Append the requested format-0 trailer (best effort when the receive
+        // buffer cannot hold the whole requested trailer).
         let trailer_size = requested_trailer_size(options);
-        if trailer_size > 0
-            && msg_size
-                .checked_add(trailer_size)
-                .is_some_and(|total| total <= rcv_size as usize)
-        {
+        let remaining = (rcv_size as usize).saturating_sub(msg_size);
+        if trailer_size > 0 && remaining > 0 {
             let mut trailer = vec![0u8; trailer_size];
-            trailer[0..4].copy_from_slice(&0u32.to_le_bytes()); // format 0
+            trailer[0..4].copy_from_slice(&MACH_MSG_TRAILER_FORMAT_0.to_le_bytes());
             trailer[4..8].copy_from_slice(&(trailer_size as u32).to_le_bytes());
             let elements = ((options >> 24) & 0xf) as u32;
-            if elements >= 1 && trailer.len() >= 12 {
-                trailer[8..12].copy_from_slice(&message.seqno.to_le_bytes());
+            if elements >= MACH_RCV_TRAILER_SEQNO && trailer_size >= 12 {
+                trailer[8..12].copy_from_slice(&seqno.to_le_bytes());
             }
-            if elements >= 2 && trailer.len() >= 20 {
-                // security_token_t { val[0] = 0, val[1] = 1 } for kernel-originated.
-                trailer[12..16].copy_from_slice(&0u32.to_le_bytes());
-                trailer[16..20].copy_from_slice(&1u32.to_le_bytes());
+            if elements >= MACH_RCV_TRAILER_SENDER && trailer_size >= 20 {
+                trailer[12..16].copy_from_slice(&metadata.security_token[0].to_le_bytes());
+                trailer[16..20].copy_from_slice(&metadata.security_token[1].to_le_bytes());
             }
-            if elements >= 3 && trailer.len() >= 52 {
-                // Sender's audit token: 8 u32s from the shared identity helper.
-                let token = self.identity.audit_token_bytes(
-                    self.pid, self.uid, self.euid, self.gid, self.egid,
-                );
-                trailer[20..52].copy_from_slice(&token);
+            if elements >= MACH_RCV_TRAILER_AUDIT && trailer_size >= 52 {
+                for (i, value) in metadata.audit_token.iter().enumerate() {
+                    let off = 20 + i * 4;
+                    trailer[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                }
             }
+            if elements >= MACH_RCV_TRAILER_CTX && trailer_size >= 60 {
+                let context = self.ports.object_context_by_id(object_id).unwrap_or(0);
+                trailer[52..60].copy_from_slice(&context.to_le_bytes());
+            }
+            // msgh_ad and msg_labels_t sender (elements >= AV/LABELS) stay
+            // zero as no MAC labels are attached in the sandbox.
+            let copy_len = trailer_size.min(remaining);
             let _ = self
                 .memory
-                .write_bytes(rcv_ptr + msg_size as u64, &trailer);
+                .write_bytes(rcv_ptr + msg_size as u64, &trailer[..copy_len]);
         }
         MACH_MSG_SUCCESS
     }
@@ -1450,21 +1911,13 @@ impl Kernel {
                 408 => self.complete_host_get_clock_control(data, send_size, rcv_size),
                 1000 => self.complete_clock_get_time(remote, data, send_size, rcv_size),
                 1001 => self.complete_clock_get_attributes(remote, data, send_size, rcv_size),
-                1002 => self.complete_clock_error(
-                    data,
-                    send_size,
-                    rcv_size,
-                    1002,
-                    KERN_NOT_SUPPORTED,
-                ),
+                1002 => {
+                    self.complete_clock_error(data, send_size, rcv_size, 1002, KERN_NOT_SUPPORTED)
+                }
                 1200 => self.complete_clock_set_time(remote, data, send_size, rcv_size),
-                1201 => self.complete_clock_error(
-                    data,
-                    send_size,
-                    rcv_size,
-                    1201,
-                    KERN_NOT_SUPPORTED,
-                ),
+                1201 => {
+                    self.complete_clock_error(data, send_size, rcv_size, 1201, KERN_NOT_SUPPORTED)
+                }
                 3403 => self.complete_task_ports_register(data, send_size, rcv_size),
                 3404 => self.complete_task_ports_lookup(data, send_size, rcv_size),
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
@@ -1552,7 +2005,11 @@ impl Kernel {
             let _ = self.memory.write_bytes(data, &reply);
             return Some(MACH_MSG_SUCCESS);
         }
-        Some(if data == 0 { KERN_FAILURE } else { MACH_SEND_INVALID_MEMORY })
+        Some(if data == 0 {
+            KERN_FAILURE
+        } else {
+            MACH_SEND_INVALID_MEMORY
+        })
     }
 
     // -- host / clock kobject MIG services -----------------------------------
@@ -1585,13 +2042,7 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
-    fn mig_port_reply(
-        &mut self,
-        data: u64,
-        rcv_size: u32,
-        request_id: i32,
-        port: u32,
-    ) -> bool {
+    fn mig_port_reply(&mut self, data: u64, rcv_size: u32, request_id: i32, port: u32) -> bool {
         if data == 0 || rcv_size < 40 || !self.memory.is_mapped(data, 40) {
             return false;
         }
@@ -1606,12 +2057,7 @@ impl Kernel {
     }
 
     /// Id 205: `host_get_io_main(host, out io_main)`.
-    fn complete_host_get_io_main(
-        &mut self,
-        data: u64,
-        send_size: u32,
-        rcv_size: u32,
-    ) -> bool {
+    fn complete_host_get_io_main(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 24 || rcv_size < 40 {
             return false;
         }
@@ -1648,12 +2094,7 @@ impl Kernel {
 
     /// Id 413: `host_set_special_port(host_priv, which, port)` — complex
     /// request (port descriptor, NDR, which) and simple success reply.
-    fn complete_host_set_special_port(
-        &mut self,
-        data: u64,
-        send_size: u32,
-        rcv_size: u32,
-    ) -> bool {
+    fn complete_host_set_special_port(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 52 || rcv_size < 36 {
             return false;
         }
@@ -2064,21 +2505,12 @@ impl Kernel {
     /// complex request with up to three COPY_SEND port descriptors at offset
     /// 28 and a simple success reply. launchd registers one port (the rest
     /// null) during early boot.
-    fn complete_task_ports_register(
-        &mut self,
-        data: u64,
-        send_size: u32,
-        rcv_size: u32,
-    ) -> bool {
+    fn complete_task_ports_register(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 28 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
             return false;
         }
         let mut ports = [0u32; 3];
-        let count = self
-            .memory
-            .read_u32(data + 24)
-            .unwrap_or(0)
-            .min(3) as usize;
+        let count = self.memory.read_u32(data + 24).unwrap_or(0).min(3) as usize;
         for (i, slot) in ports.iter_mut().enumerate().take(count) {
             let off = 28 + (i as u64) * 12;
             if off + 12 > u64::from(send_size) {
@@ -2207,9 +2639,9 @@ impl Kernel {
             if rcv_size < reply_size {
                 return false;
             }
-            let token: [u32; 8] =
-                self.identity
-                    .audit_token(self.pid, self.uid, self.euid, self.gid, self.egid);
+            let token: [u32; 8] = self
+                .identity
+                .audit_token(self.pid, self.uid, self.euid, self.gid, self.egid);
             let mut reply = vec![0u8; reply_size as usize];
             reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
             reply[4..8].copy_from_slice(&reply_size.to_le_bytes());

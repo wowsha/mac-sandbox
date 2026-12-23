@@ -233,9 +233,13 @@ fn bridge_incoming_message_rewrites_ports_descriptors_and_rights() {
             disposition: MACH_MSG_TYPE_COPY_SEND,
             kind: 0,
         }],
+        ool_memory: Vec::new(),
+        ool_ports: Vec::new(),
         source_pid: 900,
         source_uid: 0,
         source_euid: 0,
+        source_audit_token: [0; 8],
+        source_security_token: [0, 1],
     }));
     kernel.poll_mach_bridge();
     assert_eq!(kernel.ports.queued_messages(dest), 1);

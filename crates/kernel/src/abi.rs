@@ -970,6 +970,24 @@ pub const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
 pub const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
 pub const MACH_MSG_TYPE_MAKE_SEND_ONCE: u32 = 21;
 
+/// `mach_msg_copy_options_t` used by OOL memory descriptors.
+pub const MACH_MSG_PHYSICAL_COPY: u32 = 0;
+pub const MACH_MSG_VIRTUAL_COPY: u32 = 1;
+
+/// `mach_msg_trailer_type_t` (only format 0 exists).
+pub const MACH_MSG_TRAILER_FORMAT_0: u32 = 0;
+
+/// `MACH_RCV_TRAILER_ELEMENTS(options)` values (shifted into bits 24..27).
+pub const MACH_RCV_TRAILER_NULL: u32 = 0;
+pub const MACH_RCV_TRAILER_SEQNO: u32 = 1;
+pub const MACH_RCV_TRAILER_SENDER: u32 = 2;
+pub const MACH_RCV_TRAILER_AUDIT: u32 = 3;
+pub const MACH_RCV_TRAILER_CTX: u32 = 4;
+pub const MACH_RCV_TRAILER_AV: u32 = 7;
+pub const MACH_RCV_TRAILER_LABELS: u32 = 8;
+pub const MACH_RCV_TRAILER_MASK: u64 = 0xf << 24;
+pub const MACH_RCV_TRAILER_TYPE_MASK: u64 = 0xf << 28;
+
 pub const MACH_MSGH_BITS_REMOTE_MASK: u32 = 0x0000_001f;
 pub const MACH_MSGH_BITS_LOCAL_MASK: u32 = 0x0000_1f00;
 pub const MACH_MSGH_BITS_VOUCHER_MASK: u32 = 0x001f_0000;

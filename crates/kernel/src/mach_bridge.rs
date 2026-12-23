@@ -12,6 +12,93 @@ use crate::ports::PortTable;
 /// Global port id (`(node_id << 32) | object_id`).
 pub type PortGid = u64;
 
+/// Sender audit token (`audit_token_t.val[8]`): `(auid, euid, egid, ruid,
+/// rgid, pid, asid, pidversion)`.
+pub type AuditToken = [u32; 8];
+
+/// Synthetic task security token (`security_token_t`); matches XNU's
+/// `KERNEL_SECURITY_TOKEN_VALUE` (`{ {0, 1} }`).
+pub const KERNEL_SECURITY_TOKEN: [u32; 2] = [0, 1];
+
+/// Target of a port reference carried in a message descriptor.
+///
+/// Locally queued messages reference their port object directly (`Local`),
+/// while messages crossing workers carry the globally unique port id (`Gid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OolPortRef {
+    Null,
+    Dead,
+    Local(u64),
+    Gid(u64),
+}
+
+/// Sentinel `BridgeDescriptor.gid` values for special port names.
+pub const BRIDGE_GID_NULL: u64 = 0;
+pub const BRIDGE_GID_DEAD: u64 = u64::MAX;
+
+/// Copied out-of-line memory carried with a message until receive copyout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OolMemoryBlob {
+    /// Byte offset of the descriptor in the message.
+    pub offset: u32,
+    /// Sender copy option (`MACH_MSG_PHYSICAL_COPY` / `VIRTUAL_COPY`).
+    pub copy: u8,
+    /// Descriptor type (1 = OOL, 3 = OOL volatile).
+    pub kind: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// Resolved out-of-line port array carried with a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OolPortsArray {
+    /// Byte offset of the descriptor in the message.
+    pub offset: u32,
+    /// Sender transfer disposition (MOVE_RECEIVE, COPY_SEND, ...).
+    pub disposition: u32,
+    /// Sender copy option.
+    pub copy: u8,
+    /// Descriptor type (2 = OOL ports).
+    pub kind: u8,
+    pub entries: Vec<OolPortRef>,
+}
+
+/// Resolved inline port descriptor (port or guarded port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedDescriptor {
+    /// Byte offset of the descriptor's `name` field.
+    pub offset: u32,
+    /// Byte offset of the start of the descriptor.
+    pub descriptor_offset: u32,
+    pub target: OolPortRef,
+    pub disposition: u32,
+    pub kind: u32,
+}
+
+/// Sender metadata and resolved descriptors stored with a queued message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageMetadata {
+    pub audit_token: AuditToken,
+    pub security_token: [u32; 2],
+    /// Reply port right transferred into the message.
+    pub reply: Option<(OolPortRef, u32)>,
+    pub descriptors: Vec<QueuedDescriptor>,
+    pub ool_memory: Vec<OolMemoryBlob>,
+    pub ool_ports: Vec<OolPortsArray>,
+}
+
+impl Default for MessageMetadata {
+    fn default() -> Self {
+        Self {
+            audit_token: [0; 8],
+            security_token: KERNEL_SECURITY_TOKEN,
+            reply: None,
+            descriptors: Vec::new(),
+            ool_memory: Vec::new(),
+            ool_ports: Vec::new(),
+        }
+    }
+}
+
 /// A port descriptor embedded in a message body. `offset` is the byte offset
 /// of the descriptor's `name` field inside the message bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,11 +124,17 @@ pub struct OutgoingMessage {
     /// names using the gids carried here.
     pub bytes: Vec<u8>,
     pub descriptors: Vec<BridgeDescriptor>,
+    /// Out-of-line memory copied from the sender's address space.
+    pub ool_memory: Vec<OolMemoryBlob>,
+    /// Out-of-line port arrays resolved to global port ids.
+    pub ool_ports: Vec<OolPortsArray>,
     /// Gids whose receive right moves to the destination worker.
     pub move_receive_gids: Vec<u64>,
     pub source_pid: i32,
     pub source_uid: u32,
     pub source_euid: u32,
+    pub source_audit_token: AuditToken,
+    pub source_security_token: [u32; 2],
 }
 
 /// One message pushed by the broker to its destination worker.
@@ -56,9 +149,13 @@ pub struct IncomingMessage {
     pub header_id: i32,
     pub bytes: Vec<u8>,
     pub descriptors: Vec<BridgeDescriptor>,
+    pub ool_memory: Vec<OolMemoryBlob>,
+    pub ool_ports: Vec<OolPortsArray>,
     pub source_pid: i32,
     pub source_uid: u32,
     pub source_euid: u32,
+    pub source_audit_token: AuditToken,
+    pub source_security_token: [u32; 2],
 }
 
 /// Event delivered asynchronously by the bridge to the local kernel.
@@ -158,41 +255,52 @@ pub trait MachBridge {
     fn close(&mut self) {}
 }
 
-/// A parsed inline port descriptor from a Mach message body.
+/// A parsed Mach message descriptor. `offset` points to the descriptor's
+/// `name` field for port/guarded descriptors and to the descriptor start for
+/// out-of-line descriptors.
 #[derive(Debug, Clone, Copy)]
 pub struct ParsedDescriptor {
     pub offset: usize,
+    pub descriptor_offset: usize,
     pub name: u32,
     pub disposition: u32,
     pub kind: u32,
     pub guarded_context: Option<u64>,
+    pub guard_flags: u32,
+    pub address: u64,
+    pub size: u32,
+    pub count: u32,
+    pub deallocate: bool,
+    pub copy: u32,
 }
 
-/// Decodes the descriptor array of a complex Mach message. Only the port
-/// name/disposition/type fields are interpreted; out-of-line descriptors are
-/// walked (to locate following descriptors) but not copied.
-pub fn parse_port_descriptors(
-    bytes: &[u8],
-    desc_count: u32,
-) -> Result<Vec<ParsedDescriptor>, u64> {
+/// Decodes every descriptor of a complex Mach message (inline ports, guarded
+/// ports and out-of-line memory/port descriptors).
+pub fn parse_descriptors(bytes: &[u8], desc_count: u32) -> Result<Vec<ParsedDescriptor>, u64> {
     let mut out = Vec::new();
     let mut off = 28usize;
     for _ in 0..desc_count {
         if off + 12 > bytes.len() {
             return Err(MACH_SEND_MSG_TOO_SMALL);
         }
-        let word = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
-        let disposition = (word >> 16) & 0xff;
-        let kind = (word >> 24) & 0xff;
-        match kind {
+        let type_byte = bytes[off + 11];
+        match u32::from(type_byte) {
             MACH_MSG_DESC_PORT => {
                 let name = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                let disposition = u32::from(bytes[off + 10]);
                 out.push(ParsedDescriptor {
                     offset: off,
+                    descriptor_offset: off,
                     name,
                     disposition,
-                    kind,
+                    kind: MACH_MSG_DESC_PORT,
                     guarded_context: None,
+                    guard_flags: 0,
+                    address: 0,
+                    size: 0,
+                    count: 0,
+                    deallocate: false,
+                    copy: 0,
                 });
                 off += 12;
             }
@@ -201,28 +309,89 @@ pub fn parse_port_descriptors(
                     return Err(MACH_SEND_MSG_TOO_SMALL);
                 }
                 let context = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let flags =
+                    u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap()) & 0xffff;
+                let disposition = u32::from(bytes[off + 10]);
                 let name = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
                 out.push(ParsedDescriptor {
                     offset: off + 12,
+                    descriptor_offset: off,
                     name,
                     disposition,
-                    kind,
+                    kind: MACH_MSG_DESC_GUARDED_PORT,
                     guarded_context: Some(context),
+                    guard_flags: flags,
+                    address: 0,
+                    size: 0,
+                    count: 0,
+                    deallocate: false,
+                    copy: 0,
                 });
                 off += 16;
             }
-            MACH_MSG_DESC_OOL
-            | MACH_MSG_DESC_OOL_PORTS
-            | MACH_MSG_DESC_OOL_VOLATILE => {
+            MACH_MSG_DESC_OOL | MACH_MSG_DESC_OOL_VOLATILE => {
                 if off + 16 > bytes.len() {
                     return Err(MACH_SEND_MSG_TOO_SMALL);
                 }
+                let address = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let deallocate = bytes[off + 8] != 0;
+                let copy = u32::from(bytes[off + 9]);
+                let size = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+                out.push(ParsedDescriptor {
+                    offset: off,
+                    descriptor_offset: off,
+                    name: 0,
+                    disposition: 0,
+                    kind: u32::from(type_byte),
+                    guarded_context: None,
+                    guard_flags: 0,
+                    address,
+                    size,
+                    count: 0,
+                    deallocate,
+                    copy,
+                });
+                off += 16;
+            }
+            MACH_MSG_DESC_OOL_PORTS => {
+                if off + 16 > bytes.len() {
+                    return Err(MACH_SEND_MSG_TOO_SMALL);
+                }
+                let address = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let deallocate = bytes[off + 8] != 0;
+                let copy = u32::from(bytes[off + 9]);
+                let disposition = u32::from(bytes[off + 10]);
+                let count = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+                out.push(ParsedDescriptor {
+                    offset: off,
+                    descriptor_offset: off,
+                    name: 0,
+                    disposition,
+                    kind: MACH_MSG_DESC_OOL_PORTS,
+                    guarded_context: None,
+                    guard_flags: 0,
+                    address,
+                    size: 0,
+                    count,
+                    deallocate,
+                    copy,
+                });
                 off += 16;
             }
             _ => return Err(MACH_SEND_INVALID_HEADER),
         }
     }
     Ok(out)
+}
+
+/// Decodes only the inline port/guarded-port descriptors of a complex Mach
+/// message (out-of-line descriptors are skipped while locating following
+/// descriptors).
+pub fn parse_port_descriptors(bytes: &[u8], desc_count: u32) -> Result<Vec<ParsedDescriptor>, u64> {
+    Ok(parse_descriptors(bytes, desc_count)?
+        .into_iter()
+        .filter(|d| matches!(d.kind, MACH_MSG_DESC_PORT | MACH_MSG_DESC_GUARDED_PORT))
+        .collect())
 }
 
 /// `mach_msg_descriptor_type_t` constants.
@@ -329,39 +498,51 @@ impl crate::Kernel {
             .ports
             .receive_name_for_gid(message.dest_gid)
             .unwrap_or(0);
-        // Reply port / descriptor rights are materialized before the header is
-        // rebuilt so dead ports become dead names visible in the received
-        // message.
-        let reply_name = match message.reply_gid {
-            Some(gid) => match self
-                .ports
-                .materialize_right_for_gid(gid, message.reply_disposition)
-            {
-                Ok(name) => name,
-                Err(_) => MACH_PORT_DEAD,
-            },
-            None => 0,
-        };
-        let mut bytes = message.bytes;
-        let mut descriptors = message.descriptors;
-        descriptors.sort_by_key(|d| d.offset);
-        for desc in &descriptors {
-            let off = desc.offset as usize;
-            if off + 4 > bytes.len() {
-                continue;
-            }
-            let name = match self
-                .ports
-                .materialize_right_for_gid(desc.gid, desc.disposition)
-            {
-                Ok(name) => name,
-                Err(_) => MACH_PORT_DEAD,
-            };
-            bytes[off..off + 4].copy_from_slice(&name.to_le_bytes());
-        }
-        if bytes.len() < 24 {
+        if message.bytes.len() < 24 {
             return;
         }
+        let mut bytes = message.bytes;
+        let metadata = MessageMetadata {
+            audit_token: message.source_audit_token,
+            security_token: message.source_security_token,
+            reply: message
+                .reply_gid
+                .map(|gid| (OolPortRef::Gid(gid), message.reply_disposition)),
+            descriptors: message
+                .descriptors
+                .iter()
+                .map(|d| QueuedDescriptor {
+                    offset: d.offset,
+                    descriptor_offset: if d.kind == MACH_MSG_DESC_GUARDED_PORT {
+                        d.offset.saturating_sub(12)
+                    } else {
+                        d.offset
+                    },
+                    target: match d.gid {
+                        BRIDGE_GID_NULL => OolPortRef::Null,
+                        BRIDGE_GID_DEAD => OolPortRef::Dead,
+                        gid => OolPortRef::Gid(gid),
+                    },
+                    disposition: d.disposition,
+                    kind: d.kind,
+                })
+                .collect(),
+            ool_memory: message.ool_memory,
+            ool_ports: message
+                .ool_ports
+                .into_iter()
+                .map(|mut arr| {
+                    // Peers identify ports by gid; never honor a sender's
+                    // local object id in the receiver's namespace.
+                    for entry in &mut arr.entries {
+                        if let OolPortRef::Local(_) = entry {
+                            *entry = OolPortRef::Dead;
+                        }
+                    }
+                    arr
+                })
+                .collect(),
+        };
         let voucher_bits = message.header_bits & MACH_MSGH_BITS_VOUCHER_MASK;
         let bits = if message.voucher_gid.is_some() {
             message.header_bits
@@ -369,25 +550,23 @@ impl crate::Kernel {
             message.header_bits & !voucher_bits
         };
         // Store the message in sender-oriented form; receive_message swaps
-        // msgh_remote_port/msgh_local_port and dispositions on copyout.
+        // msgh_remote_port/msgh_local_port and dispositions on copyout, and
+        // materializes reply/descriptor rights and OOL payloads then.
         bytes[0..4].copy_from_slice(&bits.to_le_bytes());
         let msg_len = bytes.len() as u32;
         bytes[4..8].copy_from_slice(&msg_len.to_le_bytes());
         let remote_field = if dest_name != 0 { dest_name } else { 0 };
         bytes[8..12].copy_from_slice(&remote_field.to_le_bytes());
-        bytes[12..16].copy_from_slice(&reply_name.to_le_bytes());
         bytes[16..20].copy_from_slice(&0u32.to_le_bytes());
         bytes[20..24].copy_from_slice(&message.header_id.to_le_bytes());
-        let _ = self.ports.enqueue_object_message(object_id, bytes);
+        let _ = self
+            .ports
+            .enqueue_object_message_with_metadata(object_id, bytes, metadata);
     }
 }
 
 /// Look up the sender-side gid for a local port name, validating the right
 /// required to transfer it with `disposition`.
-pub fn validate_local_transfer(
-    ports: &PortTable,
-    name: u32,
-    disposition: u32,
-) -> Result<u64, u64> {
+pub fn validate_local_transfer(ports: &PortTable, name: u32, disposition: u32) -> Result<u64, u64> {
     ports.validate_transfer(name, disposition)
 }
