@@ -24,8 +24,12 @@ use macsandbox_kernel::bootstrap::{
 };
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
-    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, OolMemoryBlob, OolPortRef,
-    OolPortsArray, OutgoingMessage, PortGid,
+    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, NotifyRpcRequest,
+    NotifyRpcResponse, OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid,
+};
+use macsandbox_kernel::notify::{
+    self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
+    NotifyCenter,
 };
 
 /// Environment variable carrying the supervisor broker endpoint address.
@@ -38,6 +42,7 @@ const TAG_SEND: u8 = 2;
 const TAG_BOOTSTRAP: u8 = 3;
 const TAG_PORT_DIED_REQ: u8 = 4;
 const TAG_IOKIT: u8 = 5;
+const TAG_NOTIFY: u8 = 6;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -576,6 +581,53 @@ fn decode_iokit_reply(data: &[u8]) -> Option<IokitMigReply> {
     Some(IokitMigReply { reply, ool_blobs })
 }
 
+fn encode_notify_request(req: &NotifyRpcRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.i32(req.pid);
+    out.u32(req.uid);
+    out.u32(req.euid);
+    match req.port_gid {
+        Some(gid) => {
+            out.u8(1);
+            out.u64(gid);
+        }
+        None => {
+            out.u8(0);
+            out.u64(0);
+        }
+    }
+    out.bytes(&req.bytes);
+    out.0
+}
+
+fn decode_notify_request(data: &[u8]) -> Option<NotifyRpcRequest> {
+    let mut inp = WireIn::new(data);
+    let pid = inp.i32()?;
+    let uid = inp.u32()?;
+    let euid = inp.u32()?;
+    let has_port = inp.u8()? != 0;
+    let port_gid = inp.u64()?;
+    let bytes = inp.bytes()?;
+    Some(NotifyRpcRequest {
+        node: 0,
+        pid,
+        uid,
+        euid,
+        bytes,
+        port_gid: has_port.then_some(port_gid),
+    })
+}
+
+fn decode_notify_response(data: &[u8]) -> Option<NotifyRpcResponse> {
+    let mut inp = WireIn::new(data);
+    let status = inp.u32()?;
+    let reply = inp.bytes()?;
+    Some(NotifyRpcResponse {
+        status,
+        reply: (!reply.is_empty()).then_some(reply),
+    })
+}
+
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
@@ -631,6 +683,8 @@ struct BrokerState {
     wake_handles: HashMap<u32, u64>,
     wake_gid_handles: HashMap<u64, u32>,
     next_wake_handle: u32,
+    /// Shared synthetic notification center state.
+    notify: NotifyCenter,
 }
 
 impl BrokerState {
@@ -713,6 +767,7 @@ impl MachBroker {
             wake_handles: HashMap::new(),
             wake_gid_handles: HashMap::new(),
             next_wake_handle: IOKIT_WAKE_HANDLE_BASE,
+            notify: NotifyCenter::new(),
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -753,6 +808,7 @@ impl MachBroker {
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
             state.drop_wake_handles_for_node(node);
+            state.notify.release_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -930,6 +986,67 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 let encoded = encode_iokit_reply(&IokitMigReply { reply, ool_blobs });
                 send_resp(&writer, req_id, 0, &encoded);
             }
+            TAG_NOTIFY => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(req) = decode_notify_request(payload) else {
+                    send_resp(&writer, req_id, 0, &[0, 0, 0, 0]);
+                    continue;
+                };
+                let pid = req.pid;
+                let port_gid = req.port_gid;
+                let raw = req.bytes;
+                let client = ClientId {
+                    node: sender_node,
+                    pid,
+                };
+                let outcome = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    let outcome = state.notify.handle_mig(client, &raw, port_gid);
+                    for delivery in &outcome.deliveries {
+                        let target_node = delivery.node;
+                        if let Some(conn) = state.conns.get(&target_node) {
+                            let incoming = IncomingMessage {
+                                dest_gid: delivery.port_gid,
+                                dest_disposition: 0,
+                                reply_gid: None,
+                                reply_disposition: 0,
+                                voucher_gid: None,
+                                header_bits: 0,
+                                header_id: delivery.token as i32,
+                                bytes: notify::notification_message_header(delivery.token),
+                                descriptors: Vec::new(),
+                                ool_memory: Vec::new(),
+                                ool_ports: Vec::new(),
+                                source_pid: 0,
+                                source_uid: 0,
+                                source_euid: 0,
+                                source_audit_token: [0u32; 8],
+                                source_security_token: [0, 1],
+                            };
+                            let mut out = WireOut::new();
+                            out.u8(TAG_DELIVER);
+                            out.0.extend_from_slice(&encode_incoming(&incoming));
+                            if let Ok(mut w) = conn.writer.lock() {
+                                let _ = write_frame(&mut w, &out.0);
+                            }
+                        }
+                    }
+                    outcome
+                };
+                let mut payload = WireOut::new();
+                payload.u32(0);
+                match &outcome.reply {
+                    Some(reply) => payload.bytes(reply),
+                    None => payload.bytes(&[]),
+                }
+                send_resp(&writer, req_id, 0, &payload.0);
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -970,6 +1087,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
             state.drop_wake_handles_for_node(node);
+            state.notify.release_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -1011,6 +1129,17 @@ fn handle_bootstrap(
         };
     }
     let lookup = |state: &BrokerState| {
+        // The notification center is a broker-hosted synthetic service: it
+        // always resolves to the shared notifyd state machine even when
+        // launchd registered a placeholder MachServices entry for notifyd.
+        if request.name == NOTIFY_SERVICE_NAME {
+            return Some(ServiceEntry {
+                gid: NOTIFY_SYNTHETIC_GID,
+                owner_node: NOTIFY_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
         let system = ServiceKey {
             uid: 0,
             session_id: 0,
@@ -1290,6 +1419,14 @@ impl MachBridge for MachBridgeClient {
             return None;
         }
         decode_iokit_reply(&payload)
+    }
+
+    fn notify_call(&mut self, request: NotifyRpcRequest) -> NotifyRpcResponse {
+        let body = encode_notify_request(&request);
+        match self.request(TAG_NOTIFY, &body) {
+            Some((_, body)) => decode_notify_response(&body).unwrap_or_default(),
+            None => NotifyRpcResponse::default(),
+        }
     }
 
     fn poll_events(&mut self) -> Vec<BridgeEvent> {

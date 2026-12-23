@@ -226,6 +226,29 @@ pub struct IokitMigReply {
     pub ool_blobs: Vec<(u64, Vec<u8>)>,
 }
 
+/// One notification-center RPC sent from a worker kernel to the shared
+/// synthetic `notifyd` hosted by the broker. `bytes` is the raw MIG request
+/// as received from the guest; `port_gid` carries the registered Mach port
+/// for port-carrying registrations (or the freshly allocated receive port for
+/// dispatch registrations).
+#[derive(Debug, Clone)]
+pub struct NotifyRpcRequest {
+    pub node: u32,
+    pub pid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub bytes: Vec<u8>,
+    pub port_gid: Option<u64>,
+}
+
+/// Reply to a notification-center RPC. `reply` is `None` for one-way
+/// routines; `status` is a `notify_status_t`/MIG status for diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct NotifyRpcResponse {
+    pub reply: Option<Vec<u8>>,
+    pub status: u32,
+}
+
 /// Host transport installed on a [`crate::Kernel`].
 pub trait MachBridge {
     /// Node identity of this worker (nonzero, unique among live workers).
@@ -243,6 +266,13 @@ pub trait MachBridge {
     fn iokit_call(&mut self, request: IokitMigRequest) -> Option<IokitMigReply> {
         let _ = request;
         None
+    }
+
+    /// Synchronous notification-center RPC. Implementations without a
+    /// broker return an empty response (unknown routine).
+    fn notify_call(&mut self, request: NotifyRpcRequest) -> NotifyRpcResponse {
+        let _ = request;
+        NotifyRpcResponse::default()
     }
 
     /// Non-blocking drain of incoming events.
@@ -486,6 +516,15 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .and_then(|bridge| bridge.iokit_call(request))
+    }
+
+    pub(crate) fn bridge_notify(
+        &mut self,
+        request: crate::mach_bridge::NotifyRpcRequest,
+    ) -> Option<crate::mach_bridge::NotifyRpcResponse> {
+        self.mach_bridge
+            .as_mut()
+            .map(|bridge| bridge.notify_call(request))
     }
 
     /// Materializes one cross-process message into the local port namespace.

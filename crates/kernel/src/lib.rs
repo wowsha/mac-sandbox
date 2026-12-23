@@ -44,6 +44,7 @@ pub mod mach_bridge;
 pub mod memory;
 mod names;
 pub mod net;
+pub mod notify;
 mod ports;
 pub mod process;
 mod rng;
@@ -117,6 +118,8 @@ mod threads;
 pub mod tty;
 #[cfg(test)]
 mod tests_tty;
+#[cfg(test)]
+mod tests_notify;
 #[cfg(test)]
 mod tests_pty;
 #[cfg(test)]

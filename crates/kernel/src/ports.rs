@@ -1826,6 +1826,21 @@ impl PortTable {
         true
     }
 
+    /// Appends a synthetic kernel/broker reply with an optional sender audit
+    /// token override (used by notifyd and privileged bootstrap replies).
+    pub fn enqueue_object_message_with_audit(
+        &mut self,
+        object_id: u64,
+        bytes: Vec<u8>,
+        audit: Option<[u32; 8]>,
+    ) -> bool {
+        let mut metadata = MessageMetadata::default();
+        if let Some(audit) = audit {
+            metadata.audit_token = audit;
+        }
+        self.enqueue_object_message_with_metadata(object_id, bytes, metadata)
+    }
+
     /// Drains gids whose local receive right was destroyed so the kernel can
     /// tell the broker to convert remote send rights into dead names.
     pub fn drain_pending_dead_gids(&mut self) -> Vec<u64> {
@@ -1885,6 +1900,7 @@ impl PortTable {
         })
     }
 
+    /// Puts a message back at the front of an object queue (RCV_LARGE /
     /// Puts a message back at the front of an object queue (RCV_LARGE /
     /// copyout failure), preserving sender metadata.
     pub fn requeue_message(&mut self, message: DequeuedMessage) {

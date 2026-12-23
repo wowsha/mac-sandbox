@@ -1211,7 +1211,9 @@ impl Kernel {
             .ports
             .object_owner_node(dest_object)
             .unwrap_or_else(|| crate::ports::gid_node(dest_gid));
-        if owner == self.mach_node_id as u32 {
+        let is_bootstrap = self.task_bootstrap_gid() == Some(dest_gid);
+        let is_notify = dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID;
+        if owner == self.mach_node_id as u32 && !is_bootstrap && !is_notify {
             return None;
         }
         if raw.len() > MAX_MESSAGE_SIZE as usize {
@@ -1249,6 +1251,12 @@ impl Kernel {
                 self.try_synthetic_bootstrap_mig(h, &bytes, &parsed, remote_disp, local_disp)
         {
             return Some(kr);
+        }
+        // Synthetic notification center (`com.apple.system.notification_center`):
+        // forward the raw MIG request to the shared broker-hosted notifyd and
+        // queue its reply locally.
+        if dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID {
+            return Some(self.try_synthetic_notify_mig(h, &bytes, &parsed));
         }
         let PreparedDescriptors {
             metadata,
@@ -1308,6 +1316,74 @@ impl Kernel {
         Some(KERN_SUCCESS)
     }
 
+    /// Handles notification-center MIG requests addressed to the synthetic
+    /// notification center port. The broker owns the shared state; this side
+    /// extracts/allocates Mach port rights and queues replies locally.
+    fn try_synthetic_notify_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        use crate::notify::msg;
+        let wants_reply = matches!(
+            h.id,
+            msg::CHECK
+                | msg::SUSPEND
+                | msg::RESUME
+                | msg::POST
+                | msg::REGISTER_CHECK
+                | msg::GET_STATE64
+                | msg::GET_STATE
+                | msg::SET_STATE
+                | msg::CHECK_V2
+                | msg::ALLOC_PORT
+                | msg::REGISTER_MACH_PORT_DISPATCH
+                | msg::HANDSHAKE_LOGGING
+                | msg::HANDSHAKE_INFO
+        );
+        if wants_reply && (h.local == 0 || h.local == MACH_PORT_DEAD) {
+            return MACH_SEND_INVALID_REPLY;
+        }
+        let mut port_gid = None;
+        let mut allocated_port = None;
+        if h.id == msg::REGISTER_MACH_PORT || h.id == msg::REGISTER_FILE {
+            if let Some(desc) = descriptors.iter().find(|d| d.kind == 0) {
+                port_gid = self.ports.object_gid(desc.name);
+                if port_gid.is_none() {
+                    return MACH_SEND_INVALID_RIGHT;
+                }
+            }
+        } else if h.id == msg::REGISTER_MACH_PORT_DISPATCH || h.id == msg::ALLOC_PORT {
+            let port = self.ports.allocate();
+            if let Some(gid) = self.ports.object_gid(port) {
+                port_gid = Some(gid);
+                allocated_port = Some(port);
+            }
+        }
+        let request = crate::mach_bridge::NotifyRpcRequest {
+            node: self.mach_node_id as u32,
+            pid: self.pid,
+            uid: self.uid,
+            euid: self.euid,
+            bytes: bytes.to_vec(),
+            port_gid,
+        };
+        let Some(response) = self.bridge_notify(request) else {
+            return MACH_SEND_INVALID_DEST;
+        };
+        if let Some(mut reply) = response.reply {
+            if let Some(port) = allocated_port
+                && reply.len() >= 32
+                && u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]) & 0x8000_0000 != 0
+            {
+                reply[28..32].copy_from_slice(&port.to_le_bytes());
+            }
+            self.enqueue_synthetic_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_synthetic_bootstrap_mig(
         &mut self,
@@ -1318,6 +1394,66 @@ impl Kernel {
         local_disp: u32,
     ) -> Option<u64> {
         use crate::mach_bridge::{BootstrapOp, BootstrapRequest, bootstrap_op_from_mig_id};
+        // libxpc's direct-MIG bootstrap_look_up2 variant uses routine id 439
+        // (`reply = 539`) with the same name_t at offset 32 as bootstrap
+        // look_up2, but returns a 56-byte complex reply (MOVE_SEND port
+        // descriptor) with room for the caller's audit trailer.
+        if h.id == 439 {
+            if h.local == 0 || h.local == MACH_PORT_DEAD {
+                return Some(MACH_SEND_INVALID_REPLY);
+            }
+            let mut name = String::new();
+            if bytes.len() >= 32 {
+                let slice = &bytes[32..(32 + crate::bootstrap::BOOTSTRAP_MAX_NAME_LEN).min(bytes.len())];
+                let nul = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
+                if nul > 0 {
+                    name = String::from_utf8_lossy(&slice[..nul]).into_owned();
+                }
+            }
+            let scope = self.bootstrap_scope();
+            let request = BootstrapRequest {
+                op: BootstrapOp::LookUp2,
+                scope_uid: scope.uid,
+                session_id: scope.session_id,
+                name,
+                gid: 0,
+                caller_pid: self.pid,
+                target_pid: 0,
+                flags: 0,
+            };
+            let response = self.bridge_bootstrap(request)?;
+            let reply = if response.status == crate::bootstrap::BOOTSTRAP_SUCCESS {
+                match self.ports.allocate_send_right_for_gid(response.gid) {
+                    Ok(port_name) => {
+                        let mut reply = vec![0u8; 56];
+                        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                        reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+                        reply[20..24].copy_from_slice(&539i32.to_le_bytes());
+                        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+                        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+                        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+                        reply[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+                        reply[48..52].copy_from_slice(&(self.pid as u32).to_le_bytes());
+                        reply[52..56].copy_from_slice(&1u32.to_le_bytes());
+                        reply
+                    }
+                    Err(_) => crate::notify::build_simple_reply(
+                        439,
+                        &(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE as u32).to_le_bytes(),
+                    ),
+                }
+            } else {
+                crate::notify::build_simple_reply(439, &(response.status as u32).to_le_bytes())
+            };
+            self.enqueue_synthetic_system_reply(h.local, reply);
+            if matches!(
+                remote_disp,
+                MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+            ) {
+                self.ports.consume_transfer(h.remote, remote_disp, None);
+            }
+            return Some(KERN_SUCCESS);
+        }
         let (op, reply_id) = bootstrap_op_from_mig_id(h.id)?;
         if h.local == 0 || h.local == MACH_PORT_DEAD {
             return Some(MACH_SEND_INVALID_REPLY);
@@ -1532,6 +1668,21 @@ impl Kernel {
             let _ = self
                 .ports
                 .enqueue_object_message_with_metadata(*first, bytes, metadata);
+        }
+    }
+
+    /// Enqueues a synthetic reply attributed to the system launchd identity
+    /// (audit token euid 0, pid 1), as privileged bootstrap lookups require.
+    fn enqueue_synthetic_system_reply(&mut self, reply_port: u32, bytes: Vec<u8>) {
+        let Ok(sources) = self.ports.receive_sources(reply_port) else {
+            return;
+        };
+        if let Some(first) = sources.first() {
+            self.ports.enqueue_object_message_with_audit(
+                *first,
+                bytes,
+                Some([0, 0, 0, 0, 0, 1, 0, 1]),
+            );
         }
     }
 

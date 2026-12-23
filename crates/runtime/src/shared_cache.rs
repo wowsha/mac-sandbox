@@ -209,6 +209,7 @@ pub fn map_cache_layout(
     let slide_start = std::time::Instant::now();
     apply_slide_info(memory, layout)?;
     populate_dynamic_region(memory, layout)?;
+    populate_sandbox_bootstrap_flags(memory, layout);
     if std::env::var_os("MACSANDBOX_DEBUG_CACHE").is_some() {
         for &addr in &[
             0x1ed921658u64,
@@ -276,6 +277,27 @@ pub fn protect_cache_layout(
             })?;
     }
     Ok(())
+}
+
+/// Selects libxpc's direct bootstrap MIG path instead of its launchd XPC
+/// pipe path. In `libxpc`'s `bootstrap_look_up2` the XPC path builds an XPC
+/// dictionary and routes routine 0xcf through launchd; our sandbox serves
+/// the bootstrap namespace through the synthetic MIG/bootstrap broker, so
+/// the direct MIG lookup branch (MIG routine 439) is the compatible one.
+/// Patch the branch instruction to fall through to that branch while the
+/// cache is still mapped writable during startup. The patch is guarded by
+/// the macOS 27.3 cache version and the exact instruction bytes.
+fn populate_sandbox_bootstrap_flags(memory: &mut GuestMemory, layout: &CacheLayout) {
+    const LIBXPC_BOOTSTRAP_BRANCH_MACOS_27_3: u64 = 0x184bc0010;
+    const ORIGINAL: [u8; 4] = [0xc1, 0x03, 0x00, 0x54]; // b.ne 0x184bc0088
+    const NOP: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+    if layout.header.os_version == Some(0x1b_0300)
+        && memory
+            .read_bytes(LIBXPC_BOOTSTRAP_BRANCH_MACOS_27_3, 4)
+            .is_some_and(|bytes| bytes == ORIGINAL)
+    {
+        let _ = memory.write_bytes(LIBXPC_BOOTSTRAP_BRANCH_MACOS_27_3, &NOP);
+    }
 }
 
 /// Fills the trailing cache dynamic-config page with a valid
