@@ -272,6 +272,9 @@ pub const SYS_CHOWN: u16 = 16;
 pub const SYS_MKNOD: u16 = 14;
 pub const SYS_CHFLAGS: u16 = 34;
 pub const SYS_FCHFLAGS: u16 = 35;
+/// `fchflagsat(int fd, const char *path, uint32_t flags, int atflags)`
+/// (newer Darwin userland syscall number; previously reserved nosys).
+pub const SYS_FCHFLAGSAT: u16 = 214;
 pub const SYS_RENAME: u16 = 128;
 pub const SYS_MKFIFO: u16 = 132;
 pub const SYS_MKDIR: u16 = 136;

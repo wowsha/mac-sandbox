@@ -7,7 +7,7 @@
 //! untouched and errno ordering matches Darwin (e.g. `ENOENT`, `ENOTDIR`,
 //! `EEXIST`, `EXDEV`, `ENOTEMPTY`, `EBUSY`, `EINVAL` before `EROFS`).
 
-use crate::{HostKind, MAXPATHLEN, Resolved, Vfs, VfsError, abi::*};
+use crate::{CreationMeta, HostKind, MAXPATHLEN, Resolved, Vfs, VfsError, abi::*};
 
 fn err(errno: u64) -> VfsError {
     VfsError::new(errno)
@@ -407,6 +407,17 @@ impl Vfs {
     /// Validates `symlink`/`symlinkat` and creates it in the writable Data
     /// overlay when the link path is there; `EROFS` otherwise.
     pub fn meta_symlink(&self, target: &str, dirfd: i32, linkpath: &str) -> Result<(), VfsError> {
+        self.meta_symlink_with_owner(target, dirfd, linkpath, None)
+    }
+
+    /// `symlink` variant recording the creator's guest ownership.
+    pub fn meta_symlink_with_owner(
+        &self,
+        target: &str,
+        dirfd: i32,
+        linkpath: &str,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), VfsError> {
         if target.is_empty() || target.len() >= MAXPATHLEN {
             return Err(err(ENOENT));
         }
@@ -415,7 +426,7 @@ impl Vfs {
         }
         let base = self.base_from_dirfd(dirfd, linkpath)?;
         if self.data_target_for_base(&base, linkpath)?.is_some() {
-            return self.symlink(target, dirfd, linkpath);
+            return self.symlink_with_owner(target, dirfd, linkpath, owner);
         }
         let lk = self.lookup_create(&base, linkpath, false)?;
         if lk.existing.is_some() {
@@ -426,12 +437,25 @@ impl Vfs {
 
     /// Validates `mkdir`/`mkdirat`.
     pub fn meta_mkdir(&self, dirfd: i32, path: &str) -> Result<(), VfsError> {
+        self.meta_mkdir_with_create(dirfd, path, None)
+    }
+
+    /// `mkdir` with overlay creation metadata (mode after umask, owner).
+    pub fn meta_mkdir_with_create(
+        &self,
+        dirfd: i32,
+        path: &str,
+        creation: Option<CreationMeta>,
+    ) -> Result<(), VfsError> {
         if path.is_empty() {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, path)?;
         if self.data_target_for_base(&base, path)?.is_some() {
-            return self.mkdir(dirfd, path);
+            return match creation {
+                Some(c) => self.mkdir_with_create(dirfd, path, c),
+                None => self.mkdir(dirfd, path),
+            };
         }
         let lk = self.lookup_create(&base, path, false)?;
         if lk.existing.is_some() {

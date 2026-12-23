@@ -46,12 +46,15 @@ mod virtual_files;
 pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
+pub use data::{CreationMeta, MetaPatch};
 pub use net::{NetAddr, NetPoll, NetSocketOps};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_data;
+#[cfg(test)]
+mod tests_vfs_tools;
 #[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]
@@ -1707,9 +1710,15 @@ impl Vfs {
                 }
             }
             if guest == "/" {
-                // /dev and (with shares) /Volumes are synthetic mount points.
+                // /dev, an explicit persistent /private mount and /Volumes
+                // (with shares) are synthetic mount points. The automatic
+                // scratch overlay keeps the historic minimal root listing.
                 names.retain(|n| n != "dev");
                 names.push("dev".to_string());
+                if self.data_root.is_some() && self.auto_data.is_none() {
+                    names.retain(|n| n != "private");
+                    names.push("private".to_string());
+                }
                 if !self.shares.is_empty() {
                     names.retain(|n| n != "Volumes");
                     names.push("Volumes".to_string());
@@ -2654,17 +2663,47 @@ impl Vfs {
     /// with `EROFS`.
     pub fn open(&mut self, path: &str, flags: i32) -> Result<i32, VfsError> {
         let base = Self::split_guest(&self.cwd);
-        self.open_resolved(&base, path, flags)
+        self.open_resolved(&base, path, flags, None)
+    }
+
+    /// `open(path, flags, mode)` with guest creation metadata (mode after
+    /// umask plus owner) applied when a new overlay file is created.
+    pub fn open_with_create(
+        &mut self,
+        path: &str,
+        flags: i32,
+        creation: crate::data::CreationMeta,
+    ) -> Result<i32, VfsError> {
+        let base = Self::split_guest(&self.cwd);
+        self.open_resolved(&base, path, flags, Some(creation))
     }
 
     /// `openat(dirfd, path, flags)`: `dirfd` is `AT_FDCWD` or an open
     /// directory descriptor; absolute paths ignore `dirfd`.
     pub fn openat(&mut self, dirfd: i32, path: &str, flags: i32) -> Result<i32, VfsError> {
         let base = self.base_from_dirfd(dirfd, path)?;
-        self.open_resolved(&base, path, flags)
+        self.open_resolved(&base, path, flags, None)
     }
 
-    fn open_resolved(&mut self, base: &[String], path: &str, flags: i32) -> Result<i32, VfsError> {
+    /// `openat` with guest creation metadata for new overlay files.
+    pub fn openat_with_create(
+        &mut self,
+        dirfd: i32,
+        path: &str,
+        flags: i32,
+        creation: crate::data::CreationMeta,
+    ) -> Result<i32, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        self.open_resolved(&base, path, flags, Some(creation))
+    }
+
+    fn open_resolved(
+        &mut self,
+        base: &[String],
+        path: &str,
+        flags: i32,
+        creation: Option<crate::data::CreationMeta>,
+    ) -> Result<i32, VfsError> {
         let accmode = flags & O_ACCMODE;
         if accmode == O_ACCMODE {
             return Err(err(EINVAL));
@@ -2673,14 +2712,18 @@ impl Vfs {
         let no_follow_any = flags & O_NOFOLLOW_ANY != 0;
         let follow_final = flags & O_NOFOLLOW == 0;
 
+        let mut created_now = false;
         let mut resolved = match self.resolve(base, path, follow_final, no_follow_any) {
             Ok(r) => r,
             Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => {
-                if let Some(target) = self.data_target_for_base(base, path)? {
-                    self.create_data_file(&target)?;
-                    return self.open_resolved(base, path, flags);
+                let Some(target) = self.data_target_for_base(base, path)? else {
+                    return Err(err(EROFS));
+                };
+                created_now = self.create_data_file(&target, creation)?;
+                if !created_now && flags & O_EXCL != 0 {
+                    return Err(err(EEXIST));
                 }
-                return Err(err(EROFS));
+                self.resolve(base, path, follow_final, no_follow_any)?
             }
             Err(e) => return Err(e),
         };
@@ -2707,7 +2750,7 @@ impl Vfs {
             return Err(err(ENXIO));
         }
 
-        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 && !created_now {
             return Err(err(EEXIST));
         }
         if (write_intent || flags & O_TRUNC != 0) && self.copy_up_etc_if_needed(&resolved)? {
@@ -3774,6 +3817,16 @@ impl Vfs {
             .stat)
     }
 
+    /// Number of directory entries in `guest` (excluding `.` and `..`), for
+    /// `getattrlist`/`getattrlistbulk` `ATTR_DIR_ENTRYCOUNT`.
+    pub fn dir_entry_count(&self, guest: &str) -> u32 {
+        let comps = Self::split_guest(guest);
+        match self.list_dir_items(&comps, guest) {
+            Ok(items) => items.len().saturating_sub(2) as u32,
+            Err(_) => 0,
+        }
+    }
+
     /// Directory entries with metadata starting at the descriptor's current
     /// cookie. `.` and `..` are omitted. Returns the entries and the starting
     /// cookie; the caller advances the descriptor via `lseek(..., SEEK_SET)`.
@@ -4013,6 +4066,143 @@ impl Vfs {
         let base = Self::split_guest(&self.cwd);
         let resolved = self.resolve(&base, path, true, false)?;
         self.check_access(&resolved, amode)
+    }
+
+    /// Permission check using the effective owning uid/gid of the caller.
+    /// Root bypasses read/write permission bits (execute still needs at
+    /// least one execute bit); non-root selects the owner/group/other class.
+    fn check_access_as(
+        &self,
+        resolved: &Resolved,
+        amode: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), VfsError> {
+        if amode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(err(EINVAL));
+        }
+        let st = if let Resolved::DevFd { fd, guest } = resolved {
+            self.dev_fd_stat(*fd, guest)
+        } else {
+            self.stat_for_resolved(resolved)
+        };
+        let writable = matches!(
+            resolved,
+            Resolved::Dev { .. }
+                | Resolved::DevPts { .. }
+                | Resolved::Socket { .. }
+                | Resolved::Host { overlay: true, .. }
+        );
+        let mode = st.st_mode;
+        if amode & W_OK != 0 && !writable {
+            return Err(err(EACCES));
+        }
+        if uid == 0 {
+            if amode & X_OK != 0 && mode & 0o111 == 0 {
+                return Err(err(EACCES));
+            }
+            return Ok(());
+        }
+        let bits = if uid == st.st_uid {
+            (mode >> 6) & 0o7
+        } else if gid == st.st_gid {
+            (mode >> 3) & 0o7
+        } else {
+            mode & 0o7
+        };
+        if amode & R_OK != 0 && bits & 0o4 == 0 {
+            return Err(err(EACCES));
+        }
+        if amode & W_OK != 0 && bits & 0o2 == 0 {
+            return Err(err(EACCES));
+        }
+        if amode & X_OK != 0 && bits & 0o1 == 0 {
+            return Err(err(EACCES));
+        }
+        Ok(())
+    }
+
+    /// Validates that a relative `path` resolved from `dirfd` stays inside
+    /// the directory's subtree (Darwin `AT_RESOLVE_BENEATH`/`FSOPT_RESOLVE_BENEATH`).
+    /// Absolute paths and the legacy unsupported shape return `ENOTSUP` so
+    /// existing callers keep their previous behaviour for non-relative lookups.
+    /// When `allow_missing` is set a missing leaf is permitted as long as the
+    /// existing parent resolves beneath the base.
+    pub fn check_resolve_beneath(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        allow_missing: bool,
+    ) -> Result<(), VfsError> {
+        if path.is_empty() {
+            return Err(err(ENOENT));
+        }
+        if path.starts_with('/') || dirfd == AT_FDCWD {
+            return Err(err(ENOTSUP));
+        }
+        let base = self.base_from_dirfd(dirfd, path)?;
+        if path.split('/').any(|c| c == "..") {
+            return Err(err(EINVAL));
+        }
+        let base_guest = guest_string(&base);
+        let in_base = |guest: &str| {
+            guest == base_guest || guest.starts_with(&format!("{base_guest}/"))
+        };
+        match self.resolve(&base, path, follow, no_follow_any) {
+            Ok(resolved) => {
+                if in_base(resolved_guest(&resolved)) {
+                    Ok(())
+                } else {
+                    Err(err(EINVAL))
+                }
+            }
+            Err(e) if allow_missing && e.errno() == ENOENT => {
+                let trimmed = path.trim_end_matches('/');
+                let parent_path = match trimmed.rfind('/') {
+                    Some(0) | None => ".".to_string(),
+                    Some(idx) => trimmed[..idx].to_string(),
+                };
+                let parent = self.resolve(&base, &parent_path, true, false)?;
+                if in_base(resolved_guest(&parent)) {
+                    Ok(())
+                } else {
+                    Err(err(EINVAL))
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `access(path, amode)` checked against caller credentials.
+    pub fn access_cred(
+        &self,
+        path: &str,
+        amode: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), VfsError> {
+        let base = Self::split_guest(&self.cwd);
+        let resolved = self.resolve(&base, path, true, false)?;
+        self.check_access_as(&resolved, amode, uid, gid)
+    }
+
+    /// `faccessat(dirfd, path, amode, flags)` with caller credentials.
+    pub fn faccessat_cred(
+        &self,
+        dirfd: i32,
+        path: &str,
+        amode: i32,
+        flags: i32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0 && flags & AT_SYMLINK_NOFOLLOW_ANY == 0;
+        let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY != 0;
+        let resolved = self.resolve(&base, path, follow, no_follow_any)?;
+        self.check_access_as(&resolved, amode, uid, gid)
     }
 
     /// `faccessat(dirfd, path, amode, flags)`: like [`Self::access`] relative

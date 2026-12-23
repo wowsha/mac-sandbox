@@ -206,6 +206,11 @@ impl Vfs {
     }
 }
 
+/// Valid XATTR_MAXNAMELEN etc.
+pub const FINDERINFO_NAME: &str = "com.apple.FinderInfo";
+/// Resource fork attribute name (rejected position handling lives in kernel).
+pub const RESOURCE_FORK_NAME: &str = "com.apple.ResourceFork";
+
 /// Validates an extended attribute name: non-empty, at most
 /// `XATTR_MAXNAMELEN` bytes, valid UTF-8 and no embedded NUL.
 pub fn valid_xattr_name(name: &str) -> bool {

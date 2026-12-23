@@ -245,11 +245,26 @@ impl Kernel {
             }
             return;
         }
+        let create_meta = if flags & vabi::O_CREAT != 0 {
+            let mode = state.x[2] as u16;
+            let umask = (self.current_process().umask & 0o777) as u16;
+            Some(macsandbox_vfs::CreationMeta {
+                mode: (mode & 0o7777) & !umask,
+                uid: self.euid,
+                gid: self.egid,
+            })
+        } else {
+            None
+        };
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
         };
-        match vfs.open(&path, flags) {
+        let result = match create_meta {
+            Some(creation) => vfs.open_with_create(&path, flags, creation),
+            None => vfs.open(&path, flags),
+        };
+        match result {
             Ok(fd) => return_value(state, fd as u64),
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
@@ -271,6 +286,25 @@ impl Kernel {
                 return;
             }
         };
+        if flags & vabi::O_RESOLVE_BENEATH != 0 {
+            let follow = flags & vabi::O_NOFOLLOW == 0;
+            let no_follow_any = flags & vabi::O_NOFOLLOW_ANY != 0;
+            let allow_missing = flags & vabi::O_CREAT != 0;
+            let check = match self.vfs.as_ref() {
+                Some(vfs) => vfs.check_resolve_beneath(
+                    dirfd,
+                    &path,
+                    follow,
+                    no_follow_any,
+                    allow_missing,
+                ),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            if let Err(e) = check {
+                return_error(state, errno_from_vfs(e));
+                return;
+            }
+        }
         if self.open_redirected_dev_fd(state, dirfd, &path, flags) {
             return;
         }
@@ -290,11 +324,26 @@ impl Kernel {
             }
             return;
         }
+        let create_meta = if flags & vabi::O_CREAT != 0 {
+            let mode = state.x[3] as u16;
+            let umask = (self.current_process().umask & 0o777) as u16;
+            Some(macsandbox_vfs::CreationMeta {
+                mode: (mode & 0o7777) & !umask,
+                uid: self.euid,
+                gid: self.egid,
+            })
+        } else {
+            None
+        };
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
         };
-        match vfs.openat(dirfd, &path, flags) {
+        let result = match create_meta {
+            Some(creation) => vfs.openat_with_create(dirfd, &path, flags, creation),
+            None => vfs.openat(dirfd, &path, flags),
+        };
+        match result {
             Ok(fd) => return_value(state, fd as u64),
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
@@ -913,6 +962,16 @@ impl Kernel {
         };
         let follow = flags & vabi::AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & vabi::AT_SYMLINK_NOFOLLOW_ANY != 0;
+        if flags & vabi::AT_RESOLVE_BENEATH != 0 {
+            let check = match self.vfs.as_ref() {
+                Some(vfs) => vfs.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            if let Err(e) = check {
+                return_error(state, errno_from_vfs(e));
+                return;
+            }
+        }
         let lookup =
             if flags & vabi::AT_FDONLY == 0 && !path.starts_with('/') && dirfd != vabi::AT_FDCWD {
                 self.vfs
@@ -987,7 +1046,7 @@ impl Kernel {
             return;
         }
         let result = match self.vfs.as_ref() {
-            Some(vfs) => vfs.access(&path, amode),
+            Some(vfs) => vfs.access_cred(&path, amode, self.uid, self.gid),
             None => Err(VfsError::new(ENOENT)),
         };
         match result {
@@ -1043,8 +1102,13 @@ impl Kernel {
             }
             return;
         }
+        let (uid, gid) = if flags & vabi::AT_EACCESS != 0 {
+            (self.euid, self.egid)
+        } else {
+            (self.uid, self.gid)
+        };
         let result = match self.vfs.as_ref() {
-            Some(vfs) => vfs.faccessat(dirfd, &path, amode, flags),
+            Some(vfs) => vfs.faccessat_cred(dirfd, &path, amode, flags, uid, gid),
             None => Err(VfsError::new(ENOENT)),
         };
         match result {

@@ -19,19 +19,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::abi::*;
 use crate::{
-    HostKind, Resolved, Vfs, VfsError, err, guest_string, inode_of, io_err, stat_from_host,
+    HostKind, Resolved, Vfs, VfsError, err, guest_string, inode_of, io_err, join_guest,
+    stat_from_host,
 };
 
 const SIDECAR_DIR: &str = ".macsandbox-vfs";
 pub(crate) const SIDECAR_MARKER: &str = SIDECAR_DIR;
 const META_MAGIC: u32 = 0x4d56_4d31; // "MVM1"
-const META_SIZE: usize = 56;
+const META_BASE_SIZE: usize = 56;
+const META_SIZE: usize = 88;
 const META_MODE: u32 = 1 << 0;
 const META_UID: u32 = 1 << 1;
 const META_GID: u32 = 1 << 2;
 const META_FLAGS: u32 = 1 << 3;
 const META_ATIME: u32 = 1 << 4;
 const META_MTIME: u32 = 1 << 5;
+const META_BTIME: u32 = 1 << 6;
+const META_CTIME: u32 = 1 << 7;
 
 /// Canonical Data-volume component prefixes (after alias normalization).
 pub(crate) const DATA_PREFIXES: [&str; 3] = ["var", "etc", "tmp"];
@@ -57,6 +61,54 @@ pub(crate) struct OverlayMeta {
     pub flags: Option<u32>,
     pub atime: Option<(i64, i64)>,
     pub mtime: Option<(i64, i64)>,
+    pub btime: Option<(i64, i64)>,
+    pub ctime: Option<(i64, i64)>,
+}
+
+/// A partial metadata update applied to an overlay object (permissions,
+/// ownership, BSD flags or timestamps). Fields left `None` are unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MetaPatch {
+    pub mode: Option<u16>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub flags: Option<u32>,
+    pub atime: Option<(i64, i64)>,
+    pub mtime: Option<(i64, i64)>,
+    pub btime: Option<(i64, i64)>,
+    pub ctime: Option<(i64, i64)>,
+}
+
+impl MetaPatch {
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.uid.is_none()
+            && self.gid.is_none()
+            && self.flags.is_none()
+            && self.atime.is_none()
+            && self.mtime.is_none()
+            && self.btime.is_none()
+            && self.ctime.is_none()
+    }
+}
+
+/// Initial ownership and mode for a newly created overlay object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreationMeta {
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+fn now_pair() -> (i64, i64) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (
+        (nanos / 1_000_000_000) as i64,
+        (nanos % 1_000_000_000) as i64,
+    )
 }
 
 impl OverlayMeta {
@@ -81,6 +133,12 @@ impl OverlayMeta {
         if self.mtime.is_some() {
             mask |= META_MTIME;
         }
+        if self.btime.is_some() {
+            mask |= META_BTIME;
+        }
+        if self.ctime.is_some() {
+            mask |= META_CTIME;
+        }
         out[0..4].copy_from_slice(&META_MAGIC.to_le_bytes());
         out[4..8].copy_from_slice(&mask.to_le_bytes());
         out[8..12].copy_from_slice(&u32::from(self.mode.unwrap_or(0)).to_le_bytes());
@@ -93,11 +151,17 @@ impl OverlayMeta {
         out[32..40].copy_from_slice(&ansec.to_le_bytes());
         out[40..48].copy_from_slice(&msec.to_le_bytes());
         out[48..56].copy_from_slice(&mnsec.to_le_bytes());
+        let (bsec, bnsec) = self.btime.unwrap_or((0, 0));
+        let (csec, cnsec) = self.ctime.unwrap_or((0, 0));
+        out[56..64].copy_from_slice(&bsec.to_le_bytes());
+        out[64..72].copy_from_slice(&bnsec.to_le_bytes());
+        out[72..80].copy_from_slice(&csec.to_le_bytes());
+        out[80..88].copy_from_slice(&cnsec.to_le_bytes());
         out
     }
 
     fn decode(src: &[u8]) -> Option<Self> {
-        if src.len() < META_SIZE {
+        if src.len() < META_BASE_SIZE {
             return None;
         }
         let u32_at =
@@ -111,6 +175,7 @@ impl OverlayMeta {
             return None;
         }
         let mask = u32_at(4);
+        let ext = src.len() >= META_SIZE;
         Some(Self {
             mode: (mask & META_MODE != 0).then(|| u32_at(8) as u16),
             uid: (mask & META_UID != 0).then(|| u32_at(12)),
@@ -118,6 +183,8 @@ impl OverlayMeta {
             flags: (mask & META_FLAGS != 0).then(|| u32_at(20)),
             atime: (mask & META_ATIME != 0).then(|| (i64_at(24), i64_at(32))),
             mtime: (mask & META_MTIME != 0).then(|| (i64_at(40), i64_at(48))),
+            btime: (ext && mask & META_BTIME != 0).then(|| (i64_at(56), i64_at(64))),
+            ctime: (ext && mask & META_CTIME != 0).then(|| (i64_at(72), i64_at(80))),
         })
     }
 }
@@ -457,6 +524,8 @@ impl Vfs {
             && meta.flags.is_none()
             && meta.atime.is_none()
             && meta.mtime.is_none()
+            && meta.btime.is_none()
+            && meta.ctime.is_none()
         {
             let _ = fs::remove_file(path);
             return Ok(());
@@ -600,6 +669,15 @@ impl Vfs {
         let guest_meta = self.overlay_meta_read(guest);
         if let Some(mode) = guest_meta.mode {
             st.st_mode = (st.st_mode & S_IFMT) | (mode & 0o7777);
+        } else if kind == HostKind::Dir {
+            // Default modes for the macOS Data-volume skeleton directories
+            // when the host filesystem carries no Unix mode bits.
+            let mode = match guest {
+                "/private/tmp" | "/private/var/tmp" => 0o1777,
+                "/private/var/root" => 0o700,
+                _ => 0o755,
+            };
+            st.st_mode = (st.st_mode & S_IFMT) | mode;
         }
         if let Some(uid) = guest_meta.uid {
             st.st_uid = uid;
@@ -617,6 +695,14 @@ impl Vfs {
         if let Some((sec, nsec)) = guest_meta.mtime {
             st.st_mtime = sec;
             st.st_mtime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = guest_meta.btime {
+            st.st_birthtime = sec;
+            st.st_birthtime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = guest_meta.ctime {
+            st.st_ctime = sec;
+            st.st_ctime_nsec = nsec;
         }
         st
     }
@@ -707,15 +793,20 @@ impl Vfs {
     // -- open / create / copy-up -------------------------------------------
 
     /// Creates a missing data-overlay file (and any missing parent
-    /// directories) for `open(..., O_CREAT)`.
-    pub(crate) fn create_data_file(&self, target: &DataTarget) -> Result<(), VfsError> {
+    /// directories) for `open(..., O_CREAT)`. Returns true when this call
+    /// created the file (false when it already existed).
+    pub(crate) fn create_data_file(
+        &self,
+        target: &DataTarget,
+        creation: Option<CreationMeta>,
+    ) -> Result<bool, VfsError> {
         let Some(name) = target.comps.last() else {
             return Err(err(EISDIR));
         };
         Self::validate_component(name)?;
         self.ensure_data_parent_of_target(target)?;
         match fs::symlink_metadata(&target.host) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err(e)),
         }
@@ -724,8 +815,22 @@ impl Vfs {
             .create_new(true)
             .open(&target.host)
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Ok(_) => {
+                if let Some(c) = creation {
+                    let (now_s, now_ns) = now_pair();
+                    self.overlay_meta_update(&target.guest, |m| {
+                        m.mode = Some(c.mode & 0o7777);
+                        m.uid = Some(c.uid);
+                        m.gid = Some(c.gid);
+                        m.atime = Some((now_s, now_ns));
+                        m.mtime = Some((now_s, now_ns));
+                        m.btime = Some((now_s, now_ns));
+                        m.ctime = Some((now_s, now_ns));
+                    })?;
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(io_err(e)),
         }
     }
@@ -736,6 +841,7 @@ impl Vfs {
         let Resolved::Host {
             host,
             guest,
+            meta,
             kind,
             overlay: false,
             ..
@@ -764,6 +870,17 @@ impl Vfs {
             let bytes = fs::read(host).map_err(io_err)?;
             fs::write(&target.host, bytes).map_err(io_err)?;
         }
+        // Carry the base file's metadata into the copied-up sidecar.
+        let st = self.host_stat(guest, meta, *kind, false);
+        self.overlay_meta_update(&target.guest, |m| {
+            m.mode = Some(st.st_mode & 0o7777);
+            m.uid = Some(st.st_uid);
+            m.gid = Some(st.st_gid);
+            m.flags = Some(st.st_flags);
+            m.atime = Some((st.st_atime, st.st_atime_nsec));
+            m.mtime = Some((st.st_mtime, st.st_mtime_nsec));
+            m.btime = Some((st.st_birthtime, st.st_birthtime_nsec));
+        })?;
         Ok(true)
     }
 
@@ -771,6 +888,26 @@ impl Vfs {
 
     /// `mkdir`/`mkdirat` in the writable Data overlay with lazy parents.
     pub fn mkdir(&self, dirfd: i32, path: &str) -> Result<(), VfsError> {
+        self.mkdir_with_meta(dirfd, path, None)
+    }
+
+    /// `mkdir` with guest creation mode, umask and ownership recorded in the
+    /// overlay metadata sidecar.
+    pub fn mkdir_with_create(
+        &self,
+        dirfd: i32,
+        path: &str,
+        creation: CreationMeta,
+    ) -> Result<(), VfsError> {
+        self.mkdir_with_meta(dirfd, path, Some(creation))
+    }
+
+    fn mkdir_with_meta(
+        &self,
+        dirfd: i32,
+        path: &str,
+        creation: Option<CreationMeta>,
+    ) -> Result<(), VfsError> {
         if path.is_empty() {
             return Err(err(ENOENT));
         }
@@ -796,6 +933,18 @@ impl Vfs {
             Err(e) => return Err(io_err(e)),
         }
         fs::create_dir(&target.host).map_err(io_err)?;
+        if let Some(c) = creation {
+            let (now_s, now_ns) = now_pair();
+            self.overlay_meta_update(&target.guest, |m| {
+                m.mode = Some(c.mode & 0o7777);
+                m.uid = Some(c.uid);
+                m.gid = Some(c.gid);
+                m.atime = Some((now_s, now_ns));
+                m.mtime = Some((now_s, now_ns));
+                m.btime = Some((now_s, now_ns));
+                m.ctime = Some((now_s, now_ns));
+            })?;
+        }
         Ok(())
     }
 
@@ -881,6 +1030,41 @@ impl Vfs {
                 // Windows cannot replace existing objects; remove already done.
                 Err(io_err(e))
             }
+        }
+    }
+
+    fn collect_tree_rel(root: &Path, rel: &mut Vec<String>, out: &mut Vec<Vec<String>>, depth: u32) {
+        if depth > 128 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(root) else {
+            return;
+        };
+        let mut ents: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+        ents.sort_by_key(|ent| ent.file_name());
+        for ent in ents {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if name == "." || name == ".." || name == SIDECAR_MARKER {
+                continue;
+            }
+            rel.push(name);
+            out.push(rel.clone());
+            let Ok(meta) = fs::symlink_metadata(ent.path()) else {
+                rel.pop();
+                continue;
+            };
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                Self::collect_tree_rel(&ent.path(), rel, out, depth + 1);
+            }
+            rel.pop();
+        }
+    }
+
+    fn overlay_meta_move_tree(&self, from_guest: &str, to_guest: &str, rels: &[Vec<String>]) {
+        for rel in rels {
+            let old = join_guest(from_guest, &rel.join("/"));
+            let new = join_guest(to_guest, &rel.join("/"));
+            self.overlay_meta_move(&old, &new);
         }
     }
 
@@ -995,6 +1179,13 @@ impl Vfs {
             self.overlay_meta_swap(&src_guest, &dst_guest);
             return Ok(());
         }
+        let src_rels = if src_kind == HostKind::Dir {
+            let mut out = Vec::new();
+            Self::collect_tree_rel(&src_host, &mut Vec::new(), &mut out, 0);
+            out
+        } else {
+            Vec::new()
+        };
         if dst_exists {
             let dk = dst_kind.unwrap_or(HostKind::Other);
             if src_kind == HostKind::Dir && dk != HostKind::Dir {
@@ -1013,6 +1204,9 @@ impl Vfs {
         } else {
             let dk = dst_kind.unwrap_or(HostKind::Other);
             Self::remove_host_for_rename(&src_host, &dst_host, src_kind, dk)?;
+        }
+        if !src_rels.is_empty() {
+            self.overlay_meta_move_tree(&src_guest, &dst_guest, &src_rels);
         }
         self.overlay_meta_move(&src_guest, &dst_guest);
         Ok(())
@@ -1074,6 +1268,18 @@ impl Vfs {
 
     /// `symlink`/`symlinkat` inside the writable Data overlay.
     pub fn symlink(&self, target: &str, dirfd: i32, linkpath: &str) -> Result<(), VfsError> {
+        self.symlink_with_owner(target, dirfd, linkpath, None)
+    }
+
+    /// `symlink` recording the creator's guest ownership in the overlay
+    /// metadata sidecar.
+    pub fn symlink_with_owner(
+        &self,
+        target: &str,
+        dirfd: i32,
+        linkpath: &str,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), VfsError> {
         if target.is_empty() || target.len() >= MAXPATHLEN {
             return Err(err(ENOENT));
         }
@@ -1095,6 +1301,18 @@ impl Vfs {
         }
         self.ensure_data_parent_of_target(&dst)?;
         self.create_host_symlink(target, &dst.host, &dst.guest)?;
+        if let Some((uid, gid)) = owner {
+            let (now_s, now_ns) = now_pair();
+            self.overlay_meta_update(&dst.guest, |m| {
+                m.mode = Some(0o755);
+                m.uid = Some(uid);
+                m.gid = Some(gid);
+                m.atime = Some((now_s, now_ns));
+                m.mtime = Some((now_s, now_ns));
+                m.btime = Some((now_s, now_ns));
+                m.ctime = Some((now_s, now_ns));
+            })?;
+        }
         Ok(())
     }
 
@@ -1116,6 +1334,259 @@ impl Vfs {
             fs::write(host, target.as_bytes()).map_err(io_err)?;
             self.overlay_symlink_write(guest, target)
         }
+    }
+
+    fn copy_overlay_xattrs(&self, from_guest: &str, to_guest: &str) {
+        if from_guest == to_guest {
+            return;
+        }
+        let Ok(names) = self.overlay_xattr_list(from_guest) else {
+            return;
+        };
+        for name in names {
+            if let Ok(Some(value)) = self.overlay_xattr_get(from_guest, &name) {
+                let _ = self.overlay_xattr_set(to_guest, &name, &value, 0);
+            }
+        }
+    }
+
+    fn write_clone_meta(&self, guest: &str, st: &Stat64) {
+        let _ = self.overlay_meta_update(guest, |m| {
+            m.mode = Some(st.st_mode & 0o7777);
+            m.uid = Some(st.st_uid);
+            m.gid = Some(st.st_gid);
+            m.flags = Some(st.st_flags);
+            m.atime = Some((st.st_atime, st.st_atime_nsec));
+            m.mtime = Some((st.st_mtime, st.st_mtime_nsec));
+            m.btime = Some((st.st_birthtime, st.st_birthtime_nsec));
+            m.ctime = Some((st.st_ctime, st.st_ctime_nsec));
+        });
+    }
+
+    fn source_symlink_target(&self, host: &Path, guest: &str) -> Option<String> {
+        if let Some(target) = self.overlay_symlink_read(guest) {
+            return Some(target);
+        }
+        fs::read_link(host)
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clone_tree_recursive(
+        &self,
+        src_host: &Path,
+        src_guest: &str,
+        dst_host: &Path,
+        dst_guest: &str,
+        owner: (u32, u32),
+        as_root: bool,
+        flags: u32,
+    ) -> Result<(), VfsError> {
+        let resolved = self.resolve(&[], src_guest, false, false)?;
+        let Resolved::Host {
+            meta,
+            kind,
+            overlay,
+            ..
+        } = resolved
+        else {
+            return Err(err(EINVAL));
+        };
+        if kind == HostKind::Dir {
+            fs::create_dir_all(dst_host).map_err(io_err)?;
+        } else if kind == HostKind::Symlink {
+            let target = self
+                .source_symlink_target(src_host, src_guest)
+                .ok_or_else(|| err(EINVAL))?;
+            if let Some(parent) = dst_host.parent() {
+                fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            let _ = fs::remove_file(dst_host);
+            self.create_host_symlink(&target, dst_host, dst_guest)?;
+        } else {
+            if let Some(parent) = dst_host.parent() {
+                fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            let _ = fs::remove_file(dst_host);
+            fs::copy(src_host, dst_host).map_err(io_err)?;
+        }
+        let mut st = self.host_stat(src_guest, &meta, kind, overlay);
+        let copy_owner = as_root && flags & CLONE_NOOWNERCOPY == 0;
+        if !copy_owner {
+            st.st_uid = owner.0;
+            st.st_gid = owner.1;
+        }
+        self.write_clone_meta(dst_guest, &st);
+        self.copy_overlay_xattrs(src_guest, dst_guest);
+        if kind == HostKind::Dir {
+            let mut entries: Vec<fs::DirEntry> = fs::read_dir(src_host)
+                .map_err(io_err)?
+                .filter_map(Result::ok)
+                .collect();
+            entries.sort_by_key(|ent| ent.file_name());
+            for ent in entries {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name == "." || name == ".." || name == SIDECAR_MARKER {
+                    continue;
+                }
+                let child_src_host = ent.path();
+                let child_dst_host = dst_host.join(&name);
+                let child_src_guest = join_guest(src_guest, &name);
+                let child_dst_guest = join_guest(dst_guest, &name);
+                self.clone_tree_recursive(
+                    &child_src_host,
+                    &child_src_guest,
+                    &child_dst_host,
+                    &child_dst_guest,
+                    owner,
+                    as_root,
+                    flags,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Data copy into the writable Data overlay (`copyfile(227)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copyfile_overlay(
+        &self,
+        src_guest: &str,
+        dst_dirfd: i32,
+        dst_path: &str,
+        mode: u32,
+        flags: u32,
+        owner: (u32, u32),
+        as_root: bool,
+    ) -> Result<(), VfsError> {
+        let dst_base = self.base_from_dirfd(dst_dirfd, dst_path)?;
+        let Some(target) = self.data_target_for_base(&dst_base, dst_path)? else {
+            return Err(err(EROFS));
+        };
+        let Some(leaf) = target.comps.last() else {
+            return Err(err(EISDIR));
+        };
+        Self::validate_component(leaf)?;
+        let src = self.resolve(&[], src_guest, true, false)?;
+        let Resolved::Host {
+            host: src_host,
+            guest: src_guest_canon,
+            meta: src_meta,
+            kind: src_kind,
+            overlay: src_overlay,
+        } = src
+        else {
+            return Err(err(EINVAL));
+        };
+        if src_kind == HostKind::Dir {
+            return Err(err(EISDIR));
+        }
+        let existing = match self.resolve(&dst_base, dst_path, false, false) {
+            Ok(r) => Some(r),
+            Err(e) if e.errno() == ENOENT => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(r) = &existing {
+            if flags & CPF_OVERWRITE as u32 == 0 {
+                return Err(err(EEXIST));
+            }
+            let dst_guest = crate::resolved_guest(r).to_string();
+            if dst_guest == src_guest_canon {
+                return Ok(());
+            }
+            if let Resolved::Host { kind, .. } = r
+                && *kind == HostKind::Dir
+            {
+                return Err(err(EISDIR));
+            }
+            self.overlay_meta_remove(&dst_guest);
+        }
+        self.ensure_data_parent_of_target(&target)?;
+        match fs::symlink_metadata(&target.host) {
+            Ok(m) => {
+                if m.file_type().is_dir() {
+                    return Err(err(EISDIR));
+                }
+                let _ = fs::remove_file(&target.host);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        if src_kind == HostKind::Symlink {
+            let target_str = self
+                .source_symlink_target(&src_host, &src_guest_canon)
+                .ok_or_else(|| err(EINVAL))?;
+            self.create_host_symlink(&target_str, &target.host, &target.guest)?;
+        } else {
+            fs::copy(&src_host, &target.host).map_err(io_err)?;
+        }
+        let src_st = self.host_stat(&src_guest_canon, &src_meta, src_kind, src_overlay);
+        let mut st = src_st;
+        if flags & CPF_IGNORE_MODE as u32 != 0 {
+            st.st_mode = (src_st.st_mode & S_IFMT) | ((mode as u16) & 0o7777);
+        }
+        if !(as_root) {
+            st.st_uid = owner.0;
+            st.st_gid = owner.1;
+        }
+        self.write_clone_meta(&target.guest, &st);
+        self.copy_overlay_xattrs(&src_guest_canon, &target.guest);
+        Ok(())
+    }
+
+    /// Copy/clone a file, symlink or directory tree into the Data overlay
+    /// (`clonefileat(462)` / `fclonefileat(517)`).
+    pub fn clonefile_overlay(
+        &self,
+        src_guest: &str,
+        dst_dirfd: i32,
+        dst_path: &str,
+        flags: u32,
+        owner: (u32, u32),
+        as_root: bool,
+    ) -> Result<(), VfsError> {
+        let dst_base = self.base_from_dirfd(dst_dirfd, dst_path)?;
+        let Some(target) = self.data_target_for_base(&dst_base, dst_path)? else {
+            return Err(err(EROFS));
+        };
+        let Some(leaf) = target.comps.last() else {
+            return Err(err(EINVAL));
+        };
+        Self::validate_component(leaf)?;
+        if target.comps.len() < 3 {
+            return Err(err(EROFS));
+        }
+        match self.resolve(&dst_base, dst_path, false, false) {
+            Ok(_) => return Err(err(EEXIST)),
+            Err(e) if e.errno() == ENOENT => {}
+            Err(e) => return Err(e),
+        }
+        let resolved = self.resolve(&[], src_guest, false, false)?;
+        let Resolved::Host {
+            host,
+            guest,
+            kind,
+            overlay,
+            meta,
+        } = resolved
+        else {
+            return Err(err(EINVAL));
+        };
+        if kind == HostKind::Dir && (guest == "/" || guest == "/dev") {
+            return Err(err(EINVAL));
+        }
+        let _ = (overlay, meta);
+        self.ensure_data_parent_of_target(&target)?;
+        self.clone_tree_recursive(
+            &host,
+            &guest,
+            &target.host,
+            &target.guest,
+            owner,
+            as_root,
+            flags,
+        )
     }
 
     /// `truncate(path, length)` on an overlay regular file.
@@ -1161,6 +1632,220 @@ impl Vfs {
     }
 
     // -- metadata mutations -------------------------------------------------
+
+    /// Replaces the mutable metadata fields of `patch` on the overlay object
+    /// at `path`; read-only host objects return `EROFS`.
+    pub fn patch_meta_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        patch: MetaPatch,
+    ) -> Result<(), VfsError> {
+        let (_host, guest, _kind) = self.resolve_for_meta(dirfd, path, follow, no_follow_any)?;
+        self.apply_meta_patch(&guest, patch)
+    }
+
+    /// Applies `patch` to the overlay object behind open descriptor `fd`.
+    pub fn patch_meta_fd(&self, fd: i32, patch: MetaPatch) -> Result<(), VfsError> {
+        let (guest, _kind) = self.resolve_fd_overlay(fd)?;
+        self.apply_meta_patch(&guest, patch)?;
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        Self::apply_patch_to_stat(&mut of.stat, patch);
+        Ok(())
+    }
+
+    fn apply_meta_patch(&self, guest: &str, patch: MetaPatch) -> Result<(), VfsError> {
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let (now_s, now_ns) = now_pair();
+        self.overlay_meta_update(guest, |m| {
+            if let Some(mode) = patch.mode {
+                m.mode = Some(mode & 0o7777);
+            }
+            if let Some(uid) = patch.uid {
+                m.uid = Some(uid);
+            }
+            if let Some(gid) = patch.gid {
+                m.gid = Some(gid);
+            }
+            if let Some(flags) = patch.flags {
+                m.flags = Some(flags);
+            }
+            if let Some(at) = patch.atime {
+                m.atime = Some(at);
+            }
+            if let Some(mt) = patch.mtime {
+                m.mtime = Some(mt);
+            }
+            if let Some(bt) = patch.btime {
+                m.btime = Some(bt);
+            }
+            if patch.ctime.is_some() {
+                m.ctime = patch.ctime;
+            } else if patch.mode.is_some()
+                || patch.uid.is_some()
+                || patch.gid.is_some()
+                || patch.flags.is_some()
+            {
+                m.ctime = Some((now_s, now_ns));
+            }
+        })
+    }
+
+    /// True when `path` resolves to a writable Data-overlay object (used by
+    /// setattrlist before authorising owner changes); non-overlay targets
+    /// return `EROFS` so callers preserve read-only errno ordering.
+    pub fn require_overlay_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+    ) -> Result<(), VfsError> {
+        self.resolve_for_meta(dirfd, path, follow, no_follow_any)
+            .map(|_| ())
+    }
+
+    /// Applies `patch` and optional FinderInfo bytes to an overlay path.
+    /// Interpreted as a read-only-object check when no fields are present.
+    pub fn apply_setattrlist_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        patch: MetaPatch,
+        finder_info: Option<&[u8]>,
+    ) -> Result<(), VfsError> {
+        let (_host, guest, _kind) = self.resolve_for_meta(dirfd, path, follow, no_follow_any)?;
+        self.apply_meta_patch(&guest, patch)?;
+        if let Some(bytes) = finder_info {
+            self.overlay_xattr_set(&guest, crate::xattr::FINDERINFO_NAME, bytes, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Descriptor variant of [`Self::apply_setattrlist_path`].
+    pub fn apply_setattrlist_fd(
+        &self,
+        fd: i32,
+        patch: MetaPatch,
+        finder_info: Option<&[u8]>,
+    ) -> Result<(), VfsError> {
+        let (guest, _kind) = self.resolve_fd_overlay(fd)?;
+        self.apply_meta_patch(&guest, patch)?;
+        if let Some(bytes) = finder_info {
+            self.overlay_xattr_set(&guest, crate::xattr::FINDERINFO_NAME, bytes, 0)?;
+        }
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        Self::apply_patch_to_stat(&mut of.stat, patch);
+        Ok(())
+    }
+
+    fn apply_patch_to_stat(st: &mut Stat64, patch: MetaPatch) {
+        if let Some(mode) = patch.mode {
+            st.st_mode = (st.st_mode & S_IFMT) | (mode & 0o7777);
+        }
+        if let Some(uid) = patch.uid {
+            st.st_uid = uid;
+        }
+        if let Some(gid) = patch.gid {
+            st.st_gid = gid;
+        }
+        if let Some(flags) = patch.flags {
+            st.st_flags = flags;
+        }
+        if let Some((sec, nsec)) = patch.atime {
+            st.st_atime = sec;
+            st.st_atime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = patch.mtime {
+            st.st_mtime = sec;
+            st.st_mtime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = patch.btime {
+            st.st_birthtime = sec;
+            st.st_birthtime_nsec = nsec;
+        }
+        if let Some((sec, nsec)) = patch.ctime {
+            st.st_ctime = sec;
+            st.st_ctime_nsec = nsec;
+        }
+    }
+
+    /// FinderInfo (32 bytes) for `guest`, read from the
+    /// `com.apple.FinderInfo` sidecar xattr when present.
+    pub fn finder_info_guest(&self, guest: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        if let Ok(Some(bytes)) = self.overlay_xattr_get(guest, crate::xattr::FINDERINFO_NAME) {
+            let n = bytes.len().min(32);
+            out[..n].copy_from_slice(&bytes[..n]);
+        }
+        out
+    }
+
+    /// Applies metadata changes to a path, rejecting non-overlay targets.
+    pub fn apply_meta_changes_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        patch: MetaPatch,
+    ) -> Result<(), VfsError> {
+        self.require_overlay_path(dirfd, path, follow, no_follow_any)?;
+        self.patch_meta_path(dirfd, path, follow, no_follow_any, patch)
+    }
+
+    /// Applies metadata changes to an overlay descriptor.
+    pub fn apply_meta_changes_fd(&self, fd: i32, patch: MetaPatch) -> Result<(), VfsError> {
+        self.patch_meta_fd(fd, patch)
+    }
+
+    /// Independent atime/mtime update for `utimensat`/`futimens` emulation.
+    pub fn set_times_path(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        atime: Option<(i64, i64)>,
+        mtime: Option<(i64, i64)>,
+    ) -> Result<(), VfsError> {
+        self.patch_meta_path(
+            dirfd,
+            path,
+            follow,
+            no_follow_any,
+            MetaPatch {
+                atime,
+                mtime,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Descriptor variant of [`Self::set_times_path`].
+    pub fn set_times_fd(
+        &self,
+        fd: i32,
+        atime: Option<(i64, i64)>,
+        mtime: Option<(i64, i64)>,
+    ) -> Result<(), VfsError> {
+        self.patch_meta_fd(
+            fd,
+            MetaPatch {
+                atime,
+                mtime,
+                ..Default::default()
+            },
+        )
+    }
 
     fn resolve_for_meta(
         &self,
@@ -1280,7 +1965,19 @@ impl Vfs {
     }
 
     pub fn chflags(&self, dirfd: i32, path: &str, flags: u32) -> Result<(), VfsError> {
-        let (_host, guest, _kind) = self.resolve_for_meta(dirfd, path, true, false)?;
+        self.chflags_at(dirfd, path, flags, true, false)
+    }
+
+    /// `chflags` with explicit final-symlink handling (`fchflagsat`).
+    pub fn chflags_at(
+        &self,
+        dirfd: i32,
+        path: &str,
+        flags: u32,
+        follow: bool,
+        no_follow_any: bool,
+    ) -> Result<(), VfsError> {
+        let (_host, guest, _kind) = self.resolve_for_meta(dirfd, path, follow, no_follow_any)?;
         self.overlay_meta_update(&guest, |m| m.flags = Some(flags))
     }
 

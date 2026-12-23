@@ -104,6 +104,8 @@ mod tests_launchdnext;
 #[cfg(test)]
 mod tests_datafs;
 #[cfg(test)]
+mod tests_vfs_tools;
+#[cfg(test)]
 mod tests_pid1;
 mod thread;
 pub mod timebase;

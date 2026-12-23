@@ -243,6 +243,10 @@ impl Kernel {
                 self.sys_chflags(state, number);
                 Some(SyscallOutcome::Continue)
             }
+            SYS_FCHFLAGSAT => {
+                self.sys_fchflagsat(state);
+                Some(SyscallOutcome::Continue)
+            }
             SYS_UTIMES | SYS_FUTIMES => {
                 self.sys_utimes(state, number);
                 Some(SyscallOutcome::Continue)
@@ -264,8 +268,6 @@ impl Kernel {
                     | vabi::AT_FDONLY;
                 if flags & !allowed != 0 {
                     return_error(state, EINVAL);
-                } else if flags & AT_RESOLVE_BENEATH_I != 0 {
-                    return_error(state, ENOTSUP);
                 } else {
                     self.sys_fstatat(state);
                 }
@@ -463,17 +465,18 @@ impl Kernel {
             return_error(state, ENOENT);
             return;
         };
-        match vfs.meta_symlink(&target, dirfd, &link) {
+        let owner = Some((self.euid, self.egid));
+        match vfs.meta_symlink_with_owner(&target, dirfd, &link, owner) {
             Ok(()) => return_value(state, 0),
             Err(e) => return_error(state, vfs_err(e)),
         }
     }
 
     fn sys_fsmeta_mkdir(&mut self, state: &mut GuestState, number: u16) {
-        let (dirfd, path_addr) = if number == SYS_MKDIRAT {
-            (state.x[0] as i32, state.x[1])
+        let (dirfd, mode, path_addr) = if number == SYS_MKDIRAT {
+            (state.x[0] as i32, state.x[2] as u16, state.x[1])
         } else {
-            (AT_FDCWD, state.x[0])
+            (AT_FDCWD, state.x[1] as u16, state.x[0])
         };
         let path = match self.read_guest_path(path_addr) {
             Ok(p) => p,
@@ -482,11 +485,17 @@ impl Kernel {
                 return;
             }
         };
+        let umask = (self.current_process().umask & 0o777) as u16;
+        let creation = macsandbox_vfs::CreationMeta {
+            mode: (mode & 0o7777) & !umask,
+            uid: self.euid,
+            gid: self.egid,
+        };
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, ENOENT);
             return;
         };
-        match vfs.meta_mkdir(dirfd, &path) {
+        match vfs.meta_mkdir_with_create(dirfd, &path, Some(creation)) {
             Ok(()) => return_value(state, 0),
             Err(e) => return_error(state, vfs_err(e)),
         }
@@ -597,6 +606,22 @@ impl Kernel {
         }
     }
 
+    fn check_resolve_beneath(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow: bool,
+        no_follow_any: bool,
+        allow_missing: bool,
+    ) -> Result<(), u64> {
+        match self.vfs.as_ref() {
+            Some(vfs) => vfs
+                .check_resolve_beneath(dirfd, path, follow, no_follow_any, allow_missing)
+                .map_err(vfs_err),
+            None => Err(ENOENT),
+        }
+    }
+
     fn sys_chmod(
         &mut self,
         state: &mut GuestState,
@@ -611,10 +636,6 @@ impl Kernel {
             return_error(state, EINVAL);
             return;
         }
-        if flags & AT_RESOLVE_BENEATH_I != 0 {
-            return_error(state, ENOTSUP);
-            return;
-        }
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
         let path = match self.read_guest_path(path_addr) {
             Ok(p) => p,
@@ -623,6 +644,12 @@ impl Kernel {
                 return;
             }
         };
+        if flags & AT_RESOLVE_BENEATH_I != 0
+            && let Err(e) = self.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false)
+        {
+            return_error(state, e);
+            return;
+        }
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.chmod(dirfd, &path, mode as u16, follow, no_follow_any),
             None => Err(VfsError::new(ENOENT)),
@@ -688,10 +715,6 @@ impl Kernel {
             return_error(state, EINVAL);
             return;
         }
-        if flags & AT_RESOLVE_BENEATH_I != 0 {
-            return_error(state, ENOTSUP);
-            return;
-        }
         let path = match self.read_guest_path(path_addr) {
             Ok(p) => p,
             Err(e) => {
@@ -700,6 +723,12 @@ impl Kernel {
             }
         };
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
+        if flags & AT_RESOLVE_BENEATH_I != 0
+            && let Err(e) = self.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false)
+        {
+            return_error(state, e);
+            return;
+        }
         let exists = match self.vfs.as_ref() {
             Some(vfs) => vfs
                 .path_object(dirfd, &path, follow, no_follow_any)
@@ -805,6 +834,56 @@ impl Kernel {
                 Ok(()) => return_value(state, 0),
                 Err(e) => return_error(state, vfs_err(e)),
             }
+        }
+    }
+
+    /// `fchflagsat(214)`: `(int fd, const char *path, uint32_t flags, int atflags)`.
+    fn sys_fchflagsat(&mut self, state: &mut GuestState) {
+        let dirfd = state.x[0] as i32;
+        let path_addr = state.x[1];
+        let flags = state.x[2] as u32;
+        let atflags = flag_i(state.x[3]);
+        let allowed = AT_SYMLINK_NOFOLLOW_I | AT_SYMLINK_NOFOLLOW_ANY_I | AT_RESOLVE_BENEATH_I;
+        if atflags & !allowed != 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let path = match self.read_guest_path(path_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let follow = atflags & (AT_SYMLINK_NOFOLLOW_I | AT_SYMLINK_NOFOLLOW_ANY_I) == 0;
+        let no_follow_any = atflags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
+        if atflags & AT_RESOLVE_BENEATH_I != 0
+            && let Err(e) = self.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false)
+        {
+            return_error(state, e);
+            return;
+        }
+        let exists = match self.vfs.as_ref() {
+            Some(vfs) => vfs
+                .path_object(dirfd, &path, follow, no_follow_any)
+                .map(|_| ()),
+            None => Err(VfsError::new(ENOENT)),
+        };
+        if let Err(e) = exists {
+            return_error(state, vfs_err(e));
+            return;
+        }
+        if flags & !vabi::CHFLAGS_MASK != 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.chflags_at(dirfd, &path, flags, follow, no_follow_any),
+            None => Err(VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
         }
     }
 
@@ -976,25 +1055,6 @@ impl Kernel {
         }
     }
 
-    fn check_access_mode(&self, mode: u16, kind: ObjKind, amode: i32) -> Result<(), u64> {
-        if amode & !(vabi::R_OK | vabi::W_OK | vabi::X_OK) != 0 {
-            return Err(EINVAL);
-        }
-        if amode & vabi::R_OK != 0 && mode & 0o444 == 0 {
-            return Err(EACCES);
-        }
-        if amode & vabi::X_OK != 0 && mode & 0o111 == 0 {
-            return Err(EACCES);
-        }
-        if amode & vabi::W_OK != 0 {
-            let writable_dev = kind == ObjKind::Dev && mode & 0o222 != 0;
-            if !writable_dev {
-                return Err(EACCES);
-            }
-        }
-        Ok(())
-    }
-
     fn sys_faccessat_full(&mut self, state: &mut GuestState) {
         let dirfd = state.x[0] as i32;
         let path_addr = state.x[1];
@@ -1004,10 +1064,6 @@ impl Kernel {
             AT_EACCESS_I | AT_SYMLINK_NOFOLLOW_I | AT_SYMLINK_NOFOLLOW_ANY_I | AT_RESOLVE_BENEATH_I;
         if flags & !allowed != 0 {
             return_error(state, EINVAL);
-            return;
-        }
-        if flags & AT_RESOLVE_BENEATH_I != 0 {
-            return_error(state, ENOTSUP);
             return;
         }
         if self.vfs.is_none() {
@@ -1025,25 +1081,27 @@ impl Kernel {
                 return;
             }
         };
-        let follow = flags & (AT_SYMLINK_NOFOLLOW_I | AT_SYMLINK_NOFOLLOW_ANY_I) == 0;
-        let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
+        if flags & AT_RESOLVE_BENEATH_I != 0 {
+            let follow = flags & (AT_SYMLINK_NOFOLLOW_I | AT_SYMLINK_NOFOLLOW_ANY_I) == 0;
+            let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
+            if let Err(e) = self.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false) {
+                return_error(state, e);
+                return;
+            }
+        }
+        let (uid, gid) = if flags & AT_EACCESS_I != 0 {
+            (self.euid, self.egid)
+        } else {
+            (self.uid, self.gid)
+        };
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs
-                .stat_at_with_path(dirfd, &path, follow, no_follow_any)
-                .map_err(vfs_err)
-                .and_then(|ps| {
-                    let kind = match ps.stat.st_mode & vabi::S_IFMT {
-                        vabi::S_IFDIR => ObjKind::Dir,
-                        vabi::S_IFCHR if ps.guest_path.starts_with("/dev/") => ObjKind::Dev,
-                        _ => ObjKind::File,
-                    };
-                    self.check_access_mode(ps.stat.st_mode, kind, amode)
-                }),
-            None => Err(ENOENT),
+                .faccessat_cred(dirfd, &path, amode, flags, uid, gid),
+            None => Err(VfsError::new(ENOENT)),
         };
         match result {
             Ok(()) => return_value(state, 0),
-            Err(e) => return_error(state, e),
+            Err(e) => return_error(state, vfs_err(e)),
         }
     }
 
@@ -1181,11 +1239,8 @@ impl Kernel {
             return_error(state, EINVAL);
             return;
         }
-        if options & FSOPT_RESOLVE_BENEATH_U != 0 {
-            return_error(state, ENOTSUP);
-            return;
-        }
         // Resolve target first (namei/file_vnode before attrlist copyin).
+        let mut target_path: Option<(i32, String, bool, bool)> = None;
         if let Some((dirfd, path_addr)) = path {
             let path = match self.read_guest_path(path_addr) {
                 Ok(p) => p,
@@ -1196,6 +1251,13 @@ impl Kernel {
             };
             let follow = options & (FSOPT_NOFOLLOW_U | FSOPT_NOFOLLOW_ANY_U) == 0;
             let no_follow_any = options & FSOPT_NOFOLLOW_ANY_U != 0;
+            if options & FSOPT_RESOLVE_BENEATH_U != 0
+                && let Err(e) =
+                    self.check_resolve_beneath(dirfd, &path, follow, no_follow_any, false)
+            {
+                return_error(state, e);
+                return;
+            }
             let exists = match self.vfs.as_ref() {
                 Some(vfs) => vfs
                     .path_object(dirfd, &path, follow, no_follow_any)
@@ -1206,6 +1268,7 @@ impl Kernel {
                 return_error(state, vfs_err(e));
                 return;
             }
+            target_path = Some((dirfd, path, follow, no_follow_any));
         } else if let Some(fd) = fd {
             match self.fd_meta_check(fd, true) {
                 Ok(_) => {}
@@ -1264,6 +1327,8 @@ impl Kernel {
         };
         let mut cursor = 0usize;
         let mut active = false;
+        let mut patch = macsandbox_vfs::MetaPatch::default();
+        let mut finder_info: Option<[u8; 32]> = None;
         let take = |n: usize, cursor: &mut usize| -> Result<(), u64> {
             if cursor.saturating_add(n) > buf.len() {
                 return Err(EINVAL);
@@ -1271,44 +1336,84 @@ impl Kernel {
             *cursor += n;
             Ok(())
         };
-        for (bit, size) in [
-            (attr::ATTR_CMN_SCRIPT, 4usize),
-            (attr::ATTR_CMN_CRTIME, 16),
-            (attr::ATTR_CMN_MODTIME, 16),
-            (attr::ATTR_CMN_CHGTIME, 16),
-            (attr::ATTR_CMN_ACCTIME, 16),
-            (attr::ATTR_CMN_BKUPTIME, 16),
-        ] {
-            if common & bit != 0 {
-                if let Err(e) = take(size, &mut cursor) {
-                    return_error(state, e);
-                    return;
-                }
-                if bit != attr::ATTR_CMN_CHGTIME {
-                    active = true;
-                }
+        let read_ts = |off: usize| -> (i64, i64) { (get_i64(&buf, off), get_i64(&buf, off + 8)) };
+        let take_time = |bit: u32, cursor: &mut usize| -> Result<Option<(i64, i64)>, u64> {
+            if common & bit == 0 {
+                return Ok(None);
             }
+            let start = *cursor;
+            take(16, cursor)?;
+            Ok(Some(read_ts(start)))
+        };
+        macro_rules! try_keep {
+            ($e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return_error(state, e);
+                        return;
+                    }
+                }
+            };
         }
-        if common & attr::ATTR_CMN_FNDRINFO != 0 {
-            if let Err(e) = take(32, &mut cursor) {
-                return_error(state, e);
-                return;
-            }
+        if common & attr::ATTR_CMN_SCRIPT != 0 {
+            try_keep!(take(4, &mut cursor));
             active = true;
         }
-        for bit in [
-            attr::ATTR_CMN_OWNERID,
-            attr::ATTR_CMN_GRPID,
-            attr::ATTR_CMN_ACCESSMASK,
-            attr::ATTR_CMN_FLAGS,
-        ] {
-            if common & bit != 0 {
-                if let Err(e) = take(4, &mut cursor) {
-                    return_error(state, e);
-                    return;
-                }
-                active = true;
+        if let Some(t) = try_keep!(take_time(attr::ATTR_CMN_CRTIME, &mut cursor)) {
+            active = true;
+            patch.btime = Some(t);
+        }
+        if let Some(t) = try_keep!(take_time(attr::ATTR_CMN_MODTIME, &mut cursor)) {
+            active = true;
+            patch.mtime = Some(t);
+        }
+        if try_keep!(take_time(attr::ATTR_CMN_CHGTIME, &mut cursor)).is_some() {
+            // Quietly ignore change time, as XNU does.
+        }
+        if let Some(t) = try_keep!(take_time(attr::ATTR_CMN_ACCTIME, &mut cursor)) {
+            active = true;
+            patch.atime = Some(t);
+        }
+        if try_keep!(take_time(attr::ATTR_CMN_BKUPTIME, &mut cursor)).is_some() {
+            active = true;
+        }
+        if common & attr::ATTR_CMN_FNDRINFO != 0 {
+            let start = cursor;
+            try_keep!(take(32, &mut cursor));
+            let mut info = [0u8; 32];
+            info.copy_from_slice(&buf[start..start + 32]);
+            finder_info = Some(info);
+            active = true;
+        }
+        if common & attr::ATTR_CMN_OWNERID != 0 {
+            let start = cursor;
+            try_keep!(take(4, &mut cursor));
+            patch.uid = Some(get_u32(&buf, start));
+            active = true;
+        }
+        if common & attr::ATTR_CMN_GRPID != 0 {
+            let start = cursor;
+            try_keep!(take(4, &mut cursor));
+            patch.gid = Some(get_u32(&buf, start));
+            active = true;
+        }
+        if common & attr::ATTR_CMN_ACCESSMASK != 0 {
+            let start = cursor;
+            try_keep!(take(4, &mut cursor));
+            patch.mode = Some((get_u32(&buf, start) as u16) & 0o7777);
+            active = true;
+        }
+        if common & attr::ATTR_CMN_FLAGS != 0 {
+            let start = cursor;
+            try_keep!(take(4, &mut cursor));
+            let flags = get_u32(&buf, start);
+            if flags & !vabi::CHFLAGS_MASK != 0 {
+                return_error(state, EINVAL);
+                return;
             }
+            patch.flags = Some(flags);
+            active = true;
         }
         if common & attr::ATTR_CMN_EXTENDED_SECURITY != 0 {
             if cursor.saturating_add(8) > buf.len() {
@@ -1395,7 +1500,68 @@ impl Kernel {
             return_value(state, 0);
             return;
         }
-        return_error(state, EROFS);
+        // Mutations apply only to the writable Data overlay; base-tree
+        // objects remain read-only and report EROFS after validation.
+        if let Some((dirfd, path, follow, no_follow_any)) = &target_path {
+            let Some(vfs) = self.vfs.as_ref() else {
+                return_error(state, ENOENT);
+                return;
+            };
+            if let Err(e) = vfs.require_overlay_path(*dirfd, path, *follow, *no_follow_any) {
+                return_error(state, vfs_err(e));
+                return;
+            }
+        } else if let Some(fd) = fd {
+            if fd < 3 {
+                return_error(state, EROFS);
+                return;
+            }
+            let Some(vfs) = self.vfs.as_ref() else {
+                return_error(state, EBADF);
+                return;
+            };
+            if let Err(e) = vfs.apply_meta_changes_fd(fd, macsandbox_vfs::MetaPatch::default()) {
+                return_error(state, vfs_err(e));
+                return;
+            }
+        }
+        if (patch.uid.is_some() || patch.gid.is_some())
+            && let Err(e) = self.check_owner_change(
+                patch.uid.unwrap_or(u32::MAX),
+                patch.gid.unwrap_or(u32::MAX),
+            )
+        {
+            return_error(state, e);
+            return;
+        }
+        let result = if let Some((dirfd, path, follow, no_follow_any)) = &target_path {
+            match self.vfs.as_ref() {
+                Some(vfs) => vfs.apply_setattrlist_path(
+                    *dirfd,
+                    path,
+                    *follow,
+                    *no_follow_any,
+                    patch,
+                    finder_info.as_ref().map(|b| &b[..]),
+                ),
+                None => Err(VfsError::new(ENOENT)),
+            }
+        } else if let Some(fd) = fd {
+            match self.vfs.as_ref() {
+                Some(vfs) => vfs.apply_setattrlist_fd(
+                    fd,
+                    patch,
+                    finder_info.as_ref().map(|b| &b[..]),
+                ),
+                None => Err(VfsError::new(EBADF)),
+            }
+        } else {
+            Err(VfsError::new(EBADF))
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
+        }
     }
 
     fn lookup_create_check(
@@ -1436,6 +1602,9 @@ impl Kernel {
                 return;
             }
         };
+        let owner = (self.euid, self.egid);
+        let as_root = self.euid == 0;
+        let mode = state.x[2] as u32;
         let Some(vfs) = self.vfs.as_ref() else {
             return_error(state, ENOENT);
             return;
@@ -1477,7 +1646,18 @@ impl Kernel {
             return_error(state, EISDIR);
             return;
         }
-        return_error(state, EROFS);
+        match vfs.copyfile_overlay(
+            &src.guest_path,
+            AT_FDCWD,
+            &to,
+            mode,
+            flags as u32,
+            owner,
+            as_root,
+        ) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
+        }
     }
 
     fn sys_clonefile(&mut self, state: &mut GuestState, number: u16) {
@@ -1509,6 +1689,8 @@ impl Kernel {
             return_error(state, ENOTSUP);
             return;
         }
+        let owner = (self.euid, self.egid);
+        let as_root = self.euid == 0;
         let Some(vfs) = self.vfs.as_ref() else {
             return_error(state, ENOENT);
             return;
@@ -1619,7 +1801,10 @@ impl Kernel {
             return_error(state, EXDEV);
             return;
         }
-        return_error(state, EROFS);
+        match vfs.clonefile_overlay(&src_guest, dst_dirfd, &dst, flags, owner, as_root) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
+        }
     }
 
     fn sys_sendfile(&mut self, state: &mut GuestState) {

@@ -221,7 +221,7 @@ pub static BSD_SYSCALL_NAMES: &[(u16, &str)] = &[
     (211, "nosys"),
     (212, "nosys"),
     (213, "nosys"),
-    (214, "nosys"),
+    (214, "fchflagsat"),
     (215, "nosys"),
     (216, "open_dprotected_np"),
     (217, "fsgetpath_ext"),

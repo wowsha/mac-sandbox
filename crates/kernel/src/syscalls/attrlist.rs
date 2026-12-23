@@ -304,6 +304,8 @@ struct ObjInfo<'a> {
     parent_path: &'a str,
     stat: vabi::Stat64,
     overlay: bool,
+    finder_info: [u8; 32],
+    dir_entry_count: u32,
 }
 
 impl ObjInfo<'_> {
@@ -443,7 +445,7 @@ fn pack_common(
         p.push_time(0, 0);
     }
     if common & ATTR_CMN_FNDRINFO != 0 {
-        p.push_bytes(&[0u8; 32]);
+        p.push_bytes(&obj.finder_info);
         actual.common |= ATTR_CMN_FNDRINFO;
     }
     if common & ATTR_CMN_OWNERID != 0 {
@@ -507,7 +509,7 @@ fn pack_dir(p: &mut Packer, dir: u32, obj: &ObjInfo<'_>, actual: &mut AttributeS
         actual.dir |= ATTR_DIR_LINKCOUNT;
     }
     if dir & ATTR_DIR_ENTRYCOUNT != 0 {
-        p.push4(0);
+        p.push4(obj.dir_entry_count);
         actual.dir |= ATTR_DIR_ENTRYCOUNT;
     }
     if dir & ATTR_DIR_MOUNTSTATUS != 0 {
@@ -979,6 +981,19 @@ impl Kernel {
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
+            finder_info: self
+                .vfs
+                .as_ref()
+                .map(|vfs| vfs.finder_info_guest(&path_stat.guest_path))
+                .unwrap_or([0u8; 32]),
+            dir_entry_count: if path_stat.stat.st_mode & vabi::S_IFMT == vabi::S_IFDIR {
+                self.vfs
+                    .as_ref()
+                    .map(|vfs| vfs.dir_entry_count(&path_stat.guest_path))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
         };
         let out = match pack_object(&al, options, &obj) {
             Ok(out) => out,
@@ -1062,6 +1077,19 @@ impl Kernel {
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
+            finder_info: self
+                .vfs
+                .as_ref()
+                .map(|vfs| vfs.finder_info_guest(&path_stat.guest_path))
+                .unwrap_or([0u8; 32]),
+            dir_entry_count: if path_stat.stat.st_mode & vabi::S_IFMT == vabi::S_IFDIR {
+                self.vfs
+                    .as_ref()
+                    .map(|vfs| vfs.dir_entry_count(&path_stat.guest_path))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
         };
         let out = match pack_object(&al, options, &obj) {
             Ok(out) => out,
@@ -1142,6 +1170,19 @@ impl Kernel {
                 parent_path: &entry.parent_path,
                 stat: entry.stat,
                 overlay,
+                finder_info: self
+                    .vfs
+                    .as_ref()
+                    .map(|vfs| vfs.finder_info_guest(&entry.guest_path))
+                    .unwrap_or([0u8; 32]),
+                dir_entry_count: if entry.stat.st_mode & vabi::S_IFMT == vabi::S_IFDIR {
+                    self.vfs
+                        .as_ref()
+                        .map(|vfs| vfs.dir_entry_count(&entry.guest_path))
+                        .unwrap_or(0)
+                } else {
+                    0
+                },
             };
             let mut record = match pack_object(&al, pack_options, &obj) {
                 Ok(record) => record,
