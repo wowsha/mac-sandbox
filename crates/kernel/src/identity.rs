@@ -260,6 +260,8 @@ pub struct SysctlDynamicState {
     /// `kern.apfsprebootuuid` / `kern.bootuuid` overrides.
     pub apfsprebootuuid: Option<String>,
     pub bootuuid: Option<String>,
+    /// `kern.dyld_flags` (64-bit; writable only by pid 1, default 0x80).
+    pub dyld_flags: Option<u64>,
 }
 
 /// Shared identity state attached to [`crate::Kernel`].

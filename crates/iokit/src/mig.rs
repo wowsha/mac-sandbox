@@ -1048,7 +1048,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_NOT_FOUND);
         };
-        let bytes = plist::to_binary(&value);
+        let bytes = plist::to_osserialize(&value);
         let len = bytes.len() as u32;
         let address = self.alloc_ool(bytes);
         let mut ud = Vec::with_capacity(4);
@@ -1069,7 +1069,7 @@ impl Iokit {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
         let dict = entry.properties.clone();
-        let bytes = plist::to_binary(&Value::Dictionary(dict));
+        let bytes = plist::to_osserialize(&Value::Dictionary(dict));
         let len = bytes.len() as u32;
         let address = self.alloc_ool(bytes);
         let mut ud = Vec::with_capacity(4);
@@ -1095,7 +1095,7 @@ impl Iokit {
         let Some(entry) = self.registry.entry(entry_id) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        let bytes = plist::to_binary(&Value::Dictionary(entry.properties.clone()));
+        let bytes = plist::to_osserialize(&Value::Dictionary(entry.properties.clone()));
         let len = bytes.len() as u32;
         let address = self.alloc_ool(bytes);
         let mut ud = Vec::new();
@@ -1132,7 +1132,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_NOT_FOUND);
         };
-        let bytes = plist::to_binary(&value);
+        let bytes = plist::to_osserialize(&value);
         let len = bytes.len() as u32;
         let address = self.alloc_ool(bytes);
         let mut ud = Vec::new();

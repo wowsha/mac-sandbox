@@ -187,6 +187,22 @@ pub(crate) fn read_c_string_lossy(kernel: &Kernel, addr: u64, max: usize) -> Str
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Returns true when `MACSANDBOX_TRACE_DETAIL` was set at process start. This
+/// enables extra `[detail]` lines next to the normal `--trace` stream (resolved
+/// sysctl names, guest paths, ...) without changing the default trace format.
+pub(crate) fn trace_detail_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MACSANDBOX_TRACE_DETAIL").is_some())
+}
+
+/// Emits a `[detail]` diagnostic line when `MACSANDBOX_TRACE_DETAIL` is set.
+pub(crate) fn trace_detail(args: std::fmt::Arguments<'_>) {
+    if trace_detail_enabled() {
+        eprintln!("[detail] {args}");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tracing
 // ---------------------------------------------------------------------------

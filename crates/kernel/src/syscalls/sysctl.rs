@@ -56,7 +56,7 @@ use std::fmt::Write as _;
 
 use macsandbox_arch::GuestState;
 
-use super::{TrapKind, return_error, return_value};
+use super::{TrapKind, return_error, return_value, trace_detail, trace_detail_enabled};
 use crate::Kernel;
 use crate::abi::*;
 use crate::process::ProcessRecord;
@@ -119,6 +119,7 @@ const KERN_PROCARGS: i32 = 38;
 const KERN_PROCARGS2: i32 = 49;
 const KERN_TFP: i32 = 61;
 const KERN_SPECULATIVE_READS: i32 = 64;
+const KERN_SAFEBOOT: i32 = 66;
 const KERN_TFP_POLICY: i32 = 1;
 const CTL_NET: i32 = 4;
 
@@ -397,6 +398,7 @@ const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
         "vm.shared_region_pivot",
         &[CTL_KERN, KERN_MIB_SHARED_REGION_PIVOT],
     ),
+    ("kern.safeboot", &[CTL_KERN, KERN_SAFEBOOT]),
     ("kern.singleuser", &[CTL_KERN, KERN_MIB_SINGLEUSER]),
     (
         "kern.exclaves_status",
@@ -931,6 +933,14 @@ fn sysctl_write_string(data: &[u8], max: usize) -> Result<String, u64> {
         .map_err(|_| EINVAL)
 }
 
+/// Best-effort reverse lookup of a MIB for `MACSANDBOX_TRACE_DETAIL` output.
+fn sysctl_name_for_mib(kernel: &Kernel, mib: &[i32]) -> Option<String> {
+    all_names(kernel)
+        .into_iter()
+        .find(|(_, m)| m.as_slice() == mib)
+        .map(|(name, _)| name)
+}
+
 impl Kernel {
     // -----------------------------------------------------------------------
     // Lookup
@@ -1123,7 +1133,13 @@ impl Kernel {
             ),
             [CTL_KERN, KERN_MIB_OSVARIANT_STATUS] => sysctl_u64(0),
             [CTL_KERN, KERN_MIB_OSBUILDCONFIG] => sysctl_string("RELEASE"),
-            [CTL_KERN, KERN_MIB_DYLD_FLAGS] => sysctl_u64(DYLD_FLAGS_DISABLE_PAGE_IN_LINKING),
+            [CTL_KERN, KERN_MIB_DYLD_FLAGS] => sysctl_u64(
+                self.identity
+                    .sysctl
+                    .dyld_flags
+                    .unwrap_or(DYLD_FLAGS_DISABLE_PAGE_IN_LINKING),
+            ),
+            [CTL_KERN, KERN_SAFEBOOT] => sysctl_i32(0),
             [CTL_KERN, KERN_MIB_TSCM_ENABLE]
             | [CTL_KERN, KERN_MIB_TSCM_AVAILABLE]
             | [CTL_KERN, KERN_MIB_SECURE_KERNEL] => sysctl_i32(0),
@@ -1429,6 +1445,15 @@ impl Kernel {
                 self.identity.sysctl.workload_config = Some(sysctl_write_string(data, 4095)?);
                 Ok(())
             }
+            [CTL_KERN, KERN_MIB_DYLD_FLAGS] => {
+                // XNU's sysctl_dyld_flags only permits writes from pid 1
+                // (launchd), not merely any root process.
+                if self.pid != 1 {
+                    return Err(EPERM);
+                }
+                self.identity.sysctl.dyld_flags = Some(sysctl_write_u64(data)?);
+                Ok(())
+            }
             [CTL_KERN, KERN_MIB_SYSCALL_REJECTION_MASKS] => {
                 require_launchd()?;
                 Ok(())
@@ -1504,6 +1529,32 @@ impl Kernel {
             .iter()
             .map(|c| i32::from_le_bytes(*c))
             .collect();
+
+        if self.trace && trace_detail_enabled() {
+            if mib.first() == Some(&0) && mib.get(1) == Some(&3) && newp != 0 {
+                let len = newlen.min(MAXPATHLEN as u64) as usize;
+                let name = self
+                    .memory
+                    .read_bytes(newp, len)
+                    .map(|b| {
+                        String::from_utf8_lossy(b)
+                            .split('\0')
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                trace_detail(format_args!("sysctl name2oid name={name}"));
+            } else {
+                let name = sysctl_name_for_mib(self, &mib)
+                    .unwrap_or_else(|| format!("mib={mib:?}"));
+                let write = newp != 0 || newlen != 0;
+                trace_detail(format_args!(
+                    "sysctl {name} mib={mib:?} {} oldp={oldp:#x} oldlenp={oldlenp:#x} newp={newp:#x} newlen={newlen}",
+                    if write { "write" } else { "read" }
+                ));
+            }
+        }
 
         // Internal name2oid node [0, 3].
         if mib.as_slice() == [0, 3] {
@@ -1625,6 +1676,13 @@ impl Kernel {
         };
         let name_str = String::from_utf8_lossy(name_bytes);
         let name = name_str.split('\0').next().unwrap_or("");
+        if self.trace && trace_detail_enabled() {
+            let write = newp != 0 || newlen != 0;
+            trace_detail(format_args!(
+                "sysctlbyname {name} {} oldp={oldp:#x} oldlenp={oldlenp:#x} newp={newp:#x} newlen={newlen}",
+                if write { "write" } else { "read" }
+            ));
+        }
         let Some(mib) = resolve_name(name) else {
             return_error(state, ENOENT);
             return;

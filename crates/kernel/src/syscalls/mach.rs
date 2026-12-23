@@ -20,7 +20,10 @@
 use macsandbox_arch::GuestState;
 use macsandbox_iokit::{IOKIT_MIG_FIRST, IOKIT_MIG_LAST};
 
-use super::{TrapKind, mach_trap_name, return_mach, write_u32, write_u64};
+use super::{
+    TrapKind, mach_trap_name, return_mach, trace_detail, trace_detail_enabled, write_u32,
+    write_u64,
+};
 use crate::abi::*;
 use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT};
 use crate::wait::{MachMsgWaitCtx, WaitContext, WaitKind, WaitWake};
@@ -1420,6 +1423,14 @@ impl Kernel {
         rcv_size: u32,
         state: &mut GuestState,
     ) -> Option<u64> {
+        if self.trace && trace_detail_enabled() {
+            let len = (send_size as usize).min(128);
+            let bytes = self.memory.read_bytes(data, len).unwrap_or_default();
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            trace_detail(format_args!(
+                "mig id={msg_id} remote={remote:#x} send_size={send_size} rcv_size={rcv_size} bytes={hex}"
+            ));
+        }
         if (IOKIT_MIG_FIRST..=IOKIT_MIG_LAST).contains(&(msg_id as u32))
             && self.complete_iokit_mig(data, send_size, rcv_size)
         {
@@ -1454,17 +1465,8 @@ impl Kernel {
                     1201,
                     KERN_NOT_SUPPORTED,
                 ),
-                3403 => {
-                    // mach_ports_register(task, ports, count): launchd uses
-                    // this to register its inheritance port set. Children are
-                    // not spawned in the single-process sandbox, so record the
-                    // call as a successful no-op with a simple MIG reply.
-                    if data == 0 || send_size < 28 || rcv_size < 36 {
-                        false
-                    } else {
-                        self.complete_simple_success_reply(data, rcv_size, 3403)
-                    }
-                }
+                3403 => self.complete_task_ports_register(data, send_size, rcv_size),
+                3404 => self.complete_task_ports_lookup(data, send_size, rcv_size),
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
                 3405 => self.complete_task_info(data, send_size, rcv_size),
@@ -1610,7 +1612,7 @@ impl Kernel {
         send_size: u32,
         rcv_size: u32,
     ) -> bool {
-        if data == 0 || send_size < 32 || rcv_size < 40 {
+        if data == 0 || send_size < 24 || rcv_size < 40 {
             return false;
         }
         let port = match self.io_main_port {
@@ -1621,6 +1623,9 @@ impl Kernel {
                 port
             }
         };
+        if self.trace && trace_detail_enabled() {
+            trace_detail(format_args!("host_get_io_main -> port {port:#x}"));
+        }
         self.mig_port_reply(data, rcv_size, 205, port)
     }
 
@@ -2055,6 +2060,72 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// `_kernelrpc_mach_ports_register3` (task subsystem id 3403):
+    /// complex request with up to three COPY_SEND port descriptors at offset
+    /// 28 and a simple success reply. launchd registers one port (the rest
+    /// null) during early boot.
+    fn complete_task_ports_register(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 28 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let mut ports = [0u32; 3];
+        let count = self
+            .memory
+            .read_u32(data + 24)
+            .unwrap_or(0)
+            .min(3) as usize;
+        for (i, slot) in ports.iter_mut().enumerate().take(count) {
+            let off = 28 + (i as u64) * 12;
+            if off + 12 > u64::from(send_size) {
+                break;
+            }
+            let Some(name) = self.memory.read_u32(data + off) else {
+                return false;
+            };
+            if name != 0 && !self.ports.is_valid(name) {
+                return self.mig_simple_reply(data, rcv_size, 3403, KERN_INVALID_RIGHT);
+            }
+            *slot = name;
+        }
+        self.registered_ports = ports;
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3403 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// `_kernelrpc_mach_ports_lookup3` (task subsystem id 3404): no inline
+    /// args, complex reply carrying three MOVE_SEND port descriptors.
+    /// xpcproxy calls this to recover the port stash registered by launchd.
+    fn complete_task_ports_lookup(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 24 || rcv_size < 64 || !self.memory.is_mapped(data, 64) {
+            return false;
+        }
+        let mut reply = [0u8; 64];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&64u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3404 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&3u32.to_le_bytes());
+        for (i, name) in self.registered_ports.iter().enumerate() {
+            let off = 28 + i * 12;
+            let name = if *name != 0 && self.ports.is_valid(*name) {
+                *name
+            } else {
+                0
+            };
+            reply[off..off + 4].copy_from_slice(&name.to_le_bytes());
+            reply[off + 8..off + 12].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        }
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Synthesizes the complex `task_get_special_port` reply (task subsystem
     /// id 3409) with a send-right descriptor for the requested special port.
     fn complete_task_get_special_port(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
@@ -2312,6 +2383,25 @@ impl Kernel {
             return false;
         };
         let mut reply = self.iokit.handle_mig(request);
+        if self.trace && trace_detail_enabled() {
+            let len = reply.len().min(128);
+            let head = &reply[..len];
+            let hex: String = head.iter().map(|b| format!("{b:02x}")).collect();
+            let ret = if reply.len() >= 36 {
+                u32::from_le_bytes(reply[32..36].try_into().unwrap())
+            } else {
+                0
+            };
+            trace_detail(format_args!(
+                "iokit reply id={} size={} ret={ret:#x} bytes={hex}",
+                if request.len() >= 24 {
+                    i32::from_le_bytes(request[20..24].try_into().unwrap())
+                } else {
+                    0
+                },
+                reply.len()
+            ));
+        }
         if reply.is_empty() || reply.len() > rcv_size as usize {
             let _ = self.iokit.take_ool_blobs();
             return false;

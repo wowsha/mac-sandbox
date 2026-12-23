@@ -44,7 +44,7 @@ use macsandbox_vfs::abi as vabi;
 use macsandbox_vfs::abi::Stat64;
 use macsandbox_vfs::{ROOT_DEV, VfsError};
 
-use super::{return_error, return_value};
+use super::{return_error, return_value, trace_detail, trace_detail_enabled};
 use crate::Kernel;
 use crate::abi::*;
 use crate::limits::RLIMIT_NOFILE;
@@ -159,6 +159,17 @@ impl Kernel {
     /// crosses unmapped memory and `ENAMETOOLONG` when it reaches
     /// `PATH_MAX` without a terminator.
     pub(crate) fn read_guest_path(&self, addr: u64) -> Result<String, u64> {
+        let result = self.read_guest_path_raw(addr);
+        if self.trace && trace_detail_enabled() {
+            match &result {
+                Ok(path) => trace_detail(format_args!("path {path}")),
+                Err(errno) => trace_detail(format_args!("path <err {errno}> addr={addr:#x}")),
+            }
+        }
+        result
+    }
+
+    fn read_guest_path_raw(&self, addr: u64) -> Result<String, u64> {
         if addr == 0 {
             return Err(EFAULT);
         }

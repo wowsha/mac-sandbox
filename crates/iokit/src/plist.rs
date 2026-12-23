@@ -141,9 +141,14 @@ const BINARY_MAX_DEPTH: usize = 128;
 /// tiny file expand exponentially).
 const BINARY_MAX_NODES: usize = 16_384;
 
-/// Parses either a binary (`bplist00`) or XML property list.
+/// Parses either an IOKit `OSSerialize` binary blob (`d3 00 00 00`), a CF
+/// binary property list (`bplist00`) or an XML property list.
 pub fn parse(data: &[u8]) -> Result<Value, PlistError> {
-    if data.starts_with(b"bplist00") {
+    if data.len() >= 4 && data[0] == 0xd3 && data[1..4] == [0, 0, 0] {
+        parse_osserialize(data)
+    } else if data.first() == Some(&0xd4) {
+        Err(PlistError::Unsupported("indexed OSerialize blob"))
+    } else if data.starts_with(b"bplist00") {
         parse_binary(data)
     } else {
         parse_xml(data)
@@ -1067,6 +1072,278 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, PlistError> {
         }
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// IOKit OSSerialize binary format (`\323\0\0\0`, little-endian words)
+// ---------------------------------------------------------------------------
+
+const OS_END_COLLECTION: u32 = 0x8000_0000;
+const OS_TYPE_MASK: u32 = 0x7f00_0000;
+const OS_LEN_MASK: u32 = 0x00ff_ffff;
+const OS_DICT: u32 = 0x0100_0000;
+const OS_ARRAY: u32 = 0x0200_0000;
+const OS_SET: u32 = 0x0300_0000;
+const OS_NUMBER: u32 = 0x0400_0000;
+const OS_SYMBOL: u32 = 0x0800_0000;
+const OS_STRING: u32 = 0x0900_0000;
+const OS_DATA: u32 = 0x0a00_0000;
+const OS_BOOL: u32 = 0x0b00_0000;
+const OS_OBJECT: u32 = 0x0c00_0000;
+
+/// Serialises a value in IOKit's `OSSerialize` binary format (`d3 00 00 00`),
+/// the format used by the Mach `*_bin` routines and by modern libIOKit
+/// matching dictionaries (unlike CF's `bplist00`).
+pub fn to_osserialize(value: &Value) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&[0xd3, 0, 0, 0]);
+    // XNU's serializer starts with endCollection set so the root object (or
+    // its last child) carries the end-of-collection bit.
+    let mut end_collection = true;
+    encode_os_value(value, &mut out, &mut end_collection);
+    out
+}
+
+fn os_word(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+fn os_tag(out: &mut Vec<u8>, kind: u32, len: usize, end_collection: &mut bool) {
+    let mut word = kind | (len as u32 & OS_LEN_MASK);
+    if *end_collection {
+        word |= OS_END_COLLECTION;
+    }
+    *end_collection = false;
+    os_word(out, word);
+}
+
+fn os_pad(out: &mut Vec<u8>) {
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+fn encode_os_symbol(out: &mut Vec<u8>, key: &str, end_collection: &mut bool) {
+    let bytes = key.as_bytes();
+    os_tag(out, OS_SYMBOL, bytes.len() + 1, end_collection);
+    out.extend_from_slice(bytes);
+    out.push(0);
+    os_pad(out);
+}
+
+fn encode_os_value(value: &Value, out: &mut Vec<u8>, end_collection: &mut bool) {
+    match value {
+        Value::Dictionary(dict) => {
+            os_tag(out, OS_DICT, dict.len(), end_collection);
+            let count = dict.len();
+            for (index, (key, value)) in dict.iter().enumerate() {
+                encode_os_symbol(out, key, end_collection);
+                *end_collection = index + 1 == count;
+                encode_os_value(value, out, end_collection);
+            }
+        }
+        Value::Array(values) => {
+            os_tag(out, OS_ARRAY, values.len(), end_collection);
+            let count = values.len();
+            for (index, value) in values.iter().enumerate() {
+                *end_collection = index + 1 == count;
+                encode_os_value(value, out, end_collection);
+            }
+        }
+        Value::String(text) => {
+            let bytes = text.as_bytes();
+            os_tag(out, OS_STRING, bytes.len(), end_collection);
+            out.extend_from_slice(bytes);
+            os_pad(out);
+        }
+        Value::Data(bytes) => {
+            os_tag(out, OS_DATA, bytes.len(), end_collection);
+            out.extend_from_slice(bytes);
+            os_pad(out);
+        }
+        Value::Integer(number) => {
+            os_tag(out, OS_NUMBER, 64, end_collection);
+            out.extend_from_slice(&(*number as u64).to_le_bytes());
+        }
+        Value::Real(number) => {
+            os_tag(out, OS_NUMBER, 63, end_collection);
+            out.extend_from_slice(&number.to_bits().to_le_bytes());
+        }
+        Value::Bool(value) => {
+            os_tag(out, OS_BOOL, usize::from(*value), end_collection);
+        }
+        Value::Null => {
+            os_tag(out, OS_DATA, 0, end_collection);
+        }
+    }
+}
+
+/// Parses an IOKit `OSSerialize` binary blob (`d3 00 00 00` signature).
+pub fn parse_osserialize(data: &[u8]) -> Result<Value, PlistError> {
+    if data.len() < 4 || data[0] != 0xd3 || data[1..4] != [0, 0, 0] {
+        return Err(PlistError::Invalid("OSSerialize signature"));
+    }
+    let mut parser = OsParser {
+        data,
+        pos: 4,
+        objects: Vec::new(),
+        depth: 0,
+        budget: BINARY_MAX_NODES,
+    };
+    let value = parser.parse_value()?;
+    if parser.pos != data.len() {
+        return Err(PlistError::Invalid("OSSerialize trailing bytes"));
+    }
+    Ok(value)
+}
+
+struct OsParser<'a> {
+    data: &'a [u8],
+    pos: usize,
+    objects: Vec<Value>,
+    depth: usize,
+    budget: usize,
+}
+
+impl OsParser<'_> {
+    fn take(&mut self, len: usize) -> Result<&[u8], PlistError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or(PlistError::Truncated("OSSerialize payload"))?;
+        if end > self.data.len() {
+            return Err(PlistError::Truncated("OSSerialize payload"));
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn word(&mut self) -> Result<u32, PlistError> {
+        let bytes = self.take(4)?;
+        Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
+    fn padded_len(len: usize) -> Result<usize, PlistError> {
+        len.checked_add(3)
+            .map(|value| value & !3)
+            .ok_or(PlistError::Truncated("OSSerialize payload"))
+    }
+
+    fn record(&mut self, value: Value) -> Result<Value, PlistError> {
+        if self.objects.len() >= BINARY_MAX_NODES {
+            return Err(PlistError::Unsupported("OSSerialize node limit"));
+        }
+        self.objects.push(value.clone());
+        Ok(value)
+    }
+
+    fn parse_value(&mut self) -> Result<Value, PlistError> {
+        if self.depth >= BINARY_MAX_DEPTH {
+            return Err(PlistError::Invalid("OSSerialize nesting"));
+        }
+        if self.budget == 0 {
+            return Err(PlistError::Unsupported("OSSerialize node limit"));
+        }
+        self.budget -= 1;
+        self.depth += 1;
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_value_inner(&mut self) -> Result<Value, PlistError> {
+        let word = self.word()?;
+        let kind = word & OS_TYPE_MASK;
+        let len = (word & OS_LEN_MASK) as usize;
+        match kind {
+            OS_OBJECT => self
+                .objects
+                .get(len)
+                .cloned()
+                .ok_or(PlistError::Invalid("OSSerialize object reference")),
+            OS_DICT => {
+                if len > BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("OSSerialize dictionary"));
+                }
+                if self.objects.len() >= BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("OSSerialize node limit"));
+                }
+                let index = self.objects.len();
+                self.objects.push(Value::Null);
+                let mut dict = Dictionary::new();
+                for _ in 0..len {
+                    let key = match self.parse_value()? {
+                        Value::String(text) => text,
+                        _ => return Err(PlistError::Invalid("OSSerialize dictionary key")),
+                    };
+                    let value = self.parse_value()?;
+                    dict.insert(key, value);
+                }
+                let value = Value::Dictionary(dict);
+                self.objects[index] = value.clone();
+                Ok(value)
+            }
+            OS_ARRAY | OS_SET => {
+                if len > BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("OSSerialize array"));
+                }
+                if self.objects.len() >= BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("OSSerialize node limit"));
+                }
+                let index = self.objects.len();
+                self.objects.push(Value::Null);
+                let mut values = Vec::with_capacity(len.min(1024));
+                for _ in 0..len {
+                    values.push(self.parse_value()?);
+                }
+                let value = Value::Array(values);
+                self.objects[index] = value.clone();
+                Ok(value)
+            }
+            OS_NUMBER => {
+                let raw = self.take(8)?;
+                let bits = u64::from_le_bytes(raw.try_into().expect("8 bytes"));
+                let value = match len {
+                    63 => Value::Real(f64::from_bits(bits)),
+                    31 => Value::Real(f64::from(f32::from_bits(bits as u32))),
+                    8 | 16 | 32 | 64 => Value::Integer(bits as i64),
+                    _ => return Err(PlistError::Unsupported("OSSerialize number width")),
+                };
+                self.record(value)
+            }
+            OS_SYMBOL => {
+                if len == 0 {
+                    return Err(PlistError::Invalid("OSSerialize symbol"));
+                }
+                let padded = Self::padded_len(len)?;
+                let bytes = self.take(padded)?;
+                if bytes[len - 1] != 0 {
+                    return Err(PlistError::Invalid("OSSerialize symbol terminator"));
+                }
+                let text = std::str::from_utf8(&bytes[..len - 1])
+                    .map_err(|_| PlistError::InvalidUtf8)?;
+                let value = Value::String(text.to_string());
+                self.record(value)
+            }
+            OS_STRING => {
+                let padded = Self::padded_len(len)?;
+                let bytes = self.take(padded)?;
+                let text = std::str::from_utf8(&bytes[..len])
+                    .map_err(|_| PlistError::InvalidUtf8)?;
+                let value = Value::String(text.to_string());
+                self.record(value)
+            }
+            OS_DATA => {
+                let padded = Self::padded_len(len)?;
+                let bytes = self.take(padded)?;
+                let value = Value::Data(bytes[..len].to_vec());
+                self.record(value)
+            }
+            OS_BOOL => self.record(Value::Bool(len != 0)),
+            _ => Err(PlistError::Unsupported("OSSerialize object type")),
+        }
+    }
 }
 
 #[cfg(test)]
