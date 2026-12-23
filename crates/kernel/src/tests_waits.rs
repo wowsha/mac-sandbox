@@ -1006,3 +1006,33 @@ fn per_thread_signal_routing_mask_and_sigchld_wake() {
         .expect("resume sigsuspend on SIGCHLD");
     assert_eq!(blocked.x[0], EINTR);
 }
+
+#[test]
+fn non_current_sigwait_resume_switches_thread_state() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let (tid2, _port) = add_pthread(&mut kernel);
+    let set_cell = scratch(&mut kernel, 0x100);
+    let sig_cell = scratch(&mut kernel, 0x100);
+    write_guest(&mut kernel, set_cell, &sigmask(SIGUSR1).to_le_bytes());
+
+    assert!(kernel.switch_current_thread(tid2));
+    let (outcome, mut blocked) =
+        call_bsd(&mut kernel, SYS_SIGWAIT, &[set_cell, sig_cell]);
+    assert_blocked(outcome, &kernel);
+    assert!(kernel.switch_current_thread(1));
+
+    kernel.post_signal_process(SIGUSR1, SigInfo::user(SIGUSR1, 1, 0));
+    assert!(kernel.has_ready_wait(tid2));
+    assert_eq!(kernel.wait_wake_reason(tid2), Some(WaitWake::Woken));
+
+    // Resume without an explicit switch: the wait model brings thread 2 in.
+    kernel
+        .resume_blocked_thread(tid2, &mut blocked)
+        .expect("resume thread 2 sigwait");
+    assert_eq!(kernel.threads.current_tid(), tid2);
+    assert!(!blocked.carry());
+    assert_eq!(blocked.x[0], 0);
+    assert_eq!(read_i32(&kernel, sig_cell), SIGUSR1 as i32);
+    assert_eq!(kernel.signals.effective_pending() & sigmask(SIGUSR1), 0);
+}

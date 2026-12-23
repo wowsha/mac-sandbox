@@ -663,12 +663,19 @@ impl Kernel {
     /// Resumes a blocked syscall once its wait is ready. Writes the syscall
     /// result/copyout into `state` and returns `Some(Continue)` (or `None`
     /// when `tid` has no ready wait). The wait entry is removed on success.
+    ///
+    /// If `tid` is not the kernel's current thread it is switched in first so
+    /// per-thread signal masks/pending state (and `self.thread`) match the
+    /// waiter before the syscall result is produced.
     pub fn resume_blocked_thread(
         &mut self,
         tid: u64,
         state: &mut GuestState,
     ) -> Option<SyscallOutcome> {
         let wake = self.waits.get(tid)?.wake?;
+        if self.threads.current_tid() != tid {
+            let _ = self.switch_current_thread(tid);
+        }
         let entry = self.waits.remove(tid)?;
         if let Some(rec) = self.threads.record_mut(tid) {
             rec.blocked_on = None;
