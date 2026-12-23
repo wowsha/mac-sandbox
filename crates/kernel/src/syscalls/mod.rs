@@ -27,15 +27,21 @@ pub mod attrlist;
 pub mod bsd;
 pub mod codesign;
 pub mod ext_abi;
+pub mod fcntl;
 pub mod fs;
+pub mod fsmeta;
+pub mod fsutil;
+pub mod ipc;
 pub mod mach;
 pub mod policy;
 pub mod proc;
 pub mod signal;
+pub mod statfs;
 pub mod sysctl;
 pub mod thread;
 pub mod time;
 pub mod vm;
+pub mod xattr;
 
 use macsandbox_arch::GuestState;
 
@@ -107,6 +113,16 @@ pub fn mach_trap_name(trap: u32) -> Option<&'static str> {
 pub(crate) fn return_value(state: &mut GuestState, value: u64) {
     state.x[0] = value;
     state.x[1] = 0;
+    state.set_carry(false);
+}
+
+/// BSD success returning two integer words (`_SYSCALL_RET_INT_T`), as used by
+/// Darwin's `pipe` (42) whose syscall ABI returns `{read_fd, write_fd}` in
+/// `x0`/`x1` with no pointer argument.
+#[inline]
+pub(crate) fn return_value2(state: &mut GuestState, first: u64, second: u64) {
+    state.x[0] = first;
+    state.x[1] = second;
     state.set_carry(false);
 }
 

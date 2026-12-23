@@ -1,24 +1,54 @@
-//! Signal state syscalls.
+//! Signal syscalls and signal-delivery hooks (spec §5).
 //!
-//! Handlers, masks, pending bits, and the alternate stack are kept in
-//! [`crate::SignalState`]. Delivery (signal frames, `sigtramp`, `sigreturn`
-//! 184) is not implemented yet, so synchronous faults are reported by the
-//! runtime and `__pthread_kill`/`kill` only mark signals pending.
+//! # Syscalls
 //!
-//! Layouts on arm64 (XNU `bsd/sys/signal.h`):
-//! * `struct __sigaction` (input to 46): 24 bytes —
-//!   `handler: u64 @0, trampoline: u64 @8, mask: u32 @16, flags: u32 @20`.
-//! * `struct sigaction` (output of 46): 16 bytes —
-//!   `handler: u64 @0, mask: u32 @8, flags: u32 @12`.
-//! * `struct sigaltstack`: 24 bytes —
-//!   `ss_sp: u64 @0, ss_size: u64 @8, ss_flags: i32 @16` (+4 padding).
+//! | number | call | notes |
+//! |---|---|---|
+//! | 37 | `kill(pid, sig, posix)` | self/process-group/broadcast on the single-process model; `cansignal`-style permission errors; `sig == 0` existence check |
+//! | 46 | `sigaction(sig, nsa, osa)` | `__sigaction` in (24 bytes), `sigaction` out (16 bytes); `SIGKILL`/`SIGSTOP` → `EINVAL` |
+//! | 48 | `sigprocmask(how, set, oset)` | process-wide mask (mirrored to the thread) |
+//! | 52 | `sigpending(osv)` | union of pending bits |
+//! | 53 | `sigaltstack(nss, oss)` | 24-byte struct, min 8 KiB, `SS_ONSTACK`/`SS_DISABLE` |
+//! | 111 / 410 | `sigsuspend(mask)` | mask by value; non-blocking: returns `EINTR`; frame restores pre-suspend mask |
+//! | 184 | `sigreturn(uctx, infostyle, token)` | restores GPRs/SP/PC/NZCV/mask; `UC_SET_ALT_STACK`/`UC_RESET_ALT_STACK` |
+//! | 328 | `__pthread_kill(thread_port, sig)` | thread-directed; bad port `ESRCH` |
+//! | 329 | `__pthread_sigmask(how, set, oset)` | thread mask only |
+//! | 330 / 422 | `__sigwait(set, sig)` | non-blocking: consumes a pending member of `set` or returns `EAGAIN` |
+//! | 331 | `__disable_threadsignal(value)` | suppresses delivery and makes `__pthread_kill` return `ESRCH` |
+//!
+//! Darwin has no `raise`, `killpg`, `sigwait`, `sigtimedwait`, `sigqueue` or
+//! `sigqueueinfo` syscalls: libSystem implements `raise`/`killpg` as `kill`
+//! variants and `sigwait` through `__sigwait` (330). Negative `kill` pids are
+//! process groups here so `killpg` works through the wrapper.
+//!
+//! # Delivery hook
+//!
+//! The runtime calls [`Kernel::deliver_pending_signal`] (or
+//! [`Kernel::deliver_pending_signal_with_fp`] when it can export FP/SIMD
+//! state) after every syscall and after translating a guest fault, before
+//! resuming guest code. `SignalOutcome::Handler` has already updated the
+//! `GuestState` (PC/SP/x0-x5/NZCV) and written the 976-byte Darwin frame to
+//! guest memory; `Terminate`/`Stop`/`Continue` tell the runtime what to do.
+//!
+//! After `sigreturn`, drain [`Kernel::take_sigreturn_neon`] and write the
+//! returned FP/SIMD state back into the JIT. `sigreturn` itself restores
+//! x0-x30, SP, PC and NZCV in `GuestState`.
 
 use macsandbox_arch::GuestState;
 
 use super::{return_error, return_value, write_bytes, write_u32};
 use crate::Kernel;
-use crate::abi::*;
-use crate::signals::SigAction;
+use crate::abi::{
+    EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, NSIG, SIG_CANTMASK,
+    SIGALTSTACK_MIN_SIZE, SS_DISABLE, sigmask,
+};
+use crate::ports::PortKind;
+use crate::signals::frame;
+use crate::signals::{
+    DefaultAction, NeonState, SIGKILL, SIGPIPE, SIGSTOP, SIGXFSZ, SigAction, SigInfo,
+    SignalDeliveryInfo, SignalOutcome, UC_RESET_ALT_STACK, UC_SET_ALT_STACK, default_action,
+    signal_exit_code,
+};
 
 impl Kernel {
     /// `sigaction(46)`: `(int signum, struct __sigaction *nsa,
@@ -48,12 +78,7 @@ impl Kernel {
             let tramp = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
             let mask = u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes"));
             let flags = u32::from_le_bytes(bytes[20..24].try_into().expect("4 bytes"));
-            Some(SigAction {
-                handler,
-                tramp,
-                mask: mask & !SIG_CANTMASK,
-                flags: flags & SA_USERSPACE_MASK,
-            })
+            Some(SigAction::sanitized(handler, tramp, mask, flags))
         } else {
             None
         };
@@ -71,7 +96,8 @@ impl Kernel {
         }
 
         if let Some(action) = new_action {
-            self.signals.actions[idx] = action;
+            // Validated above, so set_action cannot fail here.
+            let _ = self.signals.set_action(idx as u32, action);
         }
         return_value(state, 0);
     }
@@ -80,7 +106,8 @@ impl Kernel {
     ///
     /// With `set == NULL` the call only reports the old mask and `how` is not
     /// validated (matching XNU). `SIGKILL`/`SIGSTOP` can never be blocked.
-    fn do_sigmask(&mut self, state: &mut GuestState) {
+    /// `sigprocmask` also mirrors the new mask into `process_mask`.
+    fn do_sigmask(&mut self, state: &mut GuestState, process_wide: bool) {
         let how = state.x[0];
         let set_ptr = state.x[1];
         let oset_ptr = state.x[2];
@@ -94,14 +121,9 @@ impl Kernel {
                     return;
                 }
             };
-            match how {
-                SIG_BLOCK => self.signals.mask |= nset & !SIG_CANTMASK,
-                SIG_UNBLOCK => self.signals.mask &= !nset,
-                SIG_SETMASK => self.signals.mask = nset & !SIG_CANTMASK,
-                _ => {
-                    return_error(state, EINVAL);
-                    return;
-                }
+            if let Err(errno) = self.signals.apply_sigmask(how, nset, process_wide) {
+                return_error(state, errno);
+                return;
             }
         }
 
@@ -114,19 +136,19 @@ impl Kernel {
 
     /// `sigprocmask(48)`: `(int how, sigset_t *mask, sigset_t *omask)`.
     pub(crate) fn sys_sigprocmask(&mut self, state: &mut GuestState) {
-        self.do_sigmask(state);
+        self.do_sigmask(state, true);
     }
 
-    /// `__pthread_sigmask(329)`: same layout/behavior as `sigprocmask` on our
-    /// single-threaded process.
+    /// `__pthread_sigmask(329)`: `(int how, sigset_t *set, sigset_t *oset)`.
     pub(crate) fn sys_pthread_sigmask(&mut self, state: &mut GuestState) {
-        self.do_sigmask(state);
+        self.do_sigmask(state, false);
     }
 
     /// `sigpending(52)`: `(sigset_t *osv)` receives the pending mask.
     pub(crate) fn sys_sigpending(&mut self, state: &mut GuestState) {
         let osv = state.x[0];
-        if osv != 0 && !write_u32(self, osv, self.signals.pending) {
+        let pending = self.signals.effective_pending();
+        if osv != 0 && !write_u32(self, osv, pending) {
             return_error(state, EFAULT);
             return;
         }
@@ -142,7 +164,7 @@ impl Kernel {
             let current = self.signals.altstack;
             let mut flags = current.ss_flags;
             if self.signals.on_altstack {
-                flags |= SS_ONSTACK;
+                flags |= crate::abi::SS_ONSTACK;
             }
             let mut out = [0u8; 24];
             out[0..8].copy_from_slice(&current.ss_sp.to_le_bytes());
@@ -194,42 +216,466 @@ impl Kernel {
         return_value(state, 0);
     }
 
-    /// `__pthread_kill(328)`: `(int thread_port, int sig)`. Delivery does not
-    /// exist yet, so a signal to the current thread is recorded as pending.
+    /// `__pthread_kill(328)`: `(int thread_port, int sig)`. A thread-directed
+    /// signal; `sig == 0` only validates the port.
     pub(crate) fn sys_pthread_kill(&mut self, state: &mut GuestState) {
         let port = state.x[0] as u32;
         let sig = state.x[1] as i32;
-        if !(0..NSIG as i32).contains(&sig) {
+
+        if port == 0
+            || !self.ports.is_valid(port)
+            || !matches!(self.ports.kind(port), Some(PortKind::Thread))
+        {
+            return_error(state, ESRCH);
+            return;
+        }
+        if (sig as u32) >= NSIG as u32 {
             return_error(state, EINVAL);
             return;
         }
-        if port == MACH_PORT_NULL || !self.ports.is_valid(port) {
+        if self.signals.no_sigmask {
             return_error(state, ESRCH);
             return;
         }
         if sig != 0 {
-            self.signals.mark_pending(sig as u32);
+            let sig = sig as u32;
+            self.signals
+                .post_thread(sig, SigInfo::user(sig, self.pid, self.uid));
+            self.kqueue_notify_signal(sig);
         }
         return_value(state, 0);
     }
 
-    /// `kill(37)`: `(int pid, int signum, int posix)`. Only the sandbox
-    /// process (or pid 0 / -1) exists; signals are recorded as pending.
+    /// `kill(37)`: `(int pid, int signum, int posix)`.
+    ///
+    /// Only the sandbox process exists, so the pid forms resolve as:
+    /// `pid > 0` targets self (`ESRCH` for any other pid); `pid == 0`
+    /// targets the caller's process group (self); `pid == -1` broadcasts to
+    /// all signalable processes (self, except init); `pid < -1` targets the
+    /// process group `-pid` (`ESRCH` if no such group). Init (pid 1) is
+    /// excluded from group/broadcast targets, yielding `EPERM` when `posix`
+    /// is non-zero and `ESRCH` otherwise, matching XNU's `killpg1`.
     pub(crate) fn sys_kill(&mut self, state: &mut GuestState) {
         let pid = state.x[0] as i32;
         let sig = state.x[1] as i32;
-        if !(0..NSIG as i32).contains(&sig) {
+        let posix = state.x[2] as i32 != 0;
+
+        if (sig as u32) >= NSIG as u32 {
             return_error(state, EINVAL);
             return;
         }
-        let targets_self = pid == 0 || pid == self.pid || pid == -1;
-        if !targets_self {
+
+        let self_pid = self.pid;
+        let self_pgid = self.pgid;
+        let not_found = |posix: bool| if posix { EPERM } else { ESRCH };
+        let mut deliver = false;
+        let mut err = None;
+
+        if pid > 0 {
+            if pid == self_pid {
+                deliver = true;
+            } else {
+                err = Some(ESRCH);
+            }
+        } else if pid == 0 {
+            // Current process group; init is excluded from pgrp iteration.
+            if self_pid == 1 {
+                err = Some(not_found(posix));
+            } else {
+                deliver = true;
+            }
+        } else if pid == -1 {
+            // Broadcast: every signalable process except init.
+            if self_pid == 1 {
+                err = Some(not_found(posix));
+            } else {
+                deliver = true;
+            }
+        } else {
+            // Explicit process group `-pid`.
+            let pgid = pid.unsigned_abs();
+            if pgid == self_pgid as u32 {
+                if self_pid == 1 {
+                    err = Some(not_found(posix));
+                } else {
+                    deliver = true;
+                }
+            } else {
+                // No such process group.
+                err = Some(ESRCH);
+            }
+        }
+
+        if let Some(e) = err {
+            return_error(state, e);
+            return;
+        }
+        if !deliver {
             return_error(state, ESRCH);
             return;
         }
         if sig != 0 {
-            self.signals.mark_pending(sig as u32);
+            let sig = sig as u32;
+            self.signals
+                .post_process(sig, SigInfo::user(sig, self_pid, self.uid));
+            self.kqueue_notify_signal(sig);
         }
         return_value(state, 0);
+    }
+
+    /// `sigsuspend(111)` / `sigsuspend_nocancel(410)`:
+    /// `(sigset_t mask)` passed by value.
+    ///
+    /// Non-blocking: installs `mask & !SIG_CANTMASK` and returns `EINTR`. If a
+    /// signal is deliverable under the temporary mask, the pre-suspend mask is
+    /// saved in `sigsuspend_old_mask`; the next delivery uses it as the
+    /// `ucontext.uc_sigmask` so `sigreturn` restores it. With nothing pending
+    /// the original mask is restored immediately, so the thread is never left
+    /// in a suspended state.
+    pub(crate) fn sys_sigsuspend(&mut self, state: &mut GuestState) {
+        let new_mask = (state.x[0] as u32) & !SIG_CANTMASK;
+        let old = self.signals.mask;
+        self.signals.mask = new_mask;
+        if self.signals.next_deliverable().is_some() {
+            self.signals.sigsuspend_old_mask = Some(old);
+        } else {
+            self.signals.mask = old;
+            self.signals.sigsuspend_old_mask = None;
+        }
+        return_error(state, EINTR);
+    }
+
+    /// `__sigwait(330)` / `__sigwait_nocancel(422)`:
+    /// `(user_addr_t set, user_addr_t sig)`.
+    ///
+    /// Consumes the lowest-numbered pending signal in `set` without running
+    /// its handler and stores the signal number (as `int`) at `*sig` when
+    /// non-null. Non-blocking: with nothing pending returns `EAGAIN`.
+    /// `set == NULL` or a set with only `SIGKILL`/`SIGSTOP` is `EINVAL`; a bad
+    /// `set` pointer is `EFAULT`.
+    pub(crate) fn sys_sigwait(&mut self, state: &mut GuestState) {
+        let set_ptr = state.x[0];
+        let sig_ptr = state.x[1];
+        if set_ptr == 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let Some(bytes) = self.memory.read_bytes(set_ptr, 4) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let set = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let wait_set = set & !SIG_CANTMASK;
+        if wait_set == 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let pending = self.signals.effective_pending() & wait_set;
+        if pending == 0 {
+            return_error(state, EAGAIN);
+            return;
+        }
+        let sig = pending.trailing_zeros() + 1;
+        self.signals.consume_pending(sig);
+        if sig_ptr != 0 {
+            let value = sig as i32;
+            if !write_bytes(self, sig_ptr, &value.to_le_bytes()) {
+                return_error(state, EFAULT);
+                return;
+            }
+        }
+        return_value(state, 0);
+    }
+
+    /// `__disable_threadsignal(331)`: `(int value)`. Marks the thread as no
+    /// longer accepting signal delivery (`UT_NO_SIGMASK`): pending delivery
+    /// stops and `__pthread_kill` on the thread returns `ESRCH`.
+    pub(crate) fn sys_disable_threadsignal(&mut self, state: &mut GuestState) {
+        let _ = state.x[0];
+        self.signals.no_sigmask = true;
+        return_value(state, 0);
+    }
+
+    /// `sigreturn(184)`: `(struct ucontext *uctx, int infostyle,
+    /// user_addr_t token)`.
+    ///
+    /// `UC_SET_ALT_STACK` / `UC_RESET_ALT_STACK` only toggle the thread's
+    /// alternate-stack flag. Otherwise the `ucontext64` + `mcontext64` are
+    /// copied in, `uc_mcsize` must be 816 (`EINVAL`), the mask is restored
+    /// from `uc_sigmask & !SIG_CANTMASK`, `SS_ONSTACK` from `uc_onstack & 1`,
+    /// and the saved GPRs/SP/PC/CPSR-NZCV are written into `state` without
+    /// touching x0/carry as a normal return value (the restored context owns
+    /// them). FP/SIMD state is left in `signals.neon_restore` for
+    /// [`Kernel::take_sigreturn_neon`]. The PAC validation token in `x2` is
+    /// accepted without verification (XNU's validation is opt-in and off by
+    /// default).
+    pub(crate) fn sys_sigreturn(&mut self, state: &mut GuestState) {
+        let uctx_addr = state.x[0];
+        let infostyle = state.x[1] as u32;
+
+        if infostyle == UC_SET_ALT_STACK {
+            self.signals.on_altstack = true;
+            return_value(state, 0);
+            return;
+        }
+        if infostyle == UC_RESET_ALT_STACK {
+            self.signals.on_altstack = false;
+            return_value(state, 0);
+            return;
+        }
+
+        let ctx = match frame::read_sigreturn_context(&self.memory, uctx_addr) {
+            Ok(ctx) => ctx,
+            Err(errno) => {
+                return_error(state, errno);
+                return;
+            }
+        };
+        self.signals.mask = ctx.mask;
+        self.signals.on_altstack = ctx.on_altstack;
+        self.signals.neon_restore = Some(ctx.neon);
+        ctx.saved.apply(state);
+        // No return_value(): the restored x0/x1 and NZCV (carry) are final.
+    }
+
+    // -- posting helpers ----------------------------------------------------
+
+    /// Posts a process-directed signal (`kill`/`raise`/kernel events).
+    pub fn post_signal_process(&mut self, sig: u32, info: SigInfo) -> bool {
+        self.signals.post_process(sig, info)
+    }
+
+    /// Posts a thread-directed signal (`__pthread_kill`).
+    pub fn post_signal_thread(&mut self, sig: u32, info: SigInfo) -> bool {
+        self.signals.post_thread(sig, info)
+    }
+
+    /// Posts `SIGCHLD` for a child state change (hook for future
+    /// fork/`wait4`). `code` is a `CLD_*` value; `SA_NOCLDSTOP` filters
+    /// `CLD_STOPPED`/`CLD_CONTINUED`, and default-ignored `SIGCHLD` is
+    /// discarded.
+    pub fn note_child_status(&mut self, child_pid: i32, uid: u32, code: i32, status: i32) -> bool {
+        self.signals.post_child_status(child_pid, uid, code, status)
+    }
+
+    /// Posts `SIGXFSZ` (hook for future `RLIMIT_FSIZE` enforcement on
+    /// writable files; the current VFS rejects regular-file writes with
+    /// `EROFS` before a size limit could be exceeded).
+    pub fn note_sigxfsz(&mut self) -> bool {
+        self.signals
+            .post_process(SIGXFSZ, SigInfo::user(SIGXFSZ, self.pid, self.uid))
+    }
+
+    /// Posts `SIGPIPE` for a broken pipe write unless `F_SETNOSIGPIPE` is set
+    /// on `fd`. Returns `errno` unchanged for convenient tail calls.
+    pub(crate) fn note_write_error(&mut self, fd: i32, errno: u64) -> u64 {
+        if errno == EPIPE && !self.signals.nosigpipe(fd) {
+            self.signals
+                .post_process(SIGPIPE, SigInfo::user(SIGPIPE, self.pid, self.uid));
+        }
+        errno
+    }
+
+    // -- delivery hook ------------------------------------------------------
+
+    /// Drains the FP/SIMD context restored by the most recent `sigreturn`.
+    /// The runtime calls this after handling a syscall and writes the state
+    /// back to the JIT when `Some` is returned.
+    pub fn take_sigreturn_neon(&mut self) -> Option<NeonState> {
+        self.signals.neon_restore.take()
+    }
+
+    /// Checks for a deliverable pending signal and, for a caught signal,
+    /// writes the Darwin arm64 frame to guest memory and redirects
+    /// `GuestState` to the handler/trampoline.
+    ///
+    /// Convenience wrapper over [`Self::deliver_pending_signal_with_fp`] with
+    /// zeroed FP/SIMD state. The runtime should call the `_with_fp` form with
+    /// the JIT's current `q0..q31`/`FPSR`/`FPCR` once it can export them.
+    ///
+    /// Never blocks. Call it after every syscall and after translating a
+    /// guest fault (with the fault mapped to a signal via [`SigInfo::fault`]).
+    pub fn deliver_pending_signal(&mut self, state: &mut GuestState) -> SignalOutcome {
+        self.deliver_pending_signal_with_fp(state, NeonState::default())
+    }
+
+    /// Full delivery hook with an explicit FP/SIMD snapshot for the saved
+    /// `mcontext.__ns`.
+    ///
+    /// Returns:
+    /// * `None` when nothing is pending (or delivery is suppressed by
+    ///   `__disable_threadsignal`, or the process is stopped and only
+    ///   non-KILL/CONT signals are pending);
+    /// * `Handler(info)` after consuming the signal, writing the frame and
+    ///   updating `state`;
+    /// * `Stop { signal }` for a default-stop signal (the kernel records
+    ///   `signals.stopped`; the runtime may park or report it);
+    /// * `Continue { signal }` for SIGCONT (stop state and pending stop
+    ///   signals are cleared);
+    /// * `Terminate { signal, exit_code, core }` for a fatal default action
+    ///   (`exit_code = 128 + signal`), including `SIGKILL` while stopped or
+    ///   blocked.
+    pub fn deliver_pending_signal_with_fp(
+        &mut self,
+        state: &mut GuestState,
+        neon: NeonState,
+    ) -> SignalOutcome {
+        // At most NSIG ignored/undeliverable bits can be skipped per call; the
+        // guard keeps this loop bounded even if state is inconsistent.
+        for _ in 0..=NSIG {
+            let Some(sig) = self.signals.next_deliverable() else {
+                return SignalOutcome::None;
+            };
+            let action = self.signals.action(sig);
+
+            if sig == crate::signals::SIGCONT {
+                // Resuming clears the stop state and queued stop signals but
+                // leaves the SIGCONT pending bit for the consume below.
+                self.signals.resume_from_stop();
+                let blocked = self.signals.mask & sigmask(sig) != 0;
+                if !action.is_caught() || blocked {
+                    self.signals.consume_pending(sig);
+                    if action.is_caught() && blocked {
+                        // SIGCONT resumes the process even while blocked, but
+                        // its handler waits until the mask allows it.
+                        self.signals.post_thread(sig, SigInfo::for_signal(sig));
+                    }
+                    return SignalOutcome::Continue { signal: sig };
+                }
+                // A caught, unblocked SIGCONT runs its handler from here.
+            } else if action.is_ignore()
+                || (action.is_default() && default_action(sig) == DefaultAction::Ignore)
+            {
+                self.signals.consume_pending(sig);
+                continue;
+            } else if action.is_default() {
+                match default_action(sig) {
+                    DefaultAction::Ignore => {
+                        self.signals.consume_pending(sig);
+                        continue;
+                    }
+                    DefaultAction::Continue => {
+                        self.signals.consume_pending(sig);
+                        self.signals.resume_from_stop();
+                        return SignalOutcome::Continue { signal: sig };
+                    }
+                    DefaultAction::Stop => {
+                        self.signals.consume_pending(sig);
+                        self.signals.stopped = true;
+                        self.signals.stop_signal = Some(sig);
+                        return SignalOutcome::Stop { signal: sig };
+                    }
+                    DefaultAction::Terminate => {
+                        self.signals.consume_pending(sig);
+                        return SignalOutcome::Terminate {
+                            signal: sig,
+                            exit_code: signal_exit_code(sig),
+                            core: false,
+                        };
+                    }
+                    DefaultAction::CoreDump => {
+                        self.signals.consume_pending(sig);
+                        return SignalOutcome::Terminate {
+                            signal: sig,
+                            exit_code: signal_exit_code(sig),
+                            core: true,
+                        };
+                    }
+                }
+            }
+
+            // Caught signal. While stopped only SIGKILL/SIGCONT are selected
+            // by next_deliverable, so this is defensive.
+            if self.signals.stopped && sig != crate::signals::SIGCONT {
+                return SignalOutcome::None;
+            }
+            let Some(mut info) = self.signals.consume_pending(sig) else {
+                continue;
+            };
+            if info.signo == 0 {
+                info.signo = sig;
+            }
+            // XNU places the interrupted PC in si_addr for non-fault signals
+            // and the interrupted SP in pad[0]; faults keep their address.
+            if !(frame::signal_carries_fault_addr(sig) && info.addr != 0) {
+                info.addr = state.pc;
+            }
+            info.pad0 = state.sp;
+
+            let old_mask = self.signals.mask;
+            let return_mask =
+                self.signals.sigsuspend_old_mask.take().unwrap_or(old_mask) & !SIG_CANTMASK;
+            let mut mask_after = old_mask | action.mask;
+            if !action.nodefer() {
+                mask_after |= sigmask(sig);
+            }
+            mask_after &= !SIG_CANTMASK;
+
+            let use_alt = action.uses_altstack()
+                && self.signals.altstack.enabled()
+                && !self.signals.on_altstack
+                && self.signals.altstack.ss_sp != 0;
+            let altstack = if use_alt {
+                Some((self.signals.altstack.ss_sp, self.signals.altstack.ss_size))
+            } else {
+                None
+            };
+            let was_on_altstack = self.signals.on_altstack;
+            let secret = self.signals.sigreturn_secret;
+
+            let layout = match frame::build_signal_frame(
+                &mut self.memory,
+                state,
+                &neon,
+                sig,
+                &info,
+                return_mask,
+                altstack,
+                was_on_altstack,
+                secret,
+            ) {
+                Ok(layout) => layout,
+                Err(_) => {
+                    // XNU's sendsig failure path forces SIGILL with the default
+                    // disposition (the original signal is lost).
+                    return SignalOutcome::Terminate {
+                        signal: crate::signals::SIGILL,
+                        exit_code: signal_exit_code(crate::signals::SIGILL),
+                        core: true,
+                    };
+                }
+            };
+
+            let (pc, regs, tramp) = frame::entry_registers(&action, sig, &layout);
+            state.pc = pc;
+            state.sp = layout.frame_sp;
+            state.x[..6].copy_from_slice(&regs);
+            // PSR64_USER64_DEFAULT: NZCV cleared on handler/trampoline entry.
+            state.nzcv = 0;
+
+            self.signals.mask = mask_after;
+            self.signals.on_altstack = was_on_altstack || use_alt;
+            if action.resets_on_delivery()
+                && sig != crate::signals::SIGILL
+                && sig != crate::signals::SIGTRAP
+            {
+                self.signals.reset_action(sig);
+            }
+
+            return SignalOutcome::Handler(SignalDeliveryInfo {
+                signal: sig,
+                handler: action.handler,
+                tramp,
+                frame_sp: layout.frame_sp,
+                siginfo_addr: layout.siginfo,
+                ucontext_addr: layout.ucontext,
+                mcontext_addr: layout.mcontext,
+                used_altstack: use_alt,
+                mask_before: old_mask,
+                mask_after,
+                return_mask,
+            });
+        }
+        SignalOutcome::None
     }
 }

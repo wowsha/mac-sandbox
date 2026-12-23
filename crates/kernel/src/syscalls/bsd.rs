@@ -10,14 +10,38 @@ use macsandbox_arch::GuestState;
 
 use super::{TrapKind, bsd_syscall_name, return_error, return_value};
 use crate::abi::*;
+use crate::signals::{
+    SYS_DISABLE_THREADSIGNAL, SYS_SIGSUSPEND, SYS_SIGSUSPEND_NOCANCEL, SYS_SIGWAIT,
+    SYS_SIGWAIT_NOCANCEL,
+};
 use crate::syscalls::ext_abi as eabi;
 use crate::{Kernel, SyscallOutcome};
 
 impl Kernel {
     pub(crate) fn dispatch_bsd(&mut self, number: u16, state: &mut GuestState) -> SyscallOutcome {
+        // Capability gate for network-capable syscalls: deny before any AF_UNIX
+        // or socket-stack implementation can run.
+        if is_network_syscall(number)
+            && let Err(denied) = self.policy.check_network()
+        {
+            let name = bsd_syscall_name(number).unwrap_or("network syscall");
+            self.record_denial(
+                Some(denied.capability),
+                format!("{name} denied: network access is disabled by sandbox policy"),
+            );
+            return_error(state, EPERM);
+            return SyscallOutcome::Continue;
+        }
+        if let Some(outcome) = self.dispatch_fs_extra(number, state) {
+            return outcome;
+        }
         match number {
             // -- process lifetime / console + VFS I/O (fs.rs) --
-            SYS_EXIT => SyscallOutcome::Exit(state.x[0] as i32),
+            SYS_EXIT => {
+                let code = state.x[0] as i32;
+                self.kqueue_notify_proc_event(self.pid, NOTE_EXIT, code);
+                SyscallOutcome::Exit(code)
+            }
             SYS_READ | SYS_READ_NOCANCEL => {
                 self.sys_read(state);
                 SyscallOutcome::Continue
@@ -68,10 +92,6 @@ impl Kernel {
             }
             SYS_DUP => {
                 self.sys_dup(state);
-                SyscallOutcome::Continue
-            }
-            SYS_PIPE => {
-                self.sys_pipe(state);
                 SyscallOutcome::Continue
             }
             SYS_DUP2 => {
@@ -143,11 +163,11 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_GETXATTR => {
-                self.sys_getxattr(state, false);
+                self.sys_getxattr_legacy(state, false);
                 SyscallOutcome::Continue
             }
             SYS_FGETXATTR => {
-                self.sys_getxattr(state, true);
+                self.sys_getxattr_legacy(state, true);
                 SyscallOutcome::Continue
             }
             SYS_SETXATTR | SYS_REMOVEXATTR => {
@@ -194,31 +214,79 @@ impl Kernel {
                 self.sys_fsgetpath(state);
                 SyscallOutcome::Continue
             }
-            SYS_SHM_OPEN => {
-                self.sys_shm_open(state);
-                SyscallOutcome::Continue
-            }
-            SYS_SHM_UNLINK => {
-                self.sys_shm_unlink(state);
-                SyscallOutcome::Continue
-            }
             SYS_MKDIR | SYS_MKDIRAT => {
-                self.sys_readonly_mkdir(state, number);
+                self.sys_mkdir(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_RMDIR | SYS_UNLINK | SYS_UNLINKAT | SYS_CHMOD | SYS_FCHMODAT
-            | SYS_CHOWN | SYS_FCHOWNAT | SYS_LCHOWN | SYS_CHFLAGS | SYS_MKFIFO
-            | SYS_MKFIFOAT | SYS_MKNOD | SYS_MKNODAT | SYS_UTIMES | SYS_TRUNCATE => {
+            SYS_RMDIR | SYS_UNLINK | SYS_UNLINKAT => {
+                self.sys_unlink(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEATX_NP => {
+                self.sys_rename(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_CHMOD | SYS_FCHMODAT | SYS_CHOWN | SYS_FCHOWNAT | SYS_LCHOWN | SYS_CHFLAGS
+            | SYS_MKFIFO | SYS_MKFIFOAT | SYS_MKNOD | SYS_MKNODAT | SYS_UTIMES | SYS_TRUNCATE => {
                 self.sys_readonly_path_mutation(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_RENAME | SYS_RENAMEAT | SYS_RENAMEATX_NP | SYS_LINK | SYS_LINKAT
-            | SYS_SYMLINK | SYS_SYMLINKAT => {
+            SYS_LINK | SYS_LINKAT | SYS_SYMLINK | SYS_SYMLINKAT => {
                 self.sys_readonly_pair_mutation(state, number);
                 SyscallOutcome::Continue
             }
-            SYS_FCHMOD | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES | SYS_FTRUNCATE => {
+            SYS_FCHMOD | SYS_FCHOWN | SYS_FCHFLAGS | SYS_FUTIMES => {
                 self.sys_readonly_fd_mutation(state);
+                SyscallOutcome::Continue
+            }
+
+            // -- pipes, shared memory, sockets, multiplexing (ipc.rs) --
+            SYS_PIPE => {
+                self.sys_pipe(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_OPEN => {
+                self.sys_shm_open(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SHM_UNLINK => {
+                self.sys_shm_unlink(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_FTRUNCATE => {
+                self.sys_ftruncate(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SOCKET => {
+                self.sys_socket(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SOCKETPAIR => {
+                self.sys_socketpair(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_SHUTDOWN => {
+                self.sys_shutdown(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETSOCKOPT => {
+                self.sys_setsockopt(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETSOCKOPT => {
+                self.sys_getsockopt(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SELECT | SYS_SELECT_NOCANCEL => {
+                self.sys_select(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSELECT | SYS_PSELECT_NOCANCEL => {
+                self.sys_pselect(state);
+                SyscallOutcome::Continue
+            }
+            SYS_POLL | SYS_POLL_NOCANCEL => {
+                self.sys_poll(state);
                 SyscallOutcome::Continue
             }
 
@@ -305,6 +373,22 @@ impl Kernel {
                 self.sys_kill(state);
                 SyscallOutcome::Continue
             }
+            SYS_SIGSUSPEND | SYS_SIGSUSPEND_NOCANCEL => {
+                self.sys_sigsuspend(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SIGWAIT | SYS_SIGWAIT_NOCANCEL => {
+                self.sys_sigwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_DISABLE_THREADSIGNAL => {
+                self.sys_disable_threadsignal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SIGRETURN => {
+                self.sys_sigreturn(state);
+                SyscallOutcome::Continue
+            }
 
             // -- memory (vm.rs) --
             SYS_MMAP => {
@@ -321,6 +405,14 @@ impl Kernel {
             }
             SYS_MADVISE => {
                 self.sys_madvise(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MINCORE => {
+                self.sys_mincore(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MSYNC | SYS_MSYNC_NOCANCEL => {
+                self.sys_msync(state);
                 SyscallOutcome::Continue
             }
 
@@ -415,6 +507,14 @@ impl Kernel {
             }
 
             // -- thread / pthread registration (thread.rs) --
+            SYS_BSDTHREAD_CREATE => {
+                self.handle_bsdthread_create(state);
+                SyscallOutcome::Continue
+            }
+            SYS_BSDTHREAD_TERMINATE => {
+                self.handle_bsdthread_terminate(state);
+                SyscallOutcome::Continue
+            }
             SYS_BSDTHREAD_REGISTER => {
                 self.sys_bsdthread_register(state);
                 SyscallOutcome::Continue
@@ -423,12 +523,138 @@ impl Kernel {
                 self.sys_bsdthread_ctl(state);
                 SyscallOutcome::Continue
             }
+            SYS_PTHREAD_MARKCANCEL => {
+                self.handle_pthread_markcancel(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PTHREAD_CANCELED => {
+                self.handle_pthread_canceled(state);
+                SyscallOutcome::Continue
+            }
             SYS_THREAD_SELFID => {
                 self.sys_thread_selfid(state);
                 SyscallOutcome::Continue
             }
             SYS_THREAD_SELFUSAGE => {
                 self.sys_thread_selfusage(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WORKQ_OPEN => {
+                self.handle_workq_open(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WORKQ_KERNRETURN => {
+                self.handle_workq_kernreturn(state);
+                SyscallOutcome::Continue
+            }
+
+            // -- synchronisation primitives (sync/*.rs) --
+            SYS_PSYNCH_RW_LONGRDLOCK => {
+                self.sys_psynch_rw_longrdlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_YIELDWRLOCK => {
+                self.sys_psynch_rw_yieldwrlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_DOWNGRADE => {
+                self.sys_psynch_rw_downgrade(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UPGRADE => {
+                self.sys_psynch_rw_upgrade(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_MUTEXWAIT => {
+                self.sys_psynch_mutexwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_MUTEXDROP => {
+                self.sys_psynch_mutexdrop(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVBROAD => {
+                self.sys_psynch_cvbroad(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVSIGNAL => {
+                self.sys_psynch_cvsignal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVWAIT => {
+                self.sys_psynch_cvwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_RDLOCK => {
+                self.sys_psynch_rw_rdlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_WRLOCK => {
+                self.sys_psynch_rw_wrlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UNLOCK => {
+                self.sys_psynch_rw_unlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UNLOCK2 => {
+                self.sys_psynch_rw_unlock2(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVCLRPREPOST => {
+                self.sys_psynch_cvclrprepost(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAIT => {
+                self.sys_ulock_wait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAIT2 => {
+                self.sys_ulock_wait2(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAKE => {
+                self.sys_ulock_wake(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_SIGNAL => {
+                self.sys_mach_eventlink_signal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_WAIT_UNTIL => {
+                self.sys_mach_eventlink_wait_until(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL => {
+                self.sys_mach_eventlink_signal_wait_until(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KQUEUE => {
+                self.sys_kqueue(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT => {
+                self.sys_kevent(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT64 => {
+                self.sys_kevent64(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT_QOS => {
+                self.sys_kevent_qos(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT_ID => {
+                self.sys_kevent_id(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GUARDED_KQUEUE_NP => {
+                self.sys_guarded_kqueue_np(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KQUEUE_WORKLOOP_CTL => {
+                self.sys_kqueue_workloop_ctl(state);
                 SyscallOutcome::Continue
             }
 
@@ -654,11 +880,40 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
 
+            // -- network-capable syscalls: gated by the sandbox policy. While
+            //    Capability::Network is denied they fail with EPERM (the
+            //    Darwin sandbox convention) and are recorded in the denial
+            //    log; when allowed they reach the not-yet-implemented path
+            //    (ENOSYS, counted for observability). A future socket stack
+            //    must keep this gate in front of it. --
+            _ if is_network_syscall(number) => {
+                self.sys_network_syscall(number, state);
+                SyscallOutcome::Continue
+            }
+
             // Everything else (VFS, sockets, Mach message-adjacent BSD calls,
             // psynch/semaphores, kqueue/ulock, shared_region_map, ...) is not
             // implemented yet: ENOSYS and counted for observability.
             _ => self.unimplemented_bsd(number, state),
         }
+    }
+
+    /// Policy gate for network-capable BSD syscalls.
+    ///
+    /// Denied by `Policy::network == false`: `EPERM` plus an entry in the
+    /// kernel's denial log. Allowed: the call still has no implementation in
+    /// this milestone, so it is recorded as unimplemented and returns `ENOSYS`.
+    fn sys_network_syscall(&mut self, number: u16, state: &mut GuestState) {
+        if let Err(denied) = self.policy.check_network() {
+            let name = bsd_syscall_name(number).unwrap_or("network syscall");
+            self.record_denial(
+                Some(denied.capability),
+                format!("{name} denied: network access is disabled by sandbox policy"),
+            );
+            return_error(state, EPERM);
+            return;
+        }
+        self.unimplemented_bsd(number, state);
     }
 
     /// Records an unimplemented BSD syscall under its canonical name and

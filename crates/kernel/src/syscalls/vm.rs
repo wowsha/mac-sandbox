@@ -3,8 +3,9 @@
 //! All guest memory is backed by [`crate::GuestMemory`] at guest VA == host
 //! VA. Guest arm64 allocations are page-aligned to 16 KiB and zero-filled.
 //!
-//! BSD: `mmap` (197, anonymous only for now), `munmap` (73), `mprotect` (74),
-//! `madvise` (75).
+//! BSD: `mmap` (197, anonymous and file-backed `MAP_PRIVATE`),
+//! `munmap` (73), `mprotect` (74), `madvise` (75), `mincore` (78),
+//! `msync` (65/405).
 //! Mach traps (positive trap numbers): `_kernelrpc_mach_vm_allocate_trap`
 //! (-10), `_kernelrpc_mach_vm_purgable_control_trap` (-11),
 //! `_kernelrpc_mach_vm_deallocate_trap` (-12),
@@ -19,6 +20,7 @@
 //! `MAP_FIXED`/`VM_FLAGS_FIXED`; failures map to `ENOMEM`/`KERN_NO_SPACE`.
 
 use macsandbox_arch::GuestState;
+use macsandbox_vfs::abi as vabi;
 
 use super::{TrapKind, return_error, return_mach, return_value};
 use crate::Kernel;
@@ -46,11 +48,17 @@ impl Kernel {
 
     /// `mmap(197)`: `(addr, len, prot, flags, fd, offset)`.
     ///
-    /// Anonymous mappings (`MAP_ANON`) are supported with `MAP_FIXED`
-    /// (replaces covered mappings), `MAP_PRIVATE`/`MAP_SHARED`, and `MAP_JIT`
-    /// (accepted; W^X toggling of JIT pages is not enforced yet). File-backed
-    /// mappings need the VFS and return `ENOSYS` (counted as
-    /// `mmap(file-backed)`).
+    /// Anonymous mappings (`MAP_ANON`) support `MAP_FIXED` (replaces covered
+    /// mappings), `MAP_PRIVATE`/`MAP_SHARED`, and `MAP_JIT` (accepted; W^X
+    /// toggling of JIT pages is not enforced yet).
+    ///
+    /// File-backed `MAP_PRIVATE` mappings (including `MAP_FIXED`) copy `len`
+    /// bytes from a VFS/shm descriptor at `offset` into fresh anonymous
+    /// pages, so later writes to the mapping never touch the file. The guest
+    /// page size is 16 KiB: lengths are rounded up, `offset` and `MAP_FIXED`
+    /// addresses must be 16 KiB aligned (`EINVAL`), and file bytes past EOF
+    /// read as zero. File-backed `MAP_SHARED` returns `ENOTSUP` (no
+    /// writeback).
     pub(crate) fn sys_mmap(&mut self, state: &mut GuestState) {
         let addr = state.x[0];
         let len = state.x[1];
@@ -59,7 +67,7 @@ impl Kernel {
         let fd = state.x[4] as i32;
         let offset = state.x[5];
 
-        if len == 0 {
+        if len == 0 || !valid_prot(prot) {
             return_error(state, EINVAL);
             return;
         }
@@ -67,20 +75,56 @@ impl Kernel {
             return_error(state, ENOMEM);
             return;
         };
-        if flags & MAP_ANON == 0 {
-            self.note_unimplemented(
-                TrapKind::Bsd,
-                SYS_MMAP as i64,
-                "mmap(file-backed)",
-                state,
-                Some(format!("fd={fd} offset={offset:#x} len={len:#x}")),
-            );
-            return_error(state, ENOSYS);
-            return;
-        }
-        if !valid_prot(prot) {
-            return_error(state, EINVAL);
-            return;
+        let anonymous = flags & MAP_ANON != 0;
+        if !anonymous {
+            let has_shared = flags & MAP_SHARED != 0;
+            let has_private = flags & MAP_PRIVATE != 0;
+            if !has_shared && !has_private {
+                return_error(state, EINVAL);
+                return;
+            }
+            if has_shared {
+                // File-backed MAP_SHARED would require writeback into the
+                // backing object; fail cleanly rather than silently copying.
+                return_error(state, ENOTSUP);
+                return;
+            }
+            if (offset as i64) < 0 || !offset.is_multiple_of(GUEST_PAGE_SIZE) {
+                return_error(state, EINVAL);
+                return;
+            }
+            if flags & MAP_FIXED != 0 && (addr == 0 || !addr.is_multiple_of(GUEST_PAGE_SIZE)) {
+                return_error(state, EINVAL);
+                return;
+            }
+            if fd < 0 {
+                return_error(state, EBADF);
+                return;
+            }
+            if fd < 3 {
+                return_error(state, ENODEV);
+                return;
+            }
+            let Some(vfs) = self.vfs.as_ref() else {
+                return_error(state, EBADF);
+                return;
+            };
+            if !vfs.is_open(fd) {
+                return_error(state, EBADF);
+                return;
+            }
+            let status = match vfs.fd_status_flags(fd) {
+                Ok(flags) => flags,
+                Err(e) => {
+                    return_error(state, e.errno());
+                    return;
+                }
+            };
+            let accmode = status & vabi::O_ACCMODE;
+            if prot & VM_PROT_READ != 0 && accmode == vabi::O_WRONLY {
+                return_error(state, EACCES);
+                return;
+            }
         }
 
         let mapped = if flags & MAP_FIXED != 0 {
@@ -107,6 +151,34 @@ impl Kernel {
                 }
             }
         };
+
+        if !anonymous {
+            let copy_len = match usize::try_from(len) {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = self.memory.unmap(mapped, size);
+                    return_error(state, ENOMEM);
+                    return;
+                }
+            };
+            let copied: Result<(), u64> = {
+                let dst = self.memory.read_bytes_mut(mapped, copy_len);
+                let vfs = self.vfs.as_ref();
+                match (dst, vfs) {
+                    (Some(dst), Some(vfs)) => vfs
+                        .mmap_read(fd, offset, dst)
+                        .map(|_| ())
+                        .map_err(|e| e.errno()),
+                    (None, _) => Err(EFAULT),
+                    (_, None) => Err(EBADF),
+                }
+            };
+            if let Err(errno) = copied {
+                let _ = self.memory.unmap(mapped, size);
+                return_error(state, errno);
+                return;
+            }
+        }
 
         if prot != (VM_PROT_READ | VM_PROT_WRITE)
             && self.memory.protect(mapped, size, prot).is_err()
@@ -169,6 +241,71 @@ impl Kernel {
     /// `madvise(75)`: `(addr, len, advice)`. Advice is a performance hint;
     /// accept and return success (no reclaim/COW bookkeeping yet).
     pub(crate) fn sys_madvise(&mut self, state: &mut GuestState) {
+        return_value(state, 0);
+    }
+
+    /// `mincore(78)`: `(addr, len, char *vec)`. Reports every guest page in the
+    /// range as resident (`MINCORE_INCORE`, bit 0).
+    pub(crate) fn sys_mincore(&mut self, state: &mut GuestState) {
+        let addr = state.x[0];
+        let len = state.x[1];
+        let vec_ptr = state.x[2];
+        if len == 0 || !addr.is_multiple_of(GUEST_PAGE_SIZE) {
+            return_error(state, EINVAL);
+            return;
+        }
+        let Some(size) = guest_size_usize(len) else {
+            return_error(state, ENOMEM);
+            return;
+        };
+        if !self.memory.is_mapped(addr, size) {
+            return_error(state, ENOMEM);
+            return;
+        }
+        let Some(page_count) = len
+            .checked_add(GUEST_PAGE_SIZE - 1)
+            .map(|v| v / GUEST_PAGE_SIZE)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return_error(state, ENOMEM);
+            return;
+        };
+        if vec_ptr == 0 {
+            return_error(state, EFAULT);
+            return;
+        }
+        let vec = vec![1u8; page_count];
+        if !self.memory.write_bytes(vec_ptr, &vec) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
+    /// `msync(65)` / `msync_nocancel(405)`: `(addr, len, flags)`. The sandbox
+    /// has no dirty-page writeback (file mappings are copies), so this only
+    /// validates the range and flags.
+    pub(crate) fn sys_msync(&mut self, state: &mut GuestState) {
+        let addr = state.x[0];
+        let len = state.x[1];
+        let flags = state.x[2];
+        if len == 0 || !addr.is_multiple_of(GUEST_PAGE_SIZE) {
+            return_error(state, EINVAL);
+            return;
+        }
+        const MS_ALLOWED: u64 = MS_ASYNC | MS_INVALIDATE | MS_SYNC | MS_KILLPAGES | MS_DEACTIVATE;
+        if flags & !MS_ALLOWED != 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let Some(size) = guest_size_usize(len) else {
+            return_error(state, ENOMEM);
+            return;
+        };
+        if !self.memory.is_mapped(addr, size) {
+            return_error(state, ENOMEM);
+            return;
+        }
         return_value(state, 0);
     }
 

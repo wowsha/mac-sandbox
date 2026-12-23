@@ -4,6 +4,7 @@ members = [
     "crates/arch",
     "crates/loader",
     "crates/kernel",
+    "crates/iokit",
     "crates/runtime",
     "crates/cli",
     "crates/fixture",
@@ -11,6 +12,7 @@ members = [
     "crates/launcher",
     "crates/acquisition",
     "crates/unpack",
+    "crates/policy",
 ]
 
 [workspace.package]
@@ -23,12 +25,14 @@ rust-version = "1.98"
 macsandbox-arch = { path = "crates/arch" }
 macsandbox-loader = { path = "crates/loader" }
 macsandbox-kernel = { path = "crates/kernel" }
+macsandbox-iokit = { path = "crates/iokit" }
 macsandbox-runtime = { path = "crates/runtime" }
 macsandbox-vfs = { path = "crates/vfs" }
 macsandbox-fixture = { path = "crates/fixture" }
 macsandbox-launcher = { path = "crates/launcher" }
 macsandbox-acquisition = { path = "crates/acquisition" }
 macsandbox-unpack = { path = "crates/unpack" }
+macsandbox-policy = { path = "crates/policy" }
 
 [profile.dev]
 debug = "line-tables-only"

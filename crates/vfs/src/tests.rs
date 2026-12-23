@@ -1070,3 +1070,389 @@ fn synthetic_devices() {
     assert_eq!(err_of(vfs.stat("/dev/null/child")), ENOTDIR);
     assert_eq!(err_of(vfs.readlink("/dev/null", &mut buf)), EINVAL);
 }
+
+#[test]
+fn pipes_socketpairs_shm_and_poll_readiness() {
+    let tree = TempTree::new();
+    let mut vfs = tree.vfs();
+
+    // Pipe: read/write, capacity, EOF/EPIPE, fstat and poll readiness.
+    let (r, w) = vfs.pipe().expect("pipe");
+    assert_eq!((r, w), (3, 4));
+    assert_eq!(vfs.write(w, b"abc").unwrap(), 3);
+    assert_eq!(vfs.fionread(r).unwrap(), 3);
+    assert_eq!(vfs.fstat(r).unwrap().st_mode & S_IFMT, S_IFIFO);
+    assert!(vfs.fd_path(r).is_none());
+    let mut buf = [0u8; 8];
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"abc");
+    assert_eq!(err_of(vfs.read(r, &mut buf)), EAGAIN);
+    assert_eq!(err_of(vfs.write(r, b"x")), EBADF);
+    assert_eq!(err_of(vfs.pread(r, &mut buf, 0)), ESPIPE);
+    assert_eq!(err_of(vfs.lseek(r, 0, SEEK_SET)), ESPIPE);
+    let rp = vfs.poll_fd(r).unwrap();
+    assert!(!rp.readable && !rp.writable);
+    let wp = vfs.poll_fd(w).unwrap();
+    assert!(wp.writable);
+    vfs.set_nonblock(r, true).unwrap();
+    assert_ne!(vfs.fcntl(r, F_GETFL, 0).unwrap() as i32 & O_NONBLOCK, 0);
+    vfs.set_nonblock(r, false).unwrap();
+    assert_eq!(vfs.fcntl(r, F_SETNOSIGPIPE, 1).unwrap(), 0);
+    assert_eq!(vfs.fcntl(r, F_GETNOSIGPIPE, 0).unwrap(), 1);
+    let dup = vfs.dup(w).unwrap();
+    vfs.close(w).unwrap();
+    assert_eq!(err_of(vfs.read(r, &mut buf)), EAGAIN);
+    assert_eq!(vfs.write(dup, b"xy").unwrap(), 2);
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 2);
+    vfs.close(dup).unwrap();
+    assert_eq!(vfs.read(r, &mut buf).unwrap(), 0);
+    let rp = vfs.poll_fd(r).unwrap();
+    assert!(rp.readable && rp.hup);
+    vfs.close(r).unwrap();
+    let (r2, w2) = vfs.pipe().unwrap();
+    vfs.close(r2).unwrap();
+    assert_eq!(err_of(vfs.write(w2, b"x")), EPIPE);
+    vfs.close(w2).unwrap();
+
+    // Socket pair stream semantics and unconnected socket().
+    let (s0, s1) = vfs.socketpair(AF_UNIX, SOCK_STREAM, 0).expect("pair");
+    assert_eq!(vfs.socket_type(s0).unwrap().unwrap().wire(), SOCK_STREAM);
+    assert_eq!(vfs.write(s0, b"hi").unwrap(), 2);
+    assert_eq!(vfs.read(s1, &mut buf).unwrap(), 2);
+    assert_eq!(err_of(vfs.read(s1, &mut buf)), EAGAIN);
+    let sp = vfs.poll_fd(s0).unwrap();
+    assert!(sp.writable && !sp.readable);
+    vfs.shutdown(s1, SHUT_WR).unwrap();
+    assert_eq!(vfs.read(s0, &mut buf).unwrap(), 0);
+    assert_eq!(err_of(vfs.write(s1, b"x")), EPIPE);
+    vfs.close(s0).unwrap();
+    assert_eq!(err_of(vfs.write(s1, b"x")), EPIPE);
+    vfs.close(s1).unwrap();
+
+    let (d0, d1) = vfs.socketpair(AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    assert_eq!(vfs.write(d0, b"one").unwrap(), 3);
+    assert_eq!(vfs.write(d0, b"two").unwrap(), 3);
+    assert_eq!(vfs.read(d1, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"one");
+    assert_eq!(vfs.read(d1, &mut buf).unwrap(), 3);
+    assert_eq!(&buf[..3], b"two");
+    vfs.close(d0).unwrap();
+    vfs.close(d1).unwrap();
+    let (rfd, _wfd) = vfs.pipe().unwrap();
+    vfs.close(rfd).unwrap();
+    vfs.close(_wfd).unwrap();
+
+    let sock = vfs.socket(AF_UNIX, SOCK_DGRAM, 0).expect("socket");
+    assert_eq!(err_of(vfs.read(sock, &mut buf)), ENOTCONN);
+    assert_eq!(
+        vfs.getsockopt_i32(sock, SOL_SOCKET, SO_TYPE, 4).unwrap(),
+        SOCK_DGRAM
+    );
+    assert_eq!(err_of(vfs.shutdown(sock, SHUT_RD)), ENOTCONN);
+    assert_eq!(
+        err_of(vfs.socket(2, SOCK_STREAM, 0)),
+        EAFNOSUPPORT
+    );
+    assert_eq!(
+        err_of(vfs.socketpair(AF_UNIX, 99, 0)),
+        EPROTOTYPE
+    );
+    vfs.close(sock).unwrap();
+
+    // Shared memory: create/open/excl/trunc/ftruncate/write/mmap_read/unlink.
+    assert_eq!(err_of(vfs.shm_open("/x", O_RDONLY, 0)), ENOENT);
+    let fd = vfs.shm_open("/x", O_RDWR | O_CREAT | O_CLOEXEC, 0o600).unwrap();
+    assert_eq!(vfs.fcntl(fd, F_GETFD, 0).unwrap() as u32, FD_CLOEXEC);
+    assert_eq!(fd_err(vfs.shm_open("/x", O_RDWR | O_CREAT | O_EXCL, 0o600)), EEXIST);
+    let fd2 = vfs.shm_open("/x", O_RDWR, 0).unwrap();
+    vfs.ftruncate(fd, 0x4000).unwrap();
+    assert_eq!(vfs.write(fd, b"shared").unwrap(), 6);
+    let mut six = [0u8; 6];
+    assert_eq!(vfs.pread(fd2, &mut six, 0).unwrap(), 6);
+    assert_eq!(&six, b"shared");
+    let mut mapped = vec![0u8; 0x4000];
+    assert_eq!(vfs.mmap_read(fd, 0, &mut mapped).unwrap(), 0x4000);
+    assert_eq!(&mapped[..6], b"shared");
+    assert_eq!(vfs.fstat(fd).unwrap().st_size, 0x4000);
+    assert!(vfs.poll_fd(fd).unwrap().readable);
+    let trunc = vfs.shm_open("/x", O_RDWR | O_TRUNC, 0).unwrap();
+    assert_eq!(vfs.fstat(trunc).unwrap().st_size, 0);
+    vfs.close(trunc).unwrap();
+    vfs.shm_unlink("/x").unwrap();
+    assert_eq!(err_of(vfs.shm_unlink("/x")), ENOENT);
+    assert_eq!(err_of(vfs.shm_open("/x", O_RDONLY, 0)), ENOENT);
+    assert_eq!(err_of(vfs.ftruncate(fd, -1)), EINVAL);
+    assert_eq!(&six[..1], b"s");
+    vfs.close(fd2).unwrap();
+    vfs.close(fd).unwrap();
+    assert_eq!(err_of(vfs.shm_open("", O_CREAT | O_RDWR, 0o600)), EINVAL);
+    assert_eq!(
+        err_of(vfs.shm_open(&"a".repeat(32), O_CREAT | O_RDWR, 0o600)),
+        ENAMETOOLONG
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Shared-folder mounts (/Volumes/Shared/<name>)
+// ---------------------------------------------------------------------------
+
+use macsandbox_policy::Policy;
+
+/// Scratch host folder for a shared-folder test, created under the workspace
+/// `target` directory so it is outside the user's profile/AppData and passes
+/// the policy's high-risk path rules.
+struct ShareScratch {
+    dir: PathBuf,
+}
+
+impl ShareScratch {
+    fn new() -> Self {
+        static NEXT_SHARE: AtomicU64 = AtomicU64::new(0);
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        fs::create_dir_all(&base).expect("create share base");
+        let base = fs::canonicalize(&base).unwrap_or(base);
+        let dir = base.join(format!(
+            "vfs-share-{}-{}",
+            std::process::id(),
+            NEXT_SHARE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create share dir");
+        Self { dir }
+    }
+
+    fn mkdir(&self, rel: &str) -> PathBuf {
+        let p = self.dir.join(rel);
+        fs::create_dir_all(&p).expect("mkdir share");
+        p
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("parent");
+        }
+        fs::write(p, bytes).expect("write share file");
+    }
+}
+
+impl Drop for ShareScratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn dir_names(vfs: &mut Vfs, guest: &str) -> Vec<String> {
+    let fd = vfs
+        .open(guest, O_RDONLY | O_DIRECTORY)
+        .unwrap_or_else(|e| panic!("open {guest}: {e}"));
+    let mut buf = [0u8; 8192];
+    let entries = vfs.getdirentries64(fd, &mut buf).expect("direntries");
+    let names = parse_dirents(&buf[..entries.bytes])
+        .into_iter()
+        .map(|d| d.name)
+        .filter(|n| n != "." && n != "..")
+        .collect();
+    vfs.close(fd).unwrap();
+    names
+}
+
+#[test]
+fn shared_folders_mount_read_only_under_volumes_shared() {
+    let tree = TempTree::new();
+    tree.mkdir("etc");
+    tree.write("etc/hosts", b"guest-os-host");
+    let shares = ShareScratch::new();
+    let docs = shares.mkdir("docs");
+    shares.write("docs/readme.txt", b"hello");
+    shares.write("docs/sub/nested.txt", b"deep");
+    shares.write("outside.txt", b"secret");
+
+    let mut policy = Policy::standard();
+    policy
+        .add_shared_folder(&docs, "docs")
+        .expect("valid share");
+
+    let mut vfs = tree.vfs();
+    assert_eq!(vfs.mount_policy_shares(&policy), 1);
+    assert_eq!(vfs.shares().len(), 1);
+    assert_eq!(vfs.shares()[0].name, "docs");
+
+    // Listing sees the synthetic mount tree.
+    assert_eq!(dir_names(&mut vfs, "/Volumes"), ["Shared"]);
+    assert_eq!(dir_names(&mut vfs, "/Volumes/Shared"), ["docs"]);
+    let root_names = dir_names(&mut vfs, "/");
+    assert!(
+        root_names.contains(&"Volumes".to_string()),
+        "{root_names:?}"
+    );
+    assert!(root_names.contains(&"dev".to_string()), "{root_names:?}");
+    assert_eq!(
+        dir_names(&mut vfs, "/Volumes/Shared/docs"),
+        ["readme.txt", "sub"]
+    );
+
+    // Metadata and contents come from the host share.
+    let ps = vfs
+        .stat_with_path("/Volumes/Shared/docs/readme.txt", true)
+        .expect("stat shared file");
+    assert_eq!(ps.guest_path, "/Volumes/Shared/docs/readme.txt");
+    assert_eq!(ps.stat.st_size, 5);
+    assert_eq!(ps.stat.st_mode & S_IFMT, S_IFREG);
+    let dir_stat = vfs
+        .stat_with_path("/Volumes/Shared/docs", true)
+        .expect("stat share root");
+    assert_eq!(dir_stat.guest_path, "/Volumes/Shared/docs");
+    assert_eq!(dir_stat.stat.st_mode & S_IFMT, S_IFDIR);
+
+    let fd = vfs
+        .open("/Volumes/Shared/docs/readme.txt", O_RDONLY)
+        .expect("open shared file");
+    assert_eq!(vfs.read(fd, &mut [0u8; 16]), Ok(5));
+    let mut buf = [0u8; 8];
+    let n = vfs.pread(fd, &mut buf, 1).expect("pread");
+    assert_eq!(&buf[..n], b"ello");
+    vfs.close(fd).unwrap();
+
+    // Shared folders are read-only: writes, truncation and creation fail EROFS.
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/readme.txt", O_WRONLY)),
+        EROFS
+    );
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/readme.txt", O_RDWR)),
+        EROFS
+    );
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/readme.txt", O_RDONLY | O_TRUNC)),
+        EROFS
+    );
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/new.txt", O_WRONLY | O_CREAT)),
+        EROFS
+    );
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/sub", O_WRONLY)),
+        EISDIR
+    );
+    assert_eq!(
+        err_of(vfs.access("/Volumes/Shared/docs/readme.txt", W_OK)),
+        EACCES
+    );
+    assert_eq!(vfs.access("/Volumes/Shared/docs/readme.txt", R_OK), Ok(()));
+
+    // Relative lookups from a share cwd work, and `..` is clamped at the share
+    // root: it can never reach the guest base tree or the host parent.
+    vfs.chdir("/Volumes/Shared/docs").expect("chdir share");
+    let fd = vfs
+        .open("../readme.txt", O_RDONLY)
+        .expect("clamped at share root");
+    vfs.close(fd).unwrap();
+    let fd = vfs
+        .open("sub/nested.txt", O_RDONLY)
+        .expect("nested relative");
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"deep");
+    vfs.close(fd).unwrap();
+    // `../../etc/hosts` clamps at the share root, so it looks for docs/etc/hosts
+    // and never reaches the guest's /etc/hosts.
+    assert_eq!(fd_err(vfs.open("../../etc/hosts", O_RDONLY)), ENOENT);
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/docs/../../etc/hosts", O_RDONLY)),
+        ENOENT
+    );
+    assert_eq!(
+        vfs.stat("/Volumes/Shared/docs/../readme.txt")
+            .map(|s| s.st_size),
+        Ok(5)
+    );
+    // Unknown shares and paths outside /Volumes/Shared do not resolve to host
+    // folders.
+    assert_eq!(
+        fd_err(vfs.open("/Volumes/Shared/other/readme.txt", O_RDONLY)),
+        ENOENT
+    );
+    assert_eq!(
+        vfs.stat("/Volumes/Shared").map(|s| s.st_mode & S_IFMT),
+        Ok(S_IFDIR)
+    );
+    vfs.chdir("/").expect("chdir root");
+
+    // Without mounted shares the synthetic tree does not exist.
+    let mut plain = tree.vfs();
+    assert_eq!(plain.mount_policy_shares(&Policy::deny_all()), 0);
+    assert_eq!(
+        fd_err(plain.open("/Volumes/Shared/docs/readme.txt", O_RDONLY)),
+        ENOENT
+    );
+    assert_eq!(fd_err(plain.open("/Volumes/Shared", O_RDONLY)), ENOENT);
+}
+
+#[test]
+fn shared_folder_symlink_targets_stay_inside_the_share() {
+    let tree = TempTree::new();
+    let shares = ShareScratch::new();
+    let docs = shares.mkdir("docs");
+    shares.write("docs/readme.txt", b"hello");
+    shares.write("docs/sub/inner.txt", b"inner");
+    shares.write("outside.txt", b"secret");
+    // Windows-extracted trees may contain flattened symlinks: small text files
+    // that read as paths. Exercise the same containment for shares.
+    shares.write("docs/rel_ok", b"./sub");
+    shares.write("docs/rel_escape", b"../../outside.txt");
+    shares.write("docs/abs_escape", b"/outside.txt");
+    shares.write("docs/fs_escape", b"/etc/hosts");
+
+    let mut policy = Policy::standard();
+    policy
+        .add_shared_folder(&docs, "docs")
+        .expect("valid share");
+    let mut vfs = tree.vfs();
+    assert_eq!(vfs.mount_policy_shares(&policy), 1);
+
+    // A relative flattened symlink inside the share resolves inside the share.
+    let fd = vfs
+        .open("/Volumes/Shared/docs/rel_ok/inner.txt", O_RDONLY)
+        .expect("relative link inside share");
+    let mut buf = [0u8; 16];
+    let n = vfs.read(fd, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"inner");
+    vfs.close(fd).unwrap();
+
+    // Escaping links are clamped at the share root and find nothing there, so
+    // they never reach the host parent directory or the guest base tree.
+    for path in [
+        "/Volumes/Shared/docs/rel_escape/outside.txt",
+        "/Volumes/Shared/docs/abs_escape/outside.txt",
+        "/Volumes/Shared/docs/fs_escape/hosts",
+    ] {
+        assert_eq!(fd_err(vfs.open(path, O_RDONLY)), ENOENT, "{path}");
+    }
+    // The secret outside file really exists next to the share; it is just not
+    // reachable through the mounted view.
+    assert_eq!(fs::read(shares.dir.join("outside.txt")).unwrap(), b"secret");
+}
+
+#[test]
+fn invalid_shared_folders_are_not_mounted() {
+    let tree = TempTree::new();
+    let mut policy = Policy::standard();
+    policy.shared_folders.push(macsandbox_policy::SharedFolder {
+        host_path: PathBuf::from(r"C:\"),
+        name: "drive".to_string(),
+        read_only: true,
+    });
+    policy.shared_folders.push(macsandbox_policy::SharedFolder {
+        host_path: PathBuf::from("relative"),
+        name: "rel".to_string(),
+        read_only: true,
+    });
+    let mut vfs = tree.vfs();
+    assert_eq!(vfs.mount_policy_shares(&policy), 0);
+    assert_eq!(fd_err(vfs.open("/Volumes/Shared/drive", O_RDONLY)), ENOENT);
+    assert_eq!(fd_err(vfs.open("/Volumes/Shared/rel", O_RDONLY)), ENOENT);
+}

@@ -4,7 +4,11 @@
 //! `/private`, ...) from a host root directory (the extracted macOS system
 //! tree). The base tree is strictly read-only: opens requesting write access
 //! to host-backed files fail with `EROFS`. A small synthetic `/dev` provides
-//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`.
+//! `/dev/null`, `/dev/zero`, `/dev/urandom` and `/dev/random`. A separate
+//! writable scratch overlay maps `/tmp` and `/private/tmp` (and
+//! `/private/var/tmp` / `/var/tmp`) to a host scratch directory and is
+//! enabled by default for [`Vfs::new`]; use [`Vfs::without_tmp`] for a
+//! strictly read-only mount.
 //!
 //! * File descriptors are allocated from 3 upward; 0/1/2 are reserved for the
 //!   kernel's console streams.
@@ -20,12 +24,22 @@
 //! Our code is original MIT; the layout facts come from the ABI headers.
 
 pub mod abi;
+pub mod ipc;
+pub mod locks;
+pub mod meta;
+mod poll;
+pub mod statfs;
+pub mod xattr;
+
+pub use poll::{FdPollKind, PIPE_CAPACITY};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fsgaps;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -33,7 +47,22 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use macsandbox_policy::Policy;
+
 use crate::abi::*;
+use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
+
+/// One host folder mounted read-only at `/Volumes/Shared/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareMount {
+    /// Guest-visible directory name below `/Volumes/Shared/`.
+    pub name: String,
+    /// Canonical host directory backing the share.
+    pub host: PathBuf,
+    /// Configured read-only flag. The current VFS always mounts shares
+    /// read-only (writes fail with `EROFS`); this records the user's setting.
+    pub read_only: bool,
+}
 
 /// First descriptor number handed out by the VFS (0/1/2 are the console).
 pub const FIRST_FD: i32 = 3;
@@ -46,6 +75,8 @@ pub const ROOT_DEV: i32 = 0x0100_0001;
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 /// Nominal block size reported in `st_blksize` and used for `st_blocks`.
 const IO_BLOCK_SIZE: i64 = 4096;
+/// Overlay root, canonical guest prefix, and remaining path components.
+type OverlayTarget = (PathBuf, &'static str, Vec<String>);
 
 /// An error carrying a Darwin errno value (see [`abi`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,16 +114,21 @@ fn map_io_error(e: &io::Error) -> u64 {
         // Host errnos that coincide with Darwin's for the common cases.
         match code {
             2 => return ENOENT,
+            5 => return EACCES,
             13 => return EACCES,
             17 => return EEXIST,
             20 => return ENOTDIR,
             21 => return EISDIR,
-            22 => return EINVAL,
             28 => return ENOSPC,
             30 => return EROFS,
             39 => return ENAMETOOLONG,
             40 => return ELOOP,
+            66 => return ENOTEMPTY,
             78 => return ENOSYS,
+            145 => return ENOTEMPTY,
+            183 => return EEXIST,
+            206 => return ENAMETOOLONG,
+            267 => return ENOTDIR,
             _ => {}
         }
     }
@@ -148,7 +184,8 @@ fn resolved_guest(resolved: &Resolved) -> &str {
     match resolved {
         Resolved::Host { guest, .. }
         | Resolved::Dev { guest, .. }
-        | Resolved::DevDir { guest } => guest,
+        | Resolved::DevDir { guest }
+        | Resolved::VirtualDir { guest } => guest,
     }
 }
 
@@ -234,6 +271,11 @@ enum Resolved {
     DevDir {
         guest: String,
     },
+    /// Synthetic directory such as `/Volumes` or `/Volumes/Shared` while
+    /// shared-folder mounts are configured.
+    VirtualDir {
+        guest: String,
+    },
 }
 
 /// One cached directory entry.
@@ -244,45 +286,57 @@ struct DirEntryItem {
     dtype: u8,
 }
 
-/// Shared state between the two ends of a synthetic pipe.
-struct PipeState {
-    buf: VecDeque<u8>,
-    readers: usize,
-    writers: usize,
-}
-
 #[derive(Clone)]
-struct PipeEnd {
-    state: Rc<RefCell<PipeState>>,
-    write: bool,
+enum SocketEndpoint {
+    Pair {
+        state: Rc<RefCell<SocketPairState>>,
+        index: usize,
+    },
+    Unconnected {
+        sock_type: SocketType,
+    },
 }
 
 enum Kind {
     File(fs::File),
     Dir(Vec<DirEntryItem>),
     Dev(DevKind),
-    Pipe(PipeEnd),
-}
-
-impl Drop for OpenFile {
-    fn drop(&mut self) {
-        if let Kind::Pipe(end) = &self.kind {
-            let mut state = end.state.borrow_mut();
-            if end.write {
-                state.writers = state.writers.saturating_sub(1);
-            } else {
-                state.readers = state.readers.saturating_sub(1);
-            }
-        }
-    }
+    Pipe {
+        state: Rc<RefCell<PipeState>>,
+        writer: bool,
+    },
+    Socket(SocketEndpoint),
+    Shm {
+        object: Rc<RefCell<ShmObject>>,
+    },
 }
 
 #[derive(Clone, Copy)]
 enum ReadTarget {
     File,
     Dir,
-    Dev(DevKind),
+    Dev,
     Pipe,
+    Socket,
+    Shm,
+}
+
+enum ReadSource {
+    File,
+    Dir,
+    Dev(DevKind),
+    Pipe(Rc<RefCell<PipeState>>, bool),
+    Socket(SocketEndpoint),
+    Shm(Rc<RefCell<ShmObject>>),
+}
+
+enum WriteSource {
+    File,
+    Dir,
+    Dev,
+    Pipe(Rc<RefCell<PipeState>>, bool),
+    Socket(SocketEndpoint),
+    Shm(Rc<RefCell<ShmObject>>),
 }
 
 /// An open file description: offset, status flags, and object identity are
@@ -296,6 +350,11 @@ struct OpenFile {
     guest_path: String,
     /// Metadata snapshot returned by `fstat`.
     stat: Stat64,
+    /// True for descriptors opened for writing in the writable `/tmp`
+    /// overlay; host-tree files stay read-only (`EROFS` on write).
+    writable: bool,
+    /// Per-open-file-description fcntl state (shared across dup'd fds).
+    extra: locks::OfdState,
 }
 
 impl OpenFile {
@@ -307,8 +366,64 @@ impl OpenFile {
         match &self.kind {
             Kind::File(_) => ReadTarget::File,
             Kind::Dir(_) => ReadTarget::Dir,
-            Kind::Dev(dev) => ReadTarget::Dev(*dev),
-            Kind::Pipe(_) => ReadTarget::Pipe,
+            Kind::Dev(_) => ReadTarget::Dev,
+            Kind::Pipe { .. } => ReadTarget::Pipe,
+            Kind::Socket(_) => ReadTarget::Socket,
+            Kind::Shm { .. } => ReadTarget::Shm,
+        }
+    }
+
+    fn read_source(&self) -> ReadSource {
+        match &self.kind {
+            Kind::File(_) => ReadSource::File,
+            Kind::Dir(_) => ReadSource::Dir,
+            Kind::Dev(dev) => ReadSource::Dev(*dev),
+            Kind::Pipe { state, writer } => {
+                ReadSource::Pipe(Rc::clone(state), *writer)
+            }
+            Kind::Socket(endpoint) => ReadSource::Socket(endpoint.clone()),
+            Kind::Shm { object } => ReadSource::Shm(Rc::clone(object)),
+        }
+    }
+
+    fn write_source(&self) -> WriteSource {
+        match &self.kind {
+            Kind::File(_) => WriteSource::File,
+            Kind::Dir(_) => WriteSource::Dir,
+            Kind::Dev(_) => WriteSource::Dev,
+            Kind::Pipe { state, writer } => {
+                WriteSource::Pipe(Rc::clone(state), *writer)
+            }
+            Kind::Socket(endpoint) => WriteSource::Socket(endpoint.clone()),
+            Kind::Shm { object } => WriteSource::Shm(Rc::clone(object)),
+        }
+    }
+
+    fn is_vnode(&self) -> bool {
+        matches!(self.kind, Kind::File(_) | Kind::Dir(_) | Kind::Dev(_))
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        match &self.kind {
+            Kind::Pipe { state, writer } => {
+                if let Ok(mut pipe) = state.try_borrow_mut() {
+                    if *writer {
+                        pipe.writers = pipe.writers.saturating_sub(1);
+                    } else {
+                        pipe.readers = pipe.readers.saturating_sub(1);
+                    }
+                }
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                if let Ok(mut pair) = state.try_borrow_mut() {
+                    let slot = *index & 1;
+                    pair.open[slot] = pair.open[slot].saturating_sub(1);
+                }
+            }
+            _ => {}
+
         }
     }
 }
@@ -321,15 +436,31 @@ struct FdEntry {
 }
 
 /// Host-backed read-only virtual file system with a per-process descriptor
-/// table, guest cwd, and synthetic `/dev` devices.
+/// table, guest cwd, synthetic `/dev` devices, and in-memory pipes, socket
+/// pairs and POSIX shared memory objects.
 pub struct Vfs {
     root: PathBuf,
     /// Absolute normalized guest working directory (`"/"` initially).
     cwd: String,
     /// Open descriptors; numbers start at [`FIRST_FD`].
     fds: BTreeMap<i32, FdEntry>,
+    /// Descriptor slots reserved by the kernel for non-VFS objects such as
+    /// kqueues; `alloc_fd_from` skips them so `open` cannot collide.
+    reserved: BTreeSet<i32>,
     rng_state: u64,
-    next_anon_inode: u64,
+    /// POSIX shared-memory name namespace (`shm_open`/`shm_unlink`).
+    shm_objects: BTreeMap<String, Rc<RefCell<ShmObject>>>,
+    next_shm_ino: u64,
+    /// Host directory backing the writable `/tmp` and `/private/tmp`
+    /// overlay (default-on for [`Vfs::new`]).
+    tmp_root: Option<PathBuf>,
+    /// Host directory backing `/private/var/tmp` (and `/var/tmp`).
+    var_tmp_root: Option<PathBuf>,
+    /// Scratch directory created by [`Vfs::new`] and removed on drop.
+    auto_tmp: Option<PathBuf>,
+    lock_state: locks::LockState,
+    /// Read-only host folders exposed under `/Volumes/Shared/<name>`.
+    shares: Vec<ShareMount>,
 }
 
 impl Vfs {
@@ -337,6 +468,81 @@ impl Vfs {
     /// The root is canonicalized when possible; the host tree is never
     /// modified.
     pub fn new(base_dir: PathBuf) -> Self {
+        // Default-on writable scratch overlay for /tmp, /private/tmp and
+        // /private/var/tmp. A unique directory under the host temp dir backs
+        // it and is removed when the VFS is dropped.
+        static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "macsandbox-tmp-{}-{}-{}-{}",
+            std::process::id(),
+            id,
+            nanos,
+            std::process::id()
+        ));
+        let mut vfs = Self::new_inner(base_dir, None, None);
+        if prepare_scratch_root(&dir).is_ok() {
+            vfs.tmp_root = Some(dir.join("tmp"));
+            vfs.var_tmp_root = Some(dir.join("var-tmp"));
+            vfs.auto_tmp = Some(dir);
+        }
+        vfs
+    }
+
+    /// Creates a VFS rooted at `base_dir` with the writable overlay backed
+    /// by caller-provided scratch directory `scratch_dir` (created if
+    /// missing; the caller owns its lifetime). `/tmp` maps to
+    /// `scratch_dir/tmp` and `/private/var/tmp` to `scratch_dir/var-tmp`.
+    pub fn new_with_tmp(base_dir: PathBuf, scratch_dir: PathBuf) -> Self {
+        if prepare_scratch_root(&scratch_dir).is_err() {
+            return Self::new_inner(base_dir, None, None);
+        }
+        Self::new_inner(
+            base_dir,
+            Some(scratch_dir.join("tmp")),
+            Some(scratch_dir.join("var-tmp")),
+        )
+    }
+
+    /// Creates a strictly read-only VFS rooted at `base_dir` (no writable
+    /// `/tmp` overlay).
+    pub fn without_tmp(base_dir: PathBuf) -> Self {
+        Self::new_inner(base_dir, None, None)
+    }
+
+    /// Attaches or detaches the writable `/tmp` overlay at runtime.
+    pub fn set_tmp_overlay(&mut self, scratch_dir: Option<PathBuf>) {
+        if let Some(old) = self.auto_tmp.take() {
+            let _ = fs::remove_dir_all(old);
+        }
+        match scratch_dir {
+            Some(dir) if prepare_scratch_root(&dir).is_ok() => {
+                self.tmp_root = Some(dir.join("tmp"));
+                self.var_tmp_root = Some(dir.join("var-tmp"));
+                self.auto_tmp = None;
+            }
+            _ => {
+                self.tmp_root = None;
+                self.var_tmp_root = None;
+                self.auto_tmp = None;
+            }
+        }
+    }
+
+    /// Host directory currently backing the writable `/tmp` overlay.
+    pub fn tmp_root(&self) -> Option<&Path> {
+        self.tmp_root.as_deref()
+    }
+
+    fn new_inner(
+        base_dir: PathBuf,
+        tmp_root: Option<PathBuf>,
+        var_tmp_root: Option<PathBuf>,
+    ) -> Self {
         let root = fs::canonicalize(&base_dir).unwrap_or(base_dir);
         let addr = &root as *const PathBuf as usize as u64;
         let now = SystemTime::now()
@@ -348,8 +554,82 @@ impl Vfs {
             root,
             cwd: "/".to_string(),
             fds: BTreeMap::new(),
+            reserved: BTreeSet::new(),
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
-            next_anon_inode: 1,
+            shm_objects: BTreeMap::new(),
+            next_shm_ino: 0x5348_4d00_0000_0000,
+            tmp_root,
+            var_tmp_root,
+            auto_tmp: None,
+            lock_state: locks::LockState::new(),
+            shares: Vec::new(),
+        }
+    }
+
+    /// Replaces the configured shared-folder mounts from `policy`.
+    ///
+    /// Every folder is re-validated here; invalid, high-risk, duplicate or
+    /// overlapping entries are skipped (defense in depth - the launcher also
+    /// validates). Returns the number of mounted shares.
+    pub fn mount_policy_shares(&mut self, policy: &Policy) -> usize {
+        self.shares.clear();
+        for folder in &policy.shared_folders {
+            let Ok(valid) = folder.validated() else {
+                continue;
+            };
+            if self
+                .shares
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&valid.name))
+            {
+                continue;
+            }
+            let overlaps = self.shares.iter().any(|s| {
+                valid.host_path.starts_with(&s.host) || s.host.starts_with(&valid.host_path)
+            });
+            if overlaps {
+                continue;
+            }
+            self.shares.push(ShareMount {
+                name: valid.name,
+                host: valid.host_path,
+                read_only: valid.read_only,
+            });
+        }
+        self.shares.len()
+    }
+
+    /// Currently mounted shared folders, in configuration order.
+    pub fn shares(&self) -> &[ShareMount] {
+        &self.shares
+    }
+
+    /// Length of the `[Volumes, Shared, <name>]` prefix when `comps` is inside
+    /// a mounted share root, or `None`.
+    fn share_root_len(&self, comps: &[String]) -> Option<usize> {
+        if comps.len() >= 3
+            && comps[0] == "Volumes"
+            && comps[1] == "Shared"
+            && self.shares.iter().any(|s| s.name == comps[2])
+        {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    /// Maps guest components to their host path, re-rooting shared-folder
+    /// guests at the share's host directory instead of the base tree.
+    fn host_path_for(&self, comps: &[String]) -> Option<PathBuf> {
+        if let Some(root_len) = self.share_root_len(comps) {
+            let share = self.shares.iter().find(|s| s.name == comps[2])?;
+            let mut p = share.host.clone();
+            for c in &comps[root_len..] {
+                p.push(c);
+            }
+            Some(p)
+        } else {
+            Some(self.host_path(comps))
         }
     }
 
@@ -368,11 +648,95 @@ impl Vfs {
         self.fds.contains_key(&fd)
     }
 
-    /// Guest path of an open descriptor, if it is still open.
+    /// Guest path of an open vnode-backed descriptor (`F_GETPATH`), if it is
+    /// still open. Pipes, sockets and POSIX shared memory are not vnodes.
     pub fn fd_path(&self, fd: i32) -> Option<String> {
+        self.fds.get(&fd).and_then(|entry| {
+            let of = entry.file.try_borrow().ok()?;
+            if of.is_vnode() {
+                Some(of.guest_path.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Status flags of an open descriptor (`F_GETFL`).
+    pub fn fd_status_flags(&self, fd: i32) -> Result<i32, VfsError> {
+        Ok(self.file_of(fd)?.borrow().flags)
+    }
+
+    /// Descriptor-level flags (`F_GETFD`).
+    pub fn fd_flags(&self, fd: i32) -> Result<u32, VfsError> {
         self.fds
             .get(&fd)
-            .map(|entry| entry.file.borrow().guest_path.clone())
+            .map(|entry| entry.fd_flags)
+            .ok_or(err(EBADF))
+    }
+
+    /// Sets or clears `FD_CLOEXEC` on a descriptor (`FIOCLEX`/`FIONCLEX`).
+    pub fn set_cloexec(&mut self, fd: i32, cloexec: bool) -> Result<(), VfsError> {
+        let entry = self.fds.get_mut(&fd).ok_or(err(EBADF))?;
+        if cloexec {
+            entry.fd_flags |= FD_CLOEXEC;
+        } else {
+            entry.fd_flags &= !FD_CLOEXEC;
+        }
+        Ok(())
+    }
+
+    /// Sets or clears `O_NONBLOCK` on the shared open file description
+    /// (`FIONBIO`).
+    pub fn set_nonblock(&mut self, fd: i32, nonblock: bool) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        if nonblock {
+            of.flags |= O_NONBLOCK;
+        } else {
+            of.flags &= !O_NONBLOCK;
+        }
+        Ok(())
+    }
+
+    /// `FIONREAD`: bytes immediately readable from `fd`.
+    pub fn fionread(&self, fd: i32) -> Result<i32, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        let n = match &of.kind {
+            Kind::Pipe { state, .. } => state.borrow().readable_bytes(),
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow().readable_bytes(*index)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => 0,
+            Kind::Shm { object } => {
+                let len = object.borrow().data.len();
+                let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
+                len.saturating_sub(off)
+            }
+            Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) => {
+                let off = of.offset.max(0);
+                usize::try_from(of.stat.st_size.saturating_sub(off).max(0)).unwrap_or(0)
+            }
+        };
+        Ok(n.min(i32::MAX as usize) as i32)
+    }
+
+    /// `mmap` read path: snapshots `out.len()` bytes starting at `offset`
+    /// from a host-backed file, shared-memory object or zero device. The
+    /// file descriptor offset is not touched.
+    pub fn mmap_read(&self, fd: i32, offset: u64, out: &mut [u8]) -> Result<usize, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::File(host_file) => read_file_at(host_file, out, offset).map_err(io_err),
+            Kind::Shm { object } => Ok(object.borrow().read_at(offset, out)),
+            Kind::Dev(DevKind::Zero | DevKind::Null) => {
+                out.fill(0);
+                Ok(out.len())
+            }
+            Kind::Dev(_) => Err(err(ENODEV)),
+            Kind::Dir(_) | Kind::Pipe { .. } | Kind::Socket(_) => Err(err(ENODEV)),
+        }
     }
 
     fn file_of(&self, fd: i32) -> Result<Rc<RefCell<OpenFile>>, VfsError> {
@@ -380,6 +744,119 @@ impl Vfs {
             .get(&fd)
             .map(|entry| Rc::clone(&entry.file))
             .ok_or(err(EBADF))
+    }
+
+    // -- writable /tmp overlay ----------------------------------------------
+
+    /// Maps an absolute guest component list to an overlay root, canonical
+    /// guest prefix, and remaining components, when it lies under `/tmp`,
+    /// `/private/tmp`, `/private/var/tmp` or `/var/tmp`.
+    fn overlay_for_absolute(&self, abs: &[String]) -> Option<OverlayTarget> {
+        let root = self.tmp_root.as_ref()?;
+        let comps: Vec<&str> = abs.iter().map(String::as_str).collect();
+        if comps.first() == Some(&"tmp") {
+            return Some((root.clone(), "/tmp", abs[1..].to_vec()));
+        }
+        if comps.len() >= 2 && comps[0] == "private" && comps[1] == "tmp" {
+            return Some((root.clone(), "/tmp", abs[2..].to_vec()));
+        }
+        let var = self.var_tmp_root.as_ref()?;
+        if comps.len() >= 3 && comps[0] == "private" && comps[1] == "var" && comps[2] == "tmp" {
+            return Some((var.clone(), "/private/var/tmp", abs[3..].to_vec()));
+        }
+        if comps.len() >= 2 && comps[0] == "var" && comps[1] == "tmp" {
+            return Some((var.clone(), "/private/var/tmp", abs[2..].to_vec()));
+        }
+        None
+    }
+
+    fn overlay_target(&self, base: &[String], path: &str) -> Option<OverlayTarget> {
+        if path.is_empty() || path.len() >= MAXPATHLEN || path.as_bytes().contains(&0) {
+            return None;
+        }
+        let mut comps: Vec<String> = if path.starts_with('/') {
+            Vec::new()
+        } else {
+            base.to_vec()
+        };
+        for part in path.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                comps.pop();
+                continue;
+            }
+            comps.push(part.to_string());
+        }
+        self.overlay_for_absolute(&comps)
+    }
+
+    fn host_for_overlay(&self, guest: &str) -> Option<PathBuf> {
+        let (prefix, root) = if guest == "/tmp" || guest.starts_with("/tmp/") {
+            ("/tmp", self.tmp_root.as_ref()?)
+        } else {
+            ("/private/var/tmp", self.var_tmp_root.as_ref()?)
+        };
+        if !(guest == prefix || guest.starts_with(&format!("{prefix}/"))) {
+            return None;
+        }
+        let rest = &guest[prefix.len()..];
+        let mut host = root.clone();
+        for comp in rest.split('/').filter(|c| !c.is_empty()) {
+            host.push(comp);
+        }
+        Some(host)
+    }
+
+    fn overlay_parts(&self, dirfd: i32, path: &str) -> Result<Option<OverlayTarget>, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        Ok(self.overlay_target(&base, path))
+    }
+
+    fn resolve_overlay(
+        &self,
+        host_root: &Path,
+        prefix: &'static str,
+        rel: &[String],
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<Resolved, VfsError> {
+        let mut host = host_root.to_path_buf();
+        for (index, comp) in rel.iter().enumerate() {
+            Self::validate_component(comp)?;
+            host.push(comp);
+            if index + 1 < rel.len() {
+                let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(err(if meta.file_type().is_symlink() {
+                        ELOOP
+                    } else {
+                        ENOTDIR
+                    }));
+                }
+            }
+        }
+        let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+        let is_symlink = meta.file_type().is_symlink();
+        if is_symlink && (no_follow_any || follow_final) {
+            // Traversing symlinks inside the writable scratch overlay is not
+            // supported yet; the guest cannot create them through the
+            // supported syscall subset.
+            return Err(err(ELOOP));
+        }
+        let kind = host_kind(&meta);
+        let guest = if rel.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/{}", rel.join("/"))
+        };
+        Ok(Resolved::Host {
+            host,
+            guest,
+            meta,
+            kind,
+        })
     }
 
     // -- path helpers -------------------------------------------------------
@@ -456,7 +933,17 @@ impl Vfs {
             return Err(err(ENAMETOOLONG));
         }
         if target.starts_with('/') {
-            cur.clear();
+            // Absolute symlink targets are re-rooted: at the share root for
+            // symlinks inside a shared folder, otherwise at the guest root.
+            if let Some(root_len) = self.share_root_len(cur) {
+                cur.truncate(root_len);
+            } else {
+                cur.clear();
+            }
+        } else if let Some(root_len) = self.share_root_len(cur) {
+            if cur.len() > root_len {
+                cur.pop();
+            }
         } else {
             cur.pop();
         }
@@ -483,6 +970,9 @@ impl Vfs {
         if path.len() >= MAXPATHLEN {
             return Err(err(ENAMETOOLONG));
         }
+        if let Some((host_root, prefix, rel)) = self.overlay_target(base, path) {
+            return self.resolve_overlay(&host_root, prefix, &rel, follow_final, no_follow_any);
+        }
         let mut cur: Vec<String> = if path.starts_with('/') {
             Vec::new()
         } else {
@@ -500,12 +990,49 @@ impl Vfs {
                 continue;
             }
             if comp == ".." {
-                // Clamp at the guest root; `..` can never escape the base.
+                // Clamp at the guest root and at a shared folder's root; `..`
+                // can never climb above either.
+                if let Some(root_len) = self.share_root_len(&cur)
+                    && cur.len() <= root_len
+                {
+                    continue;
+                }
                 cur.pop();
                 continue;
             }
             Self::validate_component(&comp)?;
             cur.push(comp);
+
+            // Synthetic /Volumes and /Volumes/Shared directories while shared
+            // folders are configured. `/Volumes/Shared/<name>` must name a
+            // mounted share; interior components fall through to the share's
+            // host folder below.
+            if !self.shares.is_empty() && cur.first().map(String::as_str) == Some("Volumes") {
+                match cur.len() {
+                    1 => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    2 if cur[1] == "Shared" => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    3 if cur[1] == "Shared" => {
+                        if !self.shares.iter().any(|s| s.name == cur[2]) {
+                            return Err(err(ENOENT));
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
 
             // Synthetic /dev subtree takes precedence over the host tree.
             if cur.first().map(String::as_str) == Some("dev") {
@@ -529,7 +1056,7 @@ impl Vfs {
                 }
             }
 
-            let host = self.host_path(&cur);
+            let host = self.host_path_for(&cur).ok_or_else(|| err(ENOENT))?;
             let is_last = pending.is_empty();
             let meta = fs::symlink_metadata(&host).map_err(io_err)?;
             let ft = meta.file_type();
@@ -577,7 +1104,15 @@ impl Vfs {
             }
             return Err(err(ENOTDIR));
         }
-        let host = self.host_path(&cur);
+        if !self.shares.is_empty()
+            && cur.first().map(String::as_str) == Some("Volumes")
+            && (cur.len() == 1 || (cur.len() == 2 && cur[1] == "Shared"))
+        {
+            return Ok(Resolved::VirtualDir {
+                guest: guest_string(&cur),
+            });
+        }
+        let host = self.host_path_for(&cur).ok_or_else(|| err(ENOENT))?;
         let meta = fs::symlink_metadata(&host).map_err(io_err)?;
         let guest = guest_string(&cur);
         let kind = host_kind(&meta);
@@ -610,7 +1145,9 @@ impl Vfs {
                 st_blksize: IO_BLOCK_SIZE as i32,
                 ..Default::default()
             },
-            Resolved::DevDir { guest } => synthetic_dir_stat(guest),
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
+                synthetic_dir_stat(guest)
+            }
         }
     }
 
@@ -638,8 +1175,46 @@ impl Vfs {
                     dtype: DT_CHR,
                 });
             }
+        } else if !self.shares.is_empty() && guest == "/Volumes/Shared" {
+            for share in &self.shares {
+                let child_guest = join_guest(guest, &share.name);
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name: share.name.clone(),
+                    dtype: DT_DIR,
+                });
+            }
+            children.sort_by(|a, b| a.name.cmp(&b.name));
+        } else if !self.shares.is_empty() && guest == "/Volumes" {
+            // Any real entries in the base tree's /Volumes plus "Shared".
+            if let Ok(rd) = fs::read_dir(self.root.join("Volumes")) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name == "Shared" || name == "." || name == ".." {
+                        continue;
+                    }
+                    let dtype = fs::symlink_metadata(ent.path())
+                        .map(|meta| dtype_from_meta(&meta))
+                        .unwrap_or(DT_UNKNOWN);
+                    let child_guest = join_guest(guest, &name);
+                    children.push(DirEntryItem {
+                        ino: inode_of(&child_guest),
+                        name,
+                        dtype,
+                    });
+                }
+            }
+            children.push(DirEntryItem {
+                ino: inode_of("/Volumes/Shared"),
+                name: "Shared".to_string(),
+                dtype: DT_DIR,
+            });
+            children.sort_by(|a, b| a.name.cmp(&b.name));
         } else {
-            let host = self.host_path(comps);
+            let host = self
+                .host_for_overlay(guest)
+                .or_else(|| self.host_path_for(comps))
+                .unwrap_or_else(|| self.host_path(comps));
             let rd = fs::read_dir(&host).map_err(io_err)?;
             let mut names: Vec<String> = Vec::new();
             for ent in rd {
@@ -647,9 +1222,13 @@ impl Vfs {
                 names.push(ent.file_name().to_string_lossy().into_owned());
             }
             if guest == "/" {
-                // /dev is always the synthetic device directory.
+                // /dev and (with shares) /Volumes are synthetic mount points.
                 names.retain(|n| n != "dev");
                 names.push("dev".to_string());
+                if !self.shares.is_empty() {
+                    names.retain(|n| n != "Volumes");
+                    names.push("Volumes".to_string());
+                }
             }
             names.sort();
             names.dedup();
@@ -658,9 +1237,9 @@ impl Vfs {
                     continue;
                 }
                 let child_guest = join_guest(guest, &name);
-                if child_guest == "/dev" {
+                if child_guest == "/dev" || (!self.shares.is_empty() && child_guest == "/Volumes") {
                     children.push(DirEntryItem {
-                        ino: inode_of("/dev"),
+                        ino: inode_of(&child_guest),
                         name,
                         dtype: DT_DIR,
                     });
@@ -683,11 +1262,419 @@ impl Vfs {
 
     fn alloc_fd_from(&self, min: i32) -> Result<i32, VfsError> {
         for fd in min.max(FIRST_FD)..MAX_OPEN_FDS {
-            if !self.fds.contains_key(&fd) {
+            if !self.fds.contains_key(&fd) && !self.reserved.contains(&fd) {
                 return Ok(fd);
             }
         }
         Err(err(EMFILE))
+    }
+
+    fn alloc_two_fds(&self) -> Result<(i32, i32), VfsError> {
+        let mut first: Option<i32> = None;
+        for fd in FIRST_FD..MAX_OPEN_FDS {
+            if !self.fds.contains_key(&fd) && !self.reserved.contains(&fd) {
+                if let Some(a) = first {
+                    return Ok((a, fd));
+                }
+                first = Some(fd);
+            }
+        }
+        Err(err(EMFILE))
+    }
+
+    // -- pipes --------------------------------------------------------------
+
+    /// Creates an anonymous pipe: returns `(read_fd, write_fd)`. The pipe
+    /// holds up to [`ipc::PIPE_CAPACITY`] (16 KiB) bytes and starts with one
+    /// read and one write descriptor.
+    pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
+        let (rfd, wfd) = self.alloc_two_fds()?;
+        let mut state = PipeState::new();
+        state.readers = 1;
+        state.writers = 1;
+        let state = Rc::new(RefCell::new(state));
+        let read_ofd = self.next_ofd_id();
+        let write_ofd = self.next_ofd_id();
+        let make = |writer: bool, ofd: u64| {
+            let kind = Kind::Pipe {
+                state: Rc::clone(&state),
+                writer,
+            };
+            let mut stat = synthetic_fifo_stat();
+            stat.st_blksize = ipc::PIPE_CAPACITY as i32;
+            OpenFile {
+                kind,
+                offset: 0,
+                flags: if writer { O_WRONLY } else { O_RDONLY },
+                guest_path: "pipe".to_string(),
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        };
+        self.fds.insert(
+            rfd,
+            FdEntry {
+                file: Rc::new(RefCell::new(make(false, read_ofd))),
+                fd_flags: 0,
+            },
+        );
+        self.fds.insert(
+            wfd,
+            FdEntry {
+                file: Rc::new(RefCell::new(make(true, write_ofd))),
+                fd_flags: 0,
+            },
+        );
+        Ok((rfd, wfd))
+    }
+
+    // -- sockets (AF_UNIX only) --------------------------------------------
+
+    /// `socket(domain, type, protocol)`: only local `AF_UNIX` stream and
+    /// datagram sockets are supported. The returned descriptor is unconnected
+    /// (`read`/`write` return `ENOTCONN`, `shutdown` returns `ENOTCONN`).
+    pub fn socket(&mut self, domain: i32, sock_type: i32, protocol: i32) -> Result<i32, VfsError> {
+        if domain != AF_UNIX {
+            return Err(err(EAFNOSUPPORT));
+        }
+        if protocol != 0 {
+            return Err(err(EPROTONOSUPPORT));
+        }
+        let Some(kind) = SocketType::from_wire(sock_type) else {
+            return Err(err(EPROTOTYPE));
+        };
+        if sock_type != kind.wire() {
+            return Err(err(EPROTOTYPE));
+        }
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        let ofd = self.next_ofd_id();
+        let of = OpenFile {
+            kind: Kind::Socket(SocketEndpoint::Unconnected { sock_type: kind }),
+            offset: 0,
+            flags: O_RDWR,
+            guest_path: "socket".to_string(),
+            stat: synthetic_socket_stat(kind.wire()),
+            writable: false,
+            extra: locks::OfdState::new(ofd),
+        };
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: 0,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `socketpair(domain, type, protocol)`: creates a connected bidirectional
+    /// `AF_UNIX` pair and returns `(fd0, fd1)`.
+    pub fn socketpair(
+        &mut self,
+        domain: i32,
+        sock_type: i32,
+        protocol: i32,
+    ) -> Result<(i32, i32), VfsError> {
+        if domain != AF_UNIX {
+            return Err(err(EAFNOSUPPORT));
+        }
+        if protocol != 0 {
+            return Err(err(EPROTONOSUPPORT));
+        }
+        let Some(kind) = SocketType::from_wire(sock_type) else {
+            return Err(err(EPROTOTYPE));
+        };
+        if sock_type != kind.wire() {
+            return Err(err(EPROTOTYPE));
+        }
+        let (fd0, fd1) = self.alloc_two_fds()?;
+        let mut state = SocketPairState::new(kind);
+        state.open = [1, 1];
+        let state = Rc::new(RefCell::new(state));
+        let ofd0 = self.next_ofd_id();
+        let ofd1 = self.next_ofd_id();
+        for (fd, index) in [(fd0, 0usize), (fd1, 1usize)] {
+            let ofd = if index == 0 { ofd0 } else { ofd1 };
+            let of = OpenFile {
+                kind: Kind::Socket(SocketEndpoint::Pair {
+                    state: Rc::clone(&state),
+                    index,
+                }),
+                offset: 0,
+                flags: O_RDWR,
+                guest_path: "socket".to_string(),
+                stat: synthetic_socket_stat(kind.wire()),
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            };
+            self.fds.insert(
+                fd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(of)),
+                    fd_flags: 0,
+                },
+            );
+        }
+        Ok((fd0, fd1))
+    }
+
+    /// Socket type of a descriptor, or `None` when it is not a socket.
+    pub fn socket_type(&self, fd: i32) -> Result<Option<SocketType>, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::Socket(SocketEndpoint::Pair { state, .. }) => Some(state.borrow().sock_type()),
+            Kind::Socket(SocketEndpoint::Unconnected { sock_type }) => Some(*sock_type),
+            _ => None,
+        })
+    }
+
+    /// `shutdown(fd, how)` on a local socket.
+    pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow_mut().shutdown(*index, how)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
+                if !(0..=2).contains(&how) {
+                    Err(err(EINVAL))
+                } else {
+                    Err(err(ENOTCONN))
+                }
+            }
+            _ => Err(err(ENOTSOCK)),
+        }
+    }
+
+    /// Minimal `setsockopt` for `SOL_SOCKET` options on local sockets.
+    pub fn setsockopt(
+        &mut self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        value: &[u8],
+    ) -> Result<(), VfsError> {
+        if self.socket_type(fd)?.is_none() {
+            return Err(err(ENOTSOCK));
+        }
+        if level != SOL_SOCKET {
+            return Err(err(ENOPROTOOPT));
+        }
+        let int_value = || -> Result<i32, VfsError> {
+            if value.len() < 4 {
+                return Err(err(EINVAL));
+            }
+            Ok(i32::from_le_bytes([value[0], value[1], value[2], value[3]]))
+        };
+        match name {
+            SO_NOSIGPIPE => {
+                let v = int_value()?;
+                let file = self.file_of(fd)?;
+                file.borrow_mut().extra.nosigpipe = v != 0;
+                Ok(())
+            }
+            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE
+            | SO_SNDBUF | SO_RCVBUF | SO_SNDTIMEO | SO_RCVTIMEO => {
+                let _ = int_value()?;
+                Ok(())
+            }
+            SO_LINGER => {
+                if value.len() < 8 {
+                    return Err(err(EINVAL));
+                }
+                Ok(())
+            }
+            _ => Err(err(ENOPROTOOPT)),
+        }
+    }
+
+    /// Minimal `getsockopt` for `SOL_SOCKET` options on local sockets.
+    /// `valsize` is the caller-supplied option buffer size.
+    pub fn getsockopt_i32(
+        &mut self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        valsize: usize,
+    ) -> Result<i32, VfsError> {
+        let Some(kind) = self.socket_type(fd)? else {
+            return Err(err(ENOTSOCK));
+        };
+        if level != SOL_SOCKET {
+            return Err(err(ENOPROTOOPT));
+        }
+        if valsize < 4 {
+            return Err(err(EINVAL));
+        }
+        match name {
+            SO_TYPE => Ok(kind.wire()),
+            SO_ERROR => Ok(0),
+            SO_NOSIGPIPE => {
+                let file = self.file_of(fd)?;
+                Ok(i32::from(file.borrow().extra.nosigpipe))
+            }
+            SO_SNDBUF | SO_RCVBUF => Ok(ipc::SOCKET_CAPACITY as i32),
+            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE => Ok(0),
+            _ => Err(err(ENOPROTOOPT)),
+        }
+    }
+
+    // -- POSIX shared memory ------------------------------------------------
+
+    /// `shm_open(name, oflag, mode)`: opens or creates a named shared-memory
+    /// object. Names are limited to 31 characters (Darwin `PSHMNAMLEN`).
+    /// `O_ACCMODE`, `O_CREAT`, `O_EXCL` and `O_TRUNC` follow POSIX; the new
+    /// descriptor always has `FD_CLOEXEC` set.
+    pub fn shm_open(&mut self, name: &str, oflag: i32, mode: i32) -> Result<i32, VfsError> {
+        if name.is_empty() {
+            return Err(err(EINVAL));
+        }
+        if name.len() > ipc::SHM_NAME_MAX {
+            return Err(err(ENAMETOOLONG));
+        }
+        if oflag & O_ACCMODE == O_ACCMODE {
+            return Err(err(EINVAL));
+        }
+        let existing = self.shm_objects.get(name).cloned();
+        if existing.is_some() && oflag & O_CREAT != 0 && oflag & O_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        if existing.is_none() && oflag & O_CREAT == 0 {
+            return Err(err(ENOENT));
+        }
+        let object = match existing {
+            Some(obj) => {
+                if oflag & O_TRUNC != 0 {
+                    obj.borrow_mut().data.clear();
+                }
+                obj
+            }
+            None => {
+                self.next_shm_ino = self.next_shm_ino.wrapping_add(1);
+                let obj = Rc::new(RefCell::new(ShmObject {
+                    name: name.to_string(),
+                    mode: (mode & 0o7777) as u16,
+                    ino: self.next_shm_ino,
+                    data: Vec::new(),
+                }));
+                self.shm_objects.insert(name.to_string(), Rc::clone(&obj));
+                obj
+            }
+        };
+        let status_flags = oflag & (O_ACCMODE | O_NONBLOCK | O_APPEND | O_ASYNC);
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        let (mode, ino) = {
+            let obj = object.borrow();
+            (obj.mode, obj.ino)
+        };
+        let stat = Stat64 {
+            st_dev: ROOT_DEV,
+            st_mode: S_IFREG | mode,
+            st_nlink: 1,
+            st_ino: ino,
+            st_blksize: IO_BLOCK_SIZE as i32,
+            ..Default::default()
+        };
+        let ofd = self.next_ofd_id();
+        let of = OpenFile {
+            kind: Kind::Shm { object },
+            offset: 0,
+            flags: status_flags,
+            guest_path: format!("shm:{name}"),
+            stat,
+            writable: false,
+            extra: locks::OfdState::new(ofd),
+        };
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: FD_CLOEXEC,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `shm_unlink(name)`: removes a shared-memory name; open descriptors keep
+    /// the object alive until closed.
+    pub fn shm_unlink(&mut self, name: &str) -> Result<(), VfsError> {
+        if name.is_empty() || name.len() > ipc::SHM_NAME_MAX {
+            return Err(err(EINVAL));
+        }
+        match self.shm_objects.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(err(ENOENT)),
+        }
+    }
+
+    /// `ftruncate(fd, length)` for shared-memory objects (host files are on a
+    /// read-only tree and report `EROFS`).
+    pub fn ftruncate(&mut self, fd: i32, length: i64) -> Result<(), VfsError> {
+        if length < 0 {
+            return Err(err(EINVAL));
+        }
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        match &of.kind {
+            Kind::Shm { object } => object.borrow_mut().truncate(length),
+            Kind::Dir(_) => Err(err(EISDIR)),
+            Kind::File(host) => {
+                if !of.writable {
+                    return Err(err(EROFS));
+                }
+                host.set_len(length as u64).map_err(io_err)?;
+                of.stat.st_size = length;
+                of.stat.st_blocks = (length + 511) / 512;
+                Ok(())
+            }
+            _ => Err(err(EINVAL)),
+        }
+    }
+
+    // -- multiplexing readiness --------------------------------------------
+
+    /// Readiness of an open descriptor for `poll`/`select`. Console fds are
+    /// handled in the kernel layer; this only covers VFS descriptors.
+    pub fn poll_fd(&self, fd: i32) -> Result<FdPoll, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) | Kind::Shm { .. } => FdPoll {
+                readable: true,
+                writable: true,
+                hup: false,
+                err: false,
+            },
+            Kind::Pipe { state, writer } => {
+                let pipe = state.borrow();
+                if *writer {
+                    let readers = pipe.readers;
+                    let full = pipe.bytes_available() >= pipe.capacity();
+                    FdPoll {
+                        readable: false,
+                        writable: readers > 0 && !full,
+                        hup: false,
+                        err: readers == 0,
+                    }
+                } else {
+                    let writers = pipe.writers;
+                    let has_data = pipe.bytes_available() > 0;
+                    FdPoll {
+                        readable: has_data || writers == 0,
+                        writable: false,
+                        hup: writers == 0,
+                        err: false,
+                    }
+                }
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                state.borrow().poll(*index)
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => FdPoll::default(),
+        })
     }
 
     // -- open / close / dup -------------------------------------------------
@@ -707,6 +1694,30 @@ impl Vfs {
         self.open_resolved(&base, path, flags)
     }
 
+    fn create_overlay_file(&self, root: &Path, rel: &[String]) -> Result<(), VfsError> {
+        let Some((name, parent_comps)) = rel.split_last() else {
+            return Err(err(EISDIR));
+        };
+        Self::validate_component(name)?;
+        let mut parent = root.to_path_buf();
+        for comp in parent_comps {
+            Self::validate_component(comp)?;
+            parent.push(comp);
+        }
+        let meta = fs::symlink_metadata(&parent).map_err(io_err)?;
+        if !meta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let host = parent.join(name);
+        let _ = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&host)
+            .map_err(io_err)?;
+        Ok(())
+    }
+
     fn open_resolved(&mut self, base: &[String], path: &str, flags: i32) -> Result<i32, VfsError> {
         let accmode = flags & O_ACCMODE;
         if accmode == O_ACCMODE {
@@ -715,10 +1726,18 @@ impl Vfs {
         let write_intent = accmode != O_RDONLY;
         let no_follow_any = flags & O_NOFOLLOW_ANY != 0;
         let follow_final = flags & O_NOFOLLOW == 0;
+        let overlay = self.overlay_target(base, path);
+        let is_overlay = overlay.is_some();
 
         let resolved = match self.resolve(base, path, follow_final, no_follow_any) {
             Ok(r) => r,
-            Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => return Err(err(EROFS)),
+            Err(e) if e.errno() == ENOENT && flags & O_CREAT != 0 => {
+                if let Some((root, _, rel)) = &overlay {
+                    self.create_overlay_file(root, rel)?;
+                    return self.open_resolved(base, path, flags);
+                }
+                return Err(err(EROFS));
+            }
             Err(e) => return Err(e),
         };
 
@@ -739,21 +1758,23 @@ impl Vfs {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return Err(err(EEXIST));
         }
-        let is_dir = matches!(&resolved, Resolved::DevDir { .. })
-            || matches!(
-                &resolved,
-                Resolved::Host {
-                    kind: HostKind::Dir,
-                    ..
-                }
-            );
+        let is_dir = matches!(
+            &resolved,
+            Resolved::DevDir { .. } | Resolved::VirtualDir { .. }
+        ) || matches!(
+            &resolved,
+            Resolved::Host {
+                kind: HostKind::Dir,
+                ..
+            }
+        );
         let is_dev = matches!(&resolved, Resolved::Dev { .. });
 
         if write_intent {
             if is_dir {
                 return Err(err(EISDIR));
             }
-            if !is_dev {
+            if !is_dev && !is_overlay {
                 return Err(err(EROFS));
             }
         }
@@ -761,13 +1782,15 @@ impl Vfs {
             if is_dir {
                 return Err(err(EISDIR));
             }
-            return Err(err(EROFS));
+            if !is_overlay {
+                return Err(err(EROFS));
+            }
         }
         if flags & O_DIRECTORY != 0 && !is_dir {
             return Err(err(ENOTDIR));
         }
 
-        let stat = self.stat_for_resolved(&resolved);
+        let mut stat = self.stat_for_resolved(&resolved);
         let (kind, guest_path) = match resolved {
             Resolved::Host {
                 host, guest, kind, ..
@@ -778,13 +1801,36 @@ impl Vfs {
                     (Kind::Dir(entries), guest)
                 }
                 HostKind::File | HostKind::Other => {
-                    let file = fs::File::open(&host).map_err(io_err)?;
+                    let mut opts = fs::OpenOptions::new();
+                    match accmode {
+                        O_RDONLY => {
+                            opts.read(true);
+                        }
+                        O_WRONLY => {
+                            opts.write(true);
+                        }
+                        O_RDWR => {
+                            opts.read(true).write(true);
+                        }
+                        _ => return Err(err(EINVAL)),
+                    }
+                    if is_overlay && flags & O_TRUNC != 0 && accmode != O_RDONLY {
+                        opts.truncate(true);
+                    }
+                    let file = opts.open(&host).map_err(io_err)?;
+                    if is_overlay {
+                        // O_TRUNC or an existing file's current size must be
+                        // reflected in the descriptor's fstat snapshot.
+                        if let Ok(meta) = fs::metadata(&host) {
+                            stat = stat_from_host(&guest, &meta, host_kind(&meta));
+                        }
+                    }
                     (Kind::File(file), guest)
                 }
                 HostKind::Symlink => return Err(err(ELOOP)),
             },
             Resolved::Dev { kind: dev, guest } => (Kind::Dev(dev), guest),
-            Resolved::DevDir { guest } => {
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
                 let comps = Self::split_guest(&guest);
                 let entries = self.list_dir_items(&comps, &guest)?;
                 (Kind::Dir(entries), guest)
@@ -795,9 +1841,9 @@ impl Vfs {
             & (O_ACCMODE
                 | O_NONBLOCK
                 | O_APPEND
-                | O_SHLOCK
-                | O_EXLOCK
                 | O_ASYNC
+                | O_SYNC
+                | O_DSYNC
                 | O_EVTONLY
                 | O_DIRECTORY);
         let mut fd_flags = 0u32;
@@ -808,6 +1854,9 @@ impl Vfs {
             fd_flags |= FD_CLOFORK;
         }
         let fd = self.alloc_fd_from(FIRST_FD)?;
+        let ofd_id = self.next_ofd_id();
+        let extra = locks::OfdState::new(ofd_id);
+        self.acquire_open_lock(stat.st_ino, ofd_id, flags)?;
         self.fds.insert(
             fd,
             FdEntry {
@@ -817,6 +1866,8 @@ impl Vfs {
                     flags: status_flags,
                     guest_path,
                     stat,
+                    writable: is_overlay,
+                    extra,
                 })),
                 fd_flags,
             },
@@ -824,68 +1875,13 @@ impl Vfs {
         Ok(fd)
     }
 
-    /// Creates an anonymous pipe: returns `(read_fd, write_fd)` backed by a
-    /// shared in-memory byte stream.
-    pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
-        let state = Rc::new(RefCell::new(PipeState {
-            buf: VecDeque::new(),
-            readers: 1,
-            writers: 1,
-        }));
-        let ino = 0x7069_7065_0000_0000 | self.next_anon_inode;
-        self.next_anon_inode = self.next_anon_inode.wrapping_add(1);
-        let stat = Stat64 {
-            st_dev: ROOT_DEV,
-            st_mode: S_IFIFO | 0o600,
-            st_nlink: 1,
-            st_ino: ino,
-            st_blksize: IO_BLOCK_SIZE as i32,
-            ..Default::default()
-        };
-        let read_fd = self.alloc_fd_from(FIRST_FD)?;
-        self.fds.insert(
-            read_fd,
-            FdEntry {
-                file: Rc::new(RefCell::new(OpenFile {
-                    kind: Kind::Pipe(PipeEnd {
-                        state: Rc::clone(&state),
-                        write: false,
-                    }),
-                    offset: 0,
-                    flags: O_RDONLY,
-                    guest_path: "/pipe".to_string(),
-                    stat,
-                })),
-                fd_flags: 0,
-            },
-        );
-        let write_fd = match self.alloc_fd_from(FIRST_FD) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.fds.remove(&read_fd);
-                return Err(e);
-            }
-        };
-        self.fds.insert(
-            write_fd,
-            FdEntry {
-                file: Rc::new(RefCell::new(OpenFile {
-                    kind: Kind::Pipe(PipeEnd { state, write: true }),
-                    offset: 0,
-                    flags: O_WRONLY,
-                    guest_path: "/pipe".to_string(),
-                    stat,
-                })),
-                fd_flags: 0,
-            },
-        );
-        Ok((read_fd, write_fd))
-    }
-
     /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
-    /// file description once its last descriptor is closed).
+    /// file description once its last descriptor is closed).  Closing any
+    /// descriptor for an inode releases the process's POSIX locks on it.
     pub fn close(&mut self, fd: i32) -> Result<(), VfsError> {
-        self.fds.remove(&fd).map(|_| ()).ok_or(err(EBADF))
+        let entry = self.fds.remove(&fd).ok_or(err(EBADF))?;
+        self.release_closed_fd(&entry);
+        Ok(())
     }
 
     /// `dup(fd)`: duplicates to the lowest free descriptor (>= 3); the new
@@ -908,7 +1904,16 @@ impl Vfs {
         if from == to {
             return Ok(to);
         }
-        self.fds.insert(to, FdEntry { file, fd_flags: 0 });
+        let old = self.fds.insert(
+            to,
+            FdEntry {
+                file,
+                fd_flags: 0,
+            },
+        );
+        if let Some(old) = old {
+            self.release_closed_fd(&old);
+        }
         Ok(to)
     }
 
@@ -954,39 +1959,25 @@ impl Vfs {
         if offset < 0 {
             return Err(err(EINVAL));
         }
-        if let Kind::Pipe(end) = &of.kind {
-            if !advance {
-                return Err(err(ESPIPE));
-            }
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            let mut state = end.state.borrow_mut();
-            let n = buf.len().min(state.buf.len());
-            for slot in &mut buf[..n] {
-                *slot = state.buf.pop_front().expect("pipe byte");
-            }
-            if n == 0 && state.writers > 0 {
-                return Err(err(EAGAIN));
-            }
-            return Ok(n);
-        }
-        match of.read_target() {
-            ReadTarget::Dir => Err(err(EISDIR)),
-            ReadTarget::File => {
+        let source = of.read_source();
+        match source {
+            ReadSource::Dir => Err(err(EISDIR)),
+            ReadSource::File => {
                 if buf.is_empty() {
                     return Ok(0);
                 }
-                let Kind::File(host_file) = &of.kind else {
-                    return Err(err(EIO));
+                let n = match &of.kind {
+                    Kind::File(host_file) => {
+                        read_file_at(host_file, buf, offset as u64).map_err(io_err)?
+                    }
+                    _ => return Err(err(EIO)),
                 };
-                let n = read_file_at(host_file, buf, offset as u64).map_err(io_err)?;
                 if advance {
                     of.offset = of.offset.saturating_add(n as i64);
                 }
                 Ok(n)
             }
-            ReadTarget::Dev(dev) => {
+            ReadSource::Dev(dev) => {
                 drop(of);
                 if buf.is_empty() || dev == DevKind::Null {
                     return Ok(0);
@@ -994,12 +1985,39 @@ impl Vfs {
                 self.fill_dev(dev, buf)?;
                 Ok(buf.len())
             }
-            ReadTarget::Pipe => Err(err(ESPIPE)),
+            ReadSource::Shm(object) => {
+                let n = object.borrow().read_at(offset as u64, buf);
+                if advance {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                Ok(n)
+            }
+            ReadSource::Pipe(state, writer) => {
+                if !advance {
+                    return Err(err(ESPIPE));
+                }
+                if writer {
+                    return Err(err(EBADF));
+                }
+                state.borrow_mut().read(buf)
+            }
+            ReadSource::Socket(endpoint) => {
+                if !advance {
+                    return Err(err(ESPIPE));
+                }
+                match endpoint {
+                    SocketEndpoint::Pair { state, index } => {
+                        state.borrow_mut().read(index, buf)
+                    }
+                    SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                }
+            }
         }
     }
 
     /// `read(fd, buf)`: reads at the descriptor's current offset (advancing
-    /// it) for regular files; synthetic devices ignore offsets.
+    /// it) for regular files and shared-memory objects; synthetic devices,
+    /// pipes and sockets ignore offsets.
     pub fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, VfsError> {
         let offset = {
             let file = self.file_of(fd)?;
@@ -1010,7 +2028,8 @@ impl Vfs {
     }
 
     /// `pread(fd, buf, offset)`: reads at `offset` without changing the
-    /// descriptor's offset. Negative offsets return `EINVAL`.
+    /// descriptor's offset. Negative offsets return `EINVAL`; non-seekable
+    /// descriptors (pipes, sockets) return `ESPIPE`.
     pub fn pread(&mut self, fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, VfsError> {
         if !self.fds.contains_key(&fd) {
             return Err(err(EBADF));
@@ -1022,55 +2041,99 @@ impl Vfs {
     }
 
     /// `write(fd, data)`: succeeds (discarding bytes) on synthetic devices
-    /// opened for writing; fails with `EBADF` on read-only descriptors and
-    /// `EROFS` for host-backed files.
+    /// and writable `/tmp` overlay files; fails with `EBADF` on read-only
+    /// descriptors, `EROFS` for read-only host files, and `EPIPE` on a pipe
+    /// with no readers. Pipes hold up to 16 KiB; sockets and shared-memory
+    /// objects accept bytes in memory.
     pub fn write(&mut self, fd: i32, data: &[u8]) -> Result<usize, VfsError> {
         let file = self.file_of(fd)?;
-        let of = file.borrow();
+        let mut guard = file.borrow_mut();
+        let of = &mut *guard;
         if of.access_mode() == O_RDONLY {
             return Err(err(EBADF));
         }
-        if let Kind::Pipe(end) = &of.kind {
-            if !end.write {
-                return Err(err(EBADF));
+        let source = of.write_source();
+        match source {
+            WriteSource::Dev => Ok(data.len()),
+            WriteSource::Dir => Err(err(EISDIR)),
+            WriteSource::File => {
+                if !of.writable {
+                    return Err(err(EROFS));
+                }
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                let Kind::File(host) = &of.kind else {
+                    return Err(err(EIO));
+                };
+                let offset = if of.flags & O_APPEND != 0 {
+                    of.stat.st_size.max(0)
+                } else {
+                    of.offset
+                };
+                if offset < 0 {
+                    return Err(err(EINVAL));
+                }
+                let n = write_file_at(host, data, offset as u64).map_err(io_err)?;
+                of.offset = offset.saturating_add(n as i64);
+                if of.stat.st_size < of.offset {
+                    of.stat.st_size = of.offset;
+                    of.stat.st_blocks = of.stat.st_size.saturating_add(511) / 512;
+                }
+                Ok(n)
             }
-            let mut state = end.state.borrow_mut();
-            if state.readers == 0 {
-                return Err(err(EPIPE));
+            WriteSource::Shm(object) => {
+                let mut obj = object.borrow_mut();
+                if of.flags & O_APPEND != 0 {
+                    of.offset = obj.data.len() as i64;
+                }
+                if of.offset < 0 {
+                    return Err(err(EINVAL));
+                }
+                let n = obj.write_at(of.offset as u64, data)?;
+                of.offset = of.offset.saturating_add(n as i64);
+                Ok(n)
             }
-            state.buf.extend(data.iter().copied());
-            return Ok(data.len());
-        }
-        match of.kind {
-            Kind::Dev(_) => Ok(data.len()),
-            Kind::Dir(_) => Err(err(EISDIR)),
-            Kind::File(_) => Err(err(EROFS)),
-            Kind::Pipe(_) => Err(err(EBADF)),
+            WriteSource::Pipe(state, writer) => {
+                if !writer {
+                    return Err(err(EBADF));
+                }
+                state.borrow_mut().write(data)
+            }
+            WriteSource::Socket(endpoint) => match endpoint {
+                SocketEndpoint::Pair { state, index } => {
+                    state.borrow_mut().write(index, data)
+                }
+                SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+            },
         }
     }
 
     /// `lseek(fd, offset, whence)`: updates and returns the descriptor's
     /// offset (or directory cookie). Directories support `SEEK_SET`/`SEEK_CUR`
-    /// /`SEEK_END` relative to the entry-cookie stream.
+    /// /`SEEK_END` relative to the entry-cookie stream; pipes and sockets
+    /// return `ESPIPE`.
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
         let file = self.file_of(fd)?;
         let mut of = file.borrow_mut();
-        if let Kind::Pipe(_) = &of.kind {
+        if let Kind::Pipe { .. } = &of.kind {
             return Err(err(ESPIPE));
         }
         let size = match &of.kind {
             Kind::Dir(entries) => entries.len() as i64,
+            Kind::Shm { object } => object.borrow().data.len() as i64,
             _ => of.stat.st_size,
         };
         let cur = of.offset;
-        let new = match of.read_target() {
-            ReadTarget::Dev(_) => {
+        let target = of.read_target();
+        let new = match target {
+            ReadTarget::Dev => {
                 return match whence {
                     SEEK_SET | SEEK_CUR | SEEK_END => Ok(0),
                     _ => Err(err(EINVAL)),
                 };
             }
-            ReadTarget::Pipe => return Err(err(ESPIPE)),
+            ReadTarget::Pipe | ReadTarget::Socket => return Err(err(ESPIPE)),
             _ => match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
@@ -1181,9 +2244,38 @@ impl Vfs {
         Ok(self.stat_with_path(path, false)?.stat)
     }
 
-    /// `fstat(fd)`: metadata snapshot of an open descriptor.
+    /// `fstat(fd)`: metadata snapshot of an open descriptor. Pipes report
+    /// `S_IFIFO` with the buffered byte count and 16 KiB `st_blksize`;
+    /// sockets report `S_IFSOCK`; shared-memory objects report the current
+    /// size as a regular file.
     pub fn fstat(&self, fd: i32) -> Result<Stat64, VfsError> {
-        Ok(self.fstat_with_path(fd)?.stat)
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        let mut st = of.stat;
+        match &of.kind {
+            Kind::Pipe { state, .. } => {
+                let pipe = state.borrow();
+                st.st_size = pipe.bytes_available() as i64;
+                st.st_blksize = pipe.capacity() as i32;
+                st.st_ino = inode_of(&format!("pipe:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
+                st.st_size = state.borrow().readable_bytes(*index) as i64;
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Shm { object } => {
+                let obj = object.borrow();
+                st.st_mode = S_IFREG | obj.mode;
+                st.st_size = obj.data.len() as i64;
+                st.st_blocks = st.st_size.saturating_add(511) / 512;
+                st.st_ino = obj.ino;
+            }
+            _ => {}
+        }
+        Ok(st)
     }
 
     /// `fstatat(dirfd, path, flags)`: supports `AT_SYMLINK_NOFOLLOW`,
@@ -1194,7 +2286,9 @@ impl Vfs {
         }
         let follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY != 0;
-        Ok(self.stat_at_with_path(dirfd, path, follow_final, no_follow_any)?.stat)
+        Ok(self
+            .stat_at_with_path(dirfd, path, follow_final, no_follow_any)?
+            .stat)
     }
 
     /// Directory entries with metadata starting at the descriptor's current
@@ -1249,6 +2343,12 @@ impl Vfs {
                 return Some(path);
             }
         }
+        if self.tmp_root.is_some() && ino == inode_of("/tmp") {
+            return Some("/tmp".to_string());
+        }
+        if self.var_tmp_root.is_some() && ino == inode_of("/private/var/tmp") {
+            return Some("/private/var/tmp".to_string());
+        }
         fn walk(host: &Path, guest: &str, ino: u64, depth: u32) -> Option<String> {
             if depth > 64 {
                 return None;
@@ -1278,10 +2378,25 @@ impl Vfs {
             }
             None
         }
+        if let Some(root) = &self.tmp_root
+            && let Some(found) = walk(root, "/tmp", ino, 0)
+        {
+            return Some(found);
+        }
+        if let Some(root) = &self.var_tmp_root
+            && let Some(found) = walk(root, "/private/var/tmp", ino, 0)
+        {
+            return Some(found);
+        }
         walk(&self.root, "/", ino, 0)
     }
 
-    fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
+    fn check_access(
+        &self,
+        resolved: &Resolved,
+        amode: i32,
+        overlay_writable: bool,
+    ) -> Result<(), VfsError> {
         if amode & !(R_OK | W_OK | X_OK) != 0 {
             return Err(err(EINVAL));
         }
@@ -1295,8 +2410,9 @@ impl Vfs {
         }
         if amode & W_OK != 0 {
             // Host-backed objects live on the read-only tree; only synthetic
-            // devices accept writes.
-            if !matches!(resolved, Resolved::Dev { .. }) || mode & 0o222 == 0 {
+            // devices and the writable /tmp overlay accept writes.
+            let writable = matches!(resolved, Resolved::Dev { .. }) || overlay_writable;
+            if !writable || mode & 0o222 == 0 {
                 return Err(err(EACCES));
             }
         }
@@ -1304,10 +2420,12 @@ impl Vfs {
     }
 
     /// `access(path, amode)`: checks existence plus read/execute bits; write
-    /// access is denied (`EACCES`) for host-backed objects.
+    /// access is denied (`EACCES`) for host-backed objects outside `/tmp`.
     pub fn access(&self, path: &str, amode: i32) -> Result<(), VfsError> {
-        let resolved = self.resolve_from_cwd(path, true)?;
-        self.check_access(&resolved, amode)
+        let base = Self::split_guest(&self.cwd);
+        let overlay = self.overlay_target(&base, path).is_some();
+        let resolved = self.resolve(&base, path, true, false)?;
+        self.check_access(&resolved, amode, overlay)
     }
 
     /// `faccessat(dirfd, path, amode, flags)`: like [`Self::access`] relative
@@ -1320,8 +2438,9 @@ impl Vfs {
         _flags: i32,
     ) -> Result<(), VfsError> {
         let base = self.base_from_dirfd(dirfd, path)?;
+        let overlay = self.overlay_target(&base, path).is_some();
         let resolved = self.resolve(&base, path, true, false)?;
-        self.check_access(&resolved, amode)
+        self.check_access(&resolved, amode, overlay)
     }
 
     fn readlink_resolved(&self, resolved: &Resolved, out: &mut [u8]) -> Result<usize, VfsError> {
@@ -1373,7 +2492,7 @@ impl Vfs {
                 kind: HostKind::Dir,
                 ..
             } => guest,
-            Resolved::DevDir { guest } => guest,
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => guest,
             _ => return Err(err(ENOTDIR)),
         };
         self.cwd = guest;
@@ -1417,9 +2536,10 @@ impl Vfs {
                 Ok(flags as i64)
             }
             F_SETFL => {
-                let set = (arg as i32) & (O_APPEND | O_NONBLOCK | O_ASYNC);
+                let set = (arg as i32) & (O_APPEND | O_NONBLOCK | O_ASYNC | O_SYNC | O_DSYNC);
                 let mut of = file.borrow_mut();
-                of.flags = (of.flags & !(O_APPEND | O_NONBLOCK | O_ASYNC)) | set;
+                of.flags = (of.flags & !(O_APPEND | O_NONBLOCK | O_ASYNC | O_SYNC | O_DSYNC))
+                    | set;
                 Ok(0)
             }
             F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -1438,8 +2558,22 @@ impl Vfs {
             }
             F_SETLK | F_SETLKW | F_SETLKWTIMEOUT | F_OFD_SETLK | F_OFD_SETLKW
             | F_OFD_SETLKWTIMEOUT => Ok(0),
-            F_NOCACHE | F_RDAHEAD | F_SETNOSIGPIPE | F_FULLFSYNC | F_SETPROTECTIONCLASS => Ok(0),
-            F_GETNOSIGPIPE => Ok(0),
+            F_NOCACHE | F_NOCACHE_EXT | F_RDAHEAD | F_FULLFSYNC | F_BARRIERFSYNC
+            | F_FLUSH_DATA | F_CHKCLEAN | F_NODIRECT | F_SINGLE_WRITER => Ok(0),
+            F_SETNOSIGPIPE => {
+                file.borrow_mut().extra.nosigpipe = arg != 0;
+                Ok(0)
+            }
+            F_GETNOSIGPIPE => Ok(if file.borrow().extra.nosigpipe { 1 } else { 0 }),
+            F_GETOWN => Ok(file.borrow().extra.owner as i64),
+            F_SETOWN => {
+                file.borrow_mut().extra.owner = arg as i32;
+                Ok(0)
+            }
+            F_SETPROTECTIONCLASS => Ok(0),
+            F_GETDEFAULTPROTLEVEL | F_GETPROTECTIONLEVEL | F_GETPROTECTIONCLASS => {
+                Err(err(ENOTSUP))
+            }
             _ => Err(err(EINVAL)),
         }
     }
@@ -1453,6 +2587,156 @@ impl Vfs {
             Err(err(EBADF))
         }
     }
+
+    // -- writable /tmp overlay mutations ------------------------------------
+
+    /// Resolves the host path of an overlay target, validating every
+    /// component. Returns `None` when `path` is outside the overlay.
+    fn overlay_parent_and_name(
+        &self,
+        dirfd: i32,
+        path: &str,
+    ) -> Result<Option<(PathBuf, String)>, VfsError> {
+        let Some((root, _, rel)) = self.overlay_parts(dirfd, path)? else {
+            return Ok(None);
+        };
+        let Some((name, parent_comps)) = rel.split_last() else {
+            return Ok(Some((root, String::new())));
+        };
+        Self::validate_component(name)?;
+        let mut parent = root;
+        for comp in parent_comps {
+            Self::validate_component(comp)?;
+            parent.push(comp);
+        }
+        Ok(Some((parent, name.clone())))
+    }
+
+    /// `mkdir`/`mkdirat` in the writable `/tmp` overlay (`EROFS` elsewhere).
+    pub fn mkdir(&self, dirfd: i32, path: &str) -> Result<(), VfsError> {
+        let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
+            return Err(err(EROFS));
+        };
+        if name.is_empty() {
+            return Err(err(EEXIST));
+        }
+        let pmeta = fs::symlink_metadata(&parent).map_err(io_err)?;
+        if !pmeta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let host = parent.join(&name);
+        match fs::symlink_metadata(&host) {
+            Ok(_) => return Err(err(EEXIST)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        fs::create_dir(&host).map_err(io_err)?;
+        Ok(())
+    }
+
+    /// `unlink`/`unlinkat`/`rmdir` in the writable `/tmp` overlay. With
+    /// `remove_dir`, removes an empty directory; otherwise removes a file
+    /// (directories fail `EPERM` like Darwin's `unlink(2)`).
+    pub fn unlink(&self, dirfd: i32, path: &str, remove_dir: bool) -> Result<(), VfsError> {
+        let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
+            return Err(err(EROFS));
+        };
+        if name.is_empty() {
+            return Err(err(EPERM));
+        }
+        let host = parent.join(&name);
+        let meta = fs::symlink_metadata(&host).map_err(io_err)?;
+        let is_dir = meta.file_type().is_dir();
+        if remove_dir {
+            if !is_dir {
+                return Err(err(ENOTDIR));
+            }
+            fs::remove_dir(&host).map_err(io_err)?;
+        } else {
+            if is_dir {
+                return Err(err(EPERM));
+            }
+            fs::remove_file(&host).map_err(io_err)?;
+        }
+        Ok(())
+    }
+
+    /// `rename`/`renameat`/`renameatx_np`: both endpoints must be inside the
+    /// writable `/tmp` overlay. Supports basic replacement and
+    /// `RENAME_EXCL`; `RENAME_SWAP` and `RENAME_NOFOLLOW_ANY` are rejected.
+    pub fn rename(
+        &self,
+        olddirfd: i32,
+        oldpath: &str,
+        newdirfd: i32,
+        newpath: &str,
+        flags: i32,
+    ) -> Result<(), VfsError> {
+        const RENAME_SWAP: i32 = 0x2;
+        const RENAME_EXCL: i32 = 0x4;
+        const RENAME_NOFOLLOW_ANY: i32 = 0x10;
+        if flags & !(RENAME_SWAP | RENAME_EXCL | RENAME_NOFOLLOW_ANY) != 0 {
+            return Err(err(EINVAL));
+        }
+        let Some((old_parent, old_name)) = self.overlay_parent_and_name(olddirfd, oldpath)? else {
+            return Err(err(EROFS));
+        };
+        let Some((new_parent, new_name)) = self.overlay_parent_and_name(newdirfd, newpath)? else {
+            return Err(err(EROFS));
+        };
+        if flags & RENAME_SWAP != 0 || flags & RENAME_NOFOLLOW_ANY != 0 {
+            return Err(err(ENOTSUP));
+        }
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(err(EBUSY));
+        }
+        let old_host = old_parent.join(&old_name);
+        let new_host = new_parent.join(&new_name);
+        let old_meta = fs::symlink_metadata(&old_host).map_err(io_err)?;
+        let new_parent_meta = fs::symlink_metadata(&new_parent).map_err(io_err)?;
+        if !new_parent_meta.file_type().is_dir() {
+            return Err(err(ENOTDIR));
+        }
+        let dest_exists = fs::symlink_metadata(&new_host).is_ok();
+        if dest_exists && flags & RENAME_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        if dest_exists && old_meta.file_type().is_dir() {
+            let new_meta = fs::symlink_metadata(&new_host).map_err(io_err)?;
+            if new_meta.file_type().is_dir() {
+                // On Windows rename cannot replace an existing directory.
+                if fs::rename(&old_host, &new_host).is_err() {
+                    fs::remove_dir(&new_host).map_err(io_err)?;
+                    fs::rename(&old_host, &new_host).map_err(io_err)?;
+                }
+                return Ok(());
+            }
+            return Err(err(ENOTDIR));
+        }
+        if let Err(e) = fs::rename(&old_host, &new_host) {
+            if dest_exists && !old_meta.file_type().is_dir() {
+                fs::remove_file(&new_host).map_err(|_| io_err(e))?;
+                fs::rename(&old_host, &new_host).map_err(io_err)?;
+            } else {
+                return Err(io_err(e));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Vfs {
+    fn drop(&mut self) {
+        if let Some(dir) = self.auto_tmp.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Creates a scratch root with separate `tmp` and `var-tmp` backing dirs.
+fn prepare_scratch_root(root: &Path) -> io::Result<()> {
+    fs::create_dir_all(root.join("tmp"))?;
+    fs::create_dir_all(root.join("var-tmp"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,6 +2838,26 @@ fn synthetic_dir_stat(guest: &str) -> Stat64 {
         st_nlink: 2,
         st_ino: inode_of(guest),
         st_size: 64,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+fn synthetic_fifo_stat() -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFIFO | 0o600,
+        st_nlink: 1,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+fn synthetic_socket_stat(_sock_type: i32) -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFSOCK | 0o600,
+        st_nlink: 1,
         st_blksize: IO_BLOCK_SIZE as i32,
         ..Default::default()
     }
@@ -1740,4 +3044,16 @@ fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usiz
 fn read_file_at(file: &fs::File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buf, offset)
+}
+
+#[cfg(unix)]
+fn write_file_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.write_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_file_at(file: &fs::File, buf: &[u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_write(buf, offset)
 }

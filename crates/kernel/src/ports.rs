@@ -12,10 +12,19 @@
 //!   ordinary synthetic objects so the full `mach_port_*` trap family can
 //!   validate them.
 //!
-//! This is intentionally a minimal in-process model: there are no port
-//! destroy notifications, no port sets receiving across multiple tasks, and a
+//! This is intentionally a minimal in-process model: blocks on send/receive
+//! never wait (they report timeout/no-buffer/interrupted status immediately
+//! in this single-threaded kernel), there is one task namespace, and
 //! receive on an empty queue never blocks (the kernel layer reports a timeout
 //! instead).
+//!
+//! # Deferred
+//!
+//! Two-process IPC - passing port rights and out-of-line memory between
+//! separate address spaces, and waking a blocked sender/receiver in another
+//! task - is deferred until a supervisor/fork/spawn process model exists.
+//! Dead-name notifications, port death, dead-name right conversion and the
+//! per-task queue semantics are implemented for the single-task namespace.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -109,6 +118,8 @@ struct PortName {
     port_set: bool,
     dead_name: u32,
     pinned: bool,
+    /// Registered dead-name notification: `(notify port name, notify object id)`.
+    dn_notify: Option<(u32, u64)>,
 }
 
 impl PortName {
@@ -132,6 +143,9 @@ impl PortName {
         }
         if self.dead_name > 0 {
             bits |= MACH_PORT_TYPE_DEAD_NAME;
+        }
+        if self.dn_notify.is_some() {
+            bits |= MACH_PORT_TYPE_DNREQUEST;
         }
         bits
     }
@@ -364,7 +378,9 @@ impl PortTable {
         if is_well_known(name) {
             return true;
         }
-        self.entries.get(&name).is_some_and(|entry| !entry.is_empty())
+        self.entries
+            .get(&name)
+            .is_some_and(|entry| !entry.is_empty())
     }
 
     /// Number of live dynamic names (diagnostics/tests).
@@ -373,6 +389,32 @@ impl PortTable {
             .keys()
             .filter(|name| !is_well_known(**name))
             .count()
+    }
+
+    /// Total user references across every port name in the table (one unit
+    /// per send, send-once, receive, port-set or dead-name right). Used by
+    /// lifecycle/leak tests.
+    pub fn total_rights(&self) -> u64 {
+        self.entries
+            .values()
+            .map(|entry| {
+                u64::from(entry.send)
+                    + u64::from(entry.send_once)
+                    + u64::from(entry.receive)
+                    + u64::from(entry.port_set)
+                    + u64::from(entry.dead_name)
+            })
+            .sum()
+    }
+
+    /// Number of entries in the name table, including the pinned wells.
+    pub fn name_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Number of live port objects (dead objects are pruned).
+    pub fn object_count(&self) -> usize {
+        self.objects.len()
     }
 
     /// True if the name denotes a voucher send right.
@@ -651,13 +693,7 @@ impl PortTable {
         KERN_SUCCESS
     }
 
-    fn apply_insert_right(
-        &self,
-        target: &mut PortName,
-        name: u32,
-        poly: u32,
-        poly_type: u32,
-    ) {
+    fn apply_insert_right(&self, target: &mut PortName, name: u32, poly: u32, poly_type: u32) {
         match poly_type {
             MACH_MSG_TYPE_MOVE_RECEIVE => {
                 if name != poly {
@@ -755,9 +791,22 @@ impl PortTable {
     }
 
     fn destroy_object(&mut self, object_id: u64) {
-        if let Some(object) = self.objects.get_mut(&object_id) {
+        {
+            let Some(object) = self.objects.get_mut(&object_id) else {
+                return;
+            };
+            if object.dead {
+                return;
+            }
             object.dead = true;
             object.messages.clear();
+        }
+        // A receive right in a port set is removed from that set when its
+        // port dies (there is no surviving receive right to receive on).
+        for object in self.objects.values_mut() {
+            if object.kind == PortKind::PortSet {
+                object.members.remove(&object_id);
+            }
         }
         let names: Vec<u32> = self
             .entries
@@ -765,6 +814,7 @@ impl PortTable {
             .filter(|(_, e)| e.object == object_id)
             .map(|(name, _)| *name)
             .collect();
+        let mut notifications: Vec<(u64, u32)> = Vec::new();
         for name in names {
             let Some(entry) = self.entries.get(&name).cloned() else {
                 continue;
@@ -772,15 +822,19 @@ impl PortTable {
             if entry.pinned {
                 continue;
             }
-            let had_send = entry.send > 0 || entry.send_once > 0;
+            if let Some((_, notify_object)) = entry.dn_notify {
+                notifications.push((notify_object, name));
+            }
+            let dead_refs = entry.send.saturating_add(entry.send_once);
             let mut updated = entry;
             updated.object = 0;
             updated.receive = false;
             updated.port_set = false;
             updated.send = 0;
             updated.send_once = 0;
-            if had_send {
-                updated.dead_name = updated.dead_name.max(1);
+            updated.dn_notify = None;
+            if dead_refs > 0 {
+                updated.dead_name = updated.dead_name.saturating_add(dead_refs).max(1);
             }
             if updated.is_empty() || (updated.dead_name == 0 && updated.send == 0) {
                 self.entries.remove(&name);
@@ -788,6 +842,106 @@ impl PortTable {
                 self.entries.insert(name, updated);
             }
         }
+        // Dead objects are no longer referenced by any name; prune them so
+        // repeated allocate/destroy cycles do not grow the object table.
+        self.objects.remove(&object_id);
+        for (notify_object, dead_name) in notifications {
+            self.deliver_dead_name_notification(notify_object, dead_name);
+        }
+    }
+
+    /// Registers (or cancels, with `notify == MACH_PORT_NULL`) a dead-name
+    /// notification request on `name`. Returns the previously registered
+    /// notify-port name (0 when none).
+    pub fn request_dead_name_notification(
+        &mut self,
+        name: u32,
+        msgid: i32,
+        notify: u32,
+        notify_poly: u32,
+    ) -> Result<u32, u64> {
+        if msgid != MACH_NOTIFY_DEAD_NAME {
+            return Err(KERN_INVALID_VALUE);
+        }
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.is_empty() {
+            return Err(KERN_INVALID_NAME);
+        }
+        if notify == MACH_PORT_NULL {
+            let previous = entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0);
+            if let Some(entry) = self.entries.get_mut(&name) {
+                entry.dn_notify = None;
+            }
+            return Ok(previous);
+        }
+        if notify == MACH_PORT_DEAD {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        let Some(notify_entry) = self.entries.get(&notify).cloned() else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if notify_entry.is_empty() || notify_entry.object == 0 {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        let notify_live = self
+            .objects
+            .get(&notify_entry.object)
+            .is_some_and(|object| !object.dead);
+        if !notify_live {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        match notify_poly {
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if notify_entry.send_once == 0 && !notify_entry.receive {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+            }
+            MACH_MSG_TYPE_COPY_SEND => {
+                if notify_entry.send == 0 {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+            }
+            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                if !notify_entry.receive && notify_entry.send_once == 0 {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+            }
+            _ => return Err(KERN_INVALID_VALUE),
+        }
+        // A dead name fires immediately (with the already-consumed/kernelled
+        // send-once right); XNU requires a valid notify port for this case.
+        if entry.object == 0 && entry.dead_name > 0 {
+            if entry.dn_notify.is_none() {
+                self.deliver_dead_name_notification(notify_entry.object, name);
+            }
+            return Ok(entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0));
+        }
+        let previous = entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0);
+        if let Some(entry) = self.entries.get_mut(&name) {
+            entry.dn_notify = Some((notify, notify_entry.object));
+        }
+        Ok(previous)
+    }
+
+    fn deliver_dead_name_notification(&mut self, notify_object: u64, dead_name: u32) {
+        let Some(object) = self.objects.get_mut(&notify_object) else {
+            return;
+        };
+        if object.dead {
+            return;
+        }
+        // mach_dead_name_notification_t: header(24) + NDR(8) + not_port(4).
+        let mut msg = vec![0u8; 36];
+        msg[0..4].copy_from_slice(&0u32.to_le_bytes()); // msgh_bits
+        msg[4..8].copy_from_slice(&36u32.to_le_bytes()); // msgh_size
+        msg[8..12].copy_from_slice(&0u32.to_le_bytes()); // remote (sender reply)
+        msg[12..16].copy_from_slice(&0u32.to_le_bytes()); // local (filled on rcv)
+        msg[20..24].copy_from_slice(&MACH_NOTIFY_DEAD_NAME.to_le_bytes());
+        msg[28] = 1; // NDR int_rep = little endian
+        msg[32..36].copy_from_slice(&dead_name.to_le_bytes());
+        object.messages.push_back(msg);
     }
 
     /// Move/insert/extract members on port sets (minimal, single task).
@@ -955,7 +1109,9 @@ impl PortTable {
         name: u32,
         disp: u32,
         bytes: Vec<u8>,
-        send_timeout: bool,
+        options: u64,
+        timeout: u32,
+        pending_signal: bool,
     ) -> u64 {
         let Some(entry) = self.entries.get(&name).cloned() else {
             return MACH_SEND_INVALID_DEST;
@@ -977,7 +1133,16 @@ impl PortTable {
             .map(|object| object.messages.len() >= object.qlimit as usize)
             .unwrap_or(true);
         if full {
-            return if send_timeout {
+            // Single-threaded model: a full queue cannot wait for another
+            // thread to drain it. Honor timeouts and pending signals the way
+            // XNU would when the wait ends, otherwise report no buffer.
+            if options & MACH_SEND_TIMEOUT != 0 && timeout == 0 {
+                return MACH_SEND_TIMED_OUT;
+            }
+            if options & MACH_SEND_INTERRUPT != 0 && pending_signal {
+                return MACH_SEND_INTERRUPTED;
+            }
+            return if options & MACH_SEND_TIMEOUT != 0 {
                 MACH_SEND_TIMED_OUT
             } else {
                 MACH_SEND_NO_BUFFER
@@ -1100,6 +1265,34 @@ impl PortTable {
             .and_then(|entry| self.objects.get(&entry.object))
             .map(|object| object.messages.len())
             .unwrap_or(0)
+    }
+
+    /// Number of queued messages reachable through `name`, including port
+    /// sets (sum over member objects).
+    pub fn queued_messages_for(&self, name: u32) -> usize {
+        let Ok(sources) = self.receive_sources(name) else {
+            return 0;
+        };
+        sources
+            .iter()
+            .map(|object_id| {
+                self.objects
+                    .get(object_id)
+                    .map(|object| object.messages.len())
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    /// Dequeues one message from the first member object with data.
+    pub fn dequeue_message_for(&mut self, name: u32) -> Option<DequeuedMessage> {
+        let sources = self.receive_sources(name).ok()?;
+        for object_id in sources {
+            if let Some(message) = self.dequeue_object(object_id) {
+                return Some(message);
+            }
+        }
+        None
     }
 }
 

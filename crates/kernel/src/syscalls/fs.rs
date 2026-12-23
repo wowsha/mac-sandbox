@@ -186,11 +186,15 @@ impl Kernel {
 
     /// `close(6)` / `close_nocancel(399)`.
     pub(crate) fn sys_close(&mut self, state: &mut GuestState, number: u16) {
+        let fd = state.x[0] as i32;
+        if fd >= 3 && self.close_kqueue_fd(fd) {
+            return_value(state, 0);
+            return;
+        }
         if self.vfs.is_none() {
             self.unimplemented_bsd(number, state);
             return;
         }
-        let fd = state.x[0] as i32;
         if fd < 0 {
             return_error(state, EBADF);
             return;
@@ -205,7 +209,10 @@ impl Kernel {
             return;
         };
         match vfs.close(fd) {
-            Ok(()) => return_value(state, 0),
+            Ok(()) => {
+                self.signals.forget_fd(fd);
+                return_value(state, 0);
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
@@ -217,45 +224,24 @@ impl Kernel {
             return_error(state, EBADF);
             return;
         }
+        if let Some(res) = self.dup_kqueue_fd(fd) {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
         };
         match vfs.dup(fd) {
-            Ok(newfd) => return_value(state, newfd as u64),
+            Ok(newfd) => {
+                self.signals.copy_fd_flags(fd, newfd);
+                return_value(state, newfd as u64)
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
-    }
-
-    /// `pipe(42)`: `(int fildes[2])`; creates an in-memory pipe and writes
-    /// the two 32-bit descriptor numbers.
-    pub(crate) fn sys_pipe(&mut self, state: &mut GuestState) {
-        let fdp = state.x[0];
-        if fdp == 0 {
-            return_error(state, EFAULT);
-            return;
-        }
-        let Some(vfs) = self.vfs.as_mut() else {
-            return_error(state, ENOSYS);
-            return;
-        };
-        let (read_fd, write_fd) = match vfs.pipe() {
-            Ok(pair) => pair,
-            Err(e) => {
-                return_error(state, errno_from_vfs(e));
-                return;
-            }
-        };
-        let mut out = [0u8; 8];
-        out[0..4].copy_from_slice(&(read_fd as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&(write_fd as u32).to_le_bytes());
-        if !self.memory.write_bytes(fdp, &out) {
-            let _ = vfs.close(read_fd);
-            let _ = vfs.close(write_fd);
-            return_error(state, EFAULT);
-            return;
-        }
-        return_value(state, 0);
     }
 
     /// `dup2(90)`.
@@ -264,6 +250,13 @@ impl Kernel {
         let to = state.x[1] as i32;
         if from < 0 || to < 0 {
             return_error(state, EBADF);
+            return;
+        }
+        if let Some(res) = self.dup2_kqueue_fd(from, to) {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
             return;
         }
         if from == to {
@@ -289,7 +282,10 @@ impl Kernel {
             return;
         };
         match vfs.dup2(from, to) {
-            Ok(newfd) => return_value(state, newfd as u64),
+            Ok(newfd) => {
+                self.signals.copy_fd_flags(from, to);
+                return_value(state, newfd as u64)
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
@@ -398,9 +394,13 @@ impl Kernel {
             return;
         };
         if len == 0 {
-            match vfs.write(fd, &[]) {
+            let write_result = vfs.write(fd, &[]);
+            match write_result {
                 Ok(_) => return_value(state, 0),
-                Err(e) => return_error(state, errno_from_vfs(e)),
+                Err(e) => {
+                    let errno = self.note_write_error(fd, errno_from_vfs(e));
+                    return_error(state, errno);
+                }
             }
             return;
         }
@@ -408,9 +408,13 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         };
-        match vfs.write(fd, bytes) {
+        let write_result = vfs.write(fd, bytes);
+        match write_result {
             Ok(n) => return_value(state, n as u64),
-            Err(e) => return_error(state, errno_from_vfs(e)),
+            Err(e) => {
+                let errno = self.note_write_error(fd, errno_from_vfs(e));
+                return_error(state, errno);
+            }
         }
     }
 
@@ -866,23 +870,86 @@ impl Kernel {
 
     // -- control ------------------------------------------------------------
 
-    /// `ioctl(54)`: no descriptor is a tty, so `TIOCGWINSZ`, `FIONREAD`, and
-    /// every other request report `ENOTTY` (making libc `isatty()` false).
+    /// `ioctl(54)`: no descriptor is a tty (`TIOCGWINSZ` and other tty
+    /// requests report `ENOTTY`, making libc `isatty()` false). The generic
+    /// descriptor ioctls `FIONREAD`, `FIONBIO`, `FIOCLEX` and `FIONCLEX` are
+    /// supported on VFS descriptors (files, pipes, sockets, shared memory).
     pub(crate) fn sys_ioctl(&mut self, state: &mut GuestState) {
         if self.vfs.is_none() {
             self.unimplemented_bsd(SYS_IOCTL, state);
             return;
         }
         let fd = state.x[0] as i32;
+        let req = state.x[1];
+        let arg = state.x[2];
         if fd < 0 {
             return_error(state, EBADF);
             return;
         }
-        if fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd)) {
+        if fd < 3 {
+            // Console descriptors are not a tty and expose no fd ioctls.
+            return_error(state, ENOTTY);
+            return;
+        }
+        if !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd)) {
             return_error(state, EBADF);
             return;
         }
-        return_error(state, ENOTTY);
+        match req {
+            FIONREAD => {
+                let n = match self.vfs.as_ref() {
+                    Some(vfs) => vfs.fionread(fd),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match n {
+                    Ok(n) => {
+                        if self.memory.write_u32(arg, n as u32) {
+                            return_value(state, 0);
+                        } else {
+                            return_error(state, EFAULT);
+                        }
+                    }
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            FIONBIO => {
+                let value = match self.memory.read_u32(arg) {
+                    Some(v) => v != 0,
+                    None => {
+                        return_error(state, EFAULT);
+                        return;
+                    }
+                };
+                let result = match self.vfs.as_mut() {
+                    Some(vfs) => vfs.set_nonblock(fd, value),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            FIOCLEX | FIONCLEX => {
+                let result = match self.vfs.as_mut() {
+                    Some(vfs) => vfs.set_cloexec(fd, req == FIOCLEX),
+                    None => {
+                        return_error(state, EBADF);
+                        return;
+                    }
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e.errno()),
+                }
+            }
+            _ => return_error(state, ENOTTY),
+        }
     }
 
     /// `fcntl(92)` / `fcntl_nocancel(406)`.
@@ -901,16 +968,19 @@ impl Kernel {
                 | vabi::F_SETFL
                 | vabi::F_NOCACHE
                 | vabi::F_RDAHEAD
-                | vabi::F_SETNOSIGPIPE
                 | vabi::F_FULLFSYNC
                 | vabi::F_SETLK
                 | vabi::F_SETLKW => Ok(0),
+                vabi::F_SETNOSIGPIPE => {
+                    self.signals.set_nosigpipe(fd, arg != 0);
+                    Ok(0)
+                }
                 vabi::F_GETFL => Ok((if fd == 0 {
                     vabi::O_RDONLY
                 } else {
                     vabi::O_WRONLY
                 }) as u64),
-                vabi::F_GETNOSIGPIPE => Ok(0),
+                vabi::F_GETNOSIGPIPE => Ok(if self.signals.nosigpipe(fd) { 1 } else { 0 }),
                 vabi::F_GETPATH | vabi::F_GETPATH_NOFIRMLINK => {
                     if self.memory.write_bytes(arg, b"/dev/console\0") {
                         Ok(0)
@@ -931,6 +1001,16 @@ impl Kernel {
             return;
         }
         match cmd {
+            vabi::F_SETNOSIGPIPE => {
+                self.signals.set_nosigpipe(fd, arg != 0);
+                if let Some(vfs) = self.vfs.as_mut() {
+                    let _ = vfs.fcntl(fd, vabi::F_SETNOSIGPIPE, i64::from(arg != 0));
+                }
+                return_value(state, 0);
+            }
+            vabi::F_GETNOSIGPIPE => {
+                return_value(state, u64::from(self.signals.nosigpipe(fd)));
+            }
             vabi::F_GETPATH | vabi::F_GETPATH_NOFIRMLINK => {
                 let Some(path) = self.vfs.as_ref().and_then(|vfs| vfs.fd_path(fd)) else {
                     return_error(state, EBADF);
@@ -1024,20 +1104,13 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         };
-        let fsid0 = i32::from_le_bytes([
-            fsid_bytes[0],
-            fsid_bytes[1],
-            fsid_bytes[2],
-            fsid_bytes[3],
-        ]);
+        let fsid0 =
+            i32::from_le_bytes([fsid_bytes[0], fsid_bytes[1], fsid_bytes[2], fsid_bytes[3]]);
         if fsid0 != ROOT_DEV {
             return_error(state, ENOENT);
             return;
         }
-        let path = self
-            .vfs
-            .as_ref()
-            .and_then(|vfs| vfs.path_for_inode(objid));
+        let path = self.vfs.as_ref().and_then(|vfs| vfs.path_for_inode(objid));
         let Some(path) = path else {
             return_error(state, ENOENT);
             return;
@@ -1054,51 +1127,6 @@ impl Kernel {
             return;
         }
         return_value(state, needed);
-    }
-
-    fn validate_pshm_name(&self, addr: u64) -> Result<String, u64> {
-        let name = self.read_guest_path(addr)?;
-        if name.is_empty() {
-            return Err(EINVAL);
-        }
-        if name.len() > 31 {
-            return Err(ENAMETOOLONG);
-        }
-        Ok(name)
-    }
-
-    /// `shm_open(266)`: `(const char *name, int oflag, int mode)`. The
-    /// sandbox has no writable POSIX shared-memory namespace, so opening an
-    /// existing object reports `ENOENT` and creating one reports `EROFS`.
-    pub(crate) fn sys_shm_open(&mut self, state: &mut GuestState) {
-        let name = match self.validate_pshm_name(state.x[0]) {
-            Ok(name) => name,
-            Err(e) => {
-                return_error(state, e);
-                return;
-            }
-        };
-        let _ = name;
-        let oflag = state.x[1] as i32;
-        let acc = oflag & vabi::O_ACCMODE;
-        if acc == vabi::O_ACCMODE {
-            return_error(state, EINVAL);
-            return;
-        }
-        if oflag & vabi::O_CREAT != 0 {
-            return_error(state, EROFS);
-        } else {
-            return_error(state, ENOENT);
-        }
-    }
-
-    /// `shm_unlink(267)`.
-    pub(crate) fn sys_shm_unlink(&mut self, state: &mut GuestState) {
-        if let Err(e) = self.validate_pshm_name(state.x[0]) {
-            return_error(state, e);
-            return;
-        }
-        return_error(state, ENOENT);
     }
 
     /// `crossarch_trap(38)`: `(uint32_t name)`. The only valid namespace is
@@ -1129,18 +1157,103 @@ impl Kernel {
         }
     }
 
-    /// `mkdir(136)` / `mkdirat(475)` on the read-only VFS: validate the path
-    /// pointer, then report `EROFS`.
-    pub(crate) fn sys_readonly_mkdir(&mut self, state: &mut GuestState, number: u16) {
-        let addr = usize::try_from(Self::readonly_path_arg_addr(number))
-            .ok()
-            .and_then(|i| state.x.get(i).copied())
-            .unwrap_or(0);
-        if let Err(e) = self.read_guest_path(addr) {
-            return_error(state, e);
+    /// `mkdir(136)` / `mkdirat(475)`: allowed only inside the writable
+    /// `/tmp` overlay; the host-backed system tree stays `EROFS`.
+    pub(crate) fn sys_mkdir(&mut self, state: &mut GuestState, number: u16) {
+        let (dirfd, addr) = if number == SYS_MKDIRAT {
+            (state.x[0] as i32, state.x[1])
+        } else {
+            (vabi::AT_FDCWD, state.x[0])
+        };
+        let path = match self.read_guest_path(addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
             return;
+        };
+        match vfs.mkdir(dirfd, &path) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
         }
-        return_error(state, EROFS);
+    }
+
+    /// `unlink(10)` / `rmdir(137)` / `unlinkat(472)`: allowed only inside
+    /// the writable `/tmp` overlay (`unlinkat` with `AT_REMOVEDIR` acts like
+    /// `rmdir`); the system tree stays `EROFS`.
+    pub(crate) fn sys_unlink(&mut self, state: &mut GuestState, number: u16) {
+        let (dirfd, addr, remove_dir) = match number {
+            SYS_RMDIR => (vabi::AT_FDCWD, state.x[0], true),
+            SYS_UNLINK => (vabi::AT_FDCWD, state.x[0], false),
+            _ => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32 & vabi::AT_REMOVEDIR != 0,
+            ),
+        };
+        let path = match self.read_guest_path(addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
+            return;
+        };
+        match vfs.unlink(dirfd, &path, remove_dir) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
+    }
+
+    /// `rename(128)` / `renameat(465)` / `renameatx_np(488)`: both paths
+    /// must be inside the writable `/tmp` overlay, otherwise `EROFS`.
+    pub(crate) fn sys_rename(&mut self, state: &mut GuestState, number: u16) {
+        let (oldfd, old_addr, newfd, new_addr, flags) = match number {
+            SYS_RENAME => (vabi::AT_FDCWD, state.x[0], vabi::AT_FDCWD, state.x[1], 0),
+            SYS_RENAMEAT => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32,
+                state.x[3],
+                0,
+            ),
+            _ => (
+                state.x[0] as i32,
+                state.x[1],
+                state.x[2] as i32,
+                state.x[3],
+                state.x[4] as i32,
+            ),
+        };
+        let old_path = match self.read_guest_path(old_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let new_path = match self.read_guest_path(new_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EROFS);
+            return;
+        };
+        match vfs.rename(oldfd, &old_path, newfd, &new_path, flags) {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
     }
 
     /// Path-based metadata/mutation syscalls that always fail `EROFS` on the
@@ -1257,8 +1370,9 @@ impl Kernel {
         return_value(state, 0);
     }
 
-    /// `getxattr(234)` / `fgetxattr(235)`: no extended attributes exist.
-    pub(crate) fn sys_getxattr(&mut self, state: &mut GuestState, fd_variant: bool) {
+    /// `getxattr(234)` / `fgetxattr(235)`: legacy pre-fsgaps stub (kept for
+    /// the old dispatch arms; `xattr.rs` intercepts these syscalls).
+    pub(crate) fn sys_getxattr_legacy(&mut self, state: &mut GuestState, fd_variant: bool) {
         if fd_variant {
             let fd = state.x[0] as i32;
             if fd < 0 || (fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd))) {

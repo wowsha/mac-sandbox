@@ -381,3 +381,104 @@ mod tests {
         assert!(settings.download_request.is_none());
     }
 }
+
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+    use macsandbox_policy::SharedFolder;
+    use tempfile::TempDir;
+
+    fn store_in(dir: &TempDir) -> ConfigStore {
+        ConfigStore::new(dir.path().join("config").join("config.toml"))
+    }
+
+    fn sample_settings(root: PathBuf) -> Settings {
+        Settings::fresh(root, 8)
+    }
+
+    #[test]
+    fn config_without_sandbox_section_uses_standard_policy() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        fs::create_dir_all(store.path().parent().expect("parent")).expect("mkdir");
+        let root = dir.path().join("storage");
+        let root_toml = toml::Value::String(root.display().to_string()).to_string();
+        let text = format!(
+            "schema_version = 1\nsetup_completed = true\ndata_root = {root_toml}\ncores = 3\n[limits]\naot_mib = 4096\n"
+        );
+        fs::write(store.path(), text).expect("write old config");
+
+        let loaded = store.load().expect("old config loads");
+        assert_eq!(loaded.sandbox, macsandbox_policy::Policy::standard());
+        assert!(loaded.sandbox.network);
+        assert!(!loaded.sandbox.clipboard);
+        assert!(loaded.sandbox.shared_folders.is_empty());
+        assert!(loaded.sandbox.gpu);
+    }
+
+    #[test]
+    fn sandbox_section_roundtrips_through_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = store_in(&dir);
+        let mut settings = sample_settings(dir.path().join("storage"));
+        settings.sandbox.network = false;
+        settings.sandbox.clipboard = true;
+        settings.sandbox.audio_in = true;
+        settings.sandbox.usb = true;
+        settings
+            .sandbox
+            .shared_folders
+            .push(macsandbox_policy::SharedFolder {
+                host_path: PathBuf::from(r"D:\Shared\Docs"),
+                name: "Docs".to_string(),
+                read_only: true,
+            });
+        store.save(&settings).expect("save");
+
+        let text = fs::read_to_string(store.path()).expect("read config");
+        for needle in [
+            "[sandbox]",
+            "network = false",
+            "clipboard = true",
+            "audio_in = true",
+            "usb = true",
+            "[[sandbox.shared_folders]]",
+            r#"name = "Docs""#,
+            "read_only = true",
+        ] {
+            assert!(
+                text.contains(needle),
+                "config is missing {needle:?}:\n{text}"
+            );
+        }
+        let loaded = store.load().expect("load");
+        assert_eq!(loaded, settings);
+        assert_eq!(loaded.sandbox.shared_folders.len(), 1);
+        assert_eq!(loaded.sandbox.shared_folders[0].name, "Docs");
+    }
+
+    #[test]
+    fn sanitized_settings_drop_unsafe_shared_folders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("storage");
+        let inside = root.join("system");
+        fs::create_dir_all(&inside).expect("mkdir inside data root");
+        let mut settings = Settings::fresh(root.clone(), 8);
+        settings.sandbox.shared_folders = vec![
+            SharedFolder {
+                host_path: PathBuf::from("relative/path"),
+                name: "relative".into(),
+                read_only: true,
+            },
+            SharedFolder {
+                host_path: inside,
+                name: "inside".into(),
+                read_only: true,
+            },
+        ];
+        let sanitized = settings.sanitized_for(8, &dir.path().join("fallback"));
+        assert_eq!(sanitized.data_root, root);
+        assert!(sanitized.sandbox.shared_folders.is_empty());
+        assert_eq!(sanitized.sandbox, macsandbox_policy::Policy::standard());
+    }
+}

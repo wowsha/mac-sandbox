@@ -1,0 +1,18 @@
+[package]
+name = "macsandbox-policy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sandbox capability and shared-folder policy for macsandbox"
+
+[lib]
+name = "macsandbox_policy"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+
+[dev-dependencies]
+tempfile = "3"

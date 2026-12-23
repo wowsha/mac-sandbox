@@ -65,7 +65,24 @@ pub const SYS_MADVISE: u16 = 75;
 pub const SYS_GETDTABLESIZE: u16 = 89;
 pub const SYS_DUP2: u16 = 90;
 pub const SYS_FCNTL: u16 = 92;
+pub const SYS_SELECT: u16 = 93;
 pub const SYS_FSYNC: u16 = 95;
+pub const SYS_SOCKET: u16 = 97;
+pub const SYS_SETSOCKOPT: u16 = 105;
+pub const SYS_GETSOCKOPT: u16 = 118;
+pub const SYS_SHUTDOWN: u16 = 134;
+pub const SYS_SOCKETPAIR: u16 = 135;
+pub const SYS_MSYNC: u16 = 65;
+pub const SYS_MINCORE: u16 = 78;
+pub const SYS_MSYNC_NOCANCEL: u16 = 405;
+pub const SYS_SELECT_NOCANCEL: u16 = 407;
+pub const SYS_POLL: u16 = 230;
+pub const SYS_POLL_NOCANCEL: u16 = 417;
+pub const SYS_PSELECT: u16 = 394;
+pub const SYS_PSELECT_NOCANCEL: u16 = 395;
+pub const SYS_FTRUNCATE: u16 = 201;
+pub const SYS_SHM_OPEN: u16 = 266;
+pub const SYS_SHM_UNLINK: u16 = 267;
 pub const SYS_GETTIMEOFDAY: u16 = 116;
 pub const SYS_GETRUSAGE: u16 = 117;
 pub const SYS_SETREUID: u16 = 126;
@@ -133,6 +150,13 @@ pub const SYS_FLISTXATTR: u16 = 241;
 pub const SYS_READLINKAT: u16 = 473;
 pub const SYS_BSDTHREAD_CTL: u16 = 478;
 pub const SYS_THREAD_SELFUSAGE: u16 = 482;
+pub const SYS_THREAD_SELFCOUNTS: u16 = 186;
+pub const SYS_PTHREAD_MARKCANCEL: u16 = 332;
+pub const SYS_PTHREAD_CANCELED: u16 = 333;
+pub const SYS_BSDTHREAD_CREATE: u16 = 360;
+pub const SYS_BSDTHREAD_TERMINATE: u16 = 361;
+pub const SYS_WORKQ_OPEN: u16 = 367;
+pub const SYS_WORKQ_KERNRETURN: u16 = 368;
 pub const SYS_GETENTROPY: u16 = 500;
 pub const SYS_TERMINATE_WITH_PAYLOAD: u16 = 520;
 pub const SYS_ABORT_WITH_PAYLOAD: u16 = 521;
@@ -145,6 +169,70 @@ pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u16 = 536;
 pub const SYS_FSTATFS64: u16 = 346;
 pub const SYS_GETATTRLISTBULK: u16 = 461;
 pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
+
+// -- network-capable BSD syscalls (Darwin numbers). The socket layer is not
+//    implemented yet; while `Policy::network` is false these are refused with
+//    EPERM, otherwise they fall through to the unimplemented (ENOSYS) path.
+pub const SYS_RECVMSG: u16 = 27;
+pub const SYS_SENDMSG: u16 = 28;
+pub const SYS_RECVFROM: u16 = 29;
+pub const SYS_ACCEPT: u16 = 30;
+pub const SYS_GETPEERNAME: u16 = 31;
+pub const SYS_GETSOCKNAME: u16 = 32;
+pub const SYS_CONNECT: u16 = 98;
+pub const SYS_BIND: u16 = 104;
+pub const SYS_LISTEN: u16 = 106;
+pub const SYS_SENDTO: u16 = 133;
+pub const SYS_SENDMSG_NOCANCEL: u16 = 402;
+pub const SYS_RECVMSG_NOCANCEL: u16 = 401;
+pub const SYS_RECVFROM_NOCANCEL: u16 = 403;
+pub const SYS_ACCEPT_NOCANCEL: u16 = 404;
+pub const SYS_CONNECT_NOCANCEL: u16 = 409;
+pub const SYS_SENDTO_NOCANCEL: u16 = 413;
+pub const SYS_PID_SHUTDOWN_SOCKETS: u16 = 436;
+pub const SYS_CONNECTX: u16 = 447;
+pub const SYS_DISCONNECTX: u16 = 448;
+pub const SYS_PEELOFF: u16 = 449;
+pub const SYS_SOCKET_DELEGATE: u16 = 450;
+pub const SYS_RECVMSG_X: u16 = 480;
+pub const SYS_SENDMSG_X: u16 = 481;
+
+/// Every BSD syscall that requires `Capability::Network`.
+pub const NETWORK_SYSCALLS: &[u16] = &[
+    SYS_RECVMSG,
+    SYS_SENDMSG,
+    SYS_RECVFROM,
+    SYS_ACCEPT,
+    SYS_GETPEERNAME,
+    SYS_GETSOCKNAME,
+    SYS_SOCKET,
+    SYS_CONNECT,
+    SYS_BIND,
+    SYS_SETSOCKOPT,
+    SYS_LISTEN,
+    SYS_GETSOCKOPT,
+    SYS_SENDTO,
+    SYS_SHUTDOWN,
+    SYS_SOCKETPAIR,
+    SYS_RECVMSG_NOCANCEL,
+    SYS_SENDMSG_NOCANCEL,
+    SYS_RECVFROM_NOCANCEL,
+    SYS_ACCEPT_NOCANCEL,
+    SYS_CONNECT_NOCANCEL,
+    SYS_SENDTO_NOCANCEL,
+    SYS_PID_SHUTDOWN_SOCKETS,
+    SYS_CONNECTX,
+    SYS_DISCONNECTX,
+    SYS_PEELOFF,
+    SYS_SOCKET_DELEGATE,
+    SYS_RECVMSG_X,
+    SYS_SENDMSG_X,
+];
+
+/// True when `number` is a network-capable BSD syscall.
+pub fn is_network_syscall(number: u16) -> bool {
+    NETWORK_SYSCALLS.contains(&number)
+}
 
 // Additional BSD syscall numbers used by the fs / process-info families.
 pub const SYS_CROSSARCH_TRAP: u16 = 38;
@@ -165,13 +253,10 @@ pub const SYS_FUTIMES: u16 = 139;
 pub const SYS_FCHMOD: u16 = 124;
 pub const SYS_FCHOWN: u16 = 123;
 pub const SYS_TRUNCATE: u16 = 200;
-pub const SYS_FTRUNCATE: u16 = 201;
 pub const SYS_GETATTRLIST: u16 = 220;
 pub const SYS_SETATTRLIST: u16 = 221;
 pub const SYS_FGETATTRLIST: u16 = 228;
 pub const SYS_FSETATTRLIST: u16 = 229;
-pub const SYS_SHM_OPEN: u16 = 266;
-pub const SYS_SHM_UNLINK: u16 = 267;
 pub const SYS_LCHOWN: u16 = 364;
 pub const SYS_FSGETPATH: u16 = 427;
 pub const SYS_RENAMEAT: u16 = 465;
@@ -188,6 +273,29 @@ pub const SYS_MKFIFOAT: u16 = 553;
 pub const SYS_MKNODAT: u16 = 554;
 pub const SYS_MAC_SYSCALL: u16 = 381;
 pub const SYS_PROC_INFO_EXTENDED_ID: u16 = 545;
+pub const SYS_GETFSSTAT: u16 = 18;
+pub const SYS_SYNC: u16 = 36;
+pub const SYS_REVOKE: u16 = 56;
+pub const SYS_FLOCK: u16 = 131;
+pub const SYS_STATFS: u16 = 157;
+pub const SYS_FSTATFS: u16 = 158;
+pub const SYS_GETFH: u16 = 161;
+pub const SYS_FDATASYNC: u16 = 187;
+pub const SYS_PATHCONF: u16 = 191;
+pub const SYS_FPATHCONF: u16 = 192;
+pub const SYS_UNDELETE: u16 = 205;
+pub const SYS_EXCHANGEDATA: u16 = 223;
+pub const SYS_SEARCHFS: u16 = 225;
+pub const SYS_COPYFILE: u16 = 227;
+pub const SYS_GETDIRENTRIESATTR: u16 = 222;
+pub const SYS_FHOPEN: u16 = 248;
+pub const SYS_SENDFILE: u16 = 337;
+pub const SYS_STATFS64: u16 = 345;
+pub const SYS_GETFSSTAT64: u16 = 347;
+pub const SYS_CLONEFILEAT: u16 = 462;
+pub const SYS_OPENBYID_NP: u16 = 479;
+pub const SYS_FCLONEFILEAT: u16 = 517;
+pub const SYS_FREADLINK: u16 = 551;
 
 // ---------------------------------------------------------------------------
 // Mach trap numbers (positive N; guest passes x16 = -N)
@@ -236,6 +344,9 @@ pub const MACH_THREAD_SWITCH: u32 = 61;
 pub const MACH_CLOCK_SLEEP_TRAP: u32 = 62;
 pub const MACH_HOST_CREATE_VOUCHER: u32 = 70;
 pub const MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
+/// Notification message id for a dead send/send-once right.
+pub const MACH_NOTIFY_DEAD_NAME: i32 = 0x48;
+
 pub const MACH_PORT_TYPE: u32 = 76;
 pub const MACH_PORT_REQUEST_NOTIFICATION: u32 = 77;
 pub const MACH_TIMEBASE_INFO: u32 = 89;
@@ -257,26 +368,45 @@ pub const ESRCH: u64 = 3;
 pub const EINTR: u64 = 4;
 pub const EIO: u64 = 5;
 pub const ENXIO: u64 = 6;
+pub const E2BIG: u64 = 7;
 pub const EBADF: u64 = 9;
 pub const ECHILD: u64 = 10;
+pub const EDEADLK: u64 = 11;
 pub const ENOMEM: u64 = 12;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
 pub const EBUSY: u64 = 16;
 pub const EEXIST: u64 = 17;
+pub const EXDEV: u64 = 18;
+pub const ENODEV: u64 = 19;
 pub const ENOTDIR: u64 = 20;
 pub const EISDIR: u64 = 21;
 pub const EINVAL: u64 = 22;
+pub const ENFILE: u64 = 23;
 pub const EMFILE: u64 = 24;
 pub const ENOTTY: u64 = 25;
 pub const EFBIG: u64 = 27;
 pub const ENOSPC: u64 = 28;
 pub const ESPIPE: u64 = 29;
 pub const EROFS: u64 = 30;
+pub const EMLINK: u64 = 31;
 pub const EPIPE: u64 = 32;
+pub const ENOTSOCK: u64 = 38;
 pub const ERANGE: u64 = 34;
 pub const EAGAIN: u64 = 35;
+pub const EINPROGRESS: u64 = 36;
+pub const EALREADY: u64 = 37;
+pub const EMSGSIZE: u64 = 40;
+pub const EPROTOTYPE: u64 = 41;
+pub const ENOPROTOOPT: u64 = 42;
+pub const EPROTONOSUPPORT: u64 = 43;
+pub const ESOCKTNOSUPPORT: u64 = 44;
 pub const ENOTSUP: u64 = 45;
+pub const EAFNOSUPPORT: u64 = 47;
+pub const EISCONN: u64 = 56;
+pub const ENOTCONN: u64 = 57;
+pub const ESHUTDOWN: u64 = 58;
+pub const ECONNREFUSED: u64 = 61;
 pub const ETIMEDOUT: u64 = 60;
 pub const ELOOP: u64 = 62;
 pub const ENAMETOOLONG: u64 = 63;
@@ -297,36 +427,58 @@ pub fn errno_name(errno: u64) -> &'static str {
         EINTR => "EINTR",
         EIO => "EIO",
         ENXIO => "ENXIO",
+        E2BIG => "E2BIG",
         EBADF => "EBADF",
         ECHILD => "ECHILD",
+        EDEADLK => "EDEADLK",
         ENOMEM => "ENOMEM",
         EACCES => "EACCES",
         EFAULT => "EFAULT",
         EBUSY => "EBUSY",
         EEXIST => "EEXIST",
+        ENODEV => "ENODEV",
+        EXDEV => "EXDEV",
         ENOTDIR => "ENOTDIR",
         EISDIR => "EISDIR",
         EINVAL => "EINVAL",
+        ENFILE => "ENFILE",
         EMFILE => "EMFILE",
         ENOTTY => "ENOTTY",
         EFBIG => "EFBIG",
         ENOSPC => "ENOSPC",
         ESPIPE => "ESPIPE",
         EROFS => "EROFS",
+        EMLINK => "EMLINK",
         EPIPE => "EPIPE",
+        EDOM => "EDOM",
+        ENOTSOCK => "ENOTSOCK",
         ERANGE => "ERANGE",
         EAGAIN => "EAGAIN",
+        EINPROGRESS => "EINPROGRESS",
+        EALREADY => "EALREADY",
+        EMSGSIZE => "EMSGSIZE",
+        EPROTOTYPE => "EPROTOTYPE",
+        ENOPROTOOPT => "ENOPROTOOPT",
+        EPROTONOSUPPORT => "EPROTONOSUPPORT",
+        ESOCKTNOSUPPORT => "ESOCKTNOSUPPORT",
         ENOTSUP => "ENOTSUP",
+        EAFNOSUPPORT => "EAFNOSUPPORT",
+        EISCONN => "EISCONN",
+        ENOTCONN => "ENOTCONN",
+        ESHUTDOWN => "ESHUTDOWN",
+        ECONNREFUSED => "ECONNREFUSED",
         ETIMEDOUT => "ETIMEDOUT",
         ELOOP => "ELOOP",
         ENAMETOOLONG => "ENAMETOOLONG",
         ENOTEMPTY => "ENOTEMPTY",
+        ESTALE => "ESTALE",
         ENOSYS => "ENOSYS",
         EOVERFLOW => "EOVERFLOW",
         ECANCELED => "ECANCELED",
         ENOATTR => "ENOATTR",
         EOPNOTSUPP => "EOPNOTSUPP",
         ENOPOLICY => "ENOPOLICY",
+        EOWNERDEAD => "EOWNERDEAD",
         _ => "?",
     }
 }
@@ -353,7 +505,135 @@ pub const KERN_INVALID_VALUE: u64 = 18;
 pub const KERN_UREFS_OVERFLOW: u64 = 19;
 pub const KERN_INVALID_CAPABILITY: u64 = 20;
 pub const KERN_RIGHT_EXISTS: u64 = 21;
+pub const KERN_INVALID_POLICY: u64 = 28;
+pub const KERN_TERMINATED: u64 = 37;
 pub const KERN_NOT_SUPPORTED: u64 = 46;
+pub const KERN_DENIED: u64 = 53;
+
+/// `thread_policy_set/get` flavor numbers (mach/thread_policy.h).
+pub const THREAD_STANDARD_POLICY: u32 = 1;
+pub const THREAD_EXTENDED_POLICY: u32 = 1;
+pub const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+pub const THREAD_PRECEDENCE_POLICY: u32 = 3;
+pub const THREAD_AFFINITY_POLICY: u32 = 4;
+pub const THREAD_BACKGROUND_POLICY: u32 = 5;
+pub const THREAD_POLICY_STATE: u32 = 6;
+pub const THREAD_LATENCY_QOS_POLICY: u32 = 7;
+pub const THREAD_THROUGHPUT_QOS_POLICY: u32 = 8;
+pub const THREAD_QOS_POLICY: u32 = 9;
+pub const THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY: u32 = 10;
+pub const THREAD_REQUESTED_STATE_POLICY: u32 = 11;
+
+pub const POLICY_TIMESHARE: i32 = 1;
+pub const POLICY_RR: i32 = 2;
+pub const POLICY_FIFO: i32 = 4;
+
+/// Thread QoS tiers (mach/thread_policy_private.h).
+pub const THREAD_QOS_UNSPECIFIED: u8 = 0;
+pub const THREAD_QOS_MAINTENANCE: u8 = 1;
+pub const THREAD_QOS_BACKGROUND: u8 = 2;
+pub const THREAD_QOS_UTILITY: u8 = 3;
+pub const THREAD_QOS_LEGACY: u8 = 4;
+pub const THREAD_QOS_USER_INITIATED: u8 = 5;
+pub const THREAD_QOS_USER_INTERACTIVE: u8 = 6;
+pub const THREAD_QOS_LAST: u8 = 7;
+pub const THREAD_QOS_MIN_TIER_IMPORTANCE: i32 = -15;
+
+/// `thread_info` flavors (mach/thread_info.h).
+pub const THREAD_BASIC_INFO: u32 = 3;
+pub const THREAD_IDENTIFIER_INFO: u32 = 4;
+pub const THREAD_EXTENDED_INFO: u32 = 5;
+pub const THREAD_DEBUG_INFO_INTERNAL: u32 = 6;
+pub const THREAD_SCHED_TIMESHARE_INFO: u32 = 10;
+pub const THREAD_SCHED_RR_INFO: u32 = 11;
+pub const THREAD_SCHED_FIFO_INFO: u32 = 12;
+
+/// ARM thread state flavors (mach/arm/thread_status.h).
+pub const ARM_THREAD_STATE: u32 = 1;
+pub const ARM_EXCEPTION_STATE: u32 = 3;
+pub const ARM_THREAD_STATE64: u32 = 6;
+pub const ARM_EXCEPTION_STATE64: u32 = 7;
+pub const ARM_DEBUG_STATE64: u32 = 15;
+pub const ARM_NEON_STATE64: u32 = 17;
+
+/// `pthread_priority_t` encoding (bsd/pthread/priority_private.h).
+pub const PTHREAD_PRIORITY_OVERCOMMIT_FLAG: u32 = 0x8000_0000;
+pub const PTHREAD_PRIORITY_SCHED_PRI_FLAG: u32 = 0x2000_0000;
+pub const PTHREAD_PRIORITY_COOPERATIVE_FLAG: u32 = 0x0800_0000;
+pub const PTHREAD_PRIORITY_FALLBACK_FLAG: u32 = 0x0400_0000;
+pub const PTHREAD_PRIORITY_EVENT_MANAGER_FLAG: u32 = 0x0200_0000;
+pub const PTHREAD_PRIORITY_NEEDS_UNBIND_FLAG: u32 = 0x0100_0000;
+pub const PTHREAD_PRIORITY_FLAGS_MASK: u32 = 0xff00_0000;
+pub const PTHREAD_PRIORITY_SCHED_PRI_MASK: u32 = 0x0000_ffff;
+pub const PTHREAD_PRIORITY_QOS_CLASS_MASK: u32 = 0x003f_ff00;
+pub const PTHREAD_PRIORITY_VALID_QOS_CLASS_MASK: u32 = 0x0000_3f00;
+pub const PTHREAD_PRIORITY_QOS_CLASS_SHIFT: u32 = 8;
+pub const PTHREAD_PRIORITY_PRIORITY_MASK: u32 = 0x0000_00ff;
+
+/// `bsdthread_create` start flags (bsd/sys/pthread_shims.h).
+pub const PTHREAD_START_CUSTOM: u32 = 0x0100_0000;
+pub const PTHREAD_START_SETSCHED: u32 = 0x0200_0000;
+pub const PTHREAD_START_QOSCLASS: u32 = 0x0800_0000;
+pub const PTHREAD_START_TSD_BASE_SET: u32 = 0x1000_0000;
+pub const PTHREAD_START_SUSPENDED: u32 = 0x2000_0000;
+pub const PTHREAD_START_QOSCLASS_MASK: u32 = 0x00ff_ffff;
+pub const PTHREAD_START_POLICY_BITSHIFT: u32 = 16;
+pub const PTHREAD_START_POLICY_MASK: u32 = 0xff;
+pub const PTHREAD_START_IMPORTANCE_MASK: u32 = 0xffff;
+
+/// Feature bits returned by `bsdthread_register`.
+pub const PTHREAD_FEATURE_DISPATCHFUNC: u32 = 0x01;
+pub const PTHREAD_FEATURE_FINEPRIO: u32 = 0x02;
+pub const PTHREAD_FEATURE_BSDTHREADCTL: u32 = 0x04;
+pub const PTHREAD_FEATURE_SETSELF: u32 = 0x08;
+pub const PTHREAD_FEATURE_QOS_MAINTENANCE: u32 = 0x10;
+pub const PTHREAD_FEATURE_KEVENT: u32 = 0x40;
+pub const PTHREAD_FEATURE_WORKLOOP: u32 = 0x80;
+pub const PTHREAD_FEATURE_COOPERATIVE_WORKQ: u32 = 0x100;
+pub const PTHREAD_FEATURE_QOS_DEFAULT: u32 = 0x4000_0000;
+pub const PTHREAD_FEATURE_SUPPORTED: u32 = PTHREAD_FEATURE_DISPATCHFUNC
+    | PTHREAD_FEATURE_FINEPRIO
+    | PTHREAD_FEATURE_BSDTHREADCTL
+    | PTHREAD_FEATURE_SETSELF
+    | PTHREAD_FEATURE_QOS_MAINTENANCE
+    | PTHREAD_FEATURE_KEVENT
+    | PTHREAD_FEATURE_WORKLOOP
+    | PTHREAD_FEATURE_COOPERATIVE_WORKQ
+    | PTHREAD_FEATURE_QOS_DEFAULT;
+
+/// `workq_kernreturn` operations (bsd/pthread/workqueue_syscalls.h).
+pub const WQOPS_THREAD_RETURN: u32 = 0x004;
+pub const WQOPS_QUEUE_NEWSPISUPP: u32 = 0x010;
+pub const WQOPS_QUEUE_REQTHREADS: u32 = 0x020;
+pub const WQOPS_QUEUE_REQTHREADS2: u32 = 0x030;
+pub const WQOPS_THREAD_KEVENT_RETURN: u32 = 0x040;
+pub const WQOPS_SET_EVENT_MANAGER_PRIORITY: u32 = 0x080;
+pub const WQOPS_THREAD_WORKLOOP_RETURN: u32 = 0x100;
+pub const WQOPS_SHOULD_NARROW: u32 = 0x200;
+pub const WQOPS_SETUP_DISPATCH: u32 = 0x400;
+
+/// Worker upcall flags returned to `_pthread_wqthread`.
+pub const WQ_FLAG_THREAD_PRIO_SCHED: u32 = 0x0000_8000;
+pub const WQ_FLAG_THREAD_PRIO_QOS: u32 = 0x0000_4000;
+pub const WQ_FLAG_THREAD_PRIO_MASK: u32 = 0x0000_0fff;
+pub const WQ_FLAG_THREAD_OVERCOMMIT: u32 = 0x0001_0000;
+pub const WQ_FLAG_THREAD_REUSE: u32 = 0x0002_0000;
+pub const WQ_FLAG_THREAD_NEWSPI: u32 = 0x0004_0000;
+pub const WQ_FLAG_THREAD_KEVENT: u32 = 0x0008_0000;
+pub const WQ_FLAG_THREAD_EVENT_MANAGER: u32 = 0x0010_0000;
+pub const WQ_FLAG_THREAD_TSD_BASE_SET: u32 = 0x0020_0000;
+pub const WQ_FLAG_THREAD_WORKLOOP: u32 = 0x0040_0000;
+pub const WQ_FLAG_THREAD_OUTSIDEQOS: u32 = 0x0080_0000;
+pub const WQ_FLAG_THREAD_COOPERATIVE: u32 = 0x0100_0000;
+
+/// Workqueue limits (bsd/pthread/workqueue_internal.h).
+pub const WORKQUEUE_MAXTHREADS: u32 = 512;
+pub const WORKQ_KEVENT_LIST_LEN: usize = 16;
+pub const WORKQ_KEVENT_DATA_SIZE: usize = 32 * 1024;
+pub const WORKQ_THREAD_QOS_MIN: u8 = THREAD_QOS_MAINTENANCE;
+pub const WORKQ_THREAD_QOS_MAX: u8 = THREAD_QOS_LAST;
+pub const WORKQ_THREAD_QOS_MANAGER: u8 = 8;
+pub const WORKQ_NUM_QOS_BUCKETS: usize = 6;
 
 /// Human-readable name for a `kern_return_t` value (for tracing only).
 pub fn kern_return_name(kr: u64) -> &'static str {
@@ -376,7 +656,12 @@ pub fn kern_return_name(kr: u64) -> &'static str {
         KERN_UREFS_OVERFLOW => "KERN_UREFS_OVERFLOW",
         KERN_INVALID_CAPABILITY => "KERN_INVALID_CAPABILITY",
         KERN_RIGHT_EXISTS => "KERN_RIGHT_EXISTS",
+        KERN_INVALID_POLICY => "KERN_INVALID_POLICY",
+        KERN_TERMINATED => "KERN_TERMINATED",
+        KERN_NOT_WAITING => "KERN_NOT_WAITING",
+        KERN_OPERATION_TIMED_OUT => "KERN_OPERATION_TIMED_OUT",
         KERN_NOT_SUPPORTED => "KERN_NOT_SUPPORTED",
+        KERN_DENIED => "KERN_DENIED",
         _ => "?",
     }
 }
@@ -417,6 +702,58 @@ pub const MAP_JIT: u64 = 0x0800;
 pub const MAP_ANON: u64 = 0x1000;
 pub const MAP_ANONYMOUS: u64 = MAP_ANON;
 
+/// `msync` flags (`bsd/sys/mman.h`).
+pub const MS_ASYNC: u64 = 0x0001;
+pub const MS_INVALIDATE: u64 = 0x0002;
+pub const MS_SYNC: u64 = 0x0010;
+pub const MS_KILLPAGES: u64 = 0x0004;
+pub const MS_DEACTIVATE: u64 = 0x0008;
+
+// ---------------------------------------------------------------------------
+// ioctl / poll / select / socket ABI facts (Darwin arm64)
+// ---------------------------------------------------------------------------
+
+/// `_IOR('f', 127, int)`.
+pub const FIONREAD: u64 = 0x4004_667f;
+/// `_IOW('f', 126, int)`.
+pub const FIONBIO: u64 = 0x8004_667e;
+/// `_IO('f', 1)`.
+pub const FIOCLEX: u64 = 0x2000_6601;
+/// `_IO('f', 2)`.
+pub const FIONCLEX: u64 = 0x2000_6602;
+
+/// `FD_SETSIZE` on Darwin (1024); an `fd_set` is 32 `i32` words (128 bytes).
+pub const FD_SETSIZE: usize = 1024;
+pub const FD_SET_WORDS: usize = FD_SETSIZE / 32;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLPRI: i16 = 0x0002;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+pub const POLLRDNORM: i16 = 0x0040;
+pub const POLLRDBAND: i16 = 0x0080;
+pub const POLLWRBAND: i16 = 0x0100;
+
+pub const AF_UNIX: i32 = 1;
+pub const SOCK_STREAM: i32 = 1;
+pub const SOCK_DGRAM: i32 = 2;
+
+pub const SOL_SOCKET: i32 = 0xffff;
+pub const SO_SNDBUF: i32 = 0x1001;
+pub const SO_RCVBUF: i32 = 0x1002;
+pub const SO_SNDTIMEO: i32 = 0x1005;
+pub const SO_RCVTIMEO: i32 = 0x1006;
+pub const SO_ERROR: i32 = 0x1007;
+pub const SO_TYPE: i32 = 0x1008;
+pub const SO_NOSIGPIPE: i32 = 0x1022;
+pub const SO_LINGER: i32 = 0x0080;
+
+pub const SHUT_RD: i32 = 0;
+pub const SHUT_WR: i32 = 1;
+pub const SHUT_RDWR: i32 = 2;
+
 // ---------------------------------------------------------------------------
 // Mach ports / rights
 // ---------------------------------------------------------------------------
@@ -437,6 +774,7 @@ pub const MACH_PORT_TYPE_RECEIVE: u32 = 1 << 17;
 pub const MACH_PORT_TYPE_SEND_ONCE: u32 = 1 << 18;
 pub const MACH_PORT_TYPE_PORT_SET: u32 = 1 << 19;
 pub const MACH_PORT_TYPE_DEAD_NAME: u32 = 1 << 20;
+pub const MACH_PORT_TYPE_DNREQUEST: u32 = 0x8000_0000;
 pub const MACH_PORT_TYPE_SEND_RECEIVE: u32 = MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_RECEIVE;
 
 pub const MACH_PORT_QLIMIT_ZERO: u32 = 0;
@@ -567,6 +905,7 @@ pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 17;
 pub const SIGABRT: u32 = 6;
 pub const SIGSEGV: u32 = 11;
+pub const SIGXFSZ: u32 = 25;
 
 pub const SIG_BLOCK: u64 = 1;
 pub const SIG_UNBLOCK: u64 = 2;
@@ -731,3 +1070,222 @@ pub const KERN_OSREVISION_VALUE: i32 = 199506;
 /// Default main-thread stack top (`kern.usrstack64`). The M2 runtime overrides
 /// `Kernel::usrstack` when it lays out the real main stack.
 pub const DEFAULT_USRSTACK: u64 = 0x0000_0001_6FE0_0000;
+
+// ---------------------------------------------------------------------------
+// Synchronisation primitives (synchronisation / ulock / psynch ABI)
+// ---------------------------------------------------------------------------
+
+/// `EDOM` (ulock opcode mismatch).
+pub const EDOM: u64 = 33;
+/// `ESTALE` (workloop debounce mismatch).
+pub const ESTALE: u64 = 70;
+/// `EOWNERDEAD` (dead owner port).
+pub const EOWNERDEAD: u64 = 105;
+
+/// `KERN_NOT_WAITING` (semaphore wakeup found no waiter).
+pub const KERN_NOT_WAITING: u64 = 48;
+/// `KERN_OPERATION_TIMED_OUT` (timeout / non-blocking would-block status).
+pub const KERN_OPERATION_TIMED_OUT: u64 = 49;
+
+// BSD syscall numbers: psynch (bsd/kern/syscalls.master 297..312).
+pub const SYS_PSYNCH_RW_LONGRDLOCK: u16 = 297;
+pub const SYS_PSYNCH_RW_YIELDWRLOCK: u16 = 298;
+pub const SYS_PSYNCH_RW_DOWNGRADE: u16 = 299;
+pub const SYS_PSYNCH_RW_UPGRADE: u16 = 300;
+pub const SYS_PSYNCH_MUTEXWAIT: u16 = 301;
+pub const SYS_PSYNCH_MUTEXDROP: u16 = 302;
+pub const SYS_PSYNCH_CVBROAD: u16 = 303;
+pub const SYS_PSYNCH_CVSIGNAL: u16 = 304;
+pub const SYS_PSYNCH_CVWAIT: u16 = 305;
+pub const SYS_PSYNCH_RW_RDLOCK: u16 = 306;
+pub const SYS_PSYNCH_RW_WRLOCK: u16 = 307;
+pub const SYS_PSYNCH_RW_UNLOCK: u16 = 308;
+pub const SYS_PSYNCH_RW_UNLOCK2: u16 = 309;
+pub const SYS_PSYNCH_CVCLRPREPOST: u16 = 312;
+
+// BSD syscall numbers: kqueue / kevent / ulock / eventlink.
+pub const SYS_KQUEUE: u16 = 362;
+pub const SYS_KEVENT: u16 = 363;
+pub const SYS_KEVENT64: u16 = 369;
+pub const SYS_KEVENT_QOS: u16 = 374;
+pub const SYS_KEVENT_ID: u16 = 375;
+pub const SYS_GUARDED_KQUEUE_NP: u16 = 443;
+pub const SYS_MACH_EVENTLINK_SIGNAL: u16 = 496;
+pub const SYS_MACH_EVENTLINK_WAIT_UNTIL: u16 = 497;
+pub const SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL: u16 = 498;
+pub const SYS_ULOCK_WAIT: u16 = 515;
+pub const SYS_ULOCK_WAKE: u16 = 516;
+pub const SYS_KQUEUE_WORKLOOP_CTL: u16 = 530;
+pub const SYS_ULOCK_WAIT2: u16 = 544;
+
+// ulock (bsd/sys/ulock.h)
+pub const UL_COMPARE_AND_WAIT: u32 = 1;
+pub const UL_UNFAIR_LOCK: u32 = 2;
+pub const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
+pub const UL_UNFAIR_LOCK64_SHARED: u32 = 4;
+pub const UL_COMPARE_AND_WAIT64: u32 = 5;
+pub const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
+pub const UL_OPCODE_MASK: u32 = 0x0000_00ff;
+pub const UL_FLAGS_MASK: u32 = 0xffff_ff00;
+pub const ULF_WAKE_ALL: u32 = 0x0000_0100;
+pub const ULF_WAKE_THREAD: u32 = 0x0000_0200;
+pub const ULF_WAKE_ALLOW_NON_OWNER: u32 = 0x0000_0400;
+pub const ULF_WAIT_WORKQ_DATA_CONTENTION: u32 = 0x0001_0000;
+pub const ULF_WAIT_CANCEL_POINT: u32 = 0x0002_0000;
+pub const ULF_WAIT_ADAPTIVE_SPIN: u32 = 0x0004_0000;
+pub const ULF_NO_ERRNO: u32 = 0x0100_0000;
+pub const ULF_DEADLINE: u32 = 0x0200_0000;
+pub const ULF_WAIT_MASK: u32 = ULF_NO_ERRNO
+    | ULF_DEADLINE
+    | ULF_WAIT_WORKQ_DATA_CONTENTION
+    | ULF_WAIT_CANCEL_POINT
+    | ULF_WAIT_ADAPTIVE_SPIN;
+pub const ULF_WAKE_MASK: u32 =
+    ULF_NO_ERRNO | ULF_WAKE_ALL | ULF_WAKE_THREAD | ULF_WAKE_ALLOW_NON_OWNER;
+
+// kqueue filters (bsd/sys/event.h, bsd/sys/event_private.h)
+pub const EVFILT_READ: i16 = -1;
+pub const EVFILT_WRITE: i16 = -2;
+pub const EVFILT_AIO: i16 = -3;
+pub const EVFILT_VNODE: i16 = -4;
+pub const EVFILT_PROC: i16 = -5;
+pub const EVFILT_SIGNAL: i16 = -6;
+pub const EVFILT_TIMER: i16 = -7;
+pub const EVFILT_MACHPORT: i16 = -8;
+pub const EVFILT_FS: i16 = -9;
+pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_VM: i16 = -12;
+pub const EVFILT_SOCK: i16 = -13;
+pub const EVFILT_MEMORYSTATUS: i16 = -14;
+pub const EVFILT_EXCEPT: i16 = -15;
+pub const EVFILT_NW_CHANNEL: i16 = -16;
+pub const EVFILT_WORKLOOP: i16 = -17;
+pub const EVFILT_SYSCOUNT: i16 = 18;
+
+// kevent flags
+pub const EV_ADD: u16 = 0x0001;
+pub const EV_DELETE: u16 = 0x0002;
+pub const EV_ENABLE: u16 = 0x0004;
+pub const EV_DISABLE: u16 = 0x0008;
+pub const EV_ONESHOT: u16 = 0x0010;
+pub const EV_CLEAR: u16 = 0x0020;
+pub const EV_RECEIPT: u16 = 0x0040;
+pub const EV_DISPATCH: u16 = 0x0080;
+pub const EV_UDATA_SPECIFIC: u16 = 0x0100;
+pub const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+pub const EV_VANISHED: u16 = 0x0200;
+pub const EV_SYSFLAGS: u16 = 0xF000;
+pub const EV_FLAG0: u16 = 0x1000;
+pub const EV_FLAG1: u16 = 0x2000;
+pub const EV_ERROR: u16 = 0x4000;
+pub const EV_EOF: u16 = 0x8000;
+
+// kevent syscall flags (bsd/sys/event.h / event_private.h)
+pub const KEVENT_FLAG_NONE: u32 = 0x000000;
+pub const KEVENT_FLAG_IMMEDIATE: u32 = 0x000001;
+pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x000002;
+pub const KEVENT_FLAG_STACK_DATA: u32 = 0x000008;
+pub const KEVENT_FLAG_WORKQ: u32 = 0x000020;
+pub const KEVENT_FLAG_WORKLOOP: u32 = 0x000400;
+pub const KEVENT_FLAG_PARKING: u32 = 0x000800;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x020000;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: u32 = 0x040000;
+pub const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
+    | KEVENT_FLAG_ERROR_EVENTS
+    | KEVENT_FLAG_STACK_DATA
+    | KEVENT_FLAG_WORKQ
+    | KEVENT_FLAG_WORKLOOP
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
+pub const KEVENT_ID_FLAG_USER: u32 =
+    KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
+
+// filter-specific fflags
+pub const NOTE_LOWAT: u32 = 0x0000_0001;
+pub const NOTE_OOB: u32 = 0x0000_0002;
+pub const NOTE_DELETE: u32 = 0x0000_0001;
+pub const NOTE_WRITE: u32 = 0x0000_0002;
+pub const NOTE_EXTEND: u32 = 0x0000_0004;
+pub const NOTE_ATTRIB: u32 = 0x0000_0008;
+pub const NOTE_LINK: u32 = 0x0000_0010;
+pub const NOTE_RENAME: u32 = 0x0000_0020;
+pub const NOTE_REVOKE: u32 = 0x0000_0040;
+pub const NOTE_NONE: u32 = 0x0000_0080;
+pub const NOTE_FUNLOCK: u32 = 0x0000_0100;
+pub const NOTE_LEASE_DOWNGRADE: u32 = 0x0000_0200;
+pub const NOTE_LEASE_RELEASE: u32 = 0x0000_0400;
+
+pub const NOTE_SECONDS: u32 = 0x0000_0001;
+pub const NOTE_USECONDS: u32 = 0x0000_0002;
+pub const NOTE_NSECONDS: u32 = 0x0000_0004;
+pub const NOTE_ABSOLUTE: u32 = 0x0000_0008;
+pub const NOTE_LEEWAY: u32 = 0x0000_0010;
+pub const NOTE_CRITICAL: u32 = 0x0000_0020;
+pub const NOTE_BACKGROUND: u32 = 0x0000_0040;
+pub const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x0000_0080;
+pub const NOTE_MACHTIME: u32 = 0x0000_0100;
+
+pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+pub const NOTE_FFNOP: u32 = 0x0000_0000;
+pub const NOTE_FFAND: u32 = 0x4000_0000;
+pub const NOTE_FFOR: u32 = 0x8000_0000;
+pub const NOTE_FFCOPY: u32 = 0xc000_0000;
+pub const NOTE_FFCTRLMASK: u32 = 0xc000_0000;
+pub const NOTE_FFLAGSMASK: u32 = 0x00ff_ffff;
+
+pub const NOTE_EXIT: u32 = 0x8000_0000;
+pub const NOTE_FORK: u32 = 0x4000_0000;
+pub const NOTE_EXEC: u32 = 0x2000_0000;
+pub const NOTE_SIGNAL: u32 = 0x0800_0000;
+pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
+pub const NOTE_EXIT_DETAIL: u32 = 0x0200_0000;
+pub const NOTE_REAP: u32 = 0x1000_0000;
+pub const NOTE_PDATAMASK: u32 = 0x000f_ffff;
+pub const NOTE_PCTRLMASK: u32 = !NOTE_PDATAMASK;
+pub const NOTE_TRACK: u32 = 0x0000_0001;
+pub const NOTE_TRACKERR: u32 = 0x0000_0002;
+pub const NOTE_CHILD: u32 = 0x0000_0004;
+
+pub const NOTE_VM_PRESSURE: u32 = 0x8000_0000;
+pub const NOTE_VM_PRESSURE_TERMINATE: u32 = 0x4000_0000;
+pub const NOTE_VM_PRESSURE_SUDDEN_TERMINATE: u32 = 0x2000_0000;
+pub const NOTE_VM_ERROR: u32 = 0x1000_0000;
+
+pub const NOTE_MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x0000_0001;
+pub const NOTE_MEMORYSTATUS_PRESSURE_WARN: u32 = 0x0000_0002;
+pub const NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x0000_0004;
+pub const NOTE_MEMORYSTATUS_LOW_SWAP: u32 = 0x0000_0008;
+pub const NOTE_MEMORYSTATUS_PROC_LIMIT_WARN: u32 = 0x0000_0010;
+pub const NOTE_MEMORYSTATUS_PROC_LIMIT_CRITICAL: u32 = 0x0000_0020;
+
+// workloop filter (bsd/sys/event_private.h)
+pub const KQ_WORKLOOP_CREATE: u32 = 0x01;
+pub const KQ_WORKLOOP_DESTROY: u32 = 0x02;
+pub const KQ_WORKLOOP_CREATE_SCHED_PRI: i32 = 0x01;
+pub const KQ_WORKLOOP_CREATE_SCHED_POL: i32 = 0x02;
+pub const KQ_WORKLOOP_CREATE_CPU_PERCENT: i32 = 0x04;
+pub const KQ_WORKLOOP_CREATE_WORK_INTERVAL: i32 = 0x08;
+pub const KQ_WORKLOOP_CREATE_WITH_BOUND_THREAD: i32 = 0x10;
+pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
+pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
+pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
+pub const NOTE_WL_UPDATE_QOS: u32 = 0x0000_0010;
+pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0020;
+pub const NOTE_WL_DISCOVER_OWNER: u32 = 0x0000_0080;
+pub const NOTE_WL_IGNORE_ESTALE: u32 = 0x0000_0100;
+pub const NOTE_WL_SYNC_IPC: u32 = 0x8000_0000;
+pub const NOTE_WL_COMMANDS_MASK: u32 = 0x8000_000f;
+pub const NOTE_WL_UPDATES_MASK: u32 = 0x0000_01f0;
+pub const EV_EXTIDX_WL_LANE: usize = 0;
+pub const EV_EXTIDX_WL_ADDR: usize = 1;
+pub const EV_EXTIDX_WL_MASK: usize = 2;
+pub const EV_EXTIDX_WL_VALUE: usize = 3;
+
+// Mach eventlink (osfmk/mach/mach_eventlink_types.h)
+pub const EVENTLINK_SIGNAL_COUNT_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+pub const EVENTLINK_SIGNAL_ERROR_SHIFT: u32 = 56;
+pub const MELC_OPTION_NONE: u32 = 0;
+pub const MELA_OPTION_NONE: u32 = 0;
+pub const MELSW_OPTION_NONE: u32 = 0;
+pub const MELSW_OPTION_NO_WAIT: u32 = 0x1;
+pub const KERN_CLOCK_MACH_ABSOLUTE_TIME: u32 = 1;

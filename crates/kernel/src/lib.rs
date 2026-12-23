@@ -37,40 +37,67 @@
 //! `mach_wait_until` deadlines all use those ticks.
 
 pub mod abi;
+pub mod bootstrap;
 pub mod identity;
 pub mod limits;
 pub mod memory;
 mod names;
 mod ports;
 mod rng;
-mod signals;
+pub mod signals;
+pub mod sync;
 pub mod syscalls;
+#[cfg(test)]
+mod signal_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_launchd_sysctls;
 #[cfg(test)]
+mod tests_ipc;
+#[cfg(test)]
 mod tests_sysctlcs;
+#[cfg(test)]
+mod tests_threads;
+#[cfg(test)]
+mod tests_fsgaps;
 mod thread;
 pub mod timebase;
+mod thread_mig;
+mod thread_syscalls;
+mod threads;
+mod workqueue;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use macsandbox_loader::MachO;
+use macsandbox_policy::{DenialLog, Policy};
 
 pub use crate::abi::{
     EACCES, EBADF, EFAULT, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS,
     ENOTSUP, EPERM, EPIPE, ERANGE, EROFS, ESRCH, ETIMEDOUT, SYS_EXIT, SYS_MMAP, SYS_MPROTECT,
     SYS_MUNMAP, SYS_READ, SYS_WRITE,
 };
+pub use crate::bootstrap::BootstrapRegistry;
 pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{GuestMemory, MemoryError};
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
-pub use crate::signals::{SigAction, SigAltStack, SignalState};
+pub use crate::signals::{
+    ExceptionPort, ExceptionPorts, InterruptDecision, NeonState, SigAction, SigAltStack, SigInfo,
+    SignalDeliveryInfo, SignalOutcome, SignalState, SignalTarget,
+};
 pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
+pub use crate::threads::{
+    ArmThreadState64, PthreadRegistrationInfo, ThreadOrigin, ThreadRecord, ThreadRunState,
+    ThreadTable,
+};
+pub use crate::workqueue::{
+    KEVENT_QOS_S_SIZE, WQ_KEVENT_LIST_BYTES, WorkqKeventReturn, WorkqRequest, WorkqReturnOutcome,
+    WorkqWorker, WorkqWorkerKind, WorkqWorkerState, Workqueue, kevent_upcall_addresses,
+};
 pub use macsandbox_vfs::{Vfs, VfsError};
 
 pub(crate) use timebase::TIME_BASE_OFFSET_NS;
@@ -143,16 +170,34 @@ pub struct Kernel {
     // -- shared per-process state (future runtime threads/signals/VFS) --
     /// Current thread state: TSD base, thread id, pthread registration.
     pub thread: ThreadState,
+    /// All thread records (main, pthreads, Mach threads, workqueue workers).
+    pub threads: ThreadTable,
+    /// Per-task workqueue engine state (libdispatch).
+    pub workqueue: Workqueue,
     /// Signal actions, blocked mask, pending bits, alternate stack.
     pub signals: SignalState,
     /// Synthetic Mach port names handed out to the guest.
     pub ports: PortTable,
+    /// Mach bootstrap name-service registry (bootstrap_register/look_up/
+    /// check_in and MIG dispatch shapes, per user/session scope).
+    pub bootstrap: BootstrapRegistry,
+    /// IOKit registry and MIG service (IOKit user clients and registry calls).
+    pub iokit: macsandbox_iokit::Iokit,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
+    /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
+    /// semaphores, eventlinks, timers, kqueues).
+    pub(crate) sync: sync::SyncState,
     /// Optional host-backed read-only VFS. Descriptors 0/1/2 stay console;
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
     pub vfs: Option<Vfs>,
+    /// Sandbox capability rules. Network-capable syscalls are refused with
+    /// `EPERM` while `policy.network` is false; the attached VFS mounts
+    /// `policy.shared_folders` read-only at `/Volumes/Shared/<name>`.
+    pub policy: Policy,
+    /// Bounded audit log of actions refused by the sandbox policy.
+    denials: DenialLog,
     /// Base of the pre-mapped dyld shared cache region reported by
     /// `shared_region_check_np` (294), or `None` when no shared region is
     /// attached.
@@ -209,10 +254,17 @@ impl Kernel {
             cs_flags: abi::DEFAULT_CS_FLAGS,
             identity: IdentityState::new(),
             thread: ThreadState::default(),
+            threads: ThreadTable::new(1000),
+            workqueue: Workqueue::new(),
             signals: SignalState::default(),
             ports: PortTable::new(),
+            bootstrap: BootstrapRegistry::new(),
+            iokit: macsandbox_iokit::Iokit::new(),
             limits: limits::default_limits(),
+            sync: sync::SyncState::new(),
             vfs: None,
+            policy: Policy::standard(),
+            denials: DenialLog::default(),
             shared_region_base: None,
             shared_region_size: None,
             special_ports: BTreeMap::new(),
@@ -233,6 +285,7 @@ impl Kernel {
         self.pid = pid;
         self.ppid = ppid;
         self.pgid = pid;
+        self.threads.update_task_pid(pid);
         let path = exec_path.into();
         self.process_name = path
             .rsplit('/')
@@ -244,21 +297,69 @@ impl Kernel {
     }
 
     /// Attaches a host-backed read-only VFS; file syscalls then serve guest
-    /// paths from it via descriptors 3 and up.
-    pub fn attach_vfs(&mut self, vfs: Vfs) {
+    /// paths from it via descriptors 3 and up. Any shared folders already in
+    /// [`Self::policy`] are mounted into the VFS at `/Volumes/Shared/<name>`.
+    pub fn attach_vfs(&mut self, mut vfs: Vfs) {
+        vfs.mount_policy_shares(&self.policy);
         self.vfs = Some(vfs);
     }
 
     /// Creates a kernel with `vfs` already attached.
     pub fn with_vfs(vfs: Vfs) -> Self {
         let mut kernel = Self::new();
-        kernel.vfs = Some(vfs);
+        kernel.attach_vfs(vfs);
         kernel
+    }
+
+    /// Replaces the sandbox policy and remounts shared folders if a VFS is
+    /// already attached.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+        if let Some(vfs) = &mut self.vfs {
+            vfs.mount_policy_shares(&self.policy);
+        }
+    }
+
+    /// Creates a kernel with `policy` already installed.
+    pub fn with_policy(policy: Policy) -> Self {
+        let mut kernel = Self::new();
+        kernel.set_policy(policy);
+        kernel
+    }
+
+    /// Creates a kernel with `vfs` attached and `policy` installed (shared
+    /// folders in the policy are mounted into the VFS).
+    pub fn with_vfs_and_policy(vfs: Vfs, policy: Policy) -> Self {
+        let mut kernel = Self::new();
+        kernel.set_policy(policy);
+        kernel.attach_vfs(vfs);
+        kernel
+    }
+
+    /// Audit log of refusals recorded by the policy gate (newest first).
+    pub fn denials(&self) -> &DenialLog {
+        &self.denials
+    }
+
+    /// Records a policy refusal in the audit log (used by the network gate
+    /// here and available to future VFS/host integrations).
+    pub(crate) fn record_denial(
+        &mut self,
+        capability: Option<macsandbox_policy::Capability>,
+        reason: impl Into<String>,
+    ) {
+        self.denials.record(capability, reason);
     }
 
     /// Current guest working directory in the attached VFS, if any.
     pub fn getcwd(&self) -> Option<&str> {
         self.vfs.as_ref().map(|vfs| vfs.getcwd())
+    }
+
+    /// Bootstrap namespace scope for the synthetic process (current uid,
+    /// session 0 until sessions are modelled).
+    pub fn bootstrap_scope(&self) -> bootstrap::BootstrapScope {
+        bootstrap::BootstrapScope::new(self.uid, 0)
     }
 
     /// Maps every segment of a Mach-O image into guest memory.
