@@ -3,6 +3,18 @@
 macsandbox is at an early stage. This file lists what does not work yet and
 what to expect when trying real macOS software.
 
+## Security and memory isolation
+
+- **Not safe for untrusted software yet.** Guest memory is still identity-mapped
+  and a complete guest-only page table (R/W/X permissions on every JIT
+  load/store/fetch/exclusive, kernel copy, and fallback instruction) is not
+  enforced/audited yet. Without that, untrusted guest code can potentially
+  read/write host memory or crash the emulator.
+- Misaligned LSE atomics currently fault; Apple Silicon (FEAT_LSE2) allows
+  unaligned atomics within a 16-byte block where it is supported.
+- `read_bytes_mut` and similar current helpers do not yet reflect page
+  protection (read-only/PROT_NONE pages).
+
 ## Platform and host
 
 - **Windows x86-64 only** for now. The JIT backend and host atomics target

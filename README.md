@@ -13,6 +13,12 @@ download the IPSW from Apple with your consent).
 > basic command-line tools run (`/bin/ls`, `/bin/date`, `zsh -c ...`), but this
 > is not yet a usable macOS desktop. See [Known issues](#known-issues) and
 > [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the current gaps.
+>
+> **Security warning:** guest memory isolation is not yet complete/audited —
+> the JIT and some kernel paths do not yet enforce a full guest-only page
+> table with R/W/X permissions. Do **not** run untrusted macOS binaries with
+> it yet; treat it as a research prototype until the memory-isolation audit
+> lands.
 
 ## What works today
 

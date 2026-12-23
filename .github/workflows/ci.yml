@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Repository hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: No internal docs, references or Apple binaries tracked
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad="$(git ls-files | grep -E '^(docs/|storage/|target/)|(^|/)ref/|\.(ipsw|dmg|dylib|dll|exe|lib|pdb|o|obj)$' || true)"
+          if [ -n "$bad" ]; then
+            echo "Unexpected tracked files (internal docs/references/Apple binaries):"
+            echo "$bad"
+            exit 1
+          fi
+          test -f README.md
+          test -f KNOWN_ISSUES.md
+          test -f third_party/dynarmic/LICENSE.txt
+
+  windows:
+    name: Windows x86-64 build and tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-stable
+
+      - name: Cache Boost headers
+        id: boost-cache
+        uses: actions/cache@v4
+        with:
+          path: target/work/boost
+          key: boost-1.86.0-headers-v1
+
+      - name: Fetch Boost headers
+        if: steps.boost-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/work/boost | Out-Null
+          curl.exe -fsSL -o target/work/boost.tar.bz2 https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2
+          tar.exe -xjf target/work/boost.tar.bz2 -C target/work/boost --strip-components=1 boost_1_86_0/boost
+          Remove-Item target/work/boost.tar.bz2
+          if (-not (Test-Path target/work/boost/boost/version.hpp)) { throw "Boost headers were not extracted" }
+
+      - name: Configure Dynarmic (vendored source)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $ninja = Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
+          if (-not (Test-Path $ninja)) { $ninja = "ninja" }
+          $boost = (Resolve-Path target/work/boost).Path
+          cmake -S third_party/dynarmic -B target/work/dynarmic-eden-build -G Ninja `
+            "-DCMAKE_MAKE_PROGRAM=$ninja" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DDYNARMIC_TESTS=OFF `
+            -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON `
+            -DDYNARMIC_FRONTENDS=A64 `
+            -DDYNARMIC_WARNINGS_AS_ERRORS=OFF `
+            -DDYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF `
+            -DBoost_NO_BOOST_CMAKE=ON -DBoost_NO_SYSTEM_PATHS=ON `
+            "-DBOOST_ROOT=$boost" "-DBoost_INCLUDE_DIR=$boost"
+
+      - name: Build Dynarmic
+        shell: pwsh
+        run: cmake --build target/work/dynarmic-eden-build --parallel
+
+      - name: Run tests
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Clippy (core crates)
+        shell: pwsh
+        run: cargo clippy -p macsandbox-arch -p macsandbox-kernel -p macsandbox-vfs -p macsandbox-runtime --all-targets --locked -- -D warnings
