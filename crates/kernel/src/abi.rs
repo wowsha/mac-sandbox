@@ -150,6 +150,13 @@ pub const SYS_FLISTXATTR: u16 = 241;
 pub const SYS_READLINKAT: u16 = 473;
 pub const SYS_BSDTHREAD_CTL: u16 = 478;
 pub const SYS_THREAD_SELFUSAGE: u16 = 482;
+pub const SYS_THREAD_SELFCOUNTS: u16 = 186;
+pub const SYS_PTHREAD_MARKCANCEL: u16 = 332;
+pub const SYS_PTHREAD_CANCELED: u16 = 333;
+pub const SYS_BSDTHREAD_CREATE: u16 = 360;
+pub const SYS_BSDTHREAD_TERMINATE: u16 = 361;
+pub const SYS_WORKQ_OPEN: u16 = 367;
+pub const SYS_WORKQ_KERNRETURN: u16 = 368;
 pub const SYS_GETENTROPY: u16 = 500;
 pub const SYS_TERMINATE_WITH_PAYLOAD: u16 = 520;
 pub const SYS_ABORT_WITH_PAYLOAD: u16 = 521;
@@ -400,7 +407,135 @@ pub const KERN_INVALID_VALUE: u64 = 18;
 pub const KERN_UREFS_OVERFLOW: u64 = 19;
 pub const KERN_INVALID_CAPABILITY: u64 = 20;
 pub const KERN_RIGHT_EXISTS: u64 = 21;
+pub const KERN_INVALID_POLICY: u64 = 28;
+pub const KERN_TERMINATED: u64 = 37;
 pub const KERN_NOT_SUPPORTED: u64 = 46;
+pub const KERN_DENIED: u64 = 53;
+
+/// `thread_policy_set/get` flavor numbers (mach/thread_policy.h).
+pub const THREAD_STANDARD_POLICY: u32 = 1;
+pub const THREAD_EXTENDED_POLICY: u32 = 1;
+pub const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+pub const THREAD_PRECEDENCE_POLICY: u32 = 3;
+pub const THREAD_AFFINITY_POLICY: u32 = 4;
+pub const THREAD_BACKGROUND_POLICY: u32 = 5;
+pub const THREAD_POLICY_STATE: u32 = 6;
+pub const THREAD_LATENCY_QOS_POLICY: u32 = 7;
+pub const THREAD_THROUGHPUT_QOS_POLICY: u32 = 8;
+pub const THREAD_QOS_POLICY: u32 = 9;
+pub const THREAD_TIME_CONSTRAINT_WITH_PRIORITY_POLICY: u32 = 10;
+pub const THREAD_REQUESTED_STATE_POLICY: u32 = 11;
+
+pub const POLICY_TIMESHARE: i32 = 1;
+pub const POLICY_RR: i32 = 2;
+pub const POLICY_FIFO: i32 = 4;
+
+/// Thread QoS tiers (mach/thread_policy_private.h).
+pub const THREAD_QOS_UNSPECIFIED: u8 = 0;
+pub const THREAD_QOS_MAINTENANCE: u8 = 1;
+pub const THREAD_QOS_BACKGROUND: u8 = 2;
+pub const THREAD_QOS_UTILITY: u8 = 3;
+pub const THREAD_QOS_LEGACY: u8 = 4;
+pub const THREAD_QOS_USER_INITIATED: u8 = 5;
+pub const THREAD_QOS_USER_INTERACTIVE: u8 = 6;
+pub const THREAD_QOS_LAST: u8 = 7;
+pub const THREAD_QOS_MIN_TIER_IMPORTANCE: i32 = -15;
+
+/// `thread_info` flavors (mach/thread_info.h).
+pub const THREAD_BASIC_INFO: u32 = 3;
+pub const THREAD_IDENTIFIER_INFO: u32 = 4;
+pub const THREAD_EXTENDED_INFO: u32 = 5;
+pub const THREAD_DEBUG_INFO_INTERNAL: u32 = 6;
+pub const THREAD_SCHED_TIMESHARE_INFO: u32 = 10;
+pub const THREAD_SCHED_RR_INFO: u32 = 11;
+pub const THREAD_SCHED_FIFO_INFO: u32 = 12;
+
+/// ARM thread state flavors (mach/arm/thread_status.h).
+pub const ARM_THREAD_STATE: u32 = 1;
+pub const ARM_EXCEPTION_STATE: u32 = 3;
+pub const ARM_THREAD_STATE64: u32 = 6;
+pub const ARM_EXCEPTION_STATE64: u32 = 7;
+pub const ARM_DEBUG_STATE64: u32 = 15;
+pub const ARM_NEON_STATE64: u32 = 17;
+
+/// `pthread_priority_t` encoding (bsd/pthread/priority_private.h).
+pub const PTHREAD_PRIORITY_OVERCOMMIT_FLAG: u32 = 0x8000_0000;
+pub const PTHREAD_PRIORITY_SCHED_PRI_FLAG: u32 = 0x2000_0000;
+pub const PTHREAD_PRIORITY_COOPERATIVE_FLAG: u32 = 0x0800_0000;
+pub const PTHREAD_PRIORITY_FALLBACK_FLAG: u32 = 0x0400_0000;
+pub const PTHREAD_PRIORITY_EVENT_MANAGER_FLAG: u32 = 0x0200_0000;
+pub const PTHREAD_PRIORITY_NEEDS_UNBIND_FLAG: u32 = 0x0100_0000;
+pub const PTHREAD_PRIORITY_FLAGS_MASK: u32 = 0xff00_0000;
+pub const PTHREAD_PRIORITY_SCHED_PRI_MASK: u32 = 0x0000_ffff;
+pub const PTHREAD_PRIORITY_QOS_CLASS_MASK: u32 = 0x003f_ff00;
+pub const PTHREAD_PRIORITY_VALID_QOS_CLASS_MASK: u32 = 0x0000_3f00;
+pub const PTHREAD_PRIORITY_QOS_CLASS_SHIFT: u32 = 8;
+pub const PTHREAD_PRIORITY_PRIORITY_MASK: u32 = 0x0000_00ff;
+
+/// `bsdthread_create` start flags (bsd/sys/pthread_shims.h).
+pub const PTHREAD_START_CUSTOM: u32 = 0x0100_0000;
+pub const PTHREAD_START_SETSCHED: u32 = 0x0200_0000;
+pub const PTHREAD_START_QOSCLASS: u32 = 0x0800_0000;
+pub const PTHREAD_START_TSD_BASE_SET: u32 = 0x1000_0000;
+pub const PTHREAD_START_SUSPENDED: u32 = 0x2000_0000;
+pub const PTHREAD_START_QOSCLASS_MASK: u32 = 0x00ff_ffff;
+pub const PTHREAD_START_POLICY_BITSHIFT: u32 = 16;
+pub const PTHREAD_START_POLICY_MASK: u32 = 0xff;
+pub const PTHREAD_START_IMPORTANCE_MASK: u32 = 0xffff;
+
+/// Feature bits returned by `bsdthread_register`.
+pub const PTHREAD_FEATURE_DISPATCHFUNC: u32 = 0x01;
+pub const PTHREAD_FEATURE_FINEPRIO: u32 = 0x02;
+pub const PTHREAD_FEATURE_BSDTHREADCTL: u32 = 0x04;
+pub const PTHREAD_FEATURE_SETSELF: u32 = 0x08;
+pub const PTHREAD_FEATURE_QOS_MAINTENANCE: u32 = 0x10;
+pub const PTHREAD_FEATURE_KEVENT: u32 = 0x40;
+pub const PTHREAD_FEATURE_WORKLOOP: u32 = 0x80;
+pub const PTHREAD_FEATURE_COOPERATIVE_WORKQ: u32 = 0x100;
+pub const PTHREAD_FEATURE_QOS_DEFAULT: u32 = 0x4000_0000;
+pub const PTHREAD_FEATURE_SUPPORTED: u32 = PTHREAD_FEATURE_DISPATCHFUNC
+    | PTHREAD_FEATURE_FINEPRIO
+    | PTHREAD_FEATURE_BSDTHREADCTL
+    | PTHREAD_FEATURE_SETSELF
+    | PTHREAD_FEATURE_QOS_MAINTENANCE
+    | PTHREAD_FEATURE_KEVENT
+    | PTHREAD_FEATURE_WORKLOOP
+    | PTHREAD_FEATURE_COOPERATIVE_WORKQ
+    | PTHREAD_FEATURE_QOS_DEFAULT;
+
+/// `workq_kernreturn` operations (bsd/pthread/workqueue_syscalls.h).
+pub const WQOPS_THREAD_RETURN: u32 = 0x004;
+pub const WQOPS_QUEUE_NEWSPISUPP: u32 = 0x010;
+pub const WQOPS_QUEUE_REQTHREADS: u32 = 0x020;
+pub const WQOPS_QUEUE_REQTHREADS2: u32 = 0x030;
+pub const WQOPS_THREAD_KEVENT_RETURN: u32 = 0x040;
+pub const WQOPS_SET_EVENT_MANAGER_PRIORITY: u32 = 0x080;
+pub const WQOPS_THREAD_WORKLOOP_RETURN: u32 = 0x100;
+pub const WQOPS_SHOULD_NARROW: u32 = 0x200;
+pub const WQOPS_SETUP_DISPATCH: u32 = 0x400;
+
+/// Worker upcall flags returned to `_pthread_wqthread`.
+pub const WQ_FLAG_THREAD_PRIO_SCHED: u32 = 0x0000_8000;
+pub const WQ_FLAG_THREAD_PRIO_QOS: u32 = 0x0000_4000;
+pub const WQ_FLAG_THREAD_PRIO_MASK: u32 = 0x0000_0fff;
+pub const WQ_FLAG_THREAD_OVERCOMMIT: u32 = 0x0001_0000;
+pub const WQ_FLAG_THREAD_REUSE: u32 = 0x0002_0000;
+pub const WQ_FLAG_THREAD_NEWSPI: u32 = 0x0004_0000;
+pub const WQ_FLAG_THREAD_KEVENT: u32 = 0x0008_0000;
+pub const WQ_FLAG_THREAD_EVENT_MANAGER: u32 = 0x0010_0000;
+pub const WQ_FLAG_THREAD_TSD_BASE_SET: u32 = 0x0020_0000;
+pub const WQ_FLAG_THREAD_WORKLOOP: u32 = 0x0040_0000;
+pub const WQ_FLAG_THREAD_OUTSIDEQOS: u32 = 0x0080_0000;
+pub const WQ_FLAG_THREAD_COOPERATIVE: u32 = 0x0100_0000;
+
+/// Workqueue limits (bsd/pthread/workqueue_internal.h).
+pub const WORKQUEUE_MAXTHREADS: u32 = 512;
+pub const WORKQ_KEVENT_LIST_LEN: usize = 16;
+pub const WORKQ_KEVENT_DATA_SIZE: usize = 32 * 1024;
+pub const WORKQ_THREAD_QOS_MIN: u8 = THREAD_QOS_MAINTENANCE;
+pub const WORKQ_THREAD_QOS_MAX: u8 = THREAD_QOS_LAST;
+pub const WORKQ_THREAD_QOS_MANAGER: u8 = 8;
+pub const WORKQ_NUM_QOS_BUCKETS: usize = 6;
 
 /// Human-readable name for a `kern_return_t` value (for tracing only).
 pub fn kern_return_name(kr: u64) -> &'static str {
@@ -423,7 +558,10 @@ pub fn kern_return_name(kr: u64) -> &'static str {
         KERN_UREFS_OVERFLOW => "KERN_UREFS_OVERFLOW",
         KERN_INVALID_CAPABILITY => "KERN_INVALID_CAPABILITY",
         KERN_RIGHT_EXISTS => "KERN_RIGHT_EXISTS",
+        KERN_INVALID_POLICY => "KERN_INVALID_POLICY",
+        KERN_TERMINATED => "KERN_TERMINATED",
         KERN_NOT_SUPPORTED => "KERN_NOT_SUPPORTED",
+        KERN_DENIED => "KERN_DENIED",
         _ => "?",
     }
 }

@@ -9,7 +9,6 @@ use macsandbox_arch::GuestState;
 
 use super::{return_mach, return_value};
 use crate::abi::*;
-use crate::thread::PthreadRegistration;
 use crate::{Kernel, SyscallOutcome};
 
 impl Kernel {
@@ -32,9 +31,11 @@ impl Kernel {
         match code {
             PLATFORM_SYSCALL_SET_CTHREAD => {
                 self.thread.cthread_self = state.x[0];
+                self.threads.set_current_tsd_base(state.x[0]);
             }
             PLATFORM_SYSCALL_GET_CTHREAD => {
-                state.x[0] = self.thread.cthread_self;
+                state.x[0] = self.threads.current().cthread_self;
+                self.thread.cthread_self = state.x[0];
             }
             _ => {}
         }
@@ -45,20 +46,10 @@ impl Kernel {
     }
 
     /// `bsdthread_register(366)`: called by libpthread at initialization with
-    /// the thread entry points, offsets, and stack hint. Stored for the future
-    /// thread runtime; returns 0.
+    /// the thread entry points, offsets, and stack hint. Delegates to the
+    /// registration parser in `thread_syscalls.rs`.
     pub(crate) fn sys_bsdthread_register(&mut self, state: &mut GuestState) {
-        self.thread.pthread = PthreadRegistration {
-            threadstart: state.x[0],
-            wqthread: state.x[1],
-            flags: state.x[2] as u32,
-            stack_addr_hint: state.x[3],
-            targetconc_ptr: state.x[4],
-            dispatchqueue_offset: state.x[5] as u32,
-            tsd_offset: state.x[6] as u32,
-        };
-        self.thread.pthread_registered = true;
-        return_value(state, 0);
+        self.handle_bsdthread_register(state);
     }
 
     /// `bsdthread_ctl(478)`: QoS override / `SET_SELF` control. Accepted as a
@@ -68,9 +59,9 @@ impl Kernel {
         return_value(state, 0);
     }
 
-    /// `thread_selfid(372)`: stable 64-bit thread id.
+    /// `thread_selfid(372)`: stable 64-bit id of the current thread.
     pub(crate) fn sys_thread_selfid(&mut self, state: &mut GuestState) {
-        return_value(state, self.thread.thread_id);
+        return_value(state, self.threads.current_tid());
     }
 
     /// `thread_selfusage(482)`: CPU time consumed by this thread in timebase

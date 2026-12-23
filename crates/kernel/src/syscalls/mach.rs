@@ -21,7 +21,7 @@ use macsandbox_arch::GuestState;
 
 use super::{TrapKind, mach_trap_name, return_mach, write_u32, write_u64};
 use crate::abi::*;
-use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT, THREAD_SELF_PORT};
+use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT};
 use crate::{Kernel, SyscallOutcome};
 
 /// Largest message accepted by the synthetic IPC layer (16 MiB).
@@ -124,7 +124,7 @@ fn is_kobject_id(id: i32) -> bool {
             | 4822
             | 8000
             | 8001
-    )
+    ) || crate::thread_mig::is_thread_mig_id(id)
 }
 
 /// Requested format-0 trailer size from `MACH_RCV_TRAILER_ELEMENTS(options)`.
@@ -168,7 +168,10 @@ impl Kernel {
                 let name = self.ports.allocate_receive(PortKind::ReplyPort);
                 return_mach(state, name as u64);
             }
-            MACH_THREAD_SELF => return_mach(state, THREAD_SELF_PORT as u64),
+            MACH_THREAD_SELF => {
+                let port = self.threads.current().port;
+                return_mach(state, u64::from(port));
+            }
             MACH_TASK_SELF => return_mach(state, TASK_SELF_PORT as u64),
             MACH_HOST_SELF => return_mach(state, HOST_SELF_PORT as u64),
             MACH_THREAD_GET_SPECIAL_REPLY_PORT => {
@@ -737,8 +740,14 @@ impl Kernel {
             if rcv
                 && self.ports.is_kernel_service(h.remote)
                 && (call.options & MACH64_SEND_KOBJECT_CALL != 0 || is_kobject_id(h.id))
-                && let Some(kr) =
-                    self.handle_kobject_mig(h.id, call.data, call.send_size, call.rcv_size, state)
+                && let Some(kr) = self.handle_kobject_mig(
+                    h.id,
+                    h.remote,
+                    call.data,
+                    call.send_size,
+                    call.rcv_size,
+                    state,
+                )
             {
                 return kr;
             }
@@ -921,11 +930,17 @@ impl Kernel {
     fn handle_kobject_mig(
         &mut self,
         msg_id: i32,
+        remote: u32,
         data: u64,
         send_size: u32,
         rcv_size: u32,
         state: &mut GuestState,
     ) -> Option<u64> {
+        if let Some(kr) =
+            crate::thread_mig::dispatch(self, msg_id, remote, data, send_size, rcv_size)
+        {
+            return Some(kr);
+        }
         let known = {
             match msg_id {
                 200 => self.complete_host_info(data, send_size, rcv_size),

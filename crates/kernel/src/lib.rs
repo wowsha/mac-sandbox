@@ -53,7 +53,13 @@ mod tests;
 mod tests_ipc;
 #[cfg(test)]
 mod tests_sysctlcs;
+#[cfg(test)]
+mod tests_threads;
 mod thread;
+mod thread_mig;
+mod thread_syscalls;
+mod threads;
+mod workqueue;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -76,6 +82,14 @@ pub use crate::signals::{
 };
 pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
+pub use crate::threads::{
+    ArmThreadState64, PthreadRegistrationInfo, ThreadOrigin, ThreadRecord, ThreadRunState,
+    ThreadTable,
+};
+pub use crate::workqueue::{
+    KEVENT_QOS_S_SIZE, WQ_KEVENT_LIST_BYTES, WorkqKeventReturn, WorkqRequest, WorkqReturnOutcome,
+    WorkqWorker, WorkqWorkerKind, WorkqWorkerState, Workqueue, kevent_upcall_addresses,
+};
 pub use macsandbox_vfs::{Vfs, VfsError};
 
 /// Synthetic uptime base added to the monotonic clock so Mach time is never
@@ -150,6 +164,10 @@ pub struct Kernel {
     // -- shared per-process state (future runtime threads/signals/VFS) --
     /// Current thread state: TSD base, thread id, pthread registration.
     pub thread: ThreadState,
+    /// All thread records (main, pthreads, Mach threads, workqueue workers).
+    pub threads: ThreadTable,
+    /// Per-task workqueue engine state (libdispatch).
+    pub workqueue: Workqueue,
     /// Signal actions, blocked mask, pending bits, alternate stack.
     pub signals: SignalState,
     /// Synthetic Mach port names handed out to the guest.
@@ -219,6 +237,8 @@ impl Kernel {
             cs_flags: abi::DEFAULT_CS_FLAGS,
             identity: IdentityState::new(),
             thread: ThreadState::default(),
+            threads: ThreadTable::new(1000),
+            workqueue: Workqueue::new(),
             signals: SignalState::default(),
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
@@ -244,6 +264,7 @@ impl Kernel {
         self.pid = pid;
         self.ppid = ppid;
         self.pgid = pid;
+        self.threads.update_task_pid(pid);
         let path = exec_path.into();
         self.process_name = path
             .rsplit('/')

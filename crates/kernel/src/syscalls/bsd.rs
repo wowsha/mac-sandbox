@@ -487,6 +487,14 @@ impl Kernel {
             }
 
             // -- thread / pthread registration (thread.rs) --
+            SYS_BSDTHREAD_CREATE => {
+                self.handle_bsdthread_create(state);
+                SyscallOutcome::Continue
+            }
+            SYS_BSDTHREAD_TERMINATE => {
+                self.handle_bsdthread_terminate(state);
+                SyscallOutcome::Continue
+            }
             SYS_BSDTHREAD_REGISTER => {
                 self.sys_bsdthread_register(state);
                 SyscallOutcome::Continue
@@ -495,12 +503,28 @@ impl Kernel {
                 self.sys_bsdthread_ctl(state);
                 SyscallOutcome::Continue
             }
+            SYS_PTHREAD_MARKCANCEL => {
+                self.handle_pthread_markcancel(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PTHREAD_CANCELED => {
+                self.handle_pthread_canceled(state);
+                SyscallOutcome::Continue
+            }
             SYS_THREAD_SELFID => {
                 self.sys_thread_selfid(state);
                 SyscallOutcome::Continue
             }
             SYS_THREAD_SELFUSAGE => {
                 self.sys_thread_selfusage(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WORKQ_OPEN => {
+                self.handle_workq_open(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WORKQ_KERNRETURN => {
+                self.handle_workq_kernreturn(state);
                 SyscallOutcome::Continue
             }
 
