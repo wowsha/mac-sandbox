@@ -2360,31 +2360,36 @@ impl Kernel {
                 reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
             }
         } else if flavor == 1 {
-            // HOST_BASIC_INFO: one CPU, arm64e, 8 GiB RAM.
-            let basic: [i32; 10] = [
+            // HOST_BASIC_INFO: one CPU, arm64e, 8 GiB RAM. The reply is 12
+            // integer_t words: ten 32-bit fields followed by the 64-bit
+            // max_mem split into two little-endian words.
+            let max_mem: u64 = 8u64 << 30;
+            let basic: [u32; 12] = [
                 1,
                 1,
                 0x7fff_f000,
-                CPU_TYPE_ARM64,
-                CPU_SUBTYPE_ARM64E,
+                CPU_TYPE_ARM64 as u32,
+                CPU_SUBTYPE_ARM64E as u32,
                 0,
                 1,
                 1,
                 1,
                 1,
+                max_mem as u32,
+                (max_mem >> 32) as u32,
             ];
             let out_count = count.min(basic.len() as u32);
             reply[36..40].copy_from_slice(&out_count.to_le_bytes());
+            let full = out_count == basic.len() as u32;
+            if full {
+                let size = 40 + basic.len() * 4;
+                reply[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+                reply.resize(size, 0);
+            }
             let mut off = 40;
             for value in basic.iter().take(out_count as usize) {
                 reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
                 off += 4;
-            }
-            if out_count == basic.len() as u32 {
-                let size = off + 8;
-                reply[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-                reply.resize(size, 0);
-                reply[off..off + 8].copy_from_slice(&(8u64 << 30).to_le_bytes());
             }
         } else {
             // Unsupported flavor: return KERN_FAILURE.

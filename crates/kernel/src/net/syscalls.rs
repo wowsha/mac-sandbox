@@ -319,11 +319,20 @@ impl Kernel {
             if domain != AF_INET && domain != AF_INET6 {
                 return Err(EAFNOSUPPORT);
             }
-            let proto = match (sock_type, protocol) {
-                (SOCK_STREAM, 0) | (SOCK_STREAM, IPPROTO_TCP) => IPPROTO_TCP,
-                (SOCK_DGRAM, 0) | (SOCK_DGRAM, IPPROTO_UDP) => IPPROTO_UDP,
-                (SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
-                _ => return Err(EPROTOTYPE),
+            if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM | SOCK_RAW) {
+                return Err(EPROTOTYPE);
+            }
+            let proto = match (domain, sock_type, protocol) {
+                (_, SOCK_STREAM, 0) | (_, SOCK_STREAM, IPPROTO_TCP) => IPPROTO_TCP,
+                (_, SOCK_DGRAM, 0) | (_, SOCK_DGRAM, IPPROTO_UDP) => IPPROTO_UDP,
+                (AF_INET, SOCK_DGRAM, IPPROTO_ICMP)
+                | (AF_INET, SOCK_RAW, IPPROTO_ICMP) => IPPROTO_ICMP,
+                (AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)
+                | (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) => IPPROTO_ICMPV6,
+                // Raw sockets for any other protocol are accepted; they only
+                // loop packets back locally (no external interface exists).
+                (_, SOCK_RAW, p) => p,
+                _ => return Err(EPROTONOSUPPORT),
             };
             let ops: Rc<RefCell<dyn NetSocketOps>> = match self.vfs.as_ref().and_then(|v| v.broker())
             {
@@ -622,7 +631,8 @@ impl Kernel {
                 .borrow_mut()
                 .getsockopt(level, name, valsize)
                 .map_err(verr)?;
-            if !val.is_empty() && (val_ptr == 0 || !self.memory.write_bytes(val_ptr, &val)) {
+            let copy = val.len().min(valsize);
+            if copy > 0 && (val_ptr == 0 || !self.memory.write_bytes(val_ptr, &val[..copy])) {
                 return Err(EFAULT);
             }
             if !self.memory.write_u32(valsize_ptr, val.len() as u32) {
@@ -659,7 +669,8 @@ impl Kernel {
         let want = len.min(MAX_MSG_IO_BYTES);
         let mut tmp = vec![0u8; want];
         let (n, source) = ops.borrow_mut().recvfrom(&mut tmp, flags).map_err(verr)?;
-        if n > 0 && !self.memory.write_bytes(buf_ptr, &tmp[..n]) {
+        let copy = n.min(tmp.len());
+        if copy > 0 && !self.memory.write_bytes(buf_ptr, &tmp[..copy]) {
             return Err(EFAULT);
         }
         if from_ptr != 0 || fromlen_ptr != 0 {
@@ -917,7 +928,7 @@ impl Kernel {
             .borrow_mut()
             .recvfrom(&mut tmp, flags | msg.flags)
             .map_err(verr)?;
-        let mut remaining = n;
+        let mut remaining = n.min(tmp.len());
         let mut out_off = 0usize;
         for (base, len) in &iovs {
             if remaining == 0 {
@@ -944,6 +955,10 @@ impl Kernel {
             return Err(EFAULT);
         }
         if msg.name != 0 && !self.memory.write_u32(msg_ptr + 8, namelen) {
+            return Err(EFAULT);
+        }
+        let msg_flags: i32 = if n > total { MSG_TRUNC } else { 0 };
+        if !self.memory.write_u32(msg_ptr + 44, msg_flags as u32) {
             return Err(EFAULT);
         }
         Ok(n)
@@ -1120,6 +1135,14 @@ impl Kernel {
                 | SIOCGIFLLADDR
                 | SIOCGIFHWADDR
                 | SIOCGIFINDEX
+                | SIOCGIFMEDIA
+                | SIOCGIFXMEDIA
+                | SIOCGIFPHYS
+                | SIOCGIFMETRIC
+                | SIOCGIFCAP
+                | SIOCGIFDEVMTU
+                | SIOCGIFWAKEFLAGS
+                | SIOCGIFSTATUS
         );
         if !known {
             return false;
@@ -1242,6 +1265,84 @@ impl Kernel {
                 drop(core);
                 Self::write_ifreq(self, arg, &name_buf, &u32::from(iface.index).to_le_bytes())
             }
+            SIOCGIFMEDIA | SIOCGIFXMEDIA => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                // struct ifmediareq (pack(4)): name[16], current, mask,
+                // status, active, count, pointer -> 44 bytes.
+                let current: i32 = if iface.index == 2 { 0x20 } else { 0 }; // IFM_ETHER
+                let mut out = vec![0u8; 44];
+                out[..16].copy_from_slice(&name_buf);
+                out[16..20].copy_from_slice(&current.to_le_bytes());
+                out[20..24].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+                out[24..28].copy_from_slice(&3u32.to_le_bytes()); // AVALID|ACTIVE
+                out[28..32].copy_from_slice(&current.to_le_bytes());
+                out[32..36].copy_from_slice(&0u32.to_le_bytes());
+                // ifm_ulist pointer at offset 36 (pack(4)) left NULL.
+                if self.memory.write_bytes(arg, &out) {
+                    Ok(())
+                } else {
+                    Err(EFAULT)
+                }
+            }
+            SIOCGIFPHYS => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                let phys: i32 = if iface.index == 2 { 0x20 } else { 0 };
+                Self::write_ifreq(self, arg, &name_buf, &phys.to_le_bytes())
+            }
+            SIOCGIFMETRIC => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                let metric: i32 = if iface.index == 1 { 0 } else { 1 };
+                Self::write_ifreq(self, arg, &name_buf, &metric.to_le_bytes())
+            }
+            SIOCGIFCAP => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let _iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                Self::write_ifreq(self, arg, &name_buf, &[0u8; 8])
+            }
+            SIOCGIFDEVMTU => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                let mut payload = [0u8; 12];
+                let min_mtu = if iface.index == 1 { iface.mtu } else { 1280 };
+                payload[0..4].copy_from_slice(&iface.mtu.to_le_bytes());
+                payload[4..8].copy_from_slice(&min_mtu.to_le_bytes());
+                payload[8..12].copy_from_slice(&iface.mtu.to_le_bytes());
+                Self::write_ifreq(self, arg, &name_buf, &payload)
+            }
+            SIOCGIFWAKEFLAGS => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let _iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                Self::write_ifreq(self, arg, &name_buf, &0u32.to_le_bytes())
+            }
+            SIOCGIFSTATUS => {
+                let (name_buf, name, _) = Self::read_ifreq_name(self, arg)?;
+                let core = self.net.core.borrow();
+                let _iface = config::find_iface(&core, &name).ok_or(ENXIO)?;
+                drop(core);
+                // struct ifstat { char ifs_name[16]; char ascii[801]; } = 817.
+                let mut out = vec![0u8; 817];
+                out[..16].copy_from_slice(&name_buf);
+                if self.memory.write_bytes(arg, &out) {
+                    Ok(())
+                } else {
+                    Err(EFAULT)
+                }
+            }
             _ => Err(ENOTTY),
         })();
         match result {
@@ -1272,6 +1373,10 @@ impl Kernel {
             [4, 2, 0, 3] => Some(i32v(self.net.core.borrow().ip_ttl)),
             [4, 2, 0, 4] => Some(i32v(16384)), // default MTU
             [4, 2, 0, 14] => Some(i32v(0)),    // fastforwarding
+            // net.inet.ip.portrange.* (synthetic OID ids)
+            [4, 2, 0, 40] | [4, 2, 0, 42] | [4, 2, 0, 44] => Some(i32v(49152)),
+            [4, 2, 0, 41] | [4, 2, 0, 43] | [4, 2, 0, 45] => Some(i32v(65535)),
+            [4, 2, 0, 46] => Some(i32v(0)),
             [4, 2, 6, 1] => Some(i32v(self.net.core.borrow().tcp_do_rfc1323)),
             [4, 2, 6, 2] => Some(i32v(self.net.core.borrow().tcp_rfc1644)),
             [4, 2, 6, 3] => Some(i32v(self.net.core.borrow().tcp_mssdflt)),
@@ -1283,6 +1388,16 @@ impl Kernel {
             [4, 2, 6, 10] => Some(i32v(self.net.core.borrow().tcp_keepinit)),
             [4, 2, 6, 12] => Some(i32v(self.net.core.borrow().tcp_delack)),
             [4, 2, 6, 13] => Some(i32v(self.net.core.borrow().tcp_v6mssdflt)),
+            // Loopback PCB snapshots (empty but well-formed xinpgen header).
+            [4, 2, 6, 11] | [4, 2, 6, 100] | [4, 2, 6, 101] | [4, 30, 6, 100] => {
+                Some(config::pcblist_n())
+            }
+            [4, 2, 17, 2] => Some(i32v(1)),           // udp checksum
+            [4, 2, 17, 3] => Some(i32v(9216)),        // udp maxdgram
+            [4, 2, 17, 4] => Some(i32v(196724)),      // udp recvspace
+            [4, 2, 17, 5] | [4, 2, 17, 100] | [4, 2, 17, 101] | [4, 30, 17, 100] => {
+                Some(config::pcblist_n())
+            }
             // net.inet6.*
             [4, 30, 41, 1] => Some(i32v(self.net.core.borrow().ip6_forwarding)),
             [4, 30, 41, 3] => Some(i32v(self.net.core.borrow().ip6_hlim)),

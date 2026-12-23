@@ -784,14 +784,23 @@ pub const AF_INET6: i32 = 30;
 pub const PF_INET: i32 = AF_INET;
 pub const PF_INET6: i32 = AF_INET6;
 pub const PF_ROUTE: i32 = 17;
+pub const SOCK_RAW: i32 = 4;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
 
 pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_ICMPV6: i32 = 58;
+pub const IPPROTO_RAW: i32 = 255;
+
+pub const ICMPV4_ECHO_REPLY: u8 = 0;
+pub const ICMPV4_ECHO_REQUEST: u8 = 8;
+pub const ICMPV6_ECHO_REQUEST: u8 = 128;
+pub const ICMPV6_ECHO_REPLY: u8 = 129;
 
 pub const SOL_SOCKET: i32 = 0xffff;
 pub const SOL_LOCAL: i32 = 0;
@@ -811,16 +820,30 @@ pub const SO_LINGER: i32 = 0x0080;
 pub const SO_LINGER_SEC: i32 = 0x1080;
 pub const SO_OOBINLINE: i32 = 0x0100;
 pub const SO_REUSEPORT: i32 = 0x0200;
+pub const SO_TIMESTAMP: i32 = 0x0400;
+pub const SO_TIMESTAMP_MONOTONIC: i32 = 0x0800;
+pub const SO_DONTTRUNC: i32 = 0x2000;
+pub const SO_WANTMORE: i32 = 0x4000;
+pub const SO_WANTOOBFLAG: i32 = 0x8000;
 pub const SO_SNDBUF: i32 = 0x1001;
 pub const SO_RCVBUF: i32 = 0x1002;
+pub const SO_SNDLOWAT: i32 = 0x1003;
+pub const SO_RCVLOWAT: i32 = 0x1004;
 pub const SO_SNDTIMEO: i32 = 0x1005;
 pub const SO_RCVTIMEO: i32 = 0x1006;
 pub const SO_ERROR: i32 = 0x1007;
 pub const SO_TYPE: i32 = 0x1008;
+pub const SO_LABEL: i32 = 0x1010;
+pub const SO_PEERLABEL: i32 = 0x1011;
 pub const SO_NREAD: i32 = 0x1020;
 pub const SO_NOSIGPIPE: i32 = 0x1022;
 pub const SO_NWRITE: i32 = 0x1024;
-pub const SO_LABEL: i32 = 0x1010;
+pub const SO_RANDOMPORT: i32 = 0x1082;
+pub const SO_NP_EXTENSIONS: i32 = 0x1083;
+pub const SO_NUMRCVPKT: i32 = 0x1112;
+pub const SO_NET_SERVICE_TYPE: i32 = 0x1116;
+pub const SO_NETSVC_MARKING_LEVEL: i32 = 0x1119;
+pub const SO_BINDTODEVICE: i32 = 0x1134;
 
 // TCP socket options (netinet/tcp.h).
 pub const TCP_NODELAY: i32 = 0x01;
@@ -862,10 +885,14 @@ pub const IPV6_MULTICAST_HOPS: i32 = 10;
 pub const IPV6_MULTICAST_LOOP: i32 = 11;
 pub const IPV6_JOIN_GROUP: i32 = 12;
 pub const IPV6_LEAVE_GROUP: i32 = 13;
+pub const IPV6_PORTRANGE: i32 = 14;
+pub const IPV6_CHECKSUM: i32 = 26;
 pub const IPV6_V6ONLY: i32 = 27;
+pub const IPV6_RECVTCLASS: i32 = 35;
 pub const IPV6_TCLASS: i32 = 36;
 pub const IPV6_RECVHOPLIMIT: i32 = 37;
 pub const IPV6_RECVPKTINFO: i32 = 61;
+pub const ICMP6_FILTER: i32 = 18;
 
 // Interface ioctls (bsd/sys/sockio.h, Darwin ioctl encoding).
 pub const SIOCGIFFLAGS: u64 = 0xc020_6911;
@@ -876,6 +903,14 @@ pub const SIOCGIFBRDADDR: u64 = 0xc020_6923;
 pub const SIOCGIFCONF: u64 = 0xc010_6924;
 pub const SIOCGIFNETMASK: u64 = 0xc020_6925;
 pub const SIOCGIFMTU: u64 = 0xc020_6933;
+pub const SIOCGIFPHYS: u64 = 0xc020_6935;
+pub const SIOCGIFMEDIA: u64 = 0xc02c_6938;
+pub const SIOCGIFXMEDIA: u64 = 0xc02c_6948;
+pub const SIOCGIFSTATUS: u64 = 0xc331_693d;
+pub const SIOCGIFDEVMTU: u64 = 0xc020_6944;
+pub const SIOCGIFCAP: u64 = 0xc020_695b;
+pub const SIOCGIFWAKEFLAGS: u64 = 0xc020_6988;
+pub const SIOCGIFMETRIC: u64 = 0xc020_6917;
 pub const SIOCGIFLLADDR: u64 = 0xc020_699e;
 /// Synthetic link-layer address request (also accepts the Linux
 /// `SIOCGIFHWADDR` number; Darwin callers use `SIOCGIFLLADDR`).

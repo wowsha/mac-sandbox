@@ -7,6 +7,7 @@ use crate::{NetAddr, NetPoll, NetSocketOps, VfsError};
 
 use crate::abi::*;
 
+use super::icmp::IcmpEndpoint;
 use super::tcp::{TcpBind, TcpConn};
 use super::udp::UdpEndpoint;
 use super::{
@@ -43,6 +44,19 @@ pub(crate) struct SocketOptions {
     pub(crate) ip_recvif: bool,
     pub(crate) ip_multicast_ttl: i32,
     pub(crate) ip_multicast_loop: bool,
+    pub(crate) ip_hdr_incl: bool,
+    pub(crate) ipv6_checksum: i32,
+    pub(crate) ipv6_recvtclass: bool,
+    pub(crate) ipv6_portrange: i32,
+    pub(crate) so_timestamp: bool,
+    pub(crate) so_timestamp_monotonic: bool,
+    pub(crate) so_donttrunc: bool,
+    pub(crate) so_wantmore: bool,
+    pub(crate) so_wantoobflag: bool,
+    pub(crate) so_sndlowat: i32,
+    pub(crate) so_rcvlowat: i32,
+    pub(crate) so_net_service_type: i32,
+    pub(crate) so_bindtodevice: Option<String>,
     pub(crate) tcp_nodelay: bool,
     pub(crate) tcp_maxseg: i32,
     pub(crate) tcp_nopush: bool,
@@ -92,6 +106,19 @@ impl Default for SocketOptions {
             ip_recvif: false,
             ip_multicast_ttl: 1,
             ip_multicast_loop: true,
+            ip_hdr_incl: false,
+            ipv6_checksum: 0,
+            ipv6_recvtclass: false,
+            ipv6_portrange: 0,
+            so_timestamp: false,
+            so_timestamp_monotonic: false,
+            so_donttrunc: false,
+            so_wantmore: false,
+            so_wantoobflag: false,
+            so_sndlowat: 2048,
+            so_rcvlowat: 1,
+            so_net_service_type: 0,
+            so_bindtodevice: None,
             tcp_nodelay: false,
             tcp_maxseg: 16344,
             tcp_nopush: false,
@@ -126,6 +153,7 @@ pub(crate) struct TcpState {
 pub(crate) enum Transport {
     Tcp(TcpState),
     Udp(Rc<RefCell<UdpEndpoint>>),
+    Icmp(IcmpEndpoint),
 }
 
 pub struct NetSocket {
@@ -173,14 +201,16 @@ impl NetSocket {
         sock_type: i32,
         proto: i32,
     ) -> Rc<RefCell<dyn NetSocketOps>> {
-        let transport = if sock_type == SOCK_STREAM {
+        let transport = if sock_type == SOCK_STREAM && proto == IPPROTO_TCP {
             Transport::Tcp(TcpState {
                 bind: None,
                 conn: None,
                 closed: false,
             })
-        } else {
+        } else if sock_type == SOCK_DGRAM && proto == IPPROTO_UDP {
             Transport::Udp(Rc::new(RefCell::new(UdpEndpoint::new())))
+        } else {
+            Transport::Icmp(IcmpEndpoint::new(domain, sock_type, proto))
         };
         let sock = NetSocket {
             core,
@@ -200,7 +230,23 @@ impl NetSocket {
     fn is_listening(&self) -> bool {
         match &self.transport {
             Transport::Tcp(t) => t.bind.as_ref().is_some_and(|b| b.borrow().listening),
-            Transport::Udp(_) => false,
+            Transport::Udp(_) | Transport::Icmp(_) => false,
+        }
+    }
+
+    fn is_icmp(&self) -> bool {
+        matches!(&self.transport, Transport::Icmp(_))
+    }
+
+    fn recv_queue_len(&self) -> usize {
+        match &self.transport {
+            Transport::Tcp(t) => t
+                .conn
+                .as_ref()
+                .map(|(c, side)| c.borrow().readable_bytes(*side))
+                .unwrap_or(0),
+            Transport::Udp(ep) => ep.borrow().queue.len(),
+            Transport::Icmp(ep) => ep.queue_len(),
         }
     }
 
@@ -289,9 +335,14 @@ impl NetSocket {
                     return Err(err(EINVAL));
                 }
             }
+            Transport::Icmp(ep) => {
+                if ep.local.is_some() || ep.peer.is_some() {
+                    return Err(err(EINVAL));
+                }
+            }
         }
         let mut local = addr;
-        if local.port() == 0 {
+        if local.port() == 0 && !self.is_icmp() {
             let port = self
                 .core
                 .borrow_mut()
@@ -322,13 +373,23 @@ impl NetSocket {
                 t.bind = Some(bind);
             }
             Ok(())
+        } else if matches!(&self.transport, Transport::Icmp(_)) {
+            // ICMP/raw sockets have no port namespace; binding only records
+            // the local address (the ping socket may bind loopback).
+            if let Transport::Icmp(ep) = &mut self.transport {
+                ep.local = Some(local);
+                ep.reuseaddr = self.opts.reuseaddr;
+                ep.reuseport = self.opts.reuseport;
+                ep.ipv6_checksum = self.opts.ipv6_checksum;
+            }
+            Ok(())
         } else {
             if self.udp_bind_conflict(local) {
                 return Err(err(EADDRINUSE));
             }
             let ep = match &self.transport {
                 Transport::Udp(e) => Rc::clone(e),
-                Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+                Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
             };
             {
                 let mut e = ep.borrow_mut();
@@ -347,7 +408,7 @@ impl NetSocket {
     fn ensure_udp_bound(&mut self) -> Result<NetAddr, VfsError> {
         let ep = match &self.transport {
             Transport::Udp(e) => Rc::clone(e),
-            Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+            Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
         };
         let existing = ep.borrow().local;
         if let Some(local) = existing {
@@ -371,6 +432,18 @@ impl NetSocket {
 
     fn connect_inner(&mut self, addr: NetAddr) -> Result<(), VfsError> {
         self.validate_family(addr)?;
+        if self.is_icmp() {
+            if !addr.is_loopback() {
+                return Err(err(ENETUNREACH));
+            }
+            if let Transport::Icmp(ep) = &mut self.transport {
+                if ep.closed {
+                    return Err(err(EBADF));
+                }
+                ep.peer = Some(addr);
+            }
+            return Ok(());
+        }
         if addr.port() == 0 {
             return Err(err(ECONNREFUSED));
         }
@@ -383,7 +456,7 @@ impl NetSocket {
             let _ = self.ensure_udp_bound()?;
             let ep = match &self.transport {
                 Transport::Udp(e) => Rc::clone(e),
-                Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+                Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
             };
             ep.borrow_mut().peer = Some(addr);
             Ok(())
@@ -404,7 +477,7 @@ impl NetSocket {
                 }
                 t.bind.as_ref().map(|b| b.borrow().local)
             }
-            Transport::Udp(_) => return Err(err(EOPNOTSUPP)),
+            Transport::Udp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
         };
         let client_local = match bound {
             Some(l) => {
@@ -479,7 +552,7 @@ impl NetSocket {
                 }
                 t.bind.is_none()
             }
-            Transport::Udp(_) => return Err(err(EOPNOTSUPP)),
+            Transport::Udp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
         };
         if needs_bind {
             let local = with_port(unspecified(self.domain), 0);
@@ -487,7 +560,7 @@ impl NetSocket {
         }
         let bind = match &self.transport {
             Transport::Tcp(t) => t.bind.clone(),
-            Transport::Udp(_) => return Err(err(EOPNOTSUPP)),
+            Transport::Udp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
         };
         let Some(bind) = bind else {
             return Err(err(EINVAL));
@@ -509,7 +582,7 @@ impl NetSocket {
         }
         let bind = match &self.transport {
             Transport::Tcp(t) => t.bind.clone(),
-            Transport::Udp(_) => return Err(err(EOPNOTSUPP)),
+            Transport::Udp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
         };
         let Some(bind) = bind else {
             return Err(err(EINVAL));
@@ -553,7 +626,7 @@ impl NetSocket {
                 .as_ref()
                 .map(|(c, s)| (Rc::clone(c), *s))
                 .ok_or_else(|| err(ENOTCONN)),
-            Transport::Udp(_) => Err(err(ENOTCONN)),
+            Transport::Udp(_) | Transport::Icmp(_) => Err(err(ENOTCONN)),
         }
     }
 
@@ -572,10 +645,18 @@ impl NetSocket {
             let n = c.write(side, data)?;
             let _ = flags;
             Ok(n)
+        } else if self.is_icmp() {
+            let ttl = self.opts.ip_ttl;
+            let tos = self.opts.ip_tos;
+            let hdr = self.opts.ip_hdr_incl;
+            match &mut self.transport {
+                Transport::Icmp(ep) => ep.send(data, dest, ttl, tos, hdr),
+                _ => Err(err(EOPNOTSUPP)),
+            }
         } else {
             let ep = match &self.transport {
                 Transport::Udp(e) => Rc::clone(e),
-                Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+                Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
             };
             {
                 let e = ep.borrow();
@@ -670,10 +751,15 @@ impl NetSocket {
             let (conn, side) = self.connected_tcp()?;
             let mut c = conn.borrow_mut();
             c.read(side, buf, flags)
+        } else if self.is_icmp() {
+            match &mut self.transport {
+                Transport::Icmp(ep) => ep.recv(buf, flags),
+                _ => Err(err(EOPNOTSUPP)),
+            }
         } else {
             let ep = match &self.transport {
                 Transport::Udp(e) => Rc::clone(e),
-                Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+                Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
             };
             let mut e = ep.borrow_mut();
             if e.closed {
@@ -701,10 +787,15 @@ impl NetSocket {
             let (conn, side) = self.connected_tcp()?;
             let mut c = conn.borrow_mut();
             c.shutdown(side, how)
+        } else if self.is_icmp() {
+            match &mut self.transport {
+                Transport::Icmp(ep) => ep.shutdown(how),
+                _ => Err(err(EOPNOTSUPP)),
+            }
         } else {
             let ep = match &self.transport {
                 Transport::Udp(e) => Rc::clone(e),
-                Transport::Tcp(_) => return Err(err(EOPNOTSUPP)),
+                Transport::Tcp(_) | Transport::Icmp(_) => return Err(err(EOPNOTSUPP)),
             };
             let mut e = ep.borrow_mut();
             if e.local.is_none() && e.peer.is_none() {
@@ -745,6 +836,9 @@ impl NetSocket {
                 let mut e = ep.borrow_mut();
                 e.closed = true;
             }
+            Transport::Icmp(ep) => {
+                ep.close();
+            }
         }
     }
 
@@ -769,6 +863,7 @@ impl NetSocket {
                 }
                 err
             }
+            Transport::Icmp(ep) => ep.pending_socket_error(clear),
         }
     }
 
@@ -777,7 +872,7 @@ impl NetSocket {
             SOL_SOCKET => match name {
                 SO_REUSEADDR => {
                     self.opts.reuseaddr = int_arg(value)? != 0;
-                    match &self.transport {
+                    match &mut self.transport {
                         Transport::Tcp(t) => {
                             if let Some(b) = &t.bind {
                                 b.borrow_mut().reuseaddr = self.opts.reuseaddr;
@@ -786,12 +881,15 @@ impl NetSocket {
                         Transport::Udp(ep) => {
                             ep.borrow_mut().reuseaddr = self.opts.reuseaddr;
                         }
+                        Transport::Icmp(ep) => {
+                            ep.reuseaddr = self.opts.reuseaddr;
+                        }
                     }
                     Ok(())
                 }
                 SO_REUSEPORT => {
                     self.opts.reuseport = int_arg(value)? != 0;
-                    match &self.transport {
+                    match &mut self.transport {
                         Transport::Tcp(t) => {
                             if let Some(b) = &t.bind {
                                 b.borrow_mut().reuseport = self.opts.reuseport;
@@ -799,6 +897,9 @@ impl NetSocket {
                         }
                         Transport::Udp(ep) => {
                             ep.borrow_mut().reuseport = self.opts.reuseport;
+                        }
+                        Transport::Icmp(ep) => {
+                            ep.reuseport = self.opts.reuseport;
                         }
                     }
                     Ok(())
@@ -847,6 +948,7 @@ impl NetSocket {
                             }
                         }
                         Transport::Udp(_) => {}
+                        Transport::Icmp(_) => {}
                     }
                     Ok(())
                 }
@@ -867,6 +969,9 @@ impl NetSocket {
                         }
                         Transport::Udp(ep) => {
                             ep.borrow_mut().rcv_cap = self.opts.rcvbuf;
+                        }
+                        Transport::Icmp(ep) => {
+                            ep.set_rcvbuf(self.opts.rcvbuf);
                         }
                     }
                     Ok(())
@@ -889,6 +994,60 @@ impl NetSocket {
                     self.opts.snd_timeo = parse_timeval(value)?;
                     Ok(())
                 }
+                SO_TIMESTAMP => {
+                    self.opts.so_timestamp = int_arg(value)? != 0;
+                    Ok(())
+                }
+                SO_TIMESTAMP_MONOTONIC => {
+                    self.opts.so_timestamp_monotonic = int_arg(value)? != 0;
+                    Ok(())
+                }
+                SO_DONTTRUNC => {
+                    self.opts.so_donttrunc = int_arg(value)? != 0;
+                    Ok(())
+                }
+                SO_WANTMORE => {
+                    self.opts.so_wantmore = int_arg(value)? != 0;
+                    Ok(())
+                }
+                SO_WANTOOBFLAG => {
+                    self.opts.so_wantoobflag = int_arg(value)? != 0;
+                    Ok(())
+                }
+                SO_SNDLOWAT | SO_RCVLOWAT => {
+                    let v = int_arg(value)?;
+                    if v < 0 {
+                        return Err(err(EINVAL));
+                    }
+                    if name == SO_SNDLOWAT {
+                        self.opts.so_sndlowat = v;
+                    } else {
+                        self.opts.so_rcvlowat = v;
+                    }
+                    Ok(())
+                }
+                SO_RANDOMPORT | SO_NP_EXTENSIONS => {
+                    let _ = int_arg(value)?;
+                    Ok(())
+                }
+                SO_NET_SERVICE_TYPE => {
+                    self.opts.so_net_service_type = int_arg(value)?;
+                    Ok(())
+                }
+                SO_BINDTODEVICE => {
+                    let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
+                    let name = std::str::from_utf8(&value[..end]).map_err(|_| err(EINVAL))?;
+                    if name.is_empty() {
+                        self.opts.so_bindtodevice = None;
+                        Ok(())
+                    } else if name == "lo0" || name == "en0" {
+                        self.opts.so_bindtodevice = Some(name.to_string());
+                        Ok(())
+                    } else {
+                        Err(err(ENODEV))
+                    }
+                }
+                SO_LABEL | SO_PEERLABEL => Ok(()),
                 _ => Err(err(ENOPROTOOPT)),
             },
             IPPROTO_IP => match name {
@@ -928,7 +1087,17 @@ impl NetSocket {
                     self.opts.ip_multicast_loop = int_arg(value)? != 0;
                     Ok(())
                 }
-                IP_HDRINCL | IP_RECVOPTS | IP_RECVRETOPTS => {
+                IP_HDRINCL => {
+                    self.opts.ip_hdr_incl = int_arg(value)? != 0;
+                    Ok(())
+                }
+                IP_OPTIONS => {
+                    if value.len() > 40 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(())
+                }
+                IP_ADD_MEMBERSHIP | IP_DROP_MEMBERSHIP | IP_RECVOPTS | IP_RECVRETOPTS => {
                     let _ = int_arg(value)?;
                     Ok(())
                 }
@@ -1031,7 +1200,39 @@ impl NetSocket {
                     self.opts.ipv6_recvpktinfo = int_arg(value)? != 0;
                     Ok(())
                 }
-                IPV6_MULTICAST_IF | IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP => Err(err(ENOPROTOOPT)),
+                IPV6_RECVTCLASS => {
+                    self.opts.ipv6_recvtclass = int_arg(value)? != 0;
+                    Ok(())
+                }
+                IPV6_PORTRANGE => {
+                    self.opts.ipv6_portrange = int_arg(value)?;
+                    Ok(())
+                }
+                IPV6_CHECKSUM => {
+                    let v = int_arg(value)?;
+                    if v < 0 && v != -1 {
+                        return Err(err(EINVAL));
+                    }
+                    self.opts.ipv6_checksum = v;
+                    if let Transport::Icmp(ep) = &mut self.transport {
+                        ep.ipv6_checksum = v;
+                    }
+                    Ok(())
+                }
+                ICMP6_FILTER => match &mut self.transport {
+                    Transport::Icmp(ep) => ep.set_filter(value),
+                    _ => Err(err(ENOPROTOOPT)),
+                },
+                IPV6_MULTICAST_IF | IPV6_JOIN_GROUP | IPV6_LEAVE_GROUP => {
+                    Err(err(ENOPROTOOPT))
+                }
+                _ => Err(err(ENOPROTOOPT)),
+            },
+            IPPROTO_ICMP | IPPROTO_ICMPV6 => match name {
+                ICMP6_FILTER => match &mut self.transport {
+                    Transport::Icmp(ep) => ep.set_filter(value),
+                    _ => Err(err(ENOPROTOOPT)),
+                },
                 _ => Err(err(ENOPROTOOPT)),
             },
             _ => Err(err(ENOPROTOOPT)),
@@ -1079,6 +1280,31 @@ impl NetSocket {
                     int_opt(n, valsize)
                 }
                 SO_NWRITE => int_opt(0, valsize),
+                SO_TIMESTAMP => int_opt(i32::from(self.opts.so_timestamp), valsize),
+                SO_TIMESTAMP_MONOTONIC => {
+                    int_opt(i32::from(self.opts.so_timestamp_monotonic), valsize)
+                }
+                SO_DONTTRUNC => int_opt(i32::from(self.opts.so_donttrunc), valsize),
+                SO_WANTMORE => int_opt(i32::from(self.opts.so_wantmore), valsize),
+                SO_WANTOOBFLAG => int_opt(i32::from(self.opts.so_wantoobflag), valsize),
+                SO_SNDLOWAT => int_opt(self.opts.so_sndlowat, valsize),
+                SO_RCVLOWAT => int_opt(self.opts.so_rcvlowat, valsize),
+                SO_NUMRCVPKT => {
+                    let n = self.recv_queue_len().min(i32::MAX as usize) as i32;
+                    int_opt(n, valsize)
+                }
+                SO_NET_SERVICE_TYPE => int_opt(self.opts.so_net_service_type, valsize),
+                SO_NETSVC_MARKING_LEVEL => int_opt(0, valsize),
+                SO_BINDTODEVICE => {
+                    let mut out = self
+                        .opts
+                        .so_bindtodevice
+                        .clone()
+                        .unwrap_or_default()
+                        .into_bytes();
+                    out.push(0);
+                    Ok(out)
+                }
                 _ => Err(err(ENOPROTOOPT)),
             },
             IPPROTO_IP => match name {
@@ -1090,7 +1316,9 @@ impl NetSocket {
                 IP_RECVIF => int_opt(i32::from(self.opts.ip_recvif), valsize),
                 IP_MULTICAST_TTL => int_opt(self.opts.ip_multicast_ttl, valsize),
                 IP_MULTICAST_LOOP => int_opt(i32::from(self.opts.ip_multicast_loop), valsize),
-                IP_HDRINCL | IP_RECVOPTS | IP_RECVRETOPTS => int_opt(0, valsize),
+                IP_HDRINCL => int_opt(i32::from(self.opts.ip_hdr_incl), valsize),
+                IP_RECVOPTS | IP_RECVRETOPTS => int_opt(0, valsize),
+                IP_OPTIONS => Ok(Vec::new()),
                 _ => Err(err(ENOPROTOOPT)),
             },
             IPPROTO_TCP => {
@@ -1124,7 +1352,21 @@ impl NetSocket {
                 IPV6_MULTICAST_LOOP => int_opt(i32::from(self.opts.ipv6_multicast_loop), valsize),
                 IPV6_RECVHOPLIMIT => int_opt(i32::from(self.opts.ipv6_recvhoplimit), valsize),
                 IPV6_RECVPKTINFO => int_opt(i32::from(self.opts.ipv6_recvpktinfo), valsize),
+                IPV6_RECVTCLASS => int_opt(i32::from(self.opts.ipv6_recvtclass), valsize),
+                IPV6_PORTRANGE => int_opt(self.opts.ipv6_portrange, valsize),
+                IPV6_CHECKSUM => int_opt(self.opts.ipv6_checksum, valsize),
+                ICMP6_FILTER => match &self.transport {
+                    Transport::Icmp(ep) => Ok(ep.filter_bytes()),
+                    _ => Err(err(ENOPROTOOPT)),
+                },
                 IPV6_MULTICAST_IF => int_opt(0, valsize),
+                _ => Err(err(ENOPROTOOPT)),
+            },
+            IPPROTO_ICMP | IPPROTO_ICMPV6 => match name {
+                ICMP6_FILTER => match &self.transport {
+                    Transport::Icmp(ep) => Ok(ep.filter_bytes()),
+                    _ => Err(err(ENOPROTOOPT)),
+                },
                 _ => Err(err(ENOPROTOOPT)),
             },
             _ => Err(err(ENOPROTOOPT)),
@@ -1222,11 +1464,12 @@ impl NetSocketOps for NetSocket {
                         NetPoll::default()
                     }
                 }
-                Transport::Udp(_) => NetPoll::default(),
+                Transport::Udp(_) | Transport::Icmp(_) => NetPoll::default(),
             }
         } else {
             match &self.transport {
                 Transport::Udp(e) => e.borrow().poll(),
+                Transport::Icmp(e) => e.poll(),
                 Transport::Tcp(_) => NetPoll::default(),
             }
         }
@@ -1245,11 +1488,12 @@ impl NetSocketOps for NetSocket {
                         0
                     }
                 }
-                Transport::Udp(_) => 0,
+                Transport::Udp(_) | Transport::Icmp(_) => 0,
             }
         } else {
             match &self.transport {
                 Transport::Udp(e) => e.borrow().readable_bytes(),
+                Transport::Icmp(e) => e.readable_bytes(),
                 Transport::Tcp(_) => 0,
             }
         }
@@ -1308,13 +1552,14 @@ impl NetSocketOps for NetSocket {
                         Ok(unspecified(self.domain))
                     }
                 }
-                Transport::Udp(_) => Ok(unspecified(self.domain)),
+                Transport::Udp(_) | Transport::Icmp(_) => Ok(unspecified(self.domain)),
             }
         } else {
             match &self.transport {
                 Transport::Udp(e) => {
                     Ok(e.borrow().local.unwrap_or_else(|| unspecified(self.domain)))
                 }
+                Transport::Icmp(e) => Ok(e.local.unwrap_or_else(|| unspecified(self.domain))),
                 Transport::Tcp(_) => Ok(unspecified(self.domain)),
             }
         }
@@ -1328,11 +1573,12 @@ impl NetSocketOps for NetSocket {
                     .as_ref()
                     .map(|(conn, side)| conn.borrow().peer[*side])
                     .ok_or_else(|| err(ENOTCONN)),
-                Transport::Udp(_) => Err(err(ENOTCONN)),
+                Transport::Udp(_) | Transport::Icmp(_) => Err(err(ENOTCONN)),
             }
         } else {
             match &self.transport {
                 Transport::Udp(e) => e.borrow().peer.ok_or_else(|| err(ENOTCONN)),
+                Transport::Icmp(e) => e.peer.ok_or_else(|| err(ENOTCONN)),
                 Transport::Tcp(_) => Err(err(ENOTCONN)),
             }
         }

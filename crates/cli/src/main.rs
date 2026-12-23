@@ -183,8 +183,13 @@ where
     let mut network = None;
     let mut identity = IdentityOptions::default();
     let mut positional = Vec::new();
+    let mut guest_args = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        if guest_args {
+            positional.push(arg);
+            continue;
+        }
         match arg.as_str() {
             "--trace" => trace = true,
             "--userland" => {
@@ -277,7 +282,10 @@ where
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}"));
             }
-            _ => positional.push(arg),
+            _ => {
+                positional.push(arg);
+                guest_args = true;
+            }
         }
     }
     Ok(Options {
@@ -1064,3 +1072,5 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests_pid1;
+#[cfg(test)]
+mod tests_net_cli;

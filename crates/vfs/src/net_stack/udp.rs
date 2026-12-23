@@ -93,8 +93,9 @@ impl UdpEndpoint {
         if flags & MSG_PEEK == 0 {
             self.queue.pop_front();
             self.bytes = self.bytes.saturating_sub(msg_len);
-        } else if flags & MSG_TRUNC != 0 {
-            // Truncated peek still reports the full datagram size.
+        }
+        if flags & MSG_TRUNC != 0 {
+            // Truncated receive reports the full datagram size.
             return Ok((msg_len, from));
         }
         Ok((n, from))

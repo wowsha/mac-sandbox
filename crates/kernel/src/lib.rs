@@ -64,6 +64,8 @@ mod tests_unixsock;
 #[cfg(test)]
 mod tests_net;
 #[cfg(test)]
+mod tests_net_tools;
+#[cfg(test)]
 mod tests_memory_security;
 #[cfg(test)]
 mod tests_memory_threads;

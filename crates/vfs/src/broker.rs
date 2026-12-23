@@ -1582,6 +1582,20 @@ impl BrokerState {
         sock_type: i32,
         proto: i32,
     ) -> Result<u64, VfsError> {
+        if domain != AF_INET && domain != AF_INET6 {
+            return Err(err(EAFNOSUPPORT));
+        }
+        if !matches!(sock_type, SOCK_STREAM | SOCK_DGRAM | SOCK_RAW) {
+            return Err(err(EPROTOTYPE));
+        }
+        match (domain, sock_type, proto) {
+            (_, SOCK_STREAM, 0) | (_, SOCK_STREAM, IPPROTO_TCP) => {}
+            (_, SOCK_DGRAM, 0) | (_, SOCK_DGRAM, IPPROTO_UDP) => {}
+            (AF_INET, SOCK_DGRAM, IPPROTO_ICMP) | (AF_INET, SOCK_RAW, IPPROTO_ICMP) => {}
+            (AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6) | (AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) => {}
+            (_, SOCK_RAW, _) => {}
+            _ => return Err(err(EPROTONOSUPPORT)),
+        }
         let ops = NetSocket::create(Rc::clone(&self.net.core), domain, sock_type, proto);
         let obj = self.alloc_id();
         self.objects.insert(
@@ -1663,12 +1677,16 @@ impl BrokerState {
         handle: u64,
         max: usize,
         flags: i32,
-    ) -> Result<(Vec<u8>, Option<NetAddr>), VfsError> {
+    ) -> Result<(usize, Vec<u8>, Option<NetAddr>), VfsError> {
         let ops = self.net_ops_for(session, handle)?;
         let mut buf = vec![0u8; max.min(16 * 1024 * 1024)];
         let (n, source) = ops.borrow_mut().recvfrom(&mut buf, flags)?;
-        buf.truncate(n);
-        Ok((buf, source))
+        // `n` may exceed `buf.len()` for MSG_TRUNC; keep the copied prefix
+        // and report the real datagram length separately.
+        if buf.len() > n {
+            buf.truncate(n);
+        }
+        Ok((n, buf, source))
     }
 
     fn net_write(
@@ -2427,8 +2445,9 @@ fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> 
                 let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
                 let max = rd.u32().ok_or_else(|| err(EINVAL))? as usize;
                 let flags = rd.i32().ok_or_else(|| err(EINVAL))?;
-                let (data, source) = state.net_recvfrom(session, handle, max, flags)?;
+                let (n, data, source) = state.net_recvfrom(session, handle, max, flags)?;
                 put_u32(&mut out, 0);
+                put_u32(&mut out, n as u32);
                 put_bytes(&mut out, &data);
                 put_opt_net_addr(&mut out, source);
             }
@@ -3072,6 +3091,18 @@ impl BrokerClient {
         max: usize,
         flags: i32,
     ) -> Result<(Vec<u8>, Option<NetAddr>), VfsError> {
+        let (_, data, source) = self.net_recvfrom_n(handle, max, flags)?;
+        Ok((data, source))
+    }
+
+    /// Like [`Self::net_recvfrom`], also returning the logical byte count
+    /// reported by the endpoint (`MSG_TRUNC` can exceed the copied prefix).
+    pub fn net_recvfrom_n(
+        &self,
+        handle: u64,
+        max: usize,
+        flags: i32,
+    ) -> Result<(usize, Vec<u8>, Option<NetAddr>), VfsError> {
         let mut req = Vec::new();
         put_u32(&mut req, OP_NET_RECVFROM);
         put_u64(&mut req, handle);
@@ -3079,9 +3110,10 @@ impl BrokerClient {
         put_i32(&mut req, flags);
         let resp = self.call(&req)?;
         let mut rd = Rd::new(&resp);
+        let n = rd.u32().ok_or_else(|| err(EIO))? as usize;
         let data = rd.bytes().ok_or_else(|| err(EIO))?;
         let source = decode_opt_net_addr(&mut rd).ok_or_else(|| err(EIO))?;
-        Ok((data, source))
+        Ok((n, data, source))
     }
 
     pub fn net_write(&self, handle: u64, data: &[u8]) -> Result<usize, VfsError> {

@@ -67,6 +67,8 @@ mod tests_broker;
 mod tests_jobctrl;
 #[cfg(test)]
 mod tests_net_broker;
+#[cfg(test)]
+mod tests_net_tools;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

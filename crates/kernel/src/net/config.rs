@@ -327,6 +327,19 @@ fn route_msg(
     msg
 }
 
+/// Minimal empty `net.inet.{tcp,udp}.pcblist*` payload: a single `xinpgen`
+/// header (`xig_len = 24`, `xig_count = 0`) describing no active PCBs. The
+/// sandbox does not expose per-socket PCB records yet; tools that iterate the
+/// list see a well-formed empty snapshot.
+pub(crate) fn pcblist_n() -> Vec<u8> {
+    let mut out = vec![0u8; 24];
+    put_u32(&mut out, 0, 24); // xig_len
+    put_u32(&mut out, 4, 0); // xig_count
+    put_u64(&mut out, 8, 1); // xig_gen
+    put_u64(&mut out, 16, 1); // xig_sogen
+    out
+}
+
 /// Minimal loopback routing table dump for `NET_RT_DUMP`.
 pub(crate) fn route_dump(af: i32) -> Vec<u8> {
     let mut out = Vec::new();

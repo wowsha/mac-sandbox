@@ -221,9 +221,12 @@ impl NetSocketOps for BrokerNetSocket {
         buf: &mut [u8],
         flags: i32,
     ) -> Result<(usize, Option<NetAddr>), VfsError> {
-        let (data, source) = self.client.net_recvfrom(self.handle, buf.len(), flags)?;
-        let n = data.len().min(buf.len());
-        buf[..n].copy_from_slice(&data[..n]);
+        let (n, data, source) =
+            self.client.net_recvfrom_n(self.handle, buf.len(), flags)?;
+        let copy = data.len().min(buf.len()).min(n);
+        if copy > 0 {
+            buf[..copy].copy_from_slice(&data[..copy]);
+        }
         Ok((n, source))
     }
 

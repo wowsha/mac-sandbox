@@ -90,6 +90,149 @@ const WORKLOAD_PROPERTIES_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8
 
 const SYSCTL_CONF: &[u8] = b"# Synthetic read-only sysctl configuration for the macsandbox guest.\n";
 
+const HOSTS: &[u8] = br#"##
+# Host Database (synthetic; loopback only)
+##
+127.0.0.1	localhost localhost.localdomain macsandbox
+255.255.255.255	broadcasthost
+::1	localhost localhost.localdomain
+"#;
+
+/// Minimal passwd/group databases so `getpwuid(3)` / `getgrgid(3)` resolve
+/// the synthetic default uid/gid (501/20) locally instead of waiting on an
+/// unavailable DirectoryService responder.
+const PASSWD: &[u8] = br#"root:x:0:0:System Administrator:/var/root:/bin/sh
+daemon:x:1:1:System Services:/var/root:/usr/bin/false
+nobody:x:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
+macsandbox:x:501:20:macsandbox:/private/tmp:/bin/sh
+"#;
+
+const GROUP: &[u8] = br#"wheel:x:0:root
+daemon:x:1:root
+kmem:x:2:root
+sys:x:3:root
+tty:x:4:root
+operator:x:5:root
+mail:x:6:root
+bin:x:7:root
+everyone:x:12:
+staff:x:20:root
+nobody:x:-2:
+nogroup:x:-1:
+"#;
+
+/// Minimal `/etc/services` so `getservbyname(3)` / tools that accept service
+/// names (for example `nc localhost http`) resolve the common loopback test
+/// ports without an external network lookup.
+const SERVICES: &[u8] = br#"tcpmux		1/tcp
+echo		7/tcp
+echo		7/udp
+discard		9/tcp		sink null
+discard		9/udp		sink null
+daytime		13/tcp
+daytime		13/udp
+ftp-data	20/tcp
+ftp		21/tcp
+ssh		22/tcp
+telnet		23/tcp
+smtp		25/tcp		mail
+time		37/tcp		timserver
+time		37/udp		timserver
+whois		43/tcp		nicname
+domain		53/tcp
+domain		53/udp
+bootps		67/udp
+bootpc		68/udp
+tftp		69/udp
+gopher		70/tcp
+finger		79/tcp
+http		80/tcp		www
+kerberos	88/tcp
+kerberos	88/udp
+pop3		110/tcp		pop
+sunrpc		111/tcp		portmapper
+sunrpc		111/udp		portmapper
+auth		113/tcp		ident
+sftp		115/tcp
+nntp		119/tcp		readnews
+ntp		123/udp
+imap		143/tcp		imap2
+snmp		161/udp
+snmptrap	162/udp
+bgp		179/tcp
+irc		194/tcp
+ldap		389/tcp
+https		443/tcp
+smtps		465/tcp
+submission	587/tcp
+syslog		514/udp
+ldaps		636/tcp
+imaps		993/tcp
+pop3s		995/tcp
+socks		1080/tcp
+openvpn		1194/udp
+nfsd		2049/tcp
+mysql		3306/tcp
+postgresql	5432/tcp
+redis		6379/tcp
+http-alt	8080/tcp
+https-alt	8443/tcp
+iperf		5001/tcp
+"#;
+
+const PROTOCOLS: &[u8] = br#"ip		0	IP
+hopopt		0	HOPOPT
+icmp		1	ICMP
+igmp		2	IGMP
+ggp		3	GGP
+ipencap		4	IP-ENCAP
+st		5	ST
+tcp		6	TCP
+egp		8	EGP
+igp		9	IGP
+pup		12	PUP
+udp		17	UDP
+hmp		20	HMP
+xns-idp		22	XNS-IDP
+rdp		27	RDP
+iso-tp4		29	ISO-TP4
+dccp		33	DCCP
+xtp		36	XTP
+ddp		37	DDP
+idpr-cmtp	38	IDPR-CMTP
+ipv6		41	IPv6
+ipv6-route	43	IPv6-Route
+ipv6-frag	44	IPv6-Frag
+idrp		45	IDRP
+rsvp		46	RSVP
+gre		47	GRE
+esp		50	IPSEC-ESP
+ah		51	IPSEC-AH
+skip		57	SKIP
+ipv6-icmp	58	IPv6-ICMP
+icmpv6		58	ICMPV6
+ipv6-nonxt	59	IPv6-NoNxt
+ipv6-opts	60	IPv6-Opts
+rspf		73	RSPF
+vmtp		81	VMTP
+eigrp		88	EIGRP
+ospf		89	OSPFIGP
+ax.25		93	AX.25
+ipip		94	IPIP
+etherip		97	ETHERIP
+encap		98	ENCAP
+pim		103	PIM
+ipcomp		108	IPCOMP
+vrrp		112	VRRP
+l2tp		115	L2TP
+isis		124	ISIS
+sctp		132	SCTP
+mobility-header	135	Mobility-Header
+udplite		136	UDPLite
+mpls-in-ip	137	MPLS-in-IP
+raw		255	RAW
+"#;
+
 /// Synthetic regular files, sorted by canonical guest path.
 pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
@@ -103,6 +246,26 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
         path: "/System/Library/xpc/WorkloadProperties.plist",
         data: WORKLOAD_PROPERTIES_PLIST,
+    },
+    VirtualFile {
+        path: "/private/etc/group",
+        data: GROUP,
+    },
+    VirtualFile {
+        path: "/private/etc/hosts",
+        data: HOSTS,
+    },
+    VirtualFile {
+        path: "/private/etc/passwd",
+        data: PASSWD,
+    },
+    VirtualFile {
+        path: "/private/etc/protocols",
+        data: PROTOCOLS,
+    },
+    VirtualFile {
+        path: "/private/etc/services",
+        data: SERVICES,
     },
     VirtualFile {
         path: "/private/etc/sysctl.conf",
@@ -193,6 +356,9 @@ mod tests {
         assert!(file_at("/System/Library/CoreServices/SystemVersionCompat.plist").is_some());
         assert!(file_at("/System/Library/xpc/WorkloadProperties.plist").is_some());
         assert!(file_at("/private/etc/sysctl.conf").is_some());
+        assert!(file_at("/private/etc/hosts").is_some());
+        assert!(file_at("/private/etc/services").is_some());
+        assert!(file_at("/private/etc/protocols").is_some());
         assert!(file_at("/etc/sysctl.conf").is_none());
         assert!(is_dir("/System"));
         assert!(is_dir("/System/Library/CoreServices"));

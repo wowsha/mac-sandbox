@@ -15,6 +15,7 @@
 //! - TCP sequence numbers, retransmission and TIME_WAIT are intentionally
 //!   simplified because transport is an in-memory byte stream.
 
+pub(crate) mod icmp;
 pub(crate) mod socket;
 pub(crate) mod tcp;
 pub(crate) mod udp;
