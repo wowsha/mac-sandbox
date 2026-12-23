@@ -56,6 +56,8 @@ mod tests_launchd_sysctls;
 #[cfg(test)]
 mod tests_ipc;
 #[cfg(test)]
+mod tests_memory_security;
+#[cfg(test)]
 mod tests_sysctlcs;
 #[cfg(test)]
 mod tests_threads;

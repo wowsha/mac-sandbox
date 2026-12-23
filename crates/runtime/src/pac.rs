@@ -2255,4 +2255,411 @@ mod tests {
             assert_eq!(state.pc, PC);
         }
     }
+    #[test]
+    fn lse2_unaligned_atomics_within_16_byte_block() {
+        let (mut memory, base) = test_memory();
+        let block = base + 0x100;
+        assert_eq!(block % 16, 0);
+        let seed = [0xA5u8; 16];
+
+        for size in 0..=3u32 {
+            let bytes = 1usize << size;
+            let mask = mask_for(size);
+            let mut offsets: Vec<u64> = (0..16u64)
+                .filter(|off| off % bytes as u64 != 0 && off + bytes as u64 <= 16)
+                .collect();
+            if offsets.is_empty() {
+                // 1-byte accesses are always naturally aligned; still exercise
+                // one near the end of the block.
+                offsets.push(5);
+            }
+            for off in offsets {
+                let target = block + off;
+                let old_val = 0x1122_3344_5566_7788u64 & mask;
+                let new_val = 0x99AA_BBCC_DDEE_FF00u64 & mask;
+                let other = 0x0F1E_2D3C_4B5A_6978u64 & mask;
+
+                // --- CAS match + mismatch ---
+                assert!(memory.write_bytes(block, &seed));
+                write_sized(&mut memory, target, size, old_val).unwrap();
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                st.set_reg(3, old_val);
+                st.set_reg(4, new_val);
+                let word = enc_cas(size, false, false, 3, 5, 4);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "CAS size={size} off={off}"
+                );
+                assert_eq!(st.reg(3), old_val);
+                assert_eq!(st.pc, PC + 4);
+                let mut expected = seed;
+                expected[off as usize..off as usize + bytes]
+                    .copy_from_slice(&new_val.to_le_bytes()[..bytes]);
+                assert_eq!(
+                    memory.read_bytes(block, 16).unwrap(),
+                    &expected[..],
+                    "CAS must update only the addressed bytes (size={size} off={off})"
+                );
+
+                // Mismatch returns the current value and leaves memory alone.
+                assert!(memory.write_bytes(block, &seed));
+                write_sized(&mut memory, target, size, old_val).unwrap();
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                st.set_reg(3, other);
+                st.set_reg(4, new_val);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "CAS mismatch size={size} off={off}"
+                );
+                assert_eq!(st.reg(3), old_val);
+                let mut expected = seed;
+                expected[off as usize..off as usize + bytes]
+                    .copy_from_slice(&old_val.to_le_bytes()[..bytes]);
+                assert_eq!(memory.read_bytes(block, 16).unwrap(), &expected[..]);
+
+                // --- RMW: LDADD, LDSET, SWP ---
+                for (opc, operand) in [
+                    (0x0u32, 0x0102_0304_0506_0708u64 & mask), // LDADD
+                    (0x3u32, 0x0F0F_0F0F_F0F0_F0F0u64 & mask), // LDSET
+                    (0x8u32, new_val),                         // SWP
+                ] {
+                    assert!(memory.write_bytes(block, &seed));
+                    write_sized(&mut memory, target, size, old_val).unwrap();
+                    let mut st = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    st.set_reg(6, target);
+                    st.set_reg(5, operand);
+                    let word = enc_rmw(size, opc, false, false, 5, 6, 4);
+                    assert_eq!(
+                        emulate(&mut st, &mut memory, word),
+                        EmulateOutcome::Emulated,
+                        "RMW opc={opc} size={size} off={off}"
+                    );
+                    assert_eq!(st.reg(4), old_val, "RMW must return old value");
+                    let result = match opc {
+                        0x0 => old_val.wrapping_add(operand) & mask,
+                        0x3 => (old_val | operand) & mask,
+                        _ => operand & mask,
+                    };
+                    let mut expected = seed;
+                    expected[off as usize..off as usize + bytes]
+                        .copy_from_slice(&result.to_le_bytes()[..bytes]);
+                    assert_eq!(
+                        memory.read_bytes(block, 16).unwrap(),
+                        &expected[..],
+                        "RMW opc={opc} must preserve neighbouring bytes"
+                    );
+                }
+
+                // --- LDAPR ---
+                assert!(memory.write_bytes(block, &seed));
+                write_sized(&mut memory, target, size, old_val).unwrap();
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                st.set_reg(4, 0);
+                let word = enc_ldapr(size, 5, 4);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "LDAPR size={size} off={off}"
+                );
+                assert_eq!(st.reg(4), old_val);
+                let mut expected = seed;
+                expected[off as usize..off as usize + bytes]
+                    .copy_from_slice(&old_val.to_le_bytes()[..bytes]);
+                assert_eq!(memory.read_bytes(block, 16).unwrap(), &expected[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn lse2_unaligned_accesses_crossing_16_byte_block_fault() {
+        let (mut memory, base) = test_memory();
+        let block = base + 0x100;
+        let pattern: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+
+        for size in 1..=3u32 {
+            let bytes = 1usize << size;
+            let mut tested = false;
+            for off in 0..16u64 {
+                if off % bytes as u64 == 0 || off + bytes as u64 <= 16 {
+                    continue;
+                }
+                tested = true;
+                let target = block + off;
+                assert!(memory.write_bytes(block, &pattern));
+                let before = memory.read_bytes(block, 32).unwrap().to_vec();
+
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                st.set_reg(3, 0x1234);
+                st.set_reg(4, 0x5678);
+                let word = enc_cas(size, false, false, 3, 5, 4);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::MemoryFault(target),
+                    "CAS crossing 16-byte block size={size} off={off}"
+                );
+                assert_eq!(st.pc, PC);
+
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                st.set_reg(1, 7);
+                let word = enc_rmw(size, 0, false, false, 1, 5, 2);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::MemoryFault(target),
+                    "RMW crossing 16-byte block size={size} off={off}"
+                );
+                assert_eq!(st.pc, PC);
+
+                let mut st = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                st.set_reg(5, target);
+                let word = enc_ldapr(size, 5, 4);
+                assert_eq!(
+                    emulate(&mut st, &mut memory, word),
+                    EmulateOutcome::MemoryFault(target),
+                    "LDAPR crossing 16-byte block size={size} off={off}"
+                );
+                assert_eq!(st.pc, PC);
+
+                assert_eq!(
+                    memory.read_bytes(block, 32).unwrap(),
+                    &before[..],
+                    "crossing access must not modify memory"
+                );
+            }
+            assert!(tested, "no crossing offsets for size={size}");
+        }
+    }
+
+    #[test]
+    fn lse2_unaligned_stress_with_aligned_neighbours() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut memory, base) = test_memory();
+        let block = base + 0x100;
+        assert_eq!(block % 16, 0);
+        assert!(memory.write_bytes(block, &[0u8; 16]));
+
+        // 4-byte unaligned target at block+1 (bytes 1..5) and an independent
+        // aligned 8-byte neighbour at block+8 (bytes 8..16).
+        let target = block + 1;
+        let neighbour = block + 8;
+        let target_ptr = target as usize;
+        let neighbour_ptr = neighbour as usize;
+        let target_iters = 10_000usize;
+        let writer_iters = 10_000usize;
+        let neighbour_iters = 10_000usize;
+
+        let writer = std::thread::spawn(move || {
+            for _ in 0..writer_iters {
+                unsafe {
+                    crate::lse_atomics::rmw(target_ptr as *mut u8, 2, 0, 1);
+                }
+            }
+            for _ in 0..neighbour_iters {
+                unsafe {
+                    crate::lse_atomics::rmw(neighbour_ptr as *mut u8, 3, 0, 1);
+                }
+            }
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = Arc::clone(&stop);
+        let reader = std::thread::spawn(move || {
+            let mut last = 0u64;
+            while !stop_reader.load(Ordering::Relaxed) {
+                let value = unsafe { crate::lse_atomics::ldapr(target_ptr as *const u8, 2) };
+                assert!(
+                    value >= last,
+                    "unaligned LDAPR went backwards: {last} -> {value}"
+                );
+                assert!(value <= (target_iters + writer_iters) as u64);
+                last = value;
+            }
+        });
+
+        let mut done = 0usize;
+        let mut fault = None;
+        while done < target_iters {
+            let old = read_sized(&memory, target, 2).unwrap();
+            let new = (old + 1) & 0xffff_ffff;
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, target);
+            st.set_reg(3, old);
+            st.set_reg(4, new);
+            let word = enc_cas(2, false, false, 3, 5, 4);
+            match emulate(&mut st, &mut memory, word) {
+                EmulateOutcome::Emulated => {
+                    if st.reg(3) == old {
+                        done += 1;
+                    }
+                }
+                other => {
+                    fault = Some(other);
+                    break;
+                }
+            }
+        }
+        writer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        if let Some(fault) = fault {
+            panic!("unaligned CAS faulted during stress: {fault:?}");
+        }
+
+        assert_eq!(
+            read_sized(&memory, target, 2).unwrap(),
+            (target_iters + writer_iters) as u64
+        );
+        assert_eq!(
+            read_sized(&memory, neighbour, 3).unwrap(),
+            neighbour_iters as u64
+        );
+        let bytes = memory.read_bytes(block, 16).unwrap();
+        for &idx in &[0usize, 5, 6, 7] {
+            assert_eq!(bytes[idx], 0, "neighbouring byte {idx} was clobbered");
+        }
+    }
+
+    #[test]
+    fn lse_and_pac_fault_on_nonwritable_and_noaccess_pages() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+        assert!(memory.write_bytes(addr, &[0x11u8; 32]));
+
+        memory.protect(base, 0x4000, 1).expect("protect R");
+        assert!(
+            memory.read_bytes_mut(addr, 8).is_none(),
+            "precondition: read-only page must reject mutable slices"
+        );
+
+        // CAS/RMW need read+write, so a read-only page faults without writing.
+        for size in 0..=3u32 {
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, addr);
+            st.set_reg(3, 0x1111_1111_1111_1111 & mask_for(size));
+            st.set_reg(4, 0x2222_2222_2222_2222 & mask_for(size));
+            let word = enc_cas(size, false, false, 3, 5, 4);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr),
+                "CAS on read-only page size={size}"
+            );
+            assert_eq!(st.pc, PC);
+
+            let mut st = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            st.set_reg(5, addr);
+            st.set_reg(1, 1);
+            let word = enc_rmw(size, 0, false, false, 1, 5, 2);
+            assert_eq!(
+                emulate(&mut st, &mut memory, word),
+                EmulateOutcome::MemoryFault(addr),
+                "RMW on read-only page size={size}"
+            );
+            assert_eq!(st.pc, PC);
+        }
+
+        // LDAPR and LDRAA only need read permission.
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr);
+        let word = enc_ldapr(2, 5, 4);
+        assert_eq!(
+            emulate(&mut st, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(st.reg(4), 0x1111_1111);
+
+        // LDRAA x4, [x5] (imm=0, no writeback) from a readable page.
+        let ldraa = 0xF820_04A4u32;
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr);
+        assert_eq!(
+            emulate(&mut st, &mut memory, ldraa),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(st.reg(4), 0x1111_1111_1111_1111);
+        assert_eq!(
+            memory.read_bytes(addr, 8).unwrap(),
+            &[0x11u8; 8],
+            "faulting atomics must not modify the read-only page"
+        );
+
+        // PROT_NONE: all reads and atomics fault.
+        memory.protect(base, 0x4000, 0).expect("protect none");
+        assert!(memory.read_bytes(addr, 1).is_none());
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr);
+        let word = enc_ldapr(2, 5, 4);
+        assert_eq!(
+            emulate(&mut st, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr);
+        st.set_reg(3, 0);
+        st.set_reg(4, 0x55);
+        let word = enc_cas(2, false, false, 3, 5, 4);
+        assert_eq!(
+            emulate(&mut st, &mut memory, word),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        let mut st = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        st.set_reg(5, addr);
+        assert_eq!(
+            emulate(&mut st, &mut memory, ldraa),
+            EmulateOutcome::MemoryFault(addr)
+        );
+        assert_eq!(st.pc, PC);
+    }
 }
