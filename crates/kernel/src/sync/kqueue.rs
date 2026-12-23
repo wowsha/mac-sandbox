@@ -279,11 +279,24 @@ impl Kqueue {
 pub struct KqueueTable {
     pub fds: BTreeMap<i32, Rc<RefCell<Kqueue>>>,
     pub workloops: BTreeMap<u64, Rc<RefCell<Kqueue>>>,
+    /// Default per-process workqueue kqueue used by `kevent_qos` with
+    /// `KEVENT_FLAG_WORKQ` (libdispatch's workqueue kevent).
+    pub workq: Option<Rc<RefCell<Kqueue>>>,
 }
 
 impl KqueueTable {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns the shared default workqueue kqueue, creating it on first use.
+    pub fn workq_kqueue(&mut self) -> Rc<RefCell<Kqueue>> {
+        if let Some(kq) = &self.workq {
+            return Rc::clone(kq);
+        }
+        let kq = Rc::new(RefCell::new(Kqueue::default()));
+        self.workq = Some(Rc::clone(&kq));
+        kq
     }
 
     pub fn create_kqueue(&mut self, fd: i32, guard: Option<u64>, guard_flags: u32) {
@@ -313,7 +326,12 @@ impl KqueueTable {
 
     fn unique_kqueues(&self) -> Vec<Rc<RefCell<Kqueue>>> {
         let mut out: Vec<Rc<RefCell<Kqueue>>> = Vec::new();
-        for kq in self.fds.values().chain(self.workloops.values()) {
+        for kq in self
+            .fds
+            .values()
+            .chain(self.workloops.values())
+            .chain(self.workq.iter())
+        {
             if !out.iter().any(|existing| Rc::ptr_eq(existing, kq)) {
                 out.push(Rc::clone(kq));
             }
@@ -730,12 +748,14 @@ impl Kernel {
                 return;
             }
         }
-        if flags & KEVENT_FLAG_WORKQ != 0 {
-            // No default workqueue kqueue exists in the sandbox.
-            err(state, ENOTSUP);
-            return;
-        }
-        let kq = if let Some(id) = workloop_id {
+        let kq = if flags & KEVENT_FLAG_WORKQ != 0 {
+            // libdispatch's default workqueue kevent: `kevent_qos(-1, ...)`
+            // with KEVENT_FLAG_WORKQ operates on the shared per-process
+            // workqueue kqueue. The single-threaded sandbox has no kernel
+            // worker threads, so the queue exists solely to hold knotes and
+            // satisfy workqueue setup.
+            self.sync.kqueues.workq_kqueue()
+        } else if let Some(id) = workloop_id {
             match self.get_or_create_workloop(id, flags) {
                 Ok(kq) => kq,
                 Err(e) => {

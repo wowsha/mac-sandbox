@@ -114,6 +114,7 @@ fn is_kobject_id(id: i32) -> bool {
         id,
         200 | 206
             | 222
+            | 3403
             | 3405
             | 3409
             | 3410
@@ -973,6 +974,17 @@ impl Kernel {
             match msg_id {
                 200 => self.complete_host_info(data, send_size, rcv_size),
                 206 => self.complete_host_get_clock_service(data, send_size, rcv_size),
+                3403 => {
+                    // mach_ports_register(task, ports, count): launchd uses
+                    // this to register its inheritance port set. Children are
+                    // not spawned in the single-process sandbox, so record the
+                    // call as a successful no-op with a simple MIG reply.
+                    if data == 0 || send_size < 28 || rcv_size < 36 {
+                        false
+                    } else {
+                        self.complete_simple_success_reply(data, rcv_size, 3403)
+                    }
+                }
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
                 3405 => self.complete_task_info(data, send_size, rcv_size),
@@ -1435,7 +1447,6 @@ impl Kernel {
             let _ = (copy, max_prot, inheritance);
             self.map_vm_anonymous(address_in, size, mask, flags, cur_prot)
         };
-
         let mut reply = vec![0u8; if result.is_ok() { 44 } else { 36 }];
         let reply_bits = 0x12u32; // MOVE_SEND_ONCE, simple reply
         let reply_size = reply.len() as u32;

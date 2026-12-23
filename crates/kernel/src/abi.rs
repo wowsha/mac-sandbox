@@ -49,6 +49,13 @@ pub const SYS_GETEUID: u16 = 25;
 pub const SYS_ACCESS: u16 = 33;
 pub const SYS_KILL: u16 = 37;
 pub const SYS_GETPPID: u16 = 39;
+pub const SYS_GETLOGIN: u16 = 49;
+pub const SYS_SETLOGIN: u16 = 50;
+pub const SYS_GETPGRP: u16 = 81;
+pub const SYS_SETPGID: u16 = 82;
+pub const SYS_SETSID: u16 = 147;
+pub const SYS_GETPGID: u16 = 151;
+pub const SYS_GETSID: u16 = 310;
 pub const SYS_DUP: u16 = 41;
 pub const SYS_PIPE: u16 = 42;
 pub const SYS_GETEGID: u16 = 43;
@@ -168,6 +175,8 @@ pub const SYS_OBJC_BP_ASSIST_CFG_NP: u16 = 535;
 pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u16 = 536;
 pub const SYS_FSTATFS64: u16 = 346;
 pub const SYS_GETATTRLISTBULK: u16 = 461;
+pub const SYS_FSCTL: u16 = 242;
+pub const SYS_FFSCTL: u16 = 245;
 pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
 
 // -- network-capable BSD syscalls (Darwin numbers). The socket layer is not
@@ -949,6 +958,8 @@ pub const PROC_PIDTASKINFO: u32 = 4;
 pub const PROC_PIDPATHINFO: u32 = 11;
 pub const PROC_PIDT_SHORTBSDINFO: u32 = 13;
 pub const PROC_PIDUNIQIDENTIFIERINFO: u32 = 17;
+/// `PROC_PIDT_BSDINFOWITHUNIQID`: `struct proc_bsdinfo` (136 bytes) followed
+/// by `struct proc_uniqidentifierinfo` (56 bytes) = 192 bytes.
 pub const PROC_PIDT_BSDINFOWITHUNIQID: u32 = 18;
 
 pub const MAXCOMLEN: usize = 16;

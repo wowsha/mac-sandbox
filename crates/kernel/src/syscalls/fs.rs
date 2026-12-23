@@ -78,6 +78,30 @@ fn console_stat(fd: i32) -> Stat64 {
 }
 
 impl Kernel {
+    /// Maps a redirected console slot (0/1/2) to the hidden VFS descriptor
+    /// backing it, leaving all other descriptors unchanged.
+    fn resolve_stdio_fd(&self, fd: i32) -> i32 {
+        if (0..3).contains(&fd)
+            && let Some(backing) = self.stdio_redirect[fd as usize]
+        {
+            return backing;
+        }
+        fd
+    }
+
+    /// Closes any hidden VFS descriptor backing console slot `fd`.
+    fn clear_stdio_redirect(&mut self, fd: i32) {
+        if !(0..3).contains(&fd) {
+            return;
+        }
+        if let Some(backing) = self.stdio_redirect[fd as usize].take() {
+            if let Some(vfs) = self.vfs.as_mut() {
+                let _ = vfs.close(backing);
+            }
+            self.signals.forget_fd(backing);
+        }
+    }
+
     // -- guest memory helpers ----------------------------------------------
 
     /// Reads a NUL-terminated guest path. Returns `EFAULT` when the string
@@ -200,6 +224,21 @@ impl Kernel {
             return;
         }
         if fd < 3 {
+            if self.stdio_redirect[fd as usize].is_some() {
+                let backing = self.stdio_redirect[fd as usize].take().unwrap();
+                if let Some(vfs) = self.vfs.as_mut() {
+                    match vfs.close(backing) {
+                        Ok(()) => {
+                            self.signals.forget_fd(backing);
+                            return_value(state, 0);
+                        }
+                        Err(e) => return_error(state, errno_from_vfs(e)),
+                    }
+                } else {
+                    return_value(state, 0);
+                }
+                return;
+            }
             // Console descriptors are permanent; closing them is a no-op.
             return_value(state, 0);
             return;
@@ -219,7 +258,8 @@ impl Kernel {
 
     /// `dup(41)`.
     pub(crate) fn sys_dup(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let raw_fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(raw_fd);
         if fd < 3 {
             return_error(state, EBADF);
             return;
@@ -237,7 +277,7 @@ impl Kernel {
         };
         match vfs.dup(fd) {
             Ok(newfd) => {
-                self.signals.copy_fd_flags(fd, newfd);
+                self.signals.copy_fd_flags(raw_fd, newfd);
                 return_value(state, newfd as u64)
             }
             Err(e) => return_error(state, errno_from_vfs(e)),
@@ -272,8 +312,37 @@ impl Kernel {
             }
             return;
         }
+        let source = self.resolve_stdio_fd(from);
+        if to < 3 {
+            // Duplicate a VFS descriptor onto stdin/stdout/stderr. The
+            // original descriptor remains open; a hidden duplicate backs the
+            // console slot until it is closed or replaced.
+            if source < 3 {
+                return_error(state, EBADF);
+                return;
+            }
+            let source_open = self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(source));
+            if !source_open {
+                return_error(state, EBADF);
+                return;
+            }
+            let duplicated = match self.vfs.as_mut() {
+                Some(vfs) => vfs.dup(source),
+                None => Err(VfsError::new(EBADF)),
+            };
+            match duplicated {
+                Ok(backing) => {
+                    self.clear_stdio_redirect(to);
+                    self.stdio_redirect[to as usize] = Some(backing);
+                    self.signals.copy_fd_flags(from, to);
+                    return_value(state, to as u64);
+                }
+                Err(e) => return_error(state, errno_from_vfs(e)),
+            }
+            return;
+        }
         // Re-targeting the console descriptors 0/1/2 is not supported.
-        if from < 3 || to < 3 {
+        if source < 3 {
             return_error(state, EBADF);
             return;
         }
@@ -281,7 +350,7 @@ impl Kernel {
             return_error(state, EBADF);
             return;
         };
-        match vfs.dup2(from, to) {
+        match vfs.dup2(source, to) {
             Ok(newfd) => {
                 self.signals.copy_fd_flags(from, to);
                 return_value(state, newfd as u64)
@@ -294,7 +363,7 @@ impl Kernel {
 
     /// `read(3)` / `read_nocancel(396)`.
     pub(crate) fn sys_read(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let buf = state.x[1];
         let len_raw = state.x[2];
         if fd == 0 {
@@ -349,7 +418,7 @@ impl Kernel {
 
     /// `write(4)` / `write_nocancel(397)`.
     pub(crate) fn sys_write(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let buf = state.x[1];
         let len_raw = state.x[2];
         if fd == 1 || fd == 2 {
@@ -420,7 +489,7 @@ impl Kernel {
 
     /// `pread(153)` / `pread_nocancel(414)`.
     pub(crate) fn sys_pread(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let buf = state.x[1];
         let len_raw = state.x[2];
         let offset = state.x[3] as i64;
@@ -463,7 +532,7 @@ impl Kernel {
 
     /// `lseek(199)`.
     pub(crate) fn sys_lseek(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let offset = state.x[1] as i64;
         let whence = state.x[2] as i32;
         if fd < 0 {
@@ -527,7 +596,7 @@ impl Kernel {
 
     /// `fstat(189)` / `fstat64(339)`.
     pub(crate) fn sys_fstat(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let st = if fd < 0 {
             Err(VfsError::new(EBADF))
         } else if fd < 3 {
@@ -879,7 +948,7 @@ impl Kernel {
             self.unimplemented_bsd(SYS_IOCTL, state);
             return;
         }
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let req = state.x[1];
         let arg = state.x[2];
         if fd < 0 {
@@ -954,7 +1023,7 @@ impl Kernel {
 
     /// `fcntl(92)` / `fcntl_nocancel(406)`.
     pub(crate) fn sys_fcntl(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let cmd = state.x[1] as i32;
         let arg = state.x[2];
         if fd < 0 {
@@ -1053,7 +1122,7 @@ impl Kernel {
 
     /// `fsync(95)` / `fsync_nocancel(408)`.
     pub(crate) fn sys_fsync(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         if fd < 0 {
             return_error(state, EBADF);
             return;

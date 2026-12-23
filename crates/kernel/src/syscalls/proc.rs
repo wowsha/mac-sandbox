@@ -493,7 +493,7 @@ impl Kernel {
                     return_error(state, EFAULT);
                     return;
                 }
-                return_value(state, 0);
+                return_value(state, 64);
             }
             PROC_PIDPATHINFO => {
                 if buffersize < MAXPATHLEN {
@@ -516,7 +516,9 @@ impl Kernel {
                     return_error(state, EFAULT);
                     return;
                 }
-                return_value(state, 0);
+                // XNU's proc_pidpathinfo reports the copied path length
+                // including the terminating NUL via the syscall return value.
+                return_value(state, (copy_len + 1) as u64);
             }
             PROC_PIDTASKINFO => {
                 if buffersize < 96 {
@@ -544,7 +546,7 @@ impl Kernel {
                     return_error(state, EFAULT);
                     return;
                 }
-                return_value(state, 0);
+                return_value(state, 96);
             }
             PROC_PIDUNIQIDENTIFIERINFO => {
                 if buffersize < 56 {
@@ -566,7 +568,61 @@ impl Kernel {
                     return_error(state, EFAULT);
                     return;
                 }
-                return_value(state, 0);
+                return_value(state, 56);
+            }
+            PROC_PIDT_BSDINFOWITHUNIQID => {
+                const BSDINFO_SIZE: usize = 136;
+                const UNIQID_SIZE: usize = 56;
+                if buffersize < BSDINFO_SIZE + UNIQID_SIZE {
+                    return_error(state, ENOMEM);
+                    return;
+                }
+                if buffer == 0 {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                let mut out = [0u8; BSDINFO_SIZE + UNIQID_SIZE];
+                // struct proc_bsdinfo (136 bytes on LP64).
+                out[0..4].copy_from_slice(&PROC_FLAG_LP64.to_le_bytes()); // pbi_flags
+                out[4..8].copy_from_slice(&SRUN.to_le_bytes()); // pbi_status
+                out[12..16].copy_from_slice(&(self.pid as u32).to_le_bytes());
+                out[16..20].copy_from_slice(&(self.ppid as u32).to_le_bytes());
+                out[20..24].copy_from_slice(&self.uid.to_le_bytes());
+                out[24..28].copy_from_slice(&self.gid.to_le_bytes());
+                out[28..32].copy_from_slice(&self.uid.to_le_bytes());
+                out[32..36].copy_from_slice(&self.gid.to_le_bytes());
+                out[36..40].copy_from_slice(&self.svuid.to_le_bytes());
+                out[40..44].copy_from_slice(&self.svgid.to_le_bytes());
+                let comm = self.process_name.as_bytes();
+                let comm_len = comm.len().min(15);
+                out[48..48 + comm_len].copy_from_slice(&comm[..comm_len]);
+                let name = self.process_name.as_bytes();
+                let name_len = name.len().min(31);
+                out[64..64 + name_len].copy_from_slice(&name[..name_len]);
+                out[96..100].copy_from_slice(&3u32.to_le_bytes()); // pbi_nfiles
+                out[100..104].copy_from_slice(&(self.pgid as u32).to_le_bytes());
+                out[108..112].copy_from_slice(&(-1i32).to_le_bytes()); // e_tdev = NODEV
+                out[112..116].copy_from_slice(&(self.pgid as u32).to_le_bytes());
+                // pbi_start_tvsec / tvusec: use the synthetic boot time.
+                let boot = self.boot_time();
+                out[120..128].copy_from_slice(&boot.as_secs().to_le_bytes());
+                out[128..136].copy_from_slice(&(boot.subsec_micros() as u64).to_le_bytes());
+                // struct proc_uniqidentifierinfo at offset 136.
+                let uuid = self.synthetic_uuid();
+                out[BSDINFO_SIZE..BSDINFO_SIZE + 16].copy_from_slice(&uuid);
+                out[BSDINFO_SIZE + 16..BSDINFO_SIZE + 24]
+                    .copy_from_slice(&(self.pid as u64).to_le_bytes());
+                out[BSDINFO_SIZE + 24..BSDINFO_SIZE + 32]
+                    .copy_from_slice(&(self.ppid as u64).to_le_bytes());
+                out[BSDINFO_SIZE + 32..BSDINFO_SIZE + 36]
+                    .copy_from_slice(&1i32.to_le_bytes());
+                out[BSDINFO_SIZE + 36..BSDINFO_SIZE + 40]
+                    .copy_from_slice(&1i32.to_le_bytes());
+                if !self.memory.write_bytes(buffer, &out) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, (BSDINFO_SIZE + UNIQID_SIZE) as u64);
             }
             _ => {
                 let key = format!("proc_info(flavor={flavor})");

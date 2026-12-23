@@ -63,6 +63,8 @@ mod tests_sysctlcs;
 mod tests_threads;
 #[cfg(test)]
 mod tests_fsgaps;
+#[cfg(test)]
+mod tests_launchdprobe;
 mod thread;
 pub mod timebase;
 mod thread_mig;
@@ -196,6 +198,13 @@ pub struct Kernel {
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
     pub vfs: Option<Vfs>,
+    /// Stdio redirection installed by `dup2(fd >= 3, 0..=2)`. Each slot holds
+    /// a hidden VFS descriptor (a duplicate of the source) that backs reads,
+    /// writes, stat and control operations on the corresponding console slot.
+    pub(crate) stdio_redirect: [Option<i32>; 3],
+    /// Session login name set by `setlogin(50)` (normally `"root"` for
+    /// launchd); `None` until set.
+    pub(crate) login_name: Option<String>,
     /// Sandbox capability rules. Network-capable syscalls are refused with
     /// `EPERM` while `policy.network` is false; the attached VFS mounts
     /// `policy.shared_folders` read-only at `/Volumes/Shared/<name>`.
@@ -267,6 +276,8 @@ impl Kernel {
             limits: limits::default_limits(),
             sync: sync::SyncState::new(),
             vfs: None,
+            stdio_redirect: [None; 3],
+            login_name: None,
             policy: Policy::standard(),
             denials: DenialLog::default(),
             shared_region_base: None,
@@ -306,6 +317,7 @@ impl Kernel {
     pub fn attach_vfs(&mut self, mut vfs: Vfs) {
         vfs.mount_policy_shares(&self.policy);
         self.vfs = Some(vfs);
+        self.stdio_redirect = [None; 3];
     }
 
     /// Creates a kernel with `vfs` already attached.

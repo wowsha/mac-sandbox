@@ -1522,7 +1522,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
             64,
         ],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 64);
     assert_eq!(read_u32_guest(&kernel, buf), 4321);
     assert_eq!(read_u32_guest(&kernel, buf + 4), 77);
     assert_eq!(read_u32_guest(&kernel, buf + 8), 4321);
@@ -1550,7 +1550,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
             64,
         ],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 64);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_PROC_INFO,
@@ -1594,6 +1594,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
     assert_err(&state, EFAULT);
 
     // PROC_PIDPATHINFO (flavor 11): 1024..=4096 accepted, zero padded.
+    // The return value is the copied path length including the NUL.
     let path_buf = map_scratch(&mut kernel, 0x4000);
     write_guest(&mut kernel, path_buf, &[0xaa; 4096]);
     let (_, state) = call_bsd(
@@ -1608,7 +1609,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
             4096,
         ],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 8);
     assert_eq!(read_bytes_guest(&kernel, path_buf, 8), b"/bin/ls\0");
     assert!(
         read_bytes_guest(&kernel, path_buf + 8, 64)
@@ -1628,7 +1629,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
             1024,
         ],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 8);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_PROC_INFO,
@@ -1670,7 +1671,7 @@ fn proc_info_shortbsdinfo_pathinfo_and_taskinfo() {
             96,
         ],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 96);
     let virt = read_u64_guest(&kernel, buf);
     assert!(virt >= 0x8000);
     assert_eq!(read_u64_guest(&kernel, buf + 8), virt);
@@ -3747,7 +3748,7 @@ fn csops_audittoken_blobs_and_proc_info_uniqid() {
         SYS_PROC_INFO,
         &[2, 1234, PROC_PIDUNIQIDENTIFIERINFO as u64, 0, buf, 56],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 56);
     let first = read_bytes_guest(&kernel, buf, 56);
     let uuid = &first[0..16];
     assert!(uuid.iter().any(|&b| b != 0));
@@ -3760,7 +3761,7 @@ fn csops_audittoken_blobs_and_proc_info_uniqid() {
         SYS_PROC_INFO,
         &[2, 0, PROC_PIDUNIQIDENTIFIERINFO as u64, 0, buf, 56],
     );
-    assert_ok(&state, 0);
+    assert_ok(&state, 56);
     assert_eq!(read_bytes_guest(&kernel, buf, 56), first);
     let (_, state) = call_bsd(
         &mut kernel,

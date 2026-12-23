@@ -239,6 +239,14 @@ impl Kernel {
                 self.sys_readonly_fd_mutation(state);
                 SyscallOutcome::Continue
             }
+            SYS_FSCTL => {
+                self.sys_fsctl(state);
+                SyscallOutcome::Continue
+            }
+            SYS_FFSCTL => {
+                self.sys_ffsctl(state);
+                SyscallOutcome::Continue
+            }
 
             // -- pipes, shared memory, sockets, multiplexing (ipc.rs) --
             SYS_PIPE => {
@@ -297,6 +305,30 @@ impl Kernel {
             }
             SYS_GETPPID => {
                 return_value(state, self.ppid as u64);
+                SyscallOutcome::Continue
+            }
+            SYS_GETPGRP => {
+                self.sys_getpgrp(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETPGID => {
+                self.sys_getpgid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETPGID => {
+                self.sys_setpgid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETSID => {
+                self.sys_setsid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETSID => {
+                self.sys_getsid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETLOGIN => {
+                self.sys_setlogin(state);
                 SyscallOutcome::Continue
             }
             SYS_GETUID => {
