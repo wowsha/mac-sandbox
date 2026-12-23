@@ -428,6 +428,12 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
             .kernel
             .set_process_host(Box::new(RuntimeProcessHost::new(host_config)));
     }
+    // Attach the host Windows console as the guest controlling tty only when
+    // stdin and stdout are both real consoles. Redirected/piped runs keep the
+    // previous synthetic console behavior (`isatty` false).
+    if sandbox.kernel.attach_console_if_available() && options.trace {
+        eprintln!("[tty] attached host console as /dev/console");
+    }
 
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,

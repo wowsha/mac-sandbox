@@ -126,11 +126,20 @@ type SelectScan = (Vec<u32>, Vec<u32>, Vec<u32>, usize);
 impl Kernel {
     // -- shared helper ------------------------------------------------------
 
-    /// Readiness of a console or VFS descriptor. Returns `None` when the
+    /// Readiness of a console, tty or VFS descriptor. Returns `None` when the
     /// descriptor does not exist (closed / out of range).
-    fn fd_poll(&self, fd: i32) -> Option<FdPoll> {
+    fn fd_poll(&mut self, fd: i32) -> Option<FdPoll> {
         if fd < 0 {
             return None;
+        }
+        if self.is_tty_fd(fd) {
+            let (readable, writable) = self.tty_poll_ready(fd)?;
+            return Some(FdPoll {
+                readable,
+                writable,
+                hup: false,
+                err: false,
+            });
         }
         if fd < 3 {
             return Some(FdPoll {
@@ -455,7 +464,7 @@ impl Kernel {
     /// number of ready bits, or an errno (including `EBADF` for a bit naming
     /// a closed descriptor).
     fn select_scan(
-        &self,
+        &mut self,
         nfds: usize,
         reads: &[u32],
         writes: &[u32],
@@ -556,7 +565,7 @@ impl Kernel {
                 return;
             }
         };
-        let (read_out, write_out, except_out, count) =
+        let (mut read_out, mut write_out, except_out, mut count) =
             match self.select_scan(nfds, &reads, &writes, &excepts) {
                 Ok(result) => result,
                 Err(e) => {
@@ -566,7 +575,13 @@ impl Kernel {
             };
         if count == 0 {
             let timeout_zero = timeout.is_some_and(|d| d.is_zero());
-            if self.blocking_enabled && !timeout_zero {
+            let tty_read = (0..nfds).any(|fd| {
+                reads
+                    .get(fd / 32)
+                    .is_some_and(|w| w & (1u32 << (fd % 32)) != 0)
+                    && self.is_tty_fd(fd as i32)
+            });
+            if self.blocking_enabled && !timeout_zero && !tty_read {
                 if crate::sync::deliverable_signal(&self.signals).is_some() {
                     return_error(state, EINTR);
                     return;
@@ -592,6 +607,16 @@ impl Kernel {
                     return_value(state, 0);
                     return;
                 }
+            } else if tty_read {
+                if timeout != Some(Duration::ZERO)
+                    && self.tty_wait_input(timeout)
+                    && let Ok((r, w, _e, c)) =
+                        self.select_scan(nfds, &reads, &writes, &excepts)
+                {
+                    read_out = r;
+                    write_out = w;
+                    count = c;
+                }
             } else if timeout.is_some() {
                 sleep_brief(timeout);
             }
@@ -614,6 +639,51 @@ impl Kernel {
     /// `pselect(394)` / `pselect_nocancel(395)`.
     pub(crate) fn sys_pselect(&mut self, state: &mut GuestState) {
         self.sys_select_common(state, true);
+    }
+
+    fn poll_scan(&mut self, nfds: usize, bytes: &mut [u8]) -> (usize, bool) {
+        let mut count = 0usize;
+        let mut tty_read = false;
+        for i in 0..nfds {
+            let off = i * 8;
+            let fd = le_i32(bytes, off);
+            let events = i16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
+            let mut revents: i16 = 0;
+            if fd >= 0 {
+                if self.is_tty_fd(fd)
+                    && events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND) != 0
+                {
+                    tty_read = true;
+                }
+                match self.fd_poll(fd) {
+                    None => {
+                        revents |= POLLNVAL;
+                        count += 1;
+                    }
+                    Some(poll) => {
+                        if poll.readable
+                            && events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND) != 0
+                        {
+                            revents |= events & (POLLIN | POLLRDNORM | POLLPRI | POLLRDBAND);
+                        }
+                        if poll.writable && events & (POLLOUT | POLLWRBAND) != 0 {
+                            revents |= events & (POLLOUT | POLLWRBAND);
+                        }
+                        if poll.err {
+                            revents |= POLLERR;
+                        }
+                        if poll.hup {
+                            revents |= POLLHUP;
+                        }
+                        if revents != 0 {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            bytes[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
+        }
+        (count, tty_read)
     }
 
     /// `poll(230)` / `poll_nocancel(417)`:
@@ -648,17 +718,17 @@ impl Kernel {
             }
         };
         let original_bytes = bytes.clone();
-        let count = self.poll_scan_bytes(nfds, &mut bytes);
+        let timeout = if timeout_ms < 0 {
+            None
+        } else if timeout_ms == 0 {
+            Some(Duration::ZERO)
+        } else {
+            Some(Duration::from_millis(timeout_ms as u64))
+        };
+        let timeout_zero = timeout.is_some_and(|d| d.is_zero());
+        let (mut count, tty_read) = self.poll_scan(nfds, &mut bytes);
         if count == 0 {
-            let timeout = if timeout_ms < 0 {
-                None
-            } else if timeout_ms == 0 {
-                Some(Duration::ZERO)
-            } else {
-                Some(Duration::from_millis(timeout_ms as u64))
-            };
-            let timeout_zero = timeout.is_some_and(|d| d.is_zero());
-            if self.blocking_enabled && !timeout_zero {
+            if self.blocking_enabled && !timeout_zero && !tty_read {
                 if crate::sync::deliverable_signal(&self.signals).is_some() {
                     return_error(state, EINTR);
                     return;
@@ -680,6 +750,11 @@ impl Kernel {
                     return_value(state, 0);
                     return;
                 }
+            } else if tty_read && timeout_ms != 0 {
+                if self.tty_wait_input(timeout) {
+                    let (c, _) = self.poll_scan(nfds, &mut bytes);
+                    count = c;
+                }
             } else if timeout_ms > 0 {
                 sleep_brief(Some(Duration::from_millis(timeout_ms as u64)));
             }
@@ -693,7 +768,7 @@ impl Kernel {
 
     /// Evaluates `struct pollfd[nfds]` in place (writes `revents`) without
     /// touching guest memory; returns the ready count.
-    fn poll_scan_bytes(&self, nfds: usize, bytes: &mut [u8]) -> usize {
+    fn poll_scan_bytes(&mut self, nfds: usize, bytes: &mut [u8]) -> usize {
         let mut count = 0usize;
         for i in 0..nfds {
             let off = i * 8;
@@ -736,7 +811,7 @@ impl Kernel {
     }
 
     /// Non-destructive readiness probe for a blocked poll/select.
-    pub(crate) fn poll_wait_ready(&self, kind: &PollWaitKind, _now: u64) -> Option<()> {
+    pub(crate) fn poll_wait_ready(&mut self, kind: &PollWaitKind, _now: u64) -> Option<()> {
         match kind {
             PollWaitKind::Select(ctx) => match self.select_scan(
                 ctx.nfds,
@@ -805,3 +880,4 @@ impl Kernel {
         }
     }
 }
+

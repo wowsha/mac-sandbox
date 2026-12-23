@@ -850,6 +850,8 @@ impl Kernel {
             return;
         }
         let pid = self.pid;
+        let old_sid = self.sid;
+        self.tty_detach_session(old_sid);
         self.sid = pid;
         self.pgid = pid;
         self.sync_current_process();

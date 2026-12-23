@@ -30,7 +30,7 @@ use macsandbox_arch::{
     SharedMonitor,
 };
 use macsandbox_kernel::{
-    ExitStatus, ExecRequest, Kernel, SyscallOutcome, ThreadEvent, ThreadOrigin,
+    ExitStatus, ExecRequest, Kernel, SignalOutcome, SyscallOutcome, ThreadEvent, ThreadOrigin,
     release_guest_memory_guarded, validate_guest_memory_guarded,
 };
 
@@ -611,6 +611,17 @@ impl RuntimeShared {
             if generation != seen_generation {
                 executor.clear_cache();
                 seen_generation = generation;
+            }
+            // Deliver any pending (possibly tty-generated or cross-thread)
+            // signal into this thread's saved state just before running it.
+            let signal_outcome = {
+                let mut kernel = self.lock_kernel();
+                kernel.switch_current_thread(tid);
+                kernel.prepare_thread_resume(tid, &mut state)
+            };
+            if let SignalOutcome::Terminate { exit_code, .. } = signal_outcome {
+                self.request_process_exit(Some(exit_code));
+                return Ok(LoopEnd::ProcessExit);
             }
             let halt = executor.run(&mut state);
             match halt {

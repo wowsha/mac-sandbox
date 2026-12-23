@@ -130,6 +130,9 @@ impl Kernel {
             return_error(state, EBADF);
             return;
         }
+        if self.tty_fcntl(state, fd, cmd, arg) {
+            return;
+        }
         if fd < 3 {
             self.fcntl_console(state, fd, cmd, arg);
             return;

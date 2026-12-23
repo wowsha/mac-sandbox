@@ -307,6 +307,7 @@ impl Sandbox {
         }
     }
 
+
     fn run_state(&mut self, state: GuestState) -> Result<i32, RunError> {
         let result = self.run_state_outcome(state);
         self.map_collision(match result {

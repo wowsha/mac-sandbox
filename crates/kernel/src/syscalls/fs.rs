@@ -90,10 +90,12 @@ impl Kernel {
     }
 
     /// Closes any hidden VFS descriptor backing console slot `fd`.
-    fn clear_stdio_redirect(&mut self, fd: i32) {
+    pub(crate) fn clear_stdio_redirect(&mut self, fd: i32) {
         if !(0..3).contains(&fd) {
             return;
         }
+        self.stdio_tty[fd as usize] = None;
+        self.stdio_nonblock[fd as usize] = false;
         if let Some(backing) = self.stdio_redirect[fd as usize].take() {
             if let Some(vfs) = self.vfs.as_mut() {
                 let _ = vfs.close(backing);
@@ -224,6 +226,13 @@ impl Kernel {
         if self.open_redirected_dev_fd(state, vabi::AT_FDCWD, &path, flags) {
             return;
         }
+        if let Some(result) = self.tty_try_open(&path, flags) {
+            match result {
+                Ok(fd) => return_value(state, fd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -253,6 +262,22 @@ impl Kernel {
         if self.open_redirected_dev_fd(state, dirfd, &path, flags) {
             return;
         }
+        let special_path = if !path.starts_with('/') && dirfd != vabi::AT_FDCWD {
+            self.vfs
+                .as_ref()
+                .and_then(|vfs| vfs.fd_path(dirfd))
+                .map(|base| format!("{}/{}", base.trim_end_matches('/'), path))
+        } else {
+            None
+        };
+        let lookup = special_path.as_deref().unwrap_or(&path);
+        if let Some(result) = self.tty_try_open(lookup, flags) {
+            match result {
+                Ok(fd) => return_value(state, fd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -270,6 +295,10 @@ impl Kernel {
             return_value(state, 0);
             return;
         }
+        if fd >= 3 && self.close_tty_fd(fd) {
+            return_value(state, 0);
+            return;
+        }
         if self.vfs.is_none() {
             self.unimplemented_bsd(number, state);
             return;
@@ -280,6 +309,7 @@ impl Kernel {
         }
         if fd < 3 {
             if self.stdio_redirect[fd as usize].is_some() {
+                self.stdio_tty[fd as usize] = None;
                 let backing = self.stdio_redirect[fd as usize].take().unwrap();
                 if let Some(vfs) = self.vfs.as_mut() {
                     match vfs.close(backing) {
@@ -315,6 +345,15 @@ impl Kernel {
     pub(crate) fn sys_dup(&mut self, state: &mut GuestState) {
         let raw_fd = state.x[0] as i32;
         let fd = self.resolve_stdio_fd(raw_fd);
+        if self.is_tty_fd(fd)
+            && let Some(res) = self.tty_dup_fd(fd)
+        {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if fd < 3 {
             return_error(state, EBADF);
             return;
@@ -345,6 +384,13 @@ impl Kernel {
         let to = state.x[1] as i32;
         if from < 0 || to < 0 {
             return_error(state, EBADF);
+            return;
+        }
+        if let Some(res) = self.tty_dup2(from, to) {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
             return;
         }
         if let Some(res) = self.dup2_kqueue_fd(from, to) {
@@ -421,6 +467,33 @@ impl Kernel {
         let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let buf = state.x[1];
         let len_raw = state.x[2];
+        if self.is_tty_fd(fd) {
+            let Ok(len) = usize::try_from(len_raw) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            if len == 0 {
+                return_value(state, 0);
+                return;
+            }
+            if self.memory.read_bytes_mut(buf, len).is_none() {
+                return_error(state, EFAULT);
+                return;
+            }
+            let want = len.min(64 * 1024);
+            let mut tmp = vec![0u8; want];
+            match self.tty_read_fd(fd, &mut tmp) {
+                Ok(n) => {
+                    if n > 0 && !self.memory.write_bytes(buf, &tmp[..n]) {
+                        return_error(state, EFAULT);
+                    } else {
+                        return_value(state, n as u64);
+                    }
+                }
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if fd == 0 {
             let len = usize::try_from(len_raw).unwrap_or(usize::MAX);
             if len == 0 {
@@ -476,6 +549,29 @@ impl Kernel {
         let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let buf = state.x[1];
         let len_raw = state.x[2];
+        if self.is_tty_fd(fd) {
+            let Ok(len) = usize::try_from(len_raw) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            if len == 0 {
+                match self.tty_write_fd(fd, &[]) {
+                    Ok(_) => return_value(state, 0),
+                    Err(e) => return_error(state, e),
+                }
+                return;
+            }
+            let Some(bytes) = self.memory.read_bytes(buf, len) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let data = bytes.to_vec();
+            match self.tty_write_fd(fd, &data) {
+                Ok(n) => return_value(state, n as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if fd == 1 || fd == 2 {
             let len = usize::try_from(len_raw).unwrap_or(usize::MAX);
             if len == 0 {
@@ -556,6 +652,10 @@ impl Kernel {
             return_error(state, ESPIPE);
             return;
         }
+        if self.is_tty_fd(fd) {
+            return_error(state, ESPIPE);
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -595,6 +695,10 @@ impl Kernel {
             return;
         }
         if fd < 3 {
+            return_error(state, ESPIPE);
+            return;
+        }
+        if self.is_tty_fd(fd) {
             return_error(state, ESPIPE);
             return;
         }
@@ -668,6 +772,8 @@ impl Kernel {
             Err(VfsError::new(EBADF))
         } else if fd < 3 {
             Ok(console_stat(fd))
+        } else if let Some(st) = self.tty_fd_stat(fd) {
+            Ok(st)
         } else {
             match self.vfs.as_ref() {
                 Some(vfs) => vfs.fstat(fd),
@@ -1052,19 +1158,22 @@ impl Kernel {
     /// descriptor ioctls `FIONREAD`, `FIONBIO`, `FIOCLEX` and `FIONCLEX` are
     /// supported on VFS descriptors (files, pipes, sockets, shared memory).
     pub(crate) fn sys_ioctl(&mut self, state: &mut GuestState) {
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
+        let req = state.x[1];
+        let arg = state.x[2];
+        if fd >= 0 && self.is_tty_fd(fd) && self.tty_ioctl(fd, req, arg, state) {
+            return;
+        }
         if self.vfs.is_none() {
             self.unimplemented_bsd(SYS_IOCTL, state);
             return;
         }
-        let fd = self.resolve_stdio_fd(state.x[0] as i32);
-        let req = state.x[1];
-        let arg = state.x[2];
         if fd < 0 {
             return_error(state, EBADF);
             return;
         }
         if fd < 3 {
-            // Console descriptors are not a tty and expose no fd ioctls.
+            // Console descriptors without a tty expose no fd ioctls.
             return_error(state, ENOTTY);
             return;
         }
@@ -1236,6 +1345,10 @@ impl Kernel {
             return;
         }
         if fd < 3 {
+            return_value(state, 0);
+            return;
+        }
+        if self.is_tty_fd(fd) {
             return_value(state, 0);
             return;
         }

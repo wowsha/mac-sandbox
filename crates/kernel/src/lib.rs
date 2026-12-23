@@ -92,6 +92,9 @@ pub mod timebase;
 mod thread_mig;
 mod thread_syscalls;
 mod threads;
+pub mod tty;
+#[cfg(test)]
+mod tests_tty;
 mod workqueue;
 
 use std::collections::BTreeMap;
@@ -269,6 +272,18 @@ pub struct Kernel {
     /// a hidden VFS descriptor (a duplicate of the source) that backs reads,
     /// writes, stat and control operations on the corresponding console slot.
     pub(crate) stdio_redirect: [Option<i32>; 3],
+    /// Kernel tty subsystem (line discipline + host console backend). `None`
+    /// keeps the pre-tty synthetic console behavior (host stdin/stdout,
+    /// `isatty` false).
+    pub tty: Option<tty::Tty>,
+    /// Kernel tty descriptors opened at fd >= 3 (`/dev/console`, `/dev/tty`,
+    /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`).
+    pub(crate) tty_fds: BTreeMap<i32, tty::TtyFd>,
+    /// `dup2` of a tty descriptor onto stdin/stdout/stderr overrides the
+    /// default console-stream tty access for that slot.
+    pub(crate) stdio_tty: [Option<tty::TtyFd>; 3],
+    /// `O_NONBLOCK` status for the console tty slots 0/1/2.
+    pub(crate) stdio_nonblock: [bool; 3],
     /// Session login name set by `setlogin(50)` (normally `"root"` for
     /// launchd); `None` until set.
     pub(crate) login_name: Option<String>,
@@ -356,6 +371,10 @@ impl Kernel {
             sync: sync::SyncState::new(),
             vfs: None,
             stdio_redirect: [None; 3],
+            tty: None,
+            tty_fds: BTreeMap::new(),
+            stdio_tty: [None, None, None],
+            stdio_nonblock: [false; 3],
             login_name: None,
             policy: Policy::standard(),
             denials: DenialLog::default(),

@@ -557,6 +557,7 @@ impl Kernel {
         }
         let fd_exists = fd >= 0
             && (fd < 3
+                || self.is_tty_fd(fd)
                 || self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd))
                 || self.sync.kqueues.is_kqueue_fd(fd));
         if fd_exists {
@@ -1430,6 +1431,15 @@ impl Kernel {
         let Ok(fd) = i32::try_from(ident) else {
             return Err(EBADF);
         };
+        if self.is_tty_fd(fd) {
+            let info = self.tty_fd_info(fd).ok_or(EBADF)?;
+            return match filter {
+                EVFILT_READ if info.readable => Ok(()),
+                EVFILT_WRITE if info.writable => Ok(()),
+                EVFILT_READ | EVFILT_WRITE => Err(EBADF),
+                _ => Ok(()),
+            };
+        }
         if fd < 3 {
             return match (fd, filter) {
                 (0, EVFILT_READ) | (1, EVFILT_WRITE) | (2, EVFILT_WRITE) => Ok(()),
@@ -2143,6 +2153,35 @@ impl Kernel {
         let Ok(fd) = i32::try_from(ident) else {
             return (EvalResult::Remove, false);
         };
+        if self.is_tty_fd(fd) {
+            let (readable, writable) = self.tty_poll_ready(fd).unwrap_or((false, false));
+            let active = match filter {
+                EVFILT_READ => readable,
+                EVFILT_WRITE => writable,
+                _ => false,
+            };
+            if !active {
+                return (EvalResult::Inactive, false);
+            }
+            let out_data = if filter == EVFILT_READ {
+                let avail = self
+                    .tty
+                    .as_ref()
+                    .map(|t| t.readable_bytes() as i64)
+                    .unwrap_or(0);
+                avail.max(1)
+            } else {
+                1
+            };
+            return (
+                EvalResult::Active(EvalOut {
+                    data: out_data,
+                    fflags: 0,
+                    flags: 0,
+                }),
+                false,
+            );
+        }
         if fd < 3 {
             let (active, eof, out_data) = match (fd, filter) {
                 (0, EVFILT_READ) => (true, false, 1i64),

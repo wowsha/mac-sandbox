@@ -493,7 +493,7 @@ impl Kernel {
         }
     }
 
-    fn eval_wait(&self, info: &WaitInfo, ctx: &WaitContext, now: u64) -> Option<WaitWake> {
+    fn eval_wait(&mut self, info: &WaitInfo, ctx: &WaitContext, now: u64) -> Option<WaitWake> {
         let tid = info.tid;
         // Signals first (matches XNU's wait gate order).
         match &ctx {
@@ -1024,3 +1024,4 @@ pub(crate) fn dummy_siginfo(sig: u32) -> SigInfo {
 pub(crate) fn signal_outcome_terminates(outcome: SignalOutcome) -> bool {
     matches!(outcome, SignalOutcome::Terminate { .. })
 }
+
