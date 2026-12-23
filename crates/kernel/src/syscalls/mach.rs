@@ -2379,10 +2379,81 @@ impl Kernel {
         if data == 0 || send_size < 24 {
             return false;
         }
-        let Some(request) = self.memory.read_bytes(data, send_size as usize) else {
+        let Some(request) = self
+            .memory
+            .read_bytes(data, send_size as usize)
+            .map(|b| b.to_vec())
+        else {
             return false;
         };
-        let mut reply = self.iokit.handle_mig(request);
+        // Forward the IOKit MIG call to the supervisor-hosted registry when a
+        // Mach bridge is installed so every worker shares one IOKit object
+        // namespace. Wake/notification port descriptors carry local Mach
+        // names; record their global gids so the broker can rewrite them.
+        let mut port_bindings = Vec::new();
+        let mut ool_inputs = Vec::new();
+        if request.len() >= 28
+            && u32::from_le_bytes(request[0..4].try_into().unwrap()) & MACH_MSGH_BITS_COMPLEX != 0
+        {
+            let desc_count = u32::from_le_bytes(request[24..28].try_into().unwrap());
+            if let Ok(parsed) = crate::mach_bridge::parse_port_descriptors(&request, desc_count) {
+                for desc in parsed {
+                    if desc.name < crate::ports::IOKIT_PORT_BASE
+                        && !self.ports.is_iokit_service(desc.name)
+                        && let Some(gid) = self.ports.object_gid(desc.name)
+                        && gid != 0
+                    {
+                        port_bindings.push(crate::mach_bridge::IokitPortBinding {
+                            offset: desc.offset as u32,
+                            gid,
+                        });
+                    }
+                }
+            }
+            // Collect out-of-line input payloads so OOL matching/path MIG
+            // routines work against guest buffers.
+            let mut pos = 28usize;
+            for _ in 0..desc_count {
+                if pos + 12 > request.len() {
+                    break;
+                }
+                match request[pos + 11] {
+                    0 => pos += 12,
+                    1..=3 => {
+                        if pos + 16 > request.len() {
+                            break;
+                        }
+                        let address = u64::from_le_bytes(request[pos..pos + 8].try_into().unwrap());
+                        let size =
+                            u32::from_le_bytes(request[pos + 12..pos + 16].try_into().unwrap());
+                        let blob = if size > 0 && size as usize <= MAX_MESSAGE_SIZE as usize {
+                            self.memory
+                                .read_bytes(address, size as usize)
+                                .map(|b| b.to_vec())
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        ool_inputs.push(blob);
+                        pos += 16;
+                    }
+                    4 => pos += 16,
+                    _ => break,
+                }
+            }
+        }
+        let (mut reply, ool_blobs) = if let Some(bridged) =
+            self.bridge_iokit_call(crate::mach_bridge::IokitMigRequest {
+                request: request.clone(),
+                port_bindings,
+                ool_inputs: ool_inputs.clone(),
+            }) {
+            (bridged.reply, bridged.ool_blobs)
+        } else {
+            let reply = self.iokit.handle_mig_with_ool(&request, &ool_inputs);
+            let blobs = self.iokit.take_ool_blobs();
+            (reply, blobs)
+        };
         if self.trace && trace_detail_enabled() {
             let len = reply.len().min(128);
             let head = &reply[..len];
@@ -2403,10 +2474,9 @@ impl Kernel {
             ));
         }
         if reply.is_empty() || reply.len() > rcv_size as usize {
-            let _ = self.iokit.take_ool_blobs();
             return false;
         }
-        for (pseudo, blob) in self.iokit.take_ool_blobs() {
+        for (pseudo, blob) in ool_blobs {
             let len = blob.len().max(1) as u64;
             let size = len.div_ceil(GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE;
             let Ok(address) = self.memory.map_anon(size as usize, 0) else {
@@ -2424,6 +2494,50 @@ impl Kernel {
                     offset += 8;
                 } else {
                     offset += 1;
+                }
+            }
+        }
+        // Port descriptors returned by IOKit name synthetic IOKit object ports.
+        // Register each returned right in the local port table so callers can
+        // deallocate, transfer or pass them in later Mach messages.
+        if reply.len() >= 28
+            && u32::from_le_bytes(reply[0..4].try_into().unwrap()) & MACH_MSGH_BITS_COMPLEX != 0
+        {
+            let count = u32::from_le_bytes(reply[24..28].try_into().unwrap()) as usize;
+            let mut pos = 28usize;
+            for _ in 0..count {
+                if pos + 12 > reply.len() {
+                    break;
+                }
+                let kind = reply[pos + 11];
+                match kind {
+                    0 => {
+                        let name = u32::from_le_bytes(reply[pos..pos + 4].try_into().unwrap());
+                        if name >= crate::ports::IOKIT_PORT_BASE {
+                            self.ports
+                                .ensure_iokit_port_name(name, MACH_MSG_TYPE_MOVE_SEND);
+                        }
+                        pos += 12;
+                    }
+                    1..=3 => {
+                        if pos + 16 > reply.len() {
+                            break;
+                        }
+                        pos += 16;
+                    }
+                    4 => {
+                        if pos + 16 > reply.len() {
+                            break;
+                        }
+                        let name =
+                            u32::from_le_bytes(reply[pos + 12..pos + 16].try_into().unwrap());
+                        if name >= crate::ports::IOKIT_PORT_BASE {
+                            self.ports
+                                .ensure_iokit_port_name(name, MACH_MSG_TYPE_MOVE_SEND);
+                        }
+                        pos += 16;
+                    }
+                    _ => break,
                 }
             }
         }

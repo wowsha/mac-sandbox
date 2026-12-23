@@ -24,7 +24,7 @@ use macsandbox_kernel::bootstrap::{
 };
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
-    IncomingMessage, MachBridge, OutgoingMessage, PortGid,
+    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, OutgoingMessage, PortGid,
 };
 
 /// Environment variable carrying the supervisor broker endpoint address.
@@ -36,6 +36,7 @@ const TAG_HELLO: u8 = 1;
 const TAG_SEND: u8 = 2;
 const TAG_BOOTSTRAP: u8 = 3;
 const TAG_PORT_DIED_REQ: u8 = 4;
+const TAG_IOKIT: u8 = 5;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -43,6 +44,7 @@ const TAG_NODE_DIED: u8 = 0x82;
 const TAG_PORT_DIED_EV: u8 = 0x83;
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
+const IOKIT_WAKE_HANDLE_BASE: u32 = 0x5200_0000;
 
 fn gid_node(gid: u64) -> u32 {
     (gid >> 32) as u32
@@ -378,6 +380,77 @@ fn decode_bootstrap_response(data: &[u8]) -> Option<BootstrapResponse> {
     })
 }
 
+fn encode_iokit_request(req: &IokitMigRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.bytes(&req.request);
+    out.u32(req.port_bindings.len() as u32);
+    for binding in &req.port_bindings {
+        out.u32(binding.offset);
+        out.u64(binding.gid);
+    }
+    out.u32(req.ool_inputs.len() as u32);
+    for blob in &req.ool_inputs {
+        out.bytes(blob);
+    }
+    out.0
+}
+
+fn decode_iokit_request(data: &[u8]) -> Option<IokitMigRequest> {
+    let mut inp = WireIn::new(data);
+    let request = inp.bytes()?;
+    let count = inp.u32()? as usize;
+    if count > 256 {
+        return None;
+    }
+    let mut port_bindings = Vec::with_capacity(count);
+    for _ in 0..count {
+        port_bindings.push(macsandbox_kernel::mach_bridge::IokitPortBinding {
+            offset: inp.u32()?,
+            gid: inp.u64()?,
+        });
+    }
+    let ool_count = inp.u32()? as usize;
+    if ool_count > 1024 {
+        return None;
+    }
+    let mut ool_inputs = Vec::with_capacity(ool_count);
+    for _ in 0..ool_count {
+        ool_inputs.push(inp.bytes()?);
+    }
+    Some(IokitMigRequest {
+        request,
+        port_bindings,
+        ool_inputs,
+    })
+}
+
+fn encode_iokit_reply(reply: &IokitMigReply) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.bytes(&reply.reply);
+    out.u32(reply.ool_blobs.len() as u32);
+    for (address, blob) in &reply.ool_blobs {
+        out.u64(*address);
+        out.bytes(blob);
+    }
+    out.0
+}
+
+fn decode_iokit_reply(data: &[u8]) -> Option<IokitMigReply> {
+    let mut inp = WireIn::new(data);
+    let reply = inp.bytes()?;
+    let count = inp.u32()? as usize;
+    if count > 1024 {
+        return None;
+    }
+    let mut ool_blobs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let address = inp.u64()?;
+        let blob = inp.bytes()?;
+        ool_blobs.push((address, blob));
+    }
+    Some(IokitMigReply { reply, ool_blobs })
+}
+
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
@@ -426,6 +499,13 @@ struct BrokerState {
     owner_overrides: HashMap<u64, u32>,
     services: HashMap<ServiceKey, ServiceEntry>,
     generation: u64,
+    /// Shared IOKit registry/MIG service used by every worker.
+    iokit: macsandbox_iokit::Iokit,
+    /// Broker-allocated handles replacing worker-local wake ports in IOKit
+    /// requests, plus the reverse mapping used when delivering notifications.
+    wake_handles: HashMap<u32, u64>,
+    wake_gid_handles: HashMap<u64, u32>,
+    next_wake_handle: u32,
 }
 
 impl BrokerState {
@@ -434,6 +514,45 @@ impl BrokerState {
             .get(&gid)
             .copied()
             .unwrap_or_else(|| gid_node(gid))
+    }
+
+    fn wake_handle_for_gid(&mut self, gid: u64) -> u32 {
+        if let Some(&handle) = self.wake_gid_handles.get(&gid) {
+            return handle;
+        }
+        let handle = self.next_wake_handle;
+        self.next_wake_handle = self.next_wake_handle.wrapping_add(1);
+        if self.next_wake_handle < IOKIT_WAKE_HANDLE_BASE {
+            self.next_wake_handle = IOKIT_WAKE_HANDLE_BASE;
+        }
+        self.wake_handles.insert(handle, gid);
+        self.wake_gid_handles.insert(gid, handle);
+        handle
+    }
+
+    fn rewrite_iokit_request(&mut self, request: &IokitMigRequest) -> Vec<u8> {
+        let mut bytes = request.request.clone();
+        for binding in &request.port_bindings {
+            let off = binding.offset as usize;
+            if off + 4 > bytes.len() {
+                continue;
+            }
+            let handle = self.wake_handle_for_gid(binding.gid);
+            bytes[off..off + 4].copy_from_slice(&handle.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn drop_wake_handles_for_node(&mut self, node: u32) {
+        self.wake_handles.retain(|_, gid| gid_node(*gid) != node);
+        self.wake_gid_handles
+            .retain(|gid, _| gid_node(*gid) != node);
+    }
+
+    fn forget_wake_port(&mut self, gid: u64) {
+        if let Some(handle) = self.wake_gid_handles.remove(&gid) {
+            self.wake_handles.remove(&handle);
+        }
     }
 }
 
@@ -465,6 +584,10 @@ impl MachBroker {
             owner_overrides: HashMap::new(),
             services: HashMap::new(),
             generation: 1,
+            iokit: macsandbox_iokit::Iokit::new(),
+            wake_handles: HashMap::new(),
+            wake_gid_handles: HashMap::new(),
+            next_wake_handle: IOKIT_WAKE_HANDLE_BASE,
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -497,20 +620,25 @@ impl MachBroker {
     pub fn node_exited(&self, node: u32) {
         if let Ok(mut state) = self.state.lock() {
             if let Some(conn) = state.conns.remove(&node) {
-                let _ = conn.writer.lock().map(|w| w.shutdown(std::net::Shutdown::Both));
+                let _ = conn
+                    .writer
+                    .lock()
+                    .map(|w| w.shutdown(std::net::Shutdown::Both));
             }
             state.owner_overrides.retain(|_, owner| *owner != node);
-            state
-                .services
-                .retain(|_, entry| entry.owner_node != node);
+            state.services.retain(|_, entry| entry.owner_node != node);
+            state.drop_wake_handles_for_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
                 out.u32(node);
                 out.0
             };
-            let writers: Vec<Arc<Mutex<TcpStream>>> =
-                state.conns.values().map(|c| Arc::clone(&c.writer)).collect();
+            let writers: Vec<Arc<Mutex<TcpStream>>> = state
+                .conns
+                .values()
+                .map(|c| Arc::clone(&c.writer))
+                .collect();
             drop(state);
             for writer in writers {
                 if let Ok(mut w) = writer.lock() {
@@ -557,7 +685,10 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     break;
                 }
                 if let Some(old) = state.conns.remove(&node_id) {
-                    let _ = old.writer.lock().map(|w| w.shutdown(std::net::Shutdown::Both));
+                    let _ = old
+                        .writer
+                        .lock()
+                        .map(|w| w.shutdown(std::net::Shutdown::Both));
                 }
                 state.conns.insert(
                     node_id,
@@ -610,7 +741,11 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                             let mut out = WireOut::new();
                             out.u8(TAG_DELIVER);
                             out.0.extend_from_slice(&encode_incoming(&incoming));
-                            conn.writer.lock().ok().and_then(|mut w| write_frame(&mut w, &out.0).ok()).is_some()
+                            conn.writer
+                                .lock()
+                                .ok()
+                                .and_then(|mut w| write_frame(&mut w, &out.0).ok())
+                                .is_some()
                         }
                         None => false,
                     }
@@ -640,6 +775,32 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 let encoded = encode_bootstrap_response(&response);
                 send_resp(&writer, req_id, 0, &encoded);
             }
+            TAG_IOKIT => {
+                if node.is_none() {
+                    break;
+                }
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(request) = decode_iokit_request(payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let (reply, ool_blobs) = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    let rewritten = state.rewrite_iokit_request(&request);
+                    let reply = state
+                        .iokit
+                        .handle_mig_with_ool(&rewritten, &request.ool_inputs);
+                    let ool_blobs = state.iokit.take_ool_blobs();
+                    (reply, ool_blobs)
+                };
+                let encoded = encode_iokit_reply(&IokitMigReply { reply, ool_blobs });
+                send_resp(&writer, req_id, 0, &encoded);
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -650,6 +811,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 };
                 state.owner_overrides.remove(&gid);
                 state.services.retain(|_, entry| entry.gid != gid);
+                state.forget_wake_port(gid);
                 let mut out = WireOut::new();
                 out.u8(TAG_PORT_DIED_EV);
                 out.u64(gid);
@@ -670,15 +832,23 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             Ok(s) => s,
             Err(_) => return,
         };
-        if state.conns.get(&node).is_some_and(|c| Arc::ptr_eq(&c.writer, &writer)) {
+        if state
+            .conns
+            .get(&node)
+            .is_some_and(|c| Arc::ptr_eq(&c.writer, &writer))
+        {
             state.conns.remove(&node);
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
+            state.drop_wake_handles_for_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
-            let writers: Vec<Arc<Mutex<TcpStream>>> =
-                state.conns.values().map(|c| Arc::clone(&c.writer)).collect();
+            let writers: Vec<Arc<Mutex<TcpStream>>> = state
+                .conns
+                .values()
+                .map(|c| Arc::clone(&c.writer))
+                .collect();
             drop(state);
             for writer in writers {
                 if let Ok(mut w) = writer.lock() {
@@ -823,11 +993,7 @@ pub struct MachBridgeClient {
 
 impl MachBridgeClient {
     /// Connects to the supervisor broker and announces `node_id`.
-    pub fn connect(
-        endpoint: &MachBrokerEndpoint,
-        node_id: u32,
-        pid: i32,
-    ) -> Result<Self, u64> {
+    pub fn connect(endpoint: &MachBrokerEndpoint, node_id: u32, pid: i32) -> Result<Self, u64> {
         let deadline = Instant::now() + Duration::from_secs(20);
         let stream = loop {
             match TcpStream::connect(&endpoint.addr) {
@@ -986,6 +1152,15 @@ impl MachBridge for MachBridgeClient {
             Some((_, body)) => decode_bootstrap_response(&body).unwrap_or_default(),
             None => BootstrapResponse::default(),
         }
+    }
+
+    fn iokit_call(&mut self, request: IokitMigRequest) -> Option<IokitMigReply> {
+        let body = encode_iokit_request(&request);
+        let (status, payload) = self.request(TAG_IOKIT, &body)?;
+        if status != 0 {
+            return None;
+        }
+        decode_iokit_reply(&payload)
     }
 
     fn poll_events(&mut self) -> Vec<BridgeEvent> {

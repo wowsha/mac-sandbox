@@ -31,6 +31,8 @@ use crate::registry::{IODEVICETREE_PLANE, IOSERVICE_PLANE, Registry, UserClientK
 pub const IOKIT_MIG_FIRST: u32 = 2800;
 pub const IOKIT_MIG_LAST: u32 = 2890;
 pub const IOKIT_SERVER_VERSION: u64 = 20_240_401;
+/// First synthetic IOKit object port name (`io_object_t` / `io_connect_t`).
+pub const IOKIT_PORT_BASE: u32 = 0x4100_0000;
 
 /// MIG reply id offset.
 pub const MIG_REPLY_OFFSET: u32 = 100;
@@ -100,6 +102,10 @@ pub mod smc {
     pub const CLOSE: u32 = 1;
     pub const HANDLE_YPC_EVENT: u32 = 2;
     pub const READ_KEY: u32 = 3;
+    pub const WRITE_KEY: u32 = 4;
+    pub const GET_KEY_COUNT: u32 = 5;
+    pub const GET_KEY_FROM_INDEX: u32 = 6;
+    pub const GET_KEY_INFO: u32 = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +248,7 @@ impl Iokit {
             registry,
             ports: BTreeMap::new(),
             service_ports: BTreeMap::new(),
-            next_port: 0x4100_0000,
+            next_port: IOKIT_PORT_BASE,
             iterators: BTreeMap::new(),
             connections: BTreeMap::new(),
             notifications: BTreeMap::new(),
@@ -291,8 +297,8 @@ impl Iokit {
         loop {
             let port = self.next_port;
             self.next_port = self.next_port.wrapping_add(1);
-            if self.next_port < 0x4100_0000 {
-                self.next_port = 0x4100_0000;
+            if self.next_port < IOKIT_PORT_BASE {
+                self.next_port = IOKIT_PORT_BASE;
             }
             if port == 0 || port == u32::MAX || self.ports.contains_key(&port) {
                 continue;
@@ -391,6 +397,12 @@ impl Iokit {
     /// Handles one IOKit MIG request (full Mach message bytes) and returns
     /// the reply message bytes. Never panics on malformed input.
     pub fn handle_mig(&mut self, request: &[u8]) -> Vec<u8> {
+        self.handle_mig_with_ool(request, &[])
+    }
+
+    /// Like [`Iokit::handle_mig`], with contents of out-of-line input
+    /// descriptors supplied in descriptor order (for `*_ool` MIG routines).
+    pub fn handle_mig_with_ool(&mut self, request: &[u8], ool_inputs: &[Vec<u8>]) -> Vec<u8> {
         let Some(header) = parse_header(request) else {
             return Vec::new();
         };
@@ -398,7 +410,7 @@ impl Iokit {
         if !(IOKIT_MIG_FIRST..=IOKIT_MIG_LAST).contains(&req_id) {
             return simple_error(req_id, MIG_BAD_ID as u32);
         }
-        let Some(req) = Request::parse(header, request) else {
+        let Some(req) = Request::parse(header, request, ool_inputs) else {
             return simple_error(req_id, KERN_FAILURE);
         };
         self.dispatch(&req)
@@ -425,7 +437,7 @@ impl Iokit {
             }
             2809 => self.io_registry_entry_from_path(id, req),
             2810 => self.io_registry_entry_get_name(id, remote, req),
-            2811 => simple_error(id, KIORETURN_UNSUPPORTED),
+            2811 => self.io_registry_entry_get_properties(id, remote, req),
             2812 => self.io_registry_entry_get_property_bytes(id, remote, req),
             2813 => self.io_registry_entry_get_child_iterator(id, remote, req),
             2814 => self.io_registry_entry_get_parent_iterator(id, remote, req),
@@ -435,6 +447,7 @@ impl Iokit {
             2819 => self.io_connect_map_memory(id, remote, req),
             2820 => self.io_connect_add_client(id, remote, req),
             2821 => self.io_connect_set_properties(id, remote, req),
+            2822..=2825 => self.io_connect_method_legacy(id, remote, req, (id - 2822) as u8),
             2826 => self.io_registry_entry_get_path(id, remote, req),
             2827 => self.io_registry_get_root_entry(id, req),
             2828 => self.io_registry_entry_set_properties(id, remote, req),
@@ -448,6 +461,7 @@ impl Iokit {
             2842 => self.io_service_request_probe(id, remote, req),
             2843 => self.io_registry_entry_get_name_in_plane(id, remote, req),
             2844 => self.io_service_match_property_table(id, remote, req, false),
+            2845..=2848 => self.io_async_method_legacy(id, remote, req, (id - 2845) as u8),
             2849 => self.io_service_add_notification(id, req, false, false),
             2850 => self.io_service_add_interest_notification(id, req),
             2851 => simple_ok(id, &[]),
@@ -456,7 +470,9 @@ impl Iokit {
             2854 => self.io_registry_entry_get_location_in_plane(id, remote, req),
             2855 => self.io_registry_entry_get_property_recursively(id, remote, req),
             2856 => self.io_service_get_state(id, remote, req),
-            2857..=2859 => simple_error(id, KIORETURN_UNSUPPORTED),
+            2857 => self.io_service_get_matching_ool(id, req, false),
+            2858 => self.io_service_match_property_table_ool(id, remote, req),
+            2859 => self.io_service_add_notification_ool(id, req),
             2860 => self.io_object_get_superclass(id, req),
             2861 => self.io_object_get_bundle_identifier(id, req),
             2862 => self.io_service_open_extended(id, remote, req),
@@ -467,11 +483,11 @@ impl Iokit {
             2867 => self.io_connect_set_notification_port(id, remote, req),
             2868 => self.io_service_add_notification(id, req, false, false),
             2869 => self.io_service_add_interest_notification(id, req),
-            2870 => simple_error(id, KIORETURN_UNSUPPORTED),
+            2870 => self.io_service_add_notification_ool(id, req),
             2871 => self.io_registry_entry_get_registry_entry_id(id, remote, req),
             2872 => self.io_connect_method(id, remote, req, true),
             2873 => self.io_service_get_matching_services(id, req, true),
-            2874 => simple_error(id, KIORETURN_UNSUPPORTED),
+            2874 => self.io_service_get_matching_ool(id, req, true),
             2875 => self.io_service_get_authorization_id(id, remote, req),
             2876 => self.io_service_set_authorization_id(id, remote, req),
             2877 => {
@@ -484,9 +500,9 @@ impl Iokit {
             2880 => self.io_service_get_matching_services(id, req, false),
             2881 => self.io_service_get_matching_services(id, req, false),
             2882 => self.io_service_match_property_table(id, remote, req, true),
-            2884 => self.io_service_add_notification(id, req, true, true),
+            2883 | 2884 => self.io_service_add_notification(id, req, true, id == 2884),
             2885 => self.io_registry_entry_get_path_ool(id, remote, req),
-            2886 => simple_error(id, KIORETURN_UNSUPPORTED),
+            2886 => self.io_registry_entry_from_path_ool(id, req),
             2887 => self.io_device_tree_entry_exists_with_name(id, req),
             2888 => self.io_registry_entry_get_properties_bin_buf(id, remote, req),
             2889 => self.io_registry_entry_get_property_bin_buf(id, remote, req),
@@ -936,24 +952,9 @@ impl Iokit {
         req: &Request<'_>,
         bin: bool,
     ) -> Vec<u8> {
-        let Some((_h, data)) = req.header_and_inline() else {
-            return simple_error(id, KERN_FAILURE);
-        };
-        let mut r = Reader::new(data);
-        let matching = if bin {
-            let Some(bytes) = r.inband_array(4096) else {
-                return simple_error(id, KERN_FAILURE);
-            };
-            bytes.to_vec()
-        } else {
-            let Some(s) = r.cstring(512) else {
-                return simple_error(id, KERN_FAILURE);
-            };
-            s.into_bytes()
-        };
-        let dict = match parse_matching(&matching) {
+        let dict = match self.parse_matching_arg(req, bin) {
             Ok(dict) => dict,
-            Err(err) => return simple_error(id, err),
+            Err(reply) => return reply,
         };
         let Some(entry_id) = self.lookup_entry_port(remote) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
@@ -962,6 +963,148 @@ impl Iokit {
         let mut ud = Vec::with_capacity(4);
         put_u32(&mut ud, u32::from(matches));
         simple_ok(id, &ud)
+    }
+
+    fn parse_matching_arg(&self, req: &Request<'_>, bin: bool) -> Result<Dictionary, Vec<u8>> {
+        let id = req.header.id as u32;
+        let Some((_h, data)) = req.header_and_inline() else {
+            return Err(simple_error(id, KERN_FAILURE));
+        };
+        let mut r = Reader::new(data);
+        let matching = if bin {
+            let Some(bytes) = r.inband_array(4096) else {
+                return Err(simple_error(id, KERN_FAILURE));
+            };
+            bytes.to_vec()
+        } else {
+            let Some(s) = r.cstring(512) else {
+                return Err(simple_error(id, KERN_FAILURE));
+            };
+            s.into_bytes()
+        };
+        parse_matching(&matching).map_err(|err| simple_error(id, err))
+    }
+
+    fn io_service_get_matching_ool(&mut self, id: u32, req: &Request<'_>, single: bool) -> Vec<u8> {
+        let Some(bytes) = req.ool_blobs.first().filter(|b| !b.is_empty()) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let dict = match parse_matching(bytes) {
+            Ok(dict) => dict,
+            Err(err) => return simple_error(id, err),
+        };
+        let mut result = Vec::with_capacity(4);
+        put_u32(&mut result, 0);
+        if single {
+            match self.registry.matching_service(&dict) {
+                Some(entry_id) => {
+                    let port = self.service_port(entry_id);
+                    complex_ok(id, &[OutDesc::Port { name: port }], Some(&result))
+                }
+                None => simple_error(id, KIORETURN_NOT_FOUND),
+            }
+        } else {
+            let ids = self.registry.matching_services(&dict);
+            let port = self.iter_port(ids);
+            complex_ok(id, &[OutDesc::Port { name: port }], Some(&result))
+        }
+    }
+
+    fn io_service_match_property_table_ool(
+        &mut self,
+        id: u32,
+        remote: u32,
+        req: &Request<'_>,
+    ) -> Vec<u8> {
+        let Some(bytes) = req.ool_blobs.first().filter(|b| !b.is_empty()) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let dict = match parse_matching(bytes) {
+            Ok(dict) => dict,
+            Err(err) => return simple_error(id, err),
+        };
+        let Some(entry_id) = self.lookup_entry_port(remote) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let matches = self.registry.entry_matches(entry_id, &dict);
+        let mut ud = Vec::with_capacity(8);
+        put_u32(&mut ud, 0); // result
+        put_u32(&mut ud, u32::from(matches));
+        simple_ok(id, &ud)
+    }
+
+    fn io_service_add_notification_ool(&mut self, id: u32, req: &Request<'_>) -> Vec<u8> {
+        let Some(matching_bytes) = req.ool_blobs.first().filter(|b| !b.is_empty()) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let matching = match parse_matching(matching_bytes) {
+            Ok(dict) => dict,
+            Err(err) => return simple_error(id, err),
+        };
+        let Some((_h, data)) = req.header_and_inline() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let mut r = Reader::new(data);
+        let Some(notification_type) = r.cstring(128) else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let Some(reference_cnt) = r.u32() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        if reference_cnt > 8 {
+            return simple_error(id, KERN_FAILURE);
+        }
+        let mut reference = Vec::new();
+        for _ in 0..reference_cnt {
+            let Some(value) = r.u64() else {
+                return simple_error(id, KERN_FAILURE);
+            };
+            reference.push(value);
+        }
+        let wake_port = req
+            .port_descriptor(0)
+            .map(|(name, _disp)| name)
+            .unwrap_or(0);
+        let notif_id = self.next_notification_id;
+        self.next_notification_id += 1;
+        self.notifications.insert(
+            notif_id,
+            NotificationState {
+                notification_type,
+                matching: Some(matching),
+                wake_port,
+                reference,
+                service: None,
+            },
+        );
+        let port = self.alloc_port(Object::Notification(notif_id));
+        let mut result = Vec::with_capacity(4);
+        put_u32(&mut result, 0);
+        complex_ok(id, &[OutDesc::Port { name: port }], Some(&result))
+    }
+
+    fn io_registry_entry_from_path_ool(&mut self, id: u32, req: &Request<'_>) -> Vec<u8> {
+        let Some((_h, data)) = req.header_and_inline() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let mut r = Reader::new(data);
+        let mut path = r.cstring(4096).unwrap_or_default();
+        if path.is_empty()
+            && let Some(bytes) = req.ool_blobs.first()
+        {
+            let trimmed = match bytes.iter().position(|b| *b == 0) {
+                Some(nul) => &bytes[..nul],
+                None => bytes.as_slice(),
+            };
+            path = String::from_utf8_lossy(trimmed).into_owned();
+        }
+        let Some(entry_id) = self.registry.entry_from_path(&path) else {
+            return simple_error(id, KIORETURN_NOT_FOUND);
+        };
+        let port = self.service_port(entry_id);
+        let mut result = Vec::with_capacity(4);
+        put_u32(&mut result, 0);
+        complex_ok(id, &[OutDesc::Port { name: port }], Some(&result))
     }
 
     fn find_property(
@@ -1049,6 +1192,26 @@ impl Iokit {
             return simple_error(id, KIORETURN_NOT_FOUND);
         };
         let bytes = plist::to_osserialize(&value);
+        let len = bytes.len() as u32;
+        let address = self.alloc_ool(bytes);
+        let mut ud = Vec::with_capacity(4);
+        put_u32(&mut ud, len);
+        complex_ok(id, &[OutDesc::Ool { address, size: len }], Some(&ud))
+    }
+
+    fn io_registry_entry_get_properties(
+        &mut self,
+        id: u32,
+        remote: u32,
+        _req: &Request<'_>,
+    ) -> Vec<u8> {
+        let Some(entry_id) = self.lookup_entry_port(remote) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let Some(entry) = self.registry.entry(entry_id) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let bytes = plist::to_xml(&Value::Dictionary(entry.properties.clone())).into_bytes();
         let len = bytes.len() as u32;
         let address = self.alloc_ool(bytes);
         let mut ud = Vec::with_capacity(4);
@@ -1719,6 +1882,173 @@ impl Iokit {
         }
     }
 
+    fn io_connect_method_legacy(
+        &mut self,
+        id: u32,
+        remote: u32,
+        req: &Request<'_>,
+        variant: u8,
+    ) -> Vec<u8> {
+        let Some(conn_id) = self.lookup_connection(remote) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let Some((_h, data)) = req.header_and_inline() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let mut r = Reader::new(data);
+        let (scalar_input, inband_input) = match variant {
+            0 | 1 => {
+                let Some(scalars) = parse_scalar_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (scalars, Vec::new())
+            }
+            2 => {
+                let Some(scalars) = parse_scalar_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                let Some(bytes) = parse_struct_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (scalars, bytes)
+            }
+            3 => {
+                let Some(bytes) = parse_struct_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (Vec::new(), bytes)
+            }
+            _ => return simple_error(id, KIORETURN_BAD_ARGUMENT),
+        };
+        let selector = scalar_input.first().copied().unwrap_or(0) as u32;
+        let call = MethodCall {
+            selector,
+            scalar_input,
+            inband_input,
+            ool_input: 0,
+            ool_input_size: 0,
+            inband_output_capacity: if matches!(variant, 1 | 3) { 4096 } else { 0 },
+            scalar_output_capacity: if variant == 0 { 16 } else { 0 },
+            ool_output: 0,
+            ool_output_size: 0,
+        };
+        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        match self.dispatch_client(kind, &call) {
+            Ok(output) => match variant {
+                0 => {
+                    let scalar = clamp_scalar(output.scalar, 16);
+                    let mut ud = Vec::new();
+                    put_u32(&mut ud, scalar.len() as u32);
+                    for value in scalar {
+                        put_u64(&mut ud, value);
+                    }
+                    simple_ok(id, &ud)
+                }
+                1 | 3 => {
+                    let inband = clamp_inband(output.inband, 4096);
+                    let mut ud = Vec::new();
+                    put_u32(&mut ud, inband.len() as u32);
+                    push_padded(&mut ud, &inband);
+                    simple_ok(id, &ud)
+                }
+                _ => simple_ok(id, &[]),
+            },
+            Err(err) => simple_error(id, err),
+        }
+    }
+
+    fn io_async_method_legacy(
+        &mut self,
+        id: u32,
+        remote: u32,
+        req: &Request<'_>,
+        variant: u8,
+    ) -> Vec<u8> {
+        let Some(conn_id) = self.lookup_connection(remote) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        let Some((_h, data)) = req.header_and_inline() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let mut r = Reader::new(data);
+        let Some(reference_cnt) = r.u32() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        if reference_cnt > 8 {
+            return simple_error(id, KERN_FAILURE);
+        }
+        for _ in 0..reference_cnt {
+            if r.u64().is_none() {
+                return simple_error(id, KERN_FAILURE);
+            }
+        }
+        let Some(selector) = r.u32() else {
+            return simple_error(id, KERN_FAILURE);
+        };
+        let (scalar_input, inband_input) = match variant {
+            0 | 1 => {
+                let Some(scalars) = parse_scalar_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (scalars, Vec::new())
+            }
+            2 => {
+                let Some(scalars) = parse_scalar_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                let Some(bytes) = parse_struct_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (scalars, bytes)
+            }
+            3 => {
+                let Some(bytes) = parse_struct_array(&mut r) else {
+                    return simple_error(id, KIORETURN_BAD_ARGUMENT);
+                };
+                (Vec::new(), bytes)
+            }
+            _ => return simple_error(id, KIORETURN_BAD_ARGUMENT),
+        };
+        let call = MethodCall {
+            selector,
+            scalar_input,
+            inband_input,
+            ool_input: 0,
+            ool_input_size: 0,
+            inband_output_capacity: if matches!(variant, 1 | 3) { 4096 } else { 0 },
+            scalar_output_capacity: if variant == 0 { 16 } else { 0 },
+            ool_output: 0,
+            ool_output_size: 0,
+        };
+        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
+        };
+        match self.dispatch_client(kind, &call) {
+            Ok(output) => match variant {
+                0 => {
+                    let scalar = clamp_scalar(output.scalar, 16);
+                    let mut ud = Vec::new();
+                    put_u32(&mut ud, scalar.len() as u32);
+                    for value in scalar {
+                        put_u64(&mut ud, value);
+                    }
+                    simple_ok(id, &ud)
+                }
+                1 | 3 => {
+                    let inband = clamp_inband(output.inband, 4096);
+                    let mut ud = Vec::new();
+                    put_u32(&mut ud, inband.len() as u32);
+                    push_padded(&mut ud, &inband);
+                    simple_ok(id, &ud)
+                }
+                _ => simple_ok(id, &[]),
+            },
+            Err(err) => simple_error(id, err),
+        }
+    }
+
     fn io_service_add_notification(
         &mut self,
         id: u32,
@@ -1862,7 +2192,7 @@ impl Iokit {
                 scalar: vec![1],
                 ..Default::default()
             }),
-            smc::CLOSE => Ok(MethodOutput::default()),
+            smc::CLOSE | smc::WRITE_KEY => Ok(MethodOutput::default()),
             smc::HANDLE_YPC_EVENT | smc::READ_KEY => {
                 let Some(key) = smc_key(call) else {
                     return Err(KIORETURN_BAD_ARGUMENT);
@@ -1876,6 +2206,44 @@ impl Iokit {
                     }),
                     None => Err(KIORETURN_NOT_FOUND),
                 }
+            }
+            smc::GET_KEY_COUNT => Ok(MethodOutput {
+                scalar: vec![256],
+                ..Default::default()
+            }),
+            smc::GET_KEY_FROM_INDEX => {
+                let index = call.scalar_input.first().copied().unwrap_or(0) as usize;
+                let keys = smc_known_keys();
+                if index >= keys.len() {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                let key = keys[index];
+                let key_bytes: [u8; 4] = key.as_bytes().try_into().unwrap();
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(u32::from_be_bytes(key_bytes))],
+                    inband: key_bytes.to_vec(),
+                    ..Default::default()
+                })
+            }
+            smc::GET_KEY_INFO => {
+                let Some(key) = smc_key(call) else {
+                    return Err(KIORETURN_BAD_ARGUMENT);
+                };
+                let key_str = String::from_utf8_lossy(&key).into_owned();
+                let Some(value) = smc_key_value(&key_str) else {
+                    return Err(KIORETURN_NOT_FOUND);
+                };
+                // Synthetic SMCKeyInfoData: dataSize, dataType ('ui8 ', 'flt ', ...),
+                // dataAttributes.
+                let mut info = Vec::with_capacity(12);
+                put_u32(&mut info, value.len().min(255) as u32);
+                info.extend_from_slice(if value.len() <= 4 { b"ui32" } else { b"ch8*" });
+                put_u32(&mut info, 0xd0);
+                Ok(MethodOutput {
+                    scalar: vec![value.len() as u64],
+                    inband: info,
+                    ..Default::default()
+                })
             }
             _ => Err(KIORETURN_UNSUPPORTED),
         }
@@ -2118,15 +2486,18 @@ struct Request<'a> {
     header: MsgHeader,
     bytes: &'a [u8],
     descs: Vec<Desc>,
+    ool_blobs: Vec<Vec<u8>>,
     body_offset: usize,
 }
 
 impl<'a> Request<'a> {
-    fn parse(header: MsgHeader, bytes: &'a [u8]) -> Option<Self> {
+    fn parse(header: MsgHeader, bytes: &'a [u8], ool_inputs: &[Vec<u8>]) -> Option<Self> {
         let len = (header.size as usize).clamp(24, bytes.len());
         let bytes = &bytes[..len];
         let mut descs = Vec::new();
         let mut pos = 24usize;
+        let mut ool_index = 0usize;
+        let mut ool_blobs = Vec::new();
         if header.bits & MACH_MSGH_BITS_COMPLEX != 0 {
             if len < 28 {
                 return None;
@@ -2159,6 +2530,8 @@ impl<'a> Request<'a> {
                         let size =
                             u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap());
                         descs.push(Desc::Ool { address, size });
+                        ool_blobs.push(ool_inputs.get(ool_index).cloned().unwrap_or_default());
+                        ool_index += 1;
                         pos += 16;
                     }
                     _ => return None,
@@ -2169,6 +2542,7 @@ impl<'a> Request<'a> {
             header,
             bytes,
             descs,
+            ool_blobs,
             body_offset: pos,
         })
     }
@@ -2260,6 +2634,22 @@ impl<'a> Reader<'a> {
         let text = text.trim_end_matches('\0');
         Some(text.to_string())
     }
+}
+
+fn parse_scalar_array(r: &mut Reader<'_>) -> Option<Vec<u64>> {
+    let count = r.u32()? as usize;
+    if count > 16 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(r.u64()?);
+    }
+    Some(out)
+}
+
+fn parse_struct_array(r: &mut Reader<'_>) -> Option<Vec<u8>> {
+    Some(r.inband_array(4096)?.to_vec())
 }
 
 fn parse_method_call(r: &mut Reader<'_>, has_ool_output: bool) -> Option<MethodCall> {
@@ -2469,16 +2859,47 @@ fn smc_key(call: &MethodCall) -> Option<[u8; 4]> {
     Some(be)
 }
 
+fn smc_known_keys() -> &'static [&'static str] {
+    &[
+        "#KEY", "$Num", "REV ", "OSK0", "OSK1", "MSTf", "NTOK", "AC-N", "AC-P", "BEMB", "BNum",
+        "BSN#", "DPLM", "Ldwn", "Lsen", "MOAC", "SBF!", "SPHT", "TC0P", "TC0D", "TC0E", "TC0F",
+        "TC0H", "TA0P", "TG0P", "TM0P", "Tp0P", "TB0T", "TB1T", "TB2T", "Ts0P", "Ts1P", "PSTR",
+        "CLKT", "STMP", "MSTr",
+    ]
+}
+
 fn smc_key_known(key: &str) -> bool {
-    matches!(key, "#KEY" | "$Num" | "REV " | "OSK0" | "OSK1" | "MSTf")
+    smc_known_keys().contains(&key)
+}
+
+fn smc_fixed_key(key: &str, len: usize, fill: u8) -> Vec<u8> {
+    let mut out = vec![fill; len];
+    let bytes = key.as_bytes();
+    let n = bytes.len().min(len);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
 }
 
 fn smc_key_value(key: &str) -> Option<Vec<u8>> {
+    let temp_sp78: [u8; 2] = [0x28, 0x00]; // 40.0 C in fixed 8.8 format
     match key {
         "#KEY" | "$Num" => Some(256u32.to_le_bytes().to_vec()),
         "REV " => Some(vec![0x01, 0x02, 0x00, 0x00]),
         "OSK0" | "OSK1" => Some(vec![0x41; 32]),
-        "MSTf" => Some(vec![0x00, 0x00, 0x00, 0x00]),
+        "MSTf" | "NTOK" | "DPLM" | "MOAC" | "PSTR" | "MSTr" => Some(vec![0, 0, 0, 0]),
+        "Ldwn" | "Lsen" => Some(vec![0x00, 0x01]),
+        "AC-N" => Some(vec![0x00]),
+        "AC-P" => Some(vec![0x00, 0x01]),
+        "BEMB" => Some(vec![0x00]),
+        "BNum" => Some(vec![0x01]),
+        "BSN#" => Some(smc_fixed_key("C02VIRTUAL001", 16, 0)),
+        "SBF!" => Some(vec![0x01]),
+        "SPHT" => Some(temp_sp78.to_vec()),
+        "TC0P" | "TC0D" | "TC0E" | "TC0F" | "TC0H" | "TA0P" | "TG0P" | "TM0P" | "Tp0P" | "Ts0P"
+        | "Ts1P" => Some(temp_sp78.to_vec()),
+        "TB0T" | "TB1T" | "TB2T" => Some(vec![0x07, 0xd0]), // 30.0 C
+        "CLKT" => Some(24_000_000u32.to_le_bytes().to_vec()),
+        "STMP" => Some(0u32.to_le_bytes().to_vec()),
         _ => None,
     }
 }
@@ -3182,9 +3603,10 @@ mod tests {
     #[test]
     fn unknown_routine_and_malformed_input() {
         let mut io = Iokit::new();
-        let req = no_arg_request(2883, 0x101);
+        // 2835 is an unused (skip;) slot in the generated IOKit MIG table.
+        let req = no_arg_request(2835, 0x101);
         let reply = io.handle_mig(&req);
-        assert_eq!(reply_id(&reply), 2983);
+        assert_eq!(reply_id(&reply), 2935);
         assert_eq!(reply_retcode(&reply), MIG_BAD_ID as u32);
 
         let req = no_arg_request(2999, 0x101);

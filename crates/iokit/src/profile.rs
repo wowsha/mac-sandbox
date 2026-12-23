@@ -133,6 +133,10 @@ impl PlatformIdentity {
             Value::String(self.platform_uuid.to_string()),
         );
         props.insert(
+            "platform-uuid".to_string(),
+            Value::String(self.platform_uuid.to_string()),
+        );
+        props.insert(
             "IOPlatformSerialNumber".to_string(),
             Value::String(self.serial_number.to_string()),
         );
@@ -173,6 +177,26 @@ impl PlatformIdentity {
         props.insert(
             "memory-size".to_string(),
             Value::Integer(self.memory_size as i64),
+        );
+        props.insert("boot-args".to_string(), Value::String(String::new()));
+        props.insert(
+            "IOPlatformBootMode".to_string(),
+            Value::String("normal".to_string()),
+        );
+        props.insert("IOPlatformSystemSleepPolicy".to_string(), Value::Integer(0));
+        props.insert("SystemSleepPolicy".to_string(), Value::Integer(0));
+        props.insert(
+            "IOPlatformModel".to_string(),
+            Value::String(self.model.to_string()),
+        );
+        props.insert(
+            "reg".to_string(),
+            Value::Data({
+                let mut bytes = Vec::with_capacity(16);
+                bytes.extend_from_slice(&0u64.to_le_bytes());
+                bytes.extend_from_slice(&self.memory_size.to_le_bytes());
+                bytes
+            }),
         );
         props
     }

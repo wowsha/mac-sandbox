@@ -44,6 +44,11 @@ pub const THREAD_SELF_PORT: u32 = 0x0303;
 /// First dynamic name handed out by `allocate_*`.
 const FIRST_DYNAMIC_PORT: u32 = 0x1000;
 
+/// First synthetic IOKit object port name (`io_object_t` / `io_connect_t`).
+pub const IOKIT_PORT_BASE: u32 = 0x4100_0000;
+/// Synthetic gid node marker for IOKit objects shared by every worker.
+pub const IOKIT_GID_NODE: u32 = 0x494f_4b49;
+
 /// Default message queue limit (`MACH_PORT_QLIMIT_DEFAULT`).
 const DEFAULT_QLIMIT: u32 = 5;
 
@@ -56,6 +61,17 @@ pub const fn make_gid(node_id: u64, object_id: u64) -> u64 {
 /// Owning worker node encoded in a global port id.
 pub const fn gid_node(gid: u64) -> u32 {
     (gid >> 32) as u32
+}
+
+/// Stable cross-worker gid for a synthetic IOKit object port.
+pub const fn iokit_gid(port: u32) -> u64 {
+    ((IOKIT_GID_NODE as u64) << 32) | (port as u64)
+}
+
+/// Raw IOKit object port encoded in a global gid, if it is one.
+pub fn iokit_port_from_gid(gid: u64) -> Option<u32> {
+    let port = gid as u32;
+    (gid_node(gid) == IOKIT_GID_NODE && port >= IOKIT_PORT_BASE).then_some(port)
 }
 
 /// Kind of kernel object backing a port.
@@ -75,6 +91,9 @@ pub enum PortKind {
     Semaphore,
     Timer,
     PortSet,
+    /// Synthetic IOKit service/iterator/connection/notifier object whose
+    /// lifetime and state live in the shared IOKit registry.
+    IoKitService,
 }
 
 impl PortKind {
@@ -89,6 +108,7 @@ impl PortKind {
                 | PortKind::Clock
                 | PortKind::Semaphore
                 | PortKind::Timer
+                | PortKind::IoKitService
         )
     }
 }
@@ -305,9 +325,12 @@ impl PortTable {
 
     fn alloc_name(&mut self) -> u32 {
         loop {
+            if self.next_name >= IOKIT_PORT_BASE {
+                self.next_name = FIRST_DYNAMIC_PORT;
+            }
             let name = self.next_name;
             self.next_name = self.next_name.wrapping_add(1);
-            if self.next_name < FIRST_DYNAMIC_PORT {
+            if self.next_name < FIRST_DYNAMIC_PORT || self.next_name >= IOKIT_PORT_BASE {
                 self.next_name = FIRST_DYNAMIC_PORT;
             }
             if name == MACH_PORT_NULL
@@ -1450,12 +1473,53 @@ impl PortTable {
         name
     }
 
+    /// Ensures the local name table holds a right for the synthetic IOKit
+    /// object `raw` (which lives in the shared IOKit registry). The raw IOKit
+    /// port id is used as the local Mach name so replies, descriptors and
+    /// cross-worker transfers all agree on the object identity.
+    pub fn ensure_iokit_port_name(&mut self, raw: u32, disposition: u32) -> u32 {
+        if raw < IOKIT_PORT_BASE {
+            return self.alloc_name();
+        }
+        let gid = iokit_gid(raw);
+        let object_id = self.new_remote_object(PortKind::IoKitService, DEFAULT_QLIMIT, gid);
+        if let Some(entry) = self.entries.get_mut(&raw)
+            && entry.object == object_id
+        {
+            match disposition {
+                MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                    entry.send_once = entry.send_once.saturating_add(1);
+                }
+                _ => entry.send = entry.send.saturating_add(1),
+            }
+            return raw;
+        }
+        let mut entry = PortName {
+            object: object_id,
+            ..PortName::default()
+        };
+        match disposition {
+            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => entry.send_once = 1,
+            _ => entry.send = 1,
+        }
+        self.entries.insert(raw, entry);
+        raw
+    }
+
+    /// True when `name` denotes a synthetic IOKit object port.
+    pub fn is_iokit_service(&self, name: u32) -> bool {
+        self.kind(name) == Some(PortKind::IoKitService)
+    }
+
     /// Materializes a transferred port right for `gid` in this process,
     /// returning the new local name. Dead ports yield a dead-name right for
     /// send-ish dispositions (or `MACH_PORT_DEAD` for receive transfers).
     pub fn materialize_right_for_gid(&mut self, gid: u64, disposition: u32) -> Result<u32, u64> {
         if gid == 0 {
             return Err(KERN_INVALID_CAPABILITY);
+        }
+        if let Some(raw) = iokit_port_from_gid(gid) {
+            return Ok(self.ensure_iokit_port_name(raw, disposition));
         }
         let is_receive = disposition == MACH_MSG_TYPE_MOVE_RECEIVE;
         if let Some(object_id) = self.gid_index.get(&gid).copied() {

@@ -102,6 +102,33 @@ pub struct BootstrapResponse {
     pub pid: i32,
 }
 
+/// One request port descriptor whose sender-side local name should be
+/// rewritten to a shared wake target by the broker's IOKit service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IokitPortBinding {
+    /// Byte offset of the descriptor's `name` field in the request message.
+    pub offset: u32,
+    /// Global port gid of the wake/notification port.
+    pub gid: u64,
+}
+
+/// IOKit MIG request forwarded to the broker-hosted registry.
+#[derive(Debug, Clone)]
+pub struct IokitMigRequest {
+    pub request: Vec<u8>,
+    pub port_bindings: Vec<IokitPortBinding>,
+    /// Contents of OOL input descriptors, in descriptor order.
+    pub ool_inputs: Vec<Vec<u8>>,
+}
+
+/// IOKit MIG reply plus the out-of-line blobs referenced by pseudo addresses
+/// in the reply's OOL descriptors.
+#[derive(Debug, Clone, Default)]
+pub struct IokitMigReply {
+    pub reply: Vec<u8>,
+    pub ool_blobs: Vec<(u64, Vec<u8>)>,
+}
+
 /// Host transport installed on a [`crate::Kernel`].
 pub trait MachBridge {
     /// Node identity of this worker (nonzero, unique among live workers).
@@ -113,6 +140,13 @@ pub trait MachBridge {
 
     /// Synchronous bootstrap name-service operation.
     fn bootstrap_call(&mut self, request: BootstrapRequest) -> BootstrapResponse;
+
+    /// Synchronous IOKit MIG call against the shared broker-hosted registry.
+    /// Returning `None` falls back to this worker's local IOKit instance.
+    fn iokit_call(&mut self, request: IokitMigRequest) -> Option<IokitMigReply> {
+        let _ = request;
+        None
+    }
 
     /// Non-blocking drain of incoming events.
     fn poll_events(&mut self) -> Vec<BridgeEvent>;
@@ -274,6 +308,15 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .map(|bridge| bridge.bootstrap_call(request))
+    }
+
+    pub(crate) fn bridge_iokit_call(
+        &mut self,
+        request: IokitMigRequest,
+    ) -> Option<IokitMigReply> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.iokit_call(request))
     }
 
     /// Materializes one cross-process message into the local port namespace.

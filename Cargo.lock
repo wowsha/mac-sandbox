@@ -1684,6 +1684,7 @@ version = "0.0.1"
 dependencies = [
  "macsandbox-arch",
  "macsandbox-fixture",
+ "macsandbox-iokit",
  "macsandbox-kernel",
  "macsandbox-loader",
  "macsandbox-vfs",

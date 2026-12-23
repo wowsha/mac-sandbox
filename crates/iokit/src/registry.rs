@@ -553,6 +553,7 @@ impl Registry {
             ("IOPlatformExpertDevice", "IOPlatformExpert"),
             ("AppleARMPE", "IOPlatformExpert"),
             ("AppleARMIODevice", "IOService"),
+            ("ApplePMGR", "AppleARMIODevice"),
             ("IODeviceTree", "IORegistryEntry"),
             ("AppleARMCPU", "IORegistryEntry"),
             ("IOResources", "IOService"),
@@ -589,6 +590,8 @@ impl Registry {
             ("AppleMobileFileIntegrityUserClient", "IOUserClient"),
             ("IOSurfaceRootUserClient", "IOUserClient"),
             ("IOHIDSystemUserClient", "IOUserClient"),
+            ("RootDomainUserClient", "IOUserClient"),
+            ("ApplePMGRUserClient", "IOUserClient"),
             ("IOIterator", "IORegistryEntry"),
             ("IOSemaphore", "IORegistryEntry"),
             ("IOSurface", "IORegistryEntry"),
@@ -618,6 +621,13 @@ impl Registry {
             "IORegistryEntryName",
             Value::String("device-tree".into()),
         );
+        self.set_property(device_tree, "name", Value::String("device-tree".into()));
+        self.set_property(
+            device_tree,
+            "IOClass",
+            Value::String("IOPlatformExpertDevice".into()),
+        );
+        self.set_property(device_tree, "device_type", Value::String("bootrom".into()));
 
         let chosen = self.add_entry(
             "chosen",
@@ -634,6 +644,7 @@ impl Registry {
                     Value::String(profile.platform_uuid.into()),
                 ),
                 ("random-seed", Value::Data(vec![0x5a; 32])),
+                ("name", Value::String("chosen".into())),
             ]),
         );
         self.link_device_tree(chosen, device_tree);
@@ -643,6 +654,7 @@ impl Registry {
             "IODeviceTree",
             dict(&[
                 ("device_type", Value::String("memory".into())),
+                ("name", Value::String("memory".into())),
                 (
                     "reg",
                     Value::Data({
@@ -662,6 +674,7 @@ impl Registry {
             "IODeviceTree",
             dict(&[
                 ("device_type", Value::String("cpu".into())),
+                ("name", Value::String("cpus".into())),
                 (
                     "timebase-frequency",
                     Value::Integer(profile.timebase_frequency_hz as i64),
@@ -679,6 +692,9 @@ impl Registry {
             "AppleARMCPU",
             dict(&[
                 ("device_type", Value::String("cpu".into())),
+                ("name", Value::String("cpu0".into())),
+                ("IOClass", Value::String("AppleARMCPU".into())),
+                ("cpu-id", Value::Integer(0)),
                 (
                     "compatible",
                     Value::Array(vec![
@@ -705,22 +721,91 @@ impl Registry {
             dict(&[
                 ("device_type", Value::String("arm-io".into())),
                 ("name", Value::String("arm-io".into())),
+                ("IOClass", Value::String("AppleARMIODevice".into())),
                 (
                     "compatible",
-                    Value::Array(vec![Value::String("arm-io".into())]),
+                    Value::Array(vec![
+                        Value::String("arm-io".into()),
+                        Value::String("apple,arm-io".into()),
+                    ]),
+                ),
+                ("ranges", Value::Data(Vec::new())),
+                ("#address-cells", Value::Integer(2)),
+                ("#size-cells", Value::Integer(2)),
+                (
+                    "reg",
+                    Value::Data({
+                        let mut bytes = Vec::with_capacity(16);
+                        bytes.extend_from_slice(&0x2000_0000u64.to_le_bytes());
+                        bytes.extend_from_slice(&0x1000_0000u64.to_le_bytes());
+                        bytes
+                    }),
                 ),
             ]),
         );
         self.link_device_tree(arm_io_dt, device_tree);
+
+        let pmgr_dt = self.add_entry(
+            "pmgr",
+            "ApplePMGR",
+            dict(&[
+                ("device_type", Value::String("pmgr".into())),
+                ("name", Value::String("pmgr".into())),
+                ("IOClass", Value::String("ApplePMGR".into())),
+                (
+                    "compatible",
+                    Value::Array(vec![
+                        Value::String("apple,pmgr".into()),
+                        Value::String("arm-io-pmgr".into()),
+                    ]),
+                ),
+                ("#clock-cells", Value::Integer(1)),
+                (
+                    "clock-frequency",
+                    Value::Integer(profile.timebase_frequency_hz as i64),
+                ),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_device_tree(pmgr_dt, arm_io_dt);
+
+        for (name, compatible, cls) in [
+            ("aop", "apple,aop", "AppleARMIODevice"),
+            ("sep", "apple,sep", "AppleARMIODevice"),
+            ("uart0", "apple,uart", "AppleARMIODevice"),
+            ("smc", "smc", "AppleARMIODevice"),
+        ] {
+            let node = self.add_entry(
+                name,
+                cls,
+                dict(&[
+                    ("name", Value::String(name.into())),
+                    ("device_type", Value::String(name.into())),
+                    ("IOClass", Value::String(cls.into())),
+                    (
+                        "compatible",
+                        Value::Array(vec![Value::String(compatible.into())]),
+                    ),
+                    ("reg", Value::Data(vec![0; 16])),
+                    ("ranges", Value::Data(Vec::new())),
+                ]),
+            );
+            self.link_device_tree(node, arm_io_dt);
+        }
 
         // IOService tree: platform expert, arm-io device, resources.
         let armpe = self.add_entry(
             "AppleARMPE",
             "AppleARMPE",
             dict(&[
+                ("name", Value::String("AppleARMPE".into())),
+                ("device_type", Value::String("platform".into())),
                 (
                     "compatible",
-                    Value::Array(vec![Value::String("AppleARMPE".into())]),
+                    Value::Array(vec![
+                        Value::String("AppleARMPE".into()),
+                        Value::String("apple,arm-pe".into()),
+                    ]),
                 ),
                 ("IOClass", Value::String("AppleARMPE".into())),
                 ("model", Value::String(profile.model.into())),
@@ -732,15 +817,86 @@ impl Registry {
             "AppleARMIODevice",
             "AppleARMIODevice",
             dict(&[
+                ("name", Value::String("arm-io".into())),
+                ("device_type", Value::String("arm-io".into())),
                 (
                     "compatible",
-                    Value::Array(vec![Value::String("arm-io".into())]),
+                    Value::Array(vec![
+                        Value::String("arm-io".into()),
+                        Value::String("apple,arm-io".into()),
+                    ]),
                 ),
-                ("name", Value::String("arm-io".into())),
                 ("IOClass", Value::String("AppleARMIODevice".into())),
+                ("#address-cells", Value::Integer(2)),
+                ("#size-cells", Value::Integer(2)),
+                ("ranges", Value::Data(Vec::new())),
+                (
+                    "reg",
+                    Value::Data({
+                        let mut bytes = Vec::with_capacity(16);
+                        bytes.extend_from_slice(&0x2000_0000u64.to_le_bytes());
+                        bytes.extend_from_slice(&0x1000_0000u64.to_le_bytes());
+                        bytes
+                    }),
+                ),
             ]),
         );
         self.link_service(arm_io, armpe);
+
+        let pmgr = self.add_entry(
+            "ApplePMGR",
+            "ApplePMGR",
+            dict(&[
+                ("IOClass", Value::String("ApplePMGR".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String("ApplePMGRUserClient".into()),
+                ),
+                (
+                    "compatible",
+                    Value::Array(vec![
+                        Value::String("apple,pmgr".into()),
+                        Value::String("arm-io-pmgr".into()),
+                    ]),
+                ),
+                ("#clock-cells", Value::Integer(1)),
+                (
+                    "clock-frequency",
+                    Value::Integer(profile.timebase_frequency_hz as i64),
+                ),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_service(pmgr, arm_io);
+        self.set_user_client(pmgr, UserClientKind::Generic);
+
+        let cpu_service = self.add_entry(
+            "cpu0",
+            "AppleARMCPU",
+            dict(&[
+                ("IOClass", Value::String("AppleARMCPU".into())),
+                ("name", Value::String("cpu0".into())),
+                ("device_type", Value::String("cpu".into())),
+                ("cpu-id", Value::Integer(0)),
+                (
+                    "compatible",
+                    Value::Array(vec![
+                        Value::String("apple,armv8".into()),
+                        Value::String("armv8".into()),
+                    ]),
+                ),
+                (
+                    "clock-frequency",
+                    Value::Integer(profile.cpu_clock_frequency_hz as i64),
+                ),
+                (
+                    "timebase-frequency",
+                    Value::Integer(profile.timebase_frequency_hz as i64),
+                ),
+                ("reg", Value::Data(vec![0, 0, 0, 0])),
+            ]),
+        );
+        self.link_service(cpu_service, armpe);
 
         let smc = self.add_entry(
             "AppleSMC",
@@ -751,9 +907,14 @@ impl Registry {
                     "IOUserClientClass",
                     Value::String("AppleSMCUserClient".into()),
                 ),
+                ("name", Value::String("AppleSMC".into())),
+                ("device_type", Value::String("smc".into())),
                 (
                     "compatible",
-                    Value::Array(vec![Value::String("smc".into())]),
+                    Value::Array(vec![
+                        Value::String("smc".into()),
+                        Value::String("apple,smc".into()),
+                    ]),
                 ),
                 ("smc-key-count", Value::Integer(256)),
             ]),
@@ -879,6 +1040,25 @@ impl Registry {
                 ),
                 ("IOKitDebug", Value::Integer(0)),
                 ("SystemSleepType", Value::String("Normal".into())),
+                ("SleepType", Value::String("Normal".into())),
+                ("WakeType", Value::String("Normal".into())),
+                ("HibernateMode", Value::Integer(0)),
+                ("HibernateState", Value::Integer(0)),
+                ("AppleClamshellState", Value::Bool(false)),
+                ("AppleClamshellCausesSleep", Value::Bool(false)),
+                ("AppleDisplaySleepUsesLidState", Value::Bool(false)),
+                ("UserActivityLevel", Value::Integer(0)),
+                ("UserActivityLevelForWake", Value::Integer(0)),
+                ("DesktopMode", Value::Bool(false)),
+                ("SleepDisabled", Value::Bool(false)),
+                (
+                    "SleepWakeUUID",
+                    Value::String("00000000-0000-0000-0000-000000000000".into()),
+                ),
+                ("WakeTime", Value::Integer(0)),
+                ("LastSleepTime", Value::Integer(0)),
+                ("LastWakeTime", Value::Integer(0)),
+                ("PowerManagementState", Value::Integer(0)),
             ]),
         );
         self.link_service(pm_root, resources);
