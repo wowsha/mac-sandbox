@@ -191,6 +191,7 @@ impl Kernel {
                     .set_nosigpipe(fd, on)
                     .map_err(Self::vfs_errno)?;
                 self.signals.set_nosigpipe(fd, on);
+                self.net_sync_nosigpipe(fd, on);
                 Ok(0)
             }
             vabi::F_GETNOSIGPIPE => {

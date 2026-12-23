@@ -434,7 +434,9 @@ pub const ENOTSUP: u64 = 45;
 pub const EAFNOSUPPORT: u64 = 47;
 pub const EADDRINUSE: u64 = 48;
 pub const EADDRNOTAVAIL: u64 = 49;
+pub const ENETUNREACH: u64 = 51;
 pub const ECONNRESET: u64 = 54;
+pub const ENOBUFS: u64 = 55;
 pub const EISCONN: u64 = 56;
 pub const ENOTCONN: u64 = 57;
 pub const ESHUTDOWN: u64 = 58;
@@ -442,6 +444,7 @@ pub const ECONNREFUSED: u64 = 61;
 pub const ETIMEDOUT: u64 = 60;
 pub const ELOOP: u64 = 62;
 pub const ENAMETOOLONG: u64 = 63;
+pub const EHOSTUNREACH: u64 = 65;
 pub const ENOTEMPTY: u64 = 66;
 pub const ENOSYS: u64 = 78;
 pub const EOVERFLOW: u64 = 84;
@@ -768,22 +771,39 @@ pub const POLLRDNORM: i16 = 0x0040;
 pub const POLLRDBAND: i16 = 0x0080;
 pub const POLLWRBAND: i16 = 0x0100;
 
+pub const AF_UNSPEC: i32 = 0;
 pub const AF_UNIX: i32 = 1;
+pub const AF_INET: i32 = 2;
+pub const AF_LINK: i32 = 18;
+pub const AF_INET6: i32 = 30;
+pub const PF_INET: i32 = AF_INET;
+pub const PF_INET6: i32 = AF_INET6;
+pub const PF_ROUTE: i32 = 17;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
+
+pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
 
 pub const SOL_SOCKET: i32 = 0xffff;
 pub const SOL_LOCAL: i32 = 0;
 pub const LOCAL_PEERCRED: i32 = 1;
 pub const LOCAL_PEERPID: i32 = 2;
 pub const LOCAL_PEEREPID: i32 = 3;
+pub const SO_DEBUG: i32 = 0x0001;
 pub const SO_ACCEPTCONN: i32 = 0x0002;
 pub const SO_REUSEADDR: i32 = 0x0004;
 pub const SO_KEEPALIVE: i32 = 0x0008;
 /// Compatibility alias for `SO_PASSCRED` (not present in the Darwin SDK).
 pub const SO_PASSCRED: i32 = 0x0010;
+pub const SO_DONTROUTE: i32 = 0x0010;
 pub const SO_BROADCAST: i32 = 0x0020;
+pub const SO_USELOOPBACK: i32 = 0x0040;
+pub const SO_LINGER: i32 = 0x0080;
+pub const SO_LINGER_SEC: i32 = 0x1080;
 pub const SO_OOBINLINE: i32 = 0x0100;
 pub const SO_REUSEPORT: i32 = 0x0200;
 pub const SO_SNDBUF: i32 = 0x1001;
@@ -792,8 +812,90 @@ pub const SO_SNDTIMEO: i32 = 0x1005;
 pub const SO_RCVTIMEO: i32 = 0x1006;
 pub const SO_ERROR: i32 = 0x1007;
 pub const SO_TYPE: i32 = 0x1008;
+pub const SO_NREAD: i32 = 0x1020;
 pub const SO_NOSIGPIPE: i32 = 0x1022;
-pub const SO_LINGER: i32 = 0x0080;
+pub const SO_NWRITE: i32 = 0x1024;
+pub const SO_LABEL: i32 = 0x1010;
+
+// TCP socket options (netinet/tcp.h).
+pub const TCP_NODELAY: i32 = 0x01;
+pub const TCP_MAXSEG: i32 = 0x02;
+pub const TCP_NOPUSH: i32 = 0x04;
+pub const TCP_NOOPT: i32 = 0x08;
+pub const TCP_KEEPALIVE: i32 = 0x10;
+pub const TCP_CONNECTIONTIMEOUT: i32 = 0x20;
+pub const TCP_RXT_CONNDROPTIME: i32 = 0x80;
+pub const TCP_RXT_FINDROP: i32 = 0x100;
+pub const TCP_KEEPINTVL: i32 = 0x101;
+pub const TCP_KEEPCNT: i32 = 0x102;
+pub const TCP_SENDMOREACKS: i32 = 0x103;
+pub const TCP_ENABLE_ECN: i32 = 0x104;
+pub const TCP_FASTOPEN: i32 = 0x105;
+pub const TCP_CONNECTION_INFO: i32 = 0x106;
+pub const TCP_INFO: i32 = TCP_CONNECTION_INFO;
+pub const TCP_NOTSENT_LOWAT: i32 = 0x201;
+
+// IP/IPv6 socket options (netinet/in.h, netinet6/in6.h).
+pub const IP_OPTIONS: i32 = 1;
+pub const IP_HDRINCL: i32 = 2;
+pub const IP_TOS: i32 = 3;
+pub const IP_TTL: i32 = 4;
+pub const IP_RECVOPTS: i32 = 5;
+pub const IP_RECVRETOPTS: i32 = 6;
+pub const IP_RECVDSTADDR: i32 = 7;
+pub const IP_MULTICAST_IF: i32 = 9;
+pub const IP_MULTICAST_TTL: i32 = 10;
+pub const IP_MULTICAST_LOOP: i32 = 11;
+pub const IP_ADD_MEMBERSHIP: i32 = 12;
+pub const IP_DROP_MEMBERSHIP: i32 = 13;
+pub const IP_RECVIF: i32 = 20;
+pub const IP_RECVTTL: i32 = 24;
+pub const IP_RECVTOS: i32 = 27;
+pub const IPV6_UNICAST_HOPS: i32 = 4;
+pub const IPV6_MULTICAST_IF: i32 = 9;
+pub const IPV6_MULTICAST_HOPS: i32 = 10;
+pub const IPV6_MULTICAST_LOOP: i32 = 11;
+pub const IPV6_JOIN_GROUP: i32 = 12;
+pub const IPV6_LEAVE_GROUP: i32 = 13;
+pub const IPV6_V6ONLY: i32 = 27;
+pub const IPV6_TCLASS: i32 = 36;
+pub const IPV6_RECVHOPLIMIT: i32 = 37;
+pub const IPV6_RECVPKTINFO: i32 = 61;
+
+// Interface ioctls (bsd/sys/sockio.h, Darwin ioctl encoding).
+pub const SIOCGIFFLAGS: u64 = 0xc020_6911;
+pub const SIOCSIFFLAGS: u64 = 0x8020_6910;
+pub const SIOCGIFADDR: u64 = 0xc020_6921;
+pub const SIOCGIFDSTADDR: u64 = 0xc020_6922;
+pub const SIOCGIFBRDADDR: u64 = 0xc020_6923;
+pub const SIOCGIFCONF: u64 = 0xc010_6924;
+pub const SIOCGIFNETMASK: u64 = 0xc020_6925;
+pub const SIOCGIFMTU: u64 = 0xc020_6933;
+pub const SIOCGIFLLADDR: u64 = 0xc020_699e;
+/// Synthetic link-layer address request (also accepts the Linux
+/// `SIOCGIFHWADDR` number; Darwin callers use `SIOCGIFLLADDR`).
+pub const SIOCGIFHWADDR: u64 = 0x8927;
+pub const SIOCGIFINDEX: u64 = 0x8933;
+pub const SIOCGIFINDEX_LINUX: u64 = SIOCGIFINDEX;
+
+pub const IFF_UP: u16 = 0x1;
+pub const IFF_BROADCAST: u16 = 0x2;
+pub const IFF_LOOPBACK: u16 = 0x8;
+pub const IFF_RUNNING: u16 = 0x40;
+pub const IFF_NOARP: u16 = 0x80;
+pub const IFF_MULTICAST: u16 = 0x8000;
+
+pub const NET_RT_DUMP: i32 = 1;
+pub const NET_RT_IFLIST: i32 = 3;
+pub const NET_RT_IFLIST2: i32 = 6;
+pub const RTM_IFINFO: u8 = 0x0e;
+pub const RTM_NEWADDR: u8 = 0x0c;
+pub const RTM_IFINFO2: u8 = 0x12;
+pub const RTM_VERSION: u8 = 5;
+pub const RTF_UP: i32 = 0x1;
+pub const RTF_HOST: i32 = 0x4;
+pub const RTF_STATIC: i32 = 0x800;
+pub const RTF_LOCAL: i32 = 0x20_0000;
 
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;

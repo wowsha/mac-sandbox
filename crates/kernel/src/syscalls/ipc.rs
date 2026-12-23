@@ -289,6 +289,10 @@ impl Kernel {
         let domain = state.x[0] as i32;
         let sock_type = state.x[1] as i32;
         let protocol = state.x[2] as i32;
+        if domain == AF_INET || domain == AF_INET6 {
+            self.net_sys_socket(state, number);
+            return;
+        }
         let result = match self.vfs.as_mut() {
             Some(vfs) => vfs.socket(domain, sock_type, protocol),
             None => {
@@ -346,6 +350,10 @@ impl Kernel {
     pub(crate) fn sys_shutdown(&mut self, state: &mut GuestState) {
         let fd = state.x[0] as i32;
         let how = state.x[1] as i32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_shutdown(state);
+            return;
+        }
         if let Err(e) = self.vfs_socket_fd(fd) {
             return_error(state, e);
             return;
@@ -370,6 +378,10 @@ impl Kernel {
         let name = state.x[2] as i32;
         let val_ptr = state.x[3];
         let valsize = state.x[4] as u32 as usize;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_setsockopt(state);
+            return;
+        }
         if let Err(e) = self.vfs_socket_fd(fd) {
             return_error(state, e);
             return;
@@ -415,6 +427,10 @@ impl Kernel {
         let name = state.x[2] as i32;
         let val_ptr = state.x[3];
         let valsize_ptr = state.x[4];
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_getsockopt(state);
+            return;
+        }
         if let Err(e) = self.vfs_socket_fd(fd) {
             return_error(state, e);
             return;

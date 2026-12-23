@@ -568,6 +568,20 @@ const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
         "net.link.generic.system.ifcount",
         NET_LINK_GENERIC_SYSTEM_IFCOUNT,
     ),
+    ("net.inet.ip.forwarding", &[CTL_NET, 2, 0, 1]),
+    ("net.inet.ip.redirect", &[CTL_NET, 2, 0, 2]),
+    ("net.inet.ip.ttl", &[CTL_NET, 2, 0, 3]),
+    ("net.inet.ip.mtu", &[CTL_NET, 2, 0, 4]),
+    ("net.inet.tcp.rfc1323", &[CTL_NET, 2, 6, 1]),
+    ("net.inet.tcp.mssdflt", &[CTL_NET, 2, 6, 3]),
+    ("net.inet.tcp.sendspace", &[CTL_NET, 2, 6, 8]),
+    ("net.inet.tcp.recvspace", &[CTL_NET, 2, 6, 9]),
+    ("net.inet.tcp.keepidle", &[CTL_NET, 2, 6, 6]),
+    ("net.inet.tcp.keepintvl", &[CTL_NET, 2, 6, 7]),
+    ("net.inet.tcp.keepinit", &[CTL_NET, 2, 6, 10]),
+    ("net.inet.tcp.v6mssdflt", &[CTL_NET, 2, 6, 13]),
+    ("net.inet6.ip6.forwarding", &[CTL_NET, 30, 41, 1]),
+    ("net.inet6.ip6.hlim", &[CTL_NET, 30, 41, 3]),
     // -- user.* --
     ("user.cs_path", &[CTL_USER, 1]),
     ("user.bc_base_max", &[CTL_USER, 2]),
@@ -948,6 +962,9 @@ impl Kernel {
 
     /// Looks up a MIB value. `Err(ENOENT)` for unknown entries.
     fn sysctl_lookup_mib(&self, mib: &[i32]) -> Result<Vec<u8>, u64> {
+        if let Some(value) = self.net_sysctl_lookup(mib) {
+            return Ok(value);
+        }
         // Dynamic values first.
         match mib {
             [CTL_HW, base, field] if *base == HW_MIB_PERFLEVEL0 || *base == HW_MIB_PERFLEVEL1 => {
@@ -1338,6 +1355,9 @@ impl Kernel {
     /// is read-only (`EPERM`).
     fn sysctl_apply_write(&mut self, mib: &[i32], data: &[u8]) -> Result<(), u64> {
         let launchd = self.pid == 1 || self.euid == 0;
+        if let Some(result) = self.net_sysctl_write(mib, data, launchd) {
+            return result;
+        }
         let require_launchd = || -> Result<(), u64> { if launchd { Ok(()) } else { Err(EPERM) } };
         match mib {
             [CTL_KERN, KERN_TFP, KERN_TFP_POLICY] => {

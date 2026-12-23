@@ -561,7 +561,7 @@ fn socketpair_socket_shutdown_and_sockopts() {
     let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[sock_fd]);
     assert_ok(&state, 0);
 
-    let (_, state) = call_bsd(&mut kernel, SYS_SOCKET, &[2, SOCK_STREAM as u64, 0]);
+    let (_, state) = call_bsd(&mut kernel, SYS_SOCKET, &[99, SOCK_STREAM as u64, 0]);
     assert_err(&state, EAFNOSUPPORT);
     let (_, state) = call_bsd(&mut kernel, SYS_SOCKET, &[AF_UNIX as u64, 99, 0]);
     assert_err(&state, EPROTOTYPE);

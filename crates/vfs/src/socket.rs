@@ -256,6 +256,7 @@ impl Vfs {
                 Ok(())
             }
             SocketEndpoint::Pair { .. } => Err(err(EINVAL)),
+            SocketEndpoint::Net(_) => Err(err(EINVAL)),
         }
     }
 
@@ -286,6 +287,7 @@ impl Vfs {
             }
             Kind::Socket(SocketEndpoint::Datagram { .. }) => Err(err(EOPNOTSUPP)),
             Kind::Socket(SocketEndpoint::Pair { .. }) => Err(err(EINVAL)),
+            Kind::Socket(SocketEndpoint::Net(_)) => Err(err(EOPNOTSUPP)),
             _ => Err(err(ENOTSOCK)),
         }
     }
@@ -354,6 +356,7 @@ impl Vfs {
                 of.guest_path = target_path;
                 Ok(())
             }
+            SocketEndpoint::Net(_) => Err(err(EOPNOTSUPP)),
         }
     }
 
@@ -382,6 +385,7 @@ impl Vfs {
                 }
                 Kind::Socket(SocketEndpoint::Datagram { .. }) => return Err(err(EOPNOTSUPP)),
                 Kind::Socket(SocketEndpoint::Pair { .. }) => return Err(err(EINVAL)),
+                Kind::Socket(SocketEndpoint::Net(_)) => return Err(err(EOPNOTSUPP)),
                 _ => return Err(err(ENOTSOCK)),
             }
         };
@@ -434,6 +438,7 @@ impl Vfs {
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
                 Ok(state.borrow().local.clone())
             }
+            Kind::Socket(SocketEndpoint::Net(_)) => Ok(None),
             _ => Err(err(ENOTSOCK)),
         }
     }
@@ -454,6 +459,7 @@ impl Vfs {
                 .clone()
                 .map(Some)
                 .ok_or_else(|| err(ENOTCONN)),
+            Kind::Socket(SocketEndpoint::Net(_)) => Err(err(ENOTCONN)),
             _ => Err(err(ENOTSOCK)),
         }
     }
@@ -470,6 +476,7 @@ impl Vfs {
                 Ok(st.peer.is_some() || st.local.is_some())
             }
             Kind::Socket(SocketEndpoint::Unconnected { .. }) => Ok(false),
+            Kind::Socket(SocketEndpoint::Net(_)) => Ok(false),
             _ => Err(err(ENOTSOCK)),
         }
     }
@@ -556,6 +563,7 @@ impl Vfs {
                 };
                 self.send_dgram_state(&state, &dest_path, data)
             }
+            SocketEndpoint::Net(_) => Err(err(EOPNOTSUPP)),
         }
     }
 
@@ -604,6 +612,7 @@ impl Vfs {
                 }
                 Ok((n, from))
             }
+            SocketEndpoint::Net(_) => Err(err(EOPNOTSUPP)),
         }
     }
 

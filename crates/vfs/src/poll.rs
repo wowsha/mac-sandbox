@@ -232,6 +232,15 @@ impl Vfs {
                             out.writable = false;
                         }
                     }
+                    SocketEndpoint::Net(ops) => {
+                        let p = ops.borrow().poll();
+                        out.read_bytes = if can_read { p.read_bytes as i64 } else { 0 };
+                        out.write_bytes = if can_write { p.write_bytes as i64 } else { 0 };
+                        out.readable = can_read && p.readable;
+                        out.writable = can_write && p.writable;
+                        out.read_eof = can_read && p.read_eof;
+                        out.write_eof = can_write && p.write_eof;
+                    }
                     SocketEndpoint::Datagram { state, .. } => {
                         let st = state.borrow();
                         out.read_bytes = if can_read { st.bytes as i64 } else { 0 };

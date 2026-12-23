@@ -305,6 +305,14 @@ impl Kernel {
                 self.sys_listen(state);
                 SyscallOutcome::Continue
             }
+            SYS_CONNECTX => {
+                self.net_sys_connectx(state);
+                SyscallOutcome::Continue
+            }
+            SYS_DISCONNECTX => {
+                self.net_sys_disconnectx(state);
+                SyscallOutcome::Continue
+            }
             SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => {
                 self.sys_accept(state);
                 SyscallOutcome::Continue

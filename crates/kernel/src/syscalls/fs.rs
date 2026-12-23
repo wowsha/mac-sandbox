@@ -516,6 +516,10 @@ impl Kernel {
             }
             return;
         }
+        if fd >= 3 && self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_read(state, fd, buf, len_raw);
+            return;
+        }
         if fd == 0 {
             let len = usize::try_from(len_raw).unwrap_or(usize::MAX);
             if len == 0 {
@@ -592,6 +596,10 @@ impl Kernel {
                 Ok(n) => return_value(state, n as u64),
                 Err(e) => return_error(state, e),
             }
+            return;
+        }
+        if fd >= 3 && self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_write(state, fd, buf, len_raw);
             return;
         }
         if fd == 1 || fd == 2 {
@@ -1256,6 +1264,9 @@ impl Kernel {
             return_error(state, EBADF);
             return;
         }
+        if self.net_ioctl(req, arg, state) {
+            return;
+        }
         match req {
             FIONREAD => {
                 let n = match self.vfs.as_ref() {
@@ -1367,6 +1378,7 @@ impl Kernel {
                 if let Some(vfs) = self.vfs.as_mut() {
                     let _ = vfs.fcntl(fd, vabi::F_SETNOSIGPIPE, i64::from(arg != 0));
                 }
+                self.net_sync_nosigpipe(fd, arg != 0);
                 return_value(state, 0);
             }
             vabi::F_GETNOSIGPIPE => {

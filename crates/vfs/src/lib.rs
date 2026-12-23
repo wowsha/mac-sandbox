@@ -36,6 +36,7 @@ mod data;
 pub mod ipc;
 pub mod locks;
 pub mod meta;
+pub mod net;
 mod poll;
 mod socket;
 pub mod statfs;
@@ -43,6 +44,7 @@ mod virtual_files;
 pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
+pub use net::{NetAddr, NetPoll, NetSocketOps};
 
 #[cfg(test)]
 mod tests;
@@ -440,6 +442,8 @@ enum SocketEndpoint {
         state: Rc<RefCell<DgramState>>,
         node: Option<Rc<RefCell<SocketNode>>>,
     },
+    /// Kernel network-stack (`AF_INET`/`AF_INET6`) socket endpoint.
+    Net(Rc<RefCell<dyn NetSocketOps>>),
 }
 
 enum Kind {
@@ -594,6 +598,11 @@ impl Drop for OpenFile {
             }) => {
                 if let Ok(mut n) = node.try_borrow_mut() {
                     n.closed = true;
+                }
+            }
+            Kind::Socket(SocketEndpoint::Net(ops)) => {
+                if let Ok(mut ops) = ops.try_borrow_mut() {
+                    ops.close();
                 }
             }
             _ => {}
@@ -900,6 +909,7 @@ impl Vfs {
                 .map(|n| usize::from(!n.borrow().queue.is_empty()))
                 .unwrap_or(0),
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => state.borrow().bytes,
+            Kind::Socket(SocketEndpoint::Net(ops)) => ops.borrow().fionread(),
             Kind::Shm { object } => {
                 let len = object.borrow().data.len();
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
@@ -1739,6 +1749,55 @@ impl Vfs {
         Ok(fd)
     }
 
+    /// Installs a kernel-created `AF_INET`/`AF_INET6` socket endpoint under a
+    /// newly allocated descriptor.
+    pub fn install_net_socket(
+        &mut self,
+        ops: Rc<RefCell<dyn NetSocketOps>>,
+    ) -> Result<i32, VfsError> {
+        let (sock_type, domain) = {
+            let o = ops.borrow();
+            (o.socket_type(), o.domain())
+        };
+        let fd = self.alloc_fd_from(FIRST_FD)?;
+        let ofd = self.next_ofd_id();
+        let kind = SocketType::from_wire(sock_type).unwrap_or(SocketType::Stream);
+        let guest_path = if domain == 30 { "socket6" } else { "socket4" };
+        let of = OpenFile {
+            kind: Kind::Socket(SocketEndpoint::Net(ops)),
+            offset: 0,
+            flags: O_RDWR,
+            guest_path: guest_path.to_string(),
+            stat: synthetic_socket_stat(kind.wire()),
+            writable: false,
+            extra: locks::OfdState::new(ofd),
+        };
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: 0,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// Returns the network-stack endpoint for `fd` when it is an
+    /// `AF_INET`/`AF_INET6` socket.
+    pub fn net_ops(&self, fd: i32) -> Result<Option<Rc<RefCell<dyn NetSocketOps>>>, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::Socket(SocketEndpoint::Net(ops)) => Some(Rc::clone(ops)),
+            _ => None,
+        })
+    }
+
+    /// True when `fd` is an open network-stack socket.
+    pub fn is_net_socket(&self, fd: i32) -> bool {
+        self.net_ops(fd).ok().flatten().is_some()
+    }
+
     /// `socketpair(domain, type, protocol)`: creates a connected bidirectional
     /// `AF_UNIX` pair and returns `(fd0, fd1)`.
     pub fn socketpair(
@@ -1798,6 +1857,9 @@ impl Vfs {
             Kind::Socket(SocketEndpoint::Pair { state, .. }) => Some(state.borrow().sock_type()),
             Kind::Socket(SocketEndpoint::Unconnected { sock_type, .. }) => Some(*sock_type),
             Kind::Socket(SocketEndpoint::Datagram { .. }) => Some(SocketType::Datagram),
+            Kind::Socket(SocketEndpoint::Net(ops)) => {
+                SocketType::from_wire(ops.borrow().socket_type())
+            }
             _ => None,
         })
     }
@@ -1837,6 +1899,7 @@ impl Vfs {
                 }
                 Ok(())
             }
+            Kind::Socket(SocketEndpoint::Net(ops)) => ops.borrow_mut().shutdown(how),
             _ => Err(err(ENOTSOCK)),
         }
     }
@@ -1851,6 +1914,9 @@ impl Vfs {
     ) -> Result<(), VfsError> {
         if self.socket_type(fd)?.is_none() {
             return Err(err(ENOTSOCK));
+        }
+        if let Some(ops) = self.net_ops(fd)? {
+            return ops.borrow_mut().setsockopt(level, name, value);
         }
         if level == SOL_LOCAL {
             return Err(err(ENOPROTOOPT));
@@ -1918,6 +1984,9 @@ impl Vfs {
         let Some(kind) = self.socket_type(fd)? else {
             return Err(err(ENOTSOCK));
         };
+        if let Some(ops) = self.net_ops(fd)? {
+            return ops.borrow_mut().getsockopt(level, name, valsize);
+        }
         if level == SOL_LOCAL {
             match name {
                 LOCAL_PEERCRED => {
@@ -2224,6 +2293,15 @@ impl Vfs {
                 }
                 None => FdPoll::default(),
             },
+            Kind::Socket(SocketEndpoint::Net(ops)) => {
+                let p = ops.borrow().poll();
+                FdPoll {
+                    readable: p.readable,
+                    writable: p.writable,
+                    hup: p.hup,
+                    err: p.err,
+                }
+            }
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
                 let st = state.borrow();
                 let wake = st.shutdown_rd || !st.queue.is_empty();
@@ -2813,6 +2891,10 @@ impl Vfs {
                 match endpoint {
                     SocketEndpoint::Pair { state, index } => state.borrow_mut().read(index, buf),
                     SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                    SocketEndpoint::Net(ops) => ops
+                        .borrow_mut()
+                        .read(buf, 0)
+                        .map(|(n, _)| n),
                     SocketEndpoint::Datagram { state, .. } => {
                         let mut st = state.borrow_mut();
                         if st.shutdown_rd {
@@ -2949,6 +3031,7 @@ impl Vfs {
             WriteSource::Socket(endpoint) => match endpoint {
                 SocketEndpoint::Pair { state, index } => state.borrow_mut().write(index, data),
                 SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                SocketEndpoint::Net(ops) => ops.borrow_mut().write(data),
                 SocketEndpoint::Datagram { state, .. } => {
                     if state.borrow().shutdown_wr {
                         return Err(err(EPIPE));
@@ -3124,6 +3207,10 @@ impl Vfs {
             }
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
                 st.st_size = state.borrow().bytes as i64;
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Net(ops)) => {
+                st.st_size = ops.borrow().fionread() as i64;
                 st.st_ino = inode_of(&format!("socket:{fd}"));
             }
             Kind::Shm { object } => {

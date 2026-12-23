@@ -61,6 +61,7 @@ pub enum WaitKind {
     SignalWait { set: u32 },
     MachMsg { rcv_name: u32 },
     Poll,
+    Net,
     MachWaitUntil,
 }
 
@@ -170,6 +171,7 @@ pub(crate) enum WaitContext {
     },
     MachMsg(MachMsgWaitCtx),
     Poll(PollWaitKind),
+    Net(crate::net::NetWaitCtx),
     MachWaitUntil,
 }
 
@@ -604,6 +606,7 @@ impl Kernel {
                     || !self.ports.is_valid(m.rcv_name)
             }
             WaitContext::Poll(p) => self.poll_wait_ready(p, now).is_some(),
+            WaitContext::Net(ctx) => self.net_wait_ready(ctx),
             WaitContext::MachWaitUntil => info.deadline_ns.is_some_and(|d| now >= d),
             WaitContext::SignalSuspend { .. } | WaitContext::SignalWait { .. } => false,
         };
@@ -728,6 +731,10 @@ impl Kernel {
             }
             WaitContext::Poll(p) => {
                 self.resume_poll_wait(p, wake, state);
+            }
+            WaitContext::Net(ctx) => {
+                let ctx = ctx.clone();
+                self.resume_net_wait(&ctx, wake, state);
             }
             WaitContext::MachWaitUntil => {
                 crate::syscalls::return_mach(state, KERN_SUCCESS);

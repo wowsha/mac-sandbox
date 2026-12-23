@@ -43,6 +43,7 @@ pub mod limits;
 pub mod mach_bridge;
 pub mod memory;
 mod names;
+pub mod net;
 mod ports;
 pub mod process;
 mod rng;
@@ -60,6 +61,8 @@ mod tests_launchd_sysctls;
 mod tests_ipc;
 #[cfg(test)]
 mod tests_unixsock;
+#[cfg(test)]
+mod tests_net;
 #[cfg(test)]
 mod tests_memory_security;
 #[cfg(test)]
@@ -275,6 +278,8 @@ pub struct Kernel {
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
     /// semaphores, eventlinks, timers, kqueues).
     pub(crate) sync: sync::SyncState,
+    /// User-mode loopback IP stack (`AF_INET`/basic `AF_INET6`).
+    pub(crate) net: net::NetStack,
     /// Optional host-backed read-only VFS. Descriptors 0/1/2 stay console;
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
@@ -389,6 +394,7 @@ impl Kernel {
             io_main_port: None,
             atm_diagnostic_flag: 0,
             sync: sync::SyncState::new(),
+            net: net::NetStack::new(),
             vfs: None,
             stdio_redirect: [None; 3],
             tty: None,

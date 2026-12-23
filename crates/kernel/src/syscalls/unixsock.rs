@@ -276,6 +276,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let addr_ptr = state.x[1];
         let namelen = state.x[2] as u32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_bind(state);
+            return;
+        }
         let result: Result<(), u64> = (|| {
             check_socket_fd(self, fd)?;
             let path = read_sockaddr_un(self, addr_ptr, namelen)?;
@@ -296,6 +300,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let addr_ptr = state.x[1];
         let namelen = state.x[2] as u32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_connect(state);
+            return;
+        }
         let result: Result<(), u64> = (|| {
             check_socket_fd(self, fd)?;
             let path = read_sockaddr_un(self, addr_ptr, namelen)?;
@@ -315,6 +323,10 @@ impl Kernel {
     pub(crate) fn sys_listen(&mut self, state: &mut GuestState) {
         let fd = state.x[0] as i32;
         let backlog = state.x[1] as i32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_listen(state);
+            return;
+        }
         let result: Result<(), u64> = (|| {
             check_socket_fd(self, fd)?;
             self.vfs
@@ -334,6 +346,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let addr_ptr = state.x[1];
         let len_ptr = state.x[2];
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_accept(state);
+            return;
+        }
         let accepted = (|| -> Result<(i32, Option<String>), u64> {
             check_socket_fd(self, fd)?;
             self.vfs
@@ -366,6 +382,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let addr_ptr = state.x[1];
         let len_ptr = state.x[2];
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_getsockname(state);
+            return;
+        }
         let result: Result<Option<String>, u64> = (|| {
             check_socket_fd(self, fd)?;
             self.vfs
@@ -392,6 +412,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let addr_ptr = state.x[1];
         let len_ptr = state.x[2];
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_getpeername(state);
+            return;
+        }
         let result: Result<Option<String>, u64> = (|| {
             check_socket_fd(self, fd)?;
             self.vfs
@@ -422,6 +446,10 @@ impl Kernel {
         let flags = state.x[3] as i32;
         let to_ptr = state.x[4];
         let to_len = state.x[5] as u32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_sendto(state);
+            return;
+        }
         let result: Result<usize, u64> = (|| {
             check_socket_fd(self, fd)?;
             let len = usize::try_from(len_raw).map_err(|_| EFAULT)?;
@@ -466,6 +494,10 @@ impl Kernel {
         let flags = state.x[3] as i32;
         let from_ptr = state.x[4];
         let fromlen_ptr = state.x[5];
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_recvfrom(state);
+            return;
+        }
         let result: Result<usize, u64> = (|| {
             check_socket_fd(self, fd)?;
             let len = usize::try_from(len_raw).map_err(|_| EFAULT)?;
@@ -499,6 +531,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let msg_ptr = state.x[1];
         let flags = state.x[2] as i32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_sendmsg(state);
+            return;
+        }
         let result: Result<usize, u64> = (|| {
             check_socket_fd(self, fd)?;
             let msg = read_msghdr(self, msg_ptr)?;
@@ -534,6 +570,10 @@ impl Kernel {
         let fd = state.x[0] as i32;
         let msg_ptr = state.x[1];
         let flags = state.x[2] as i32;
+        if self.vfs.as_ref().is_some_and(|vfs| vfs.is_net_socket(fd)) {
+            self.net_sys_recvmsg(state);
+            return;
+        }
         let result: Result<usize, u64> = (|| {
             check_socket_fd(self, fd)?;
             let msg = read_msghdr(self, msg_ptr)?;
