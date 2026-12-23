@@ -795,6 +795,41 @@ impl Kernel {
                 return kr;
             }
 
+            // Cross-process Mach transport: messages addressed to a port
+            // owned by another worker are routed through the broker.
+            if self.has_mach_bridge() {
+                let bridge_raw = self
+                    .memory
+                    .read_bytes(call.data, call.send_size as usize)
+                    .map(|b| b.to_vec());
+                if let Some(raw) = bridge_raw {
+                    let handled =
+                        self.try_bridged_send(&h, &raw, desc_count, remote_disp, local_disp, voucher_disp);
+                    if let Some(kr) = handled {
+                        if kr != KERN_SUCCESS {
+                            return kr;
+                        }
+                        if rcv {
+                            let rcv_ptr = if call.rcv_ptr != 0 {
+                                call.rcv_ptr
+                            } else {
+                                call.data
+                            };
+                            return self.receive_message(
+                                call.rcv_name,
+                                rcv_ptr,
+                                call.rcv_size,
+                                call.options,
+                                call.timeout,
+                                pending_signal,
+                                true,
+                            );
+                        }
+                        return KERN_SUCCESS;
+                    }
+                }
+            }
+
             if let Err(kr) = self.ports.send_destination(h.remote, remote_disp) {
                 return kr;
             }
@@ -836,6 +871,360 @@ impl Kernel {
             );
         }
         KERN_SUCCESS
+    }
+
+    /// Handles a message whose destination port is owned by another worker.
+    /// Returns `None` when the message is purely local (the historical path
+    /// below handles it unchanged), or `Some(kr)` when it was routed through
+    /// the cross-process bridge (including synthetic bootstrap MIG replies).
+    fn try_bridged_send(
+        &mut self,
+        h: &MachMsgHeader,
+        raw: &[u8],
+        desc_count: u32,
+        remote_disp: u32,
+        local_disp: u32,
+        voucher_disp: u32,
+    ) -> Option<u64> {
+        use crate::mach_bridge::{
+            BridgeDescriptor, OutgoingMessage, parse_port_descriptors,
+        };
+        if !self.has_mach_bridge() {
+            return None;
+        }
+        let (dest_object, dest_gid) = match self.ports.send_object_and_gid(h.remote, remote_disp) {
+            Ok(value) => value,
+            Err(kr) => return Some(kr),
+        };
+        if dest_gid == 0 {
+            return None;
+        }
+        let owner = self
+            .ports
+            .object_owner_node(dest_object)
+            .unwrap_or_else(|| crate::ports::gid_node(dest_gid));
+        if owner == self.mach_node_id as u32 {
+            return None;
+        }
+        if raw.len() > MAX_MESSAGE_SIZE as usize {
+            return Some(MACH_SEND_TOO_LARGE);
+        }
+        let mut bytes = raw.to_vec();
+        let parsed = if h.bits & MACH_MSGH_BITS_COMPLEX != 0 {
+            match parse_port_descriptors(&bytes, desc_count) {
+                Ok(parsed) => parsed,
+                Err(kr) => return Some(kr),
+            }
+        } else {
+            Vec::new()
+        };
+        // Validate and resolve inline port descriptors.
+        let mut descriptors = Vec::new();
+        let mut move_receive_gids = Vec::new();
+        for desc in &parsed {
+            if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE && desc.name == 0 {
+                return Some(MACH_SEND_INVALID_RIGHT);
+            }
+            let gid = match self.ports.validate_transfer(desc.name, desc.disposition) {
+                Ok(gid) => gid,
+                Err(_) => return Some(MACH_SEND_INVALID_RIGHT),
+            };
+            if desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE {
+                move_receive_gids.push(gid);
+            }
+            descriptors.push(BridgeDescriptor {
+                offset: desc.offset as u32,
+                gid,
+                disposition: desc.disposition,
+                kind: desc.kind,
+            });
+        }
+        // Resolve the reply port right.
+        let reply_gid = if h.local != 0 && h.local != MACH_PORT_DEAD {
+            match self.ports.validate_transfer(h.local, local_disp) {
+                Ok(gid) => Some(gid),
+                Err(_) => return Some(MACH_SEND_INVALID_REPLY),
+            }
+        } else {
+            None
+        };
+        if let Some(gid) = reply_gid
+            && local_disp == MACH_MSG_TYPE_MOVE_RECEIVE
+        {
+            move_receive_gids.push(gid);
+        }
+        let voucher_gid = if h.voucher != 0 && h.voucher != MACH_PORT_DEAD {
+            self.ports.object_gid(h.voucher).filter(|gid| *gid != 0)
+        } else {
+            None
+        };
+        // Synthetic bootstrap MIG service: intercept bootstrap routine ids
+        // addressed to the task bootstrap port and answer locally after
+        // consulting the broker-backed global name registry.
+        let bootstrap_gid = self.task_bootstrap_gid();
+        if bootstrap_gid == Some(dest_gid)
+            && let Some(kr) = self.try_synthetic_bootstrap_mig(
+                h,
+                &bytes,
+                &parsed,
+                remote_disp,
+                local_disp,
+            )
+        {
+            return Some(kr);
+        }
+        let outgoing = OutgoingMessage {
+            dest_gid,
+            dest_disposition: remote_disp,
+            reply_gid,
+            reply_disposition: local_disp,
+            voucher_gid,
+            header_bits: h.bits,
+            header_id: h.id,
+            bytes: bytes.clone(),
+            descriptors,
+            move_receive_gids,
+            source_pid: self.pid,
+            source_uid: self.uid,
+            source_euid: self.euid,
+        };
+        if let Err(kr) = self.bridge_send(outgoing) {
+            return Some(kr);
+        }
+        // Commit sender-side right dispositions only after the broker
+        // accepted the message.
+        let receiver_node = crate::ports::gid_node(dest_gid);
+        if matches!(
+            remote_disp,
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+        ) {
+            self.ports.consume_transfer(h.remote, remote_disp, None);
+        }
+        if h.local != 0 && h.local != MACH_PORT_DEAD {
+            let new_owner = (local_disp == MACH_MSG_TYPE_MOVE_RECEIVE)
+                .then_some(receiver_node);
+            self.ports.consume_transfer(h.local, local_disp, new_owner);
+        }
+        for desc in &parsed {
+            let new_owner =
+                (desc.disposition == MACH_MSG_TYPE_MOVE_RECEIVE).then_some(receiver_node);
+            self.ports.consume_transfer(desc.name, desc.disposition, new_owner);
+        }
+        // Silence unused variable warnings when voucher disposition is unused.
+        let _ = voucher_disp;
+        let _ = &mut bytes;
+        Some(KERN_SUCCESS)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_synthetic_bootstrap_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+        remote_disp: u32,
+        local_disp: u32,
+    ) -> Option<u64> {
+        use crate::mach_bridge::{BootstrapOp, BootstrapRequest, bootstrap_op_from_mig_id};
+        let (op, reply_id) = bootstrap_op_from_mig_id(h.id)?;
+        if h.local == 0 || h.local == MACH_PORT_DEAD {
+            return Some(MACH_SEND_INVALID_REPLY);
+        }
+        // Extract the service name from the MIG request body. Layout:
+        // header(24), NDR(8), name_t(128) for the synthetic bootstrap server.
+        let mut name = String::new();
+        if bytes.len() >= 32 {
+            let start = 32usize;
+            let end = (start + crate::bootstrap::BOOTSTRAP_MAX_NAME_LEN).min(bytes.len());
+            let slice = &bytes[start..end];
+            let nul = slice.iter().position(|b| *b == 0).unwrap_or(slice.len());
+            if nul > 0 {
+                name = String::from_utf8_lossy(&slice[..nul]).into_owned();
+            }
+        }
+        // Service port for register/check-in comes from the first inline port
+        // descriptor, or is newly allocated for check-in.
+        let mut checked_in_port: Option<u32> = None;
+        let mut input_desc = None;
+        if let Some(desc) = descriptors.first() {
+            input_desc = Some(*desc);
+        }
+        let scope_uid = self.uid;
+        let pid = self.pid;
+        let request = match op {
+            BootstrapOp::Register => {
+                let gid = match input_desc {
+                    Some(desc) => match self.ports.validate_transfer(desc.name, desc.disposition)
+                    {
+                        Ok(gid) => gid,
+                        Err(_) => return Some(MACH_SEND_INVALID_RIGHT),
+                    },
+                    None => return Some(MACH_SEND_INVALID_RIGHT),
+                };
+                BootstrapRequest {
+                    op,
+                    scope_uid,
+                    session_id: 0,
+                    name,
+                    gid,
+                    caller_pid: pid,
+                    target_pid: 0,
+                    flags: 0,
+                }
+            }
+            BootstrapOp::Unregister => BootstrapRequest {
+                op,
+                scope_uid,
+                session_id: 0,
+                name,
+                gid: 0,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            },
+            BootstrapOp::LookUp | BootstrapOp::LookUp2 => BootstrapRequest {
+                op,
+                scope_uid,
+                session_id: 0,
+                name,
+                gid: 0,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            },
+            BootstrapOp::CheckIn | BootstrapOp::CheckIn2 => {
+                if let Some(desc) = input_desc {
+                    let gid = match self.ports.validate_transfer(desc.name, desc.disposition) {
+                        Ok(gid) => gid,
+                        Err(_) => return Some(MACH_SEND_INVALID_RIGHT),
+                    };
+                    BootstrapRequest {
+                        op,
+                        scope_uid,
+                        session_id: 0,
+                        name,
+                        gid,
+                        caller_pid: pid,
+                        target_pid: 0,
+                        flags: 0,
+                    }
+                } else {
+                    let port = self.ports.allocate();
+                    let gid = self.ports.object_gid(port).unwrap_or(0);
+                    checked_in_port = Some(port);
+                    BootstrapRequest {
+                        op,
+                        scope_uid,
+                        session_id: 0,
+                        name,
+                        gid,
+                        caller_pid: pid,
+                        target_pid: 0,
+                        flags: 0,
+                    }
+                }
+            }
+            BootstrapOp::GetPpid => BootstrapRequest {
+                op,
+                scope_uid,
+                session_id: 0,
+                name,
+                gid: 0,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            },
+        };
+        let response = self.bridge_bootstrap(request)?;
+        // Build the reply body.
+        let mut reply = Vec::new();
+        let status = response.status as u32;
+        let with_port = (matches!(
+            op,
+            BootstrapOp::LookUp | BootstrapOp::LookUp2 | BootstrapOp::CheckIn | BootstrapOp::CheckIn2
+        )) && status == crate::bootstrap::BOOTSTRAP_SUCCESS as u32;
+        if with_port {
+            let port_name = if let Some(port) = checked_in_port {
+                port
+            } else if matches!(op, BootstrapOp::CheckIn | BootstrapOp::CheckIn2) {
+                self.ports.ensure_receive_for_gid(response.gid, crate::ports::PortKind::Generic)
+            } else {
+                match self.ports.allocate_send_right_for_gid(response.gid) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        // Service disappeared between lookup and reply.
+                        reply.extend_from_slice(&0x12u32.to_le_bytes());
+                        reply.extend_from_slice(&36u32.to_le_bytes());
+                        reply.extend_from_slice(&0u32.to_le_bytes());
+                        reply.extend_from_slice(&h.local.to_le_bytes());
+                        reply.extend_from_slice(&0u32.to_le_bytes());
+                        reply.extend_from_slice(&(reply_id as u32).to_le_bytes());
+                        reply.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+                        reply.extend_from_slice(
+                            &(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE as u32).to_le_bytes(),
+                        );
+                        self.enqueue_synthetic_reply(h.local, reply);
+                        return Some(KERN_SUCCESS);
+                    }
+                }
+            };
+            let disposition = if matches!(op, BootstrapOp::CheckIn | BootstrapOp::CheckIn2) {
+                MACH_MSG_TYPE_MOVE_RECEIVE
+            } else {
+                MACH_MSG_TYPE_MOVE_SEND
+            };
+            let size = 40u32;
+            reply.extend_from_slice(&0x8000_0012u32.to_le_bytes());
+            reply.extend_from_slice(&size.to_le_bytes());
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            reply.extend_from_slice(&h.local.to_le_bytes());
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            reply.extend_from_slice(&(reply_id as u32).to_le_bytes());
+            reply.extend_from_slice(&1u32.to_le_bytes()); // desc count
+            reply.extend_from_slice(&port_name.to_le_bytes());
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            reply.extend_from_slice(&(disposition << 16).to_le_bytes());
+        } else {
+            let size = 36u32;
+            reply.extend_from_slice(&0x12u32.to_le_bytes());
+            reply.extend_from_slice(&size.to_le_bytes());
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            reply.extend_from_slice(&h.local.to_le_bytes());
+            reply.extend_from_slice(&0u32.to_le_bytes());
+            reply.extend_from_slice(&(reply_id as u32).to_le_bytes());
+            reply.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+            reply.extend_from_slice(&status.to_le_bytes());
+        }
+        self.enqueue_synthetic_reply(h.local, reply);
+        // Consume sender-honored input rights after success.
+        if let Some(desc) = input_desc
+            && response.status == crate::bootstrap::BOOTSTRAP_SUCCESS
+        {
+            self.ports.consume_transfer(desc.name, desc.disposition, None);
+        }
+        // Consume a remote send / send-once destination disposition.
+        if matches!(
+            remote_disp,
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+        ) {
+            self.ports.consume_transfer(h.remote, remote_disp, None);
+        }
+        if reply_id != 0 {
+            // reply disposition for the request's local reply port
+            if local_disp != MACH_MSG_TYPE_MAKE_SEND_ONCE && local_disp != 0 {
+                self.ports.consume_transfer(h.local, local_disp, None);
+            }
+        }
+        Some(KERN_SUCCESS)
+    }
+
+    fn enqueue_synthetic_reply(&mut self, reply_port: u32, bytes: Vec<u8>) {
+        let Ok(sources) = self.ports.receive_sources(reply_port) else {
+            return;
+        };
+        if let Some(first) = sources.first() {
+            self.ports.enqueue_object_message(*first, bytes);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1593,7 +1982,16 @@ impl Kernel {
             1 | 2 => HOST_SELF_PORT,
             _ => {
                 if let Some(&name) = self.special_ports.get(&which) {
-                    name
+                    // Return a fresh send right for the stored special port so
+                    // callers can send to it even when launchd stored its own
+                    // receive-right name.
+                    if let Some(gid) = self.ports.object_gid(name) {
+                        self.ports
+                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                            .unwrap_or(name)
+                    } else {
+                        name
+                    }
                 } else {
                     let name = self.ports.allocate_send_right(PortKind::Generic);
                     self.special_ports.insert(which, name);
@@ -1672,7 +2070,13 @@ impl Kernel {
             2 => HOST_SELF_PORT,
             _ => {
                 if let Some(&name) = self.special_ports.get(&which) {
-                    name
+                    if let Some(gid) = self.ports.object_gid(name) {
+                        self.ports
+                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                            .unwrap_or(name)
+                    } else {
+                        name
+                    }
                 } else {
                     let name = self.ports.allocate_send_right(PortKind::Generic);
                     self.special_ports.insert(which, name);

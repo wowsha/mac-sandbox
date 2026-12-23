@@ -416,10 +416,87 @@ impl BootstrapRegistry {
 }
 
 impl crate::Kernel {
+    /// Task bootstrap special port (`TASK_BOOTSTRAP_PORT == 4`) gid, if set.
+    pub fn task_bootstrap_gid(&self) -> Option<u64> {
+        self.special_ports
+            .get(&4)
+            .and_then(|name| self.ports.object_gid(*name))
+    }
+
+    /// Ensures this task has a bootstrap port (a receive right owned by this
+    /// process when none was inherited) and returns its gid.
+    pub fn ensure_task_bootstrap_port(&mut self) -> u64 {
+        if let Some(gid) = self.task_bootstrap_gid() {
+            return gid;
+        }
+        let port = self.ports.allocate();
+        let gid = self.ports.object_gid(port).unwrap_or(0);
+        self.special_ports.insert(4, port);
+        gid
+    }
+
+    /// Installs an inherited bootstrap port (send right to a gid owned by
+    /// launchd/parent) as this task's `TASK_BOOTSTRAP_PORT`.
+    pub fn inherit_task_bootstrap_gid(&mut self, gid: u64) {
+        if gid == 0 {
+            return;
+        }
+        let name = self
+            .ports
+            .materialize_right_for_gid(gid, crate::abi::MACH_MSG_TYPE_COPY_SEND)
+            .unwrap_or(MACH_PORT_NULL);
+        if name != MACH_PORT_NULL {
+            self.special_ports.insert(4, name);
+        }
+    }
+
+    /// Sets the task bootstrap port to a send right for `gid` and returns the
+    /// local name (used by tests/spawn inheritance helpers).
+    pub fn set_task_bootstrap_gid(&mut self, gid: u64) -> u32 {
+        if gid == 0 {
+            return MACH_PORT_NULL;
+        }
+        let name = self
+            .ports
+            .materialize_right_for_gid(gid, crate::abi::MACH_MSG_TYPE_COPY_SEND)
+            .unwrap_or(MACH_PORT_NULL);
+        if name != MACH_PORT_NULL {
+            self.special_ports.insert(4, name);
+        }
+        name
+    }
+
     /// Registers a service port in this process's bootstrap scope.
     pub fn bootstrap_register(&mut self, name: &str, port: u32) -> u64 {
         let scope = self.bootstrap_scope();
         let pid = self.pid;
+        if self.has_mach_bridge() {
+            let gid = match self.ports.object_gid(port) {
+                Some(gid)
+                    if gid != 0
+                        && port != MACH_PORT_NULL
+                        && port != MACH_PORT_DEAD
+                        && self.ports.is_valid(port) =>
+                {
+                    gid
+                }
+                _ => return crate::bootstrap::BOOTSTRAP_BAD_SERVICE,
+            };
+            let request = crate::mach_bridge::BootstrapRequest {
+                op: crate::mach_bridge::BootstrapOp::Register,
+                scope_uid: scope.uid,
+                session_id: scope.session_id,
+                name: name.to_string(),
+                gid,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            };
+            return self
+                .bridge_bootstrap(request)
+                .map(|r| r.status)
+                .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+        }
         self.bootstrap.register(scope, name, port, pid)
     }
 
@@ -427,6 +504,31 @@ impl crate::Kernel {
     /// the kernel port table.
     pub fn bootstrap_look_up(&mut self, name: &str) -> Result<u32, u64> {
         let scope = self.bootstrap_scope();
+        if self.has_mach_bridge() {
+            let request = crate::mach_bridge::BootstrapRequest {
+                op: crate::mach_bridge::BootstrapOp::LookUp,
+                scope_uid: scope.uid,
+                session_id: scope.session_id,
+                name: name.to_string(),
+                gid: 0,
+                caller_pid: self.pid,
+                target_pid: 0,
+                flags: 0,
+            };
+            let response = self
+                .bridge_bootstrap(request)
+                .unwrap_or_default();
+            if response.status != crate::bootstrap::BOOTSTRAP_SUCCESS {
+                return Err(response.status);
+            }
+            if response.gid == 0 {
+                return Err(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+            }
+            return self
+                .ports
+                .materialize_right_for_gid(response.gid, crate::abi::MACH_MSG_TYPE_COPY_SEND)
+                .map_err(|_| crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+        }
         self.bootstrap.look_up(scope, name, &mut self.ports)
     }
 
@@ -435,6 +537,33 @@ impl crate::Kernel {
     pub fn bootstrap_check_in(&mut self, name: &str, port: u32) -> u64 {
         let scope = self.bootstrap_scope();
         let pid = self.pid;
+        if self.has_mach_bridge() {
+            let gid = match self.ports.object_gid(port) {
+                Some(gid)
+                    if gid != 0
+                        && port != MACH_PORT_NULL
+                        && port != MACH_PORT_DEAD
+                        && self.ports.is_valid(port) =>
+                {
+                    gid
+                }
+                _ => return crate::bootstrap::BOOTSTRAP_BAD_SERVICE,
+            };
+            let request = crate::mach_bridge::BootstrapRequest {
+                op: crate::mach_bridge::BootstrapOp::CheckIn,
+                scope_uid: scope.uid,
+                session_id: scope.session_id,
+                name: name.to_string(),
+                gid,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            };
+            return self
+                .bridge_bootstrap(request)
+                .map(|r| r.status)
+                .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+        }
         self.bootstrap.check_in(scope, name, port, pid)
     }
 
@@ -442,6 +571,29 @@ impl crate::Kernel {
     pub fn bootstrap_check_in_alloc(&mut self, name: &str) -> (u64, u32) {
         let scope = self.bootstrap_scope();
         let pid = self.pid;
+        if self.has_mach_bridge() {
+            let port = self.ports.allocate();
+            let gid = self.ports.object_gid(port).unwrap_or(0);
+            let request = crate::mach_bridge::BootstrapRequest {
+                op: crate::mach_bridge::BootstrapOp::CheckIn,
+                scope_uid: scope.uid,
+                session_id: scope.session_id,
+                name: name.to_string(),
+                gid,
+                caller_pid: pid,
+                target_pid: 0,
+                flags: 0,
+            };
+            let status = self
+                .bridge_bootstrap(request)
+                .map(|r| r.status)
+                .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+            if status == crate::bootstrap::BOOTSTRAP_SUCCESS {
+                return (status, port);
+            }
+            self.ports.deallocate(port);
+            return (status, MACH_PORT_NULL);
+        }
         self.bootstrap
             .check_in_alloc(scope, name, &mut self.ports, pid)
     }

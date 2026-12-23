@@ -40,6 +40,7 @@ pub mod abi;
 pub mod bootstrap;
 pub mod identity;
 pub mod limits;
+pub mod mach_bridge;
 pub mod memory;
 mod names;
 mod ports;
@@ -63,6 +64,8 @@ mod tests_unixsock;
 mod tests_memory_security;
 #[cfg(test)]
 mod tests_memory_threads;
+#[cfg(test)]
+mod tests_mach_bridge;
 #[cfg(test)]
 mod tests_process;
 #[cfg(test)]
@@ -240,6 +243,10 @@ pub struct Kernel {
     /// Mach bootstrap name-service registry (bootstrap_register/look_up/
     /// check_in and MIG dispatch shapes, per user/session scope).
     pub bootstrap: BootstrapRegistry,
+    /// Optional host transport for cross-worker Mach IPC and bootstrap calls.
+    mach_bridge: Option<Box<dyn mach_bridge::MachBridge>>,
+    /// Cross-process node identity (0 when no bridge is installed).
+    pub mach_node_id: u64,
     /// IOKit registry and MIG service (IOKit user clients and registry calls).
     pub iokit: macsandbox_iokit::Iokit,
     /// Kernel process table. The record for `pid` mirrors the legacy fields
@@ -361,6 +368,8 @@ impl Kernel {
             signals: SignalState::default(),
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
+            mach_bridge: None,
+            mach_node_id: 0,
             iokit: macsandbox_iokit::Iokit::new(),
             processes: ProcessTable::new(),
             process_host: None,

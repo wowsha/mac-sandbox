@@ -1650,6 +1650,7 @@ impl Kernel {
     /// signal/control commands). Never re-enters itself: the host is taken
     /// out of the kernel while `poll` runs.
     pub fn poll_process_host(&mut self) {
+        self.poll_mach_bridge();
         if self.process_host.is_none() {
             return;
         }

@@ -92,6 +92,7 @@ fn sample_launch() -> WorkerLaunchWire {
         stdio_redirects: [None, Some(9), None],
         data_root: Some(r"C:\sandbox\data".into()),
         suspended: true,
+        bootstrap_gid: 0,
     }
 }
 
@@ -129,6 +130,7 @@ fn launch_descriptor_wire_round_trip() {
     assert_eq!(decoded.stdio_redirects, launch.stdio_redirects);
     assert_eq!(decoded.data_root, launch.data_root);
     assert!(decoded.suspended);
+    assert_eq!(decoded.bootstrap_gid, 0);
     assert!(decode_launch(b"junk").is_none());
 }
 

@@ -18,13 +18,17 @@
 //! receive on an empty queue never blocks (the kernel layer reports a timeout
 //! instead).
 //!
-//! # Deferred
+//! # Cross-process transport
 //!
-//! Two-process IPC - passing port rights and out-of-line memory between
-//! separate address spaces, and waking a blocked sender/receiver in another
-//! task - is deferred until a supervisor/fork/spawn process model exists.
-//! Dead-name notifications, port death, dead-name right conversion and the
-//! per-task queue semantics are implemented for the single-task namespace.
+//! The port table remains fully usable on its own (the historical
+//! single-process model, with every object gid equal to `0`). When the runtime
+//! installs a [`crate::mach_bridge::MachBridge`], [`PortTable::set_node_id`]
+//! gives every object a global id `(node_id << 32) | object_id`; the kernel
+//! then routes sends to foreign gids through the bridge, materializes
+//! transferred rights and rewrites header/descriptor names on delivery.
+//! Dead-name notifications, port sets and the receive queues keep their local
+//! semantics. Out-of-line memory descriptors (OOL memory/OOL ports) are not
+//! copied across workers.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -42,6 +46,17 @@ const FIRST_DYNAMIC_PORT: u32 = 0x1000;
 
 /// Default message queue limit (`MACH_PORT_QLIMIT_DEFAULT`).
 const DEFAULT_QLIMIT: u32 = 5;
+
+/// Global port id layout: upper 32 bits are the owning worker node id, lower
+/// 32 bits the object id within that worker.
+pub const fn make_gid(node_id: u64, object_id: u64) -> u64 {
+    ((node_id & 0xffff_ffff) << 32) | (object_id & 0xffff_ffff)
+}
+
+/// Owning worker node encoded in a global port id.
+pub const fn gid_node(gid: u64) -> u32 {
+    (gid >> 32) as u32
+}
 
 /// Kind of kernel object backing a port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +105,11 @@ struct PortObject {
     context: u64,
     /// Member port object ids for a port set.
     members: BTreeSet<u64>,
+    /// Globally unique port id when the cross-process Mach bridge is active
+    /// (`0` in the single-process/local model).
+    gid: u64,
+    /// Node (host worker) that currently owns this port object's receive right.
+    owner_node: u32,
 }
 
 impl PortObject {
@@ -104,6 +124,8 @@ impl PortObject {
             guard: 0,
             context: 0,
             members: BTreeSet::new(),
+            gid: 0,
+            owner_node: 0,
         }
     }
 }
@@ -171,6 +193,12 @@ pub struct PortTable {
     next_object: u64,
     entries: BTreeMap<u32, PortName>,
     objects: BTreeMap<u64, PortObject>,
+    /// Cross-process identity: `node_id == 0` keeps the local-only model
+    /// (all object gids stay 0). With a node id every object gets a global id
+    /// of the form `(node_id << 32) | object_id`.
+    node_id: u64,
+    gid_index: BTreeMap<u64, u64>,
+    pending_dead_gids: Vec<u64>,
 }
 
 impl Default for PortTable {
@@ -186,6 +214,9 @@ impl PortTable {
             next_object: 1,
             entries: BTreeMap::new(),
             objects: BTreeMap::new(),
+            node_id: 0,
+            gid_index: BTreeMap::new(),
+            pending_dead_gids: Vec::new(),
         };
         let host = table.new_object(PortKind::Host, DEFAULT_QLIMIT);
         let task = table.new_object(PortKind::Task, DEFAULT_QLIMIT);
@@ -223,8 +254,53 @@ impl PortTable {
     fn new_object(&mut self, kind: PortKind, qlimit: u32) -> u64 {
         let id = self.next_object;
         self.next_object = self.next_object.saturating_add(1).max(1);
-        self.objects.insert(id, PortObject::new(kind, qlimit));
+        let mut object = PortObject::new(kind, qlimit);
+        if self.node_id != 0 {
+            let gid = make_gid(self.node_id, id);
+            object.gid = gid;
+            object.owner_node = self.node_id as u32;
+            self.gid_index.insert(gid, id);
+        }
+        self.objects.insert(id, object);
         id
+    }
+
+    fn new_remote_object(&mut self, kind: PortKind, qlimit: u32, gid: u64) -> u64 {
+        if let Some(existing) = self.gid_index.get(&gid) {
+            return *existing;
+        }
+        let id = self.next_object;
+        self.next_object = self.next_object.saturating_add(1).max(1);
+        let mut object = PortObject::new(kind, qlimit);
+        object.gid = gid;
+        object.owner_node = gid_node(gid);
+        self.gid_index.insert(gid, id);
+        self.objects.insert(id, object);
+        id
+    }
+
+    /// Installs the cross-process node identity. Existing objects that were
+    /// created before the bridge was attached receive gids as well.
+    pub fn set_node_id(&mut self, node_id: u64) {
+        self.node_id = node_id;
+        if node_id == 0 {
+            return;
+        }
+        let ids: Vec<u64> = self.objects.keys().copied().collect();
+        for id in ids {
+            let gid = make_gid(node_id, id);
+            if let Some(object) = self.objects.get_mut(&id)
+                && object.gid == 0
+            {
+                object.gid = gid;
+                object.owner_node = node_id as u32;
+                self.gid_index.insert(gid, id);
+            }
+        }
+    }
+
+    pub fn node_id(&self) -> u64 {
+        self.node_id
     }
 
     fn alloc_name(&mut self) -> u32 {
@@ -868,7 +944,14 @@ impl PortTable {
         }
         // Dead objects are no longer referenced by any name; prune them so
         // repeated allocate/destroy cycles do not grow the object table.
-        self.objects.remove(&object_id);
+        if let Some(object) = self.objects.remove(&object_id)
+            && object.gid != 0
+        {
+            self.gid_index.remove(&object.gid);
+            if self.node_id != 0 && object.owner_node == self.node_id as u32 {
+                self.pending_dead_gids.push(object.gid);
+            }
+        }
         for (notify_object, dead_name) in notifications {
             self.deliver_dead_name_notification(notify_object, dead_name);
         }
@@ -1229,6 +1312,340 @@ impl PortTable {
             _ => return,
         }
         self.entries.insert(local, updated);
+    }
+
+    // -- cross-process bridge helpers --------------------------------------
+
+    /// Global id of the object behind `name` (`0` for dead/unknown names or
+    /// when the bridge is inactive).
+    pub fn object_gid(&self, name: u32) -> Option<u64> {
+        let entry = self.entries.get(&name)?;
+        if entry.object == 0 {
+            return None;
+        }
+        self.objects
+            .get(&entry.object)
+            .map(|object| object.gid)
+            .filter(|gid| *gid != 0)
+    }
+
+    pub fn object_gid_by_id(&self, object_id: u64) -> Option<u64> {
+        self.objects
+            .get(&object_id)
+            .map(|object| object.gid)
+            .filter(|gid| *gid != 0)
+    }
+
+    pub fn object_owner_node(&self, object_id: u64) -> Option<u32> {
+        self.objects.get(&object_id).map(|object| object.owner_node)
+    }
+
+    pub fn name_owner_node(&self, name: u32) -> Option<u32> {
+        let entry = self.entries.get(&name)?;
+        let object = self.objects.get(&entry.object)?;
+        Some(object.owner_node)
+    }
+
+    pub fn object_id_for_gid(&self, gid: u64) -> Option<u64> {
+        self.gid_index.get(&gid).copied()
+    }
+
+    pub fn receive_name_for_gid(&self, gid: u64) -> Option<u32> {
+        let object_id = self.object_id_for_gid(gid)?;
+        self.entries
+            .iter()
+            .find(|(_, entry)| entry.object == object_id && entry.receive && !entry.pinned)
+            .map(|(name, _)| *name)
+    }
+
+    pub fn object_is_dead_by_gid(&self, gid: u64) -> bool {
+        match self.object_id_for_gid(gid) {
+            Some(id) => self.objects.get(&id).is_none_or(|object| object.dead),
+            None => false,
+        }
+    }
+
+    /// Makes sure an object with `gid` exists locally. Foreign objects are
+    /// created as send-only-capable generic objects; local ones as plain
+    /// generic objects. Used when delivering a cross-process message.
+    pub fn ensure_object_for_gid(&mut self, gid: u64) -> Option<u64> {
+        if let Some(id) = self.gid_index.get(&gid) {
+            return Some(*id);
+        }
+        if gid == 0 {
+            return None;
+        }
+        Some(self.new_remote_object(PortKind::Generic, DEFAULT_QLIMIT, gid))
+    }
+
+    /// Creates (or reuses) a receive right for `gid` and returns its local
+    /// name. Used when a receive right is transferred across processes.
+    pub fn ensure_receive_for_gid(&mut self, gid: u64, kind: PortKind) -> u32 {
+        let object_id = match self.gid_index.get(&gid) {
+            Some(id) => *id,
+            None => self.new_remote_object(kind, DEFAULT_QLIMIT, gid),
+        };
+        if let Some(name) = self
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.object == object_id && entry.receive && !entry.pinned)
+            .map(|(name, _)| *name)
+        {
+            if let Some(object) = self.objects.get_mut(&object_id) {
+                object.dead = false;
+                if self.node_id != 0 {
+                    object.owner_node = self.node_id as u32;
+                }
+            }
+            return name;
+        }
+        let name = self.alloc_name();
+        if let Some(object) = self.objects.get_mut(&object_id) {
+            object.dead = false;
+            if self.node_id != 0 {
+                object.owner_node = self.node_id as u32;
+            }
+        }
+        self.entries.insert(
+            name,
+            PortName {
+                object: object_id,
+                receive: true,
+                ..PortName::default()
+            },
+        );
+        name
+    }
+
+    fn allocate_right_entry(&mut self, object_id: u64, disposition: u32) -> u32 {
+        let name = self.alloc_name();
+        let mut entry = PortName {
+            object: object_id,
+            ..PortName::default()
+        };
+        match disposition {
+            MACH_MSG_TYPE_MOVE_RECEIVE => entry.receive = true,
+            MACH_MSG_TYPE_MOVE_SEND
+            | MACH_MSG_TYPE_COPY_SEND
+            | MACH_MSG_TYPE_MAKE_SEND => entry.send = 1,
+            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                entry.send_once = 1
+            }
+            _ => entry.send = 1,
+        }
+        self.entries.insert(name, entry);
+        name
+    }
+
+    fn allocate_dead_name_with_refs(&mut self, refs: u32) -> u32 {
+        let name = self.alloc_name();
+        self.entries.insert(
+            name,
+            PortName {
+                object: 0,
+                dead_name: refs.max(1),
+                ..PortName::default()
+            },
+        );
+        name
+    }
+
+    /// Materializes a transferred port right for `gid` in this process,
+    /// returning the new local name. Dead ports yield a dead-name right for
+    /// send-ish dispositions (or `MACH_PORT_DEAD` for receive transfers).
+    pub fn materialize_right_for_gid(&mut self, gid: u64, disposition: u32) -> Result<u32, u64> {
+        if gid == 0 {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        let is_receive = disposition == MACH_MSG_TYPE_MOVE_RECEIVE;
+        if let Some(object_id) = self.gid_index.get(&gid).copied() {
+            let dead = self
+                .objects
+                .get(&object_id)
+                .is_none_or(|object| object.dead);
+            if dead {
+                if is_receive {
+                    return Ok(MACH_PORT_DEAD);
+                }
+                return Ok(self.allocate_dead_name_with_refs(1));
+            }
+            if is_receive
+                && self.node_id != 0
+                && let Some(object) = self.objects.get_mut(&object_id)
+            {
+                object.owner_node = self.node_id as u32;
+            }
+            let name = self.allocate_right_entry(object_id, disposition);
+            if is_receive {
+                // A receive transfer makes the existing receive alias (if
+                // any) obsolete only when there was no local receive; if a
+                // receive name already exists this is an additional right, so
+                // nothing else to do.
+            }
+            return Ok(name);
+        }
+        // Materialize a brand-new receive right for a transferred port.
+        if is_receive {
+            return Ok(self.ensure_receive_for_gid(gid, PortKind::Generic));
+        }
+        let object_id = self.new_remote_object(PortKind::Generic, DEFAULT_QLIMIT, gid);
+        Ok(self.allocate_right_entry(object_id, disposition))
+    }
+
+    /// Creates a new send right name to `gid` (used by bootstrap lookup).
+    pub fn allocate_send_right_for_gid(&mut self, gid: u64) -> Result<u32, u64> {
+        if gid == 0 {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        self.materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+    }
+
+    /// Validates that `name` holds the right required to transfer it with
+    /// `disposition`; returns the object's global id.
+    pub fn validate_transfer(&self, name: u32, disposition: u32) -> Result<u64, u64> {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return Err(KERN_INVALID_NAME);
+        }
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.is_empty() || entry.object == 0 {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        let object = self.objects.get(&entry.object);
+        if object.is_none_or(|object| object.dead) {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        let ok = match disposition {
+            MACH_MSG_TYPE_MOVE_RECEIVE => entry.receive,
+            MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND => entry.send > 0,
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => entry.send_once > 0,
+            MACH_MSG_TYPE_MAKE_SEND | MACH_MSG_TYPE_MAKE_SEND_ONCE => entry.receive,
+            _ => false,
+        };
+        if !ok {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        Ok(self.objects.get(&entry.object).map(|o| o.gid).unwrap_or(0))
+    }
+
+    /// Consumes a sender-side right after a successful cross-process message
+    /// handoff. For `MOVE_RECEIVE`, the object's owner moves to
+    /// `new_owner_node` and the local receive right is dropped without making
+    /// peers' send rights dead.
+    pub fn consume_transfer(
+        &mut self,
+        name: u32,
+        disposition: u32,
+        new_owner_node: Option<u32>,
+    ) -> u64 {
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if entry.pinned {
+            return KERN_SUCCESS;
+        }
+        let mut updated = entry.clone();
+        match disposition {
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if updated.send == 0 {
+                    return KERN_INVALID_RIGHT;
+                }
+                updated.send -= 1;
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if updated.send_once == 0 {
+                    return KERN_INVALID_RIGHT;
+                }
+                updated.send_once -= 1;
+            }
+            MACH_MSG_TYPE_MOVE_RECEIVE => {
+                if !updated.receive {
+                    return KERN_INVALID_RIGHT;
+                }
+                updated.receive = false;
+                if let Some(owner) = new_owner_node {
+                    let object_id = entry.object;
+                    if let Some(object) = self.objects.get_mut(&object_id) {
+                        object.owner_node = owner;
+                        if self.node_id != 0 && owner == self.node_id as u32 {
+                            object.dead = false;
+                        }
+                    }
+                    for object in self.objects.values_mut() {
+                        if object.kind == PortKind::PortSet {
+                            object.members.remove(&object_id);
+                        }
+                    }
+                }
+            }
+            MACH_MSG_TYPE_COPY_SEND
+            | MACH_MSG_TYPE_MAKE_SEND
+            | MACH_MSG_TYPE_MAKE_SEND_ONCE => return KERN_SUCCESS,
+            _ => return KERN_INVALID_VALUE,
+        }
+        if updated.is_empty() {
+            self.entries.remove(&name);
+        } else {
+            self.entries.insert(name, updated);
+        }
+        KERN_SUCCESS
+    }
+
+    /// Marks every port object owned by `node` dead, converting local send
+    /// rights into dead names and firing dead-name notifications.
+    pub fn mark_node_dead(&mut self, node: u32) -> usize {
+        if node == 0 || (self.node_id != 0 && node == self.node_id as u32) {
+            return 0;
+        }
+        let ids: Vec<u64> = self
+            .objects
+            .iter()
+            .filter(|(_, object)| object.owner_node == node && !object.dead)
+            .map(|(id, _)| *id)
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            self.destroy_object(id);
+        }
+        count
+    }
+
+    /// Marks the object with `gid` dead (used when a transferred owner dies).
+    pub fn mark_gid_dead(&mut self, gid: u64) -> bool {
+        let Some(object_id) = self.gid_index.get(&gid).copied() else {
+            return false;
+        };
+        self.destroy_object(object_id);
+        true
+    }
+
+    /// Appends a raw message to a port object's queue (delivery path).
+    pub fn enqueue_object_message(&mut self, object_id: u64, bytes: Vec<u8>) -> bool {
+        let Some(object) = self.objects.get_mut(&object_id) else {
+            return false;
+        };
+        if object.dead {
+            return false;
+        }
+        object.messages.push_back(bytes);
+        true
+    }
+
+    /// Drains gids whose local receive right was destroyed so the kernel can
+    /// tell the broker to convert remote send rights into dead names.
+    pub fn drain_pending_dead_gids(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_dead_gids)
+    }
+
+    /// True if `name` is a valid send destination for `disp` (exposed for the
+    /// cross-process send path; no kernel-object side effects).
+    pub fn send_object_and_gid(&self, name: u32, disp: u32) -> Result<(u64, u64), u64> {
+        let object_id = match self.send_destination(name, disp)? {
+            Some(id) => id,
+            None => return Err(MACH_SEND_INVALID_DEST),
+        };
+        Ok((object_id, self.object_gid_by_id(object_id).unwrap_or(0)))
     }
 
     /// Objects that `rcv_name` can receive from (one for a receive right,

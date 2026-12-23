@@ -21,6 +21,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use macsandbox_kernel::{ChildEvent, EINVAL, EIO, ENOENT, ExitStatus, ProcessState};
@@ -28,9 +29,10 @@ use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
 use macsandbox_runtime::{
-    LaunchSpec, ProcessHostConfig, RunError, RunOutcome, RuntimeProcessHost, Sandbox,
-    WORKER_ADDR_ENV, WORKER_TOKEN_ENV, load_guest_macho, map_cache_layout,
-    prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout, worker_connect,
+    LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig, RunError,
+    RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV, load_guest_macho,
+    map_cache_layout, prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
+    worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -418,20 +420,6 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
             .kernel
             .set_process_credentials(options.identity.uid, options.identity.gid);
     }
-    if let Ok(worker_exe) = std::env::current_exe() {
-        let host_config = ProcessHostConfig {
-            worker_exe,
-            worker_args: std::env::args_os().skip(1).collect(),
-            trace: options.trace,
-        };
-        let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
-        if let Some(client) = host.broker_client()
-            && let Some(vfs) = sandbox.kernel.vfs.as_mut()
-        {
-            vfs.attach_broker(client);
-        }
-        sandbox.kernel.set_process_host(Box::new(host));
-    }
     // Attach the host Windows console as the guest controlling tty only when
     // stdin and stdout are both real consoles. Redirected/piped runs keep the
     // previous synthetic console behavior (`isatty` false).
@@ -494,6 +482,59 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         }
         return ExitCode::FAILURE;
     }
+
+    // Start the supervisor Mach broker only after all fixed guest mappings
+    // are in place, so its host threads cannot collide with them.
+    let _keep_broker = match MachBroker::start() {
+        Ok(broker) => {
+            let broker = Arc::new(broker);
+            let node_id = sandbox.kernel.pid.max(1) as u32;
+            if let Ok(client) =
+                MachBridgeClient::connect(&broker.endpoint(), node_id, sandbox.kernel.pid)
+            {
+                sandbox.kernel.set_mach_bridge(Box::new(client));
+            } else {
+                eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
+            }
+            if let Ok(worker_exe) = std::env::current_exe() {
+                let host_config = ProcessHostConfig {
+                    worker_exe,
+                    worker_args: std::env::args_os().skip(1).collect(),
+                    trace: options.trace,
+                };
+                let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone())
+                    .with_mach_broker(broker.endpoint())
+                    .with_local_broker(Arc::clone(&broker));
+                if let Some(client) = host.broker_client()
+                    && let Some(vfs) = sandbox.kernel.vfs.as_mut()
+                {
+                    vfs.attach_broker(client);
+                }
+                sandbox.kernel.set_process_host(Box::new(host));
+            }
+            Some(broker)
+        }
+        Err(_) => {
+            eprintln!(
+                "macsandbox-run: warning: could not start Mach broker; continuing local-only"
+            );
+            if let Ok(worker_exe) = std::env::current_exe() {
+                let host_config = ProcessHostConfig {
+                    worker_exe,
+                    worker_args: std::env::args_os().skip(1).collect(),
+                    trace: options.trace,
+                };
+                let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
+                if let Some(client) = host.broker_client()
+                    && let Some(vfs) = sandbox.kernel.vfs.as_mut()
+                {
+                    vfs.attach_broker(client);
+                }
+                sandbox.kernel.set_process_host(Box::new(host));
+            }
+            None
+        }
+    };
 
     let mut argv = vec![guest_path.clone()];
     argv.extend(options.positional.iter().skip(1).cloned());
@@ -711,6 +752,7 @@ fn run_worker(
             main.cthread_self = fork.cthread_self;
         }
     }
+    let broker_endpoint = MachBrokerEndpoint::from_env();
 
     let data_root = launch
         .data_root
@@ -809,6 +851,23 @@ fn run_worker(
         return ExitCode::FAILURE;
     }
 
+    if let Some(endpoint) = &broker_endpoint {
+        let node_id = pid.max(1) as u32;
+        match MachBridgeClient::connect(endpoint, node_id, pid) {
+            Ok(client) => {
+                sandbox.kernel.set_mach_bridge(Box::new(client));
+                if launch.bootstrap_gid != 0 {
+                    sandbox
+                        .kernel
+                        .inherit_task_bootstrap_gid(launch.bootstrap_gid);
+                }
+            }
+            Err(_) => {
+                eprintln!("[worker {pid}] warning: Mach broker connect failed");
+            }
+        }
+    }
+
     if let Ok(worker_exe) = std::env::current_exe() {
         let host_config = ProcessHostConfig {
             worker_exe,
@@ -817,6 +876,10 @@ fn run_worker(
         };
         let mut host = RuntimeProcessHost::new_worker(host_config, session.stream(), pid);
         host.set_broker_endpoint(launch.broker.clone());
+        let host = match &broker_endpoint {
+            Some(endpoint) => host.with_mach_broker(endpoint.clone()),
+            None => host,
+        };
         sandbox.kernel.set_process_host(Box::new(host));
     }
     if session.send_ready().is_err() {

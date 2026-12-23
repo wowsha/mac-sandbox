@@ -1,0 +1,1019 @@
+//! Loopback Mach broker and worker bridge client.
+//!
+//! The broker lives in the top-level supervisor process and routes Mach
+//! messages and global bootstrap registrations between host workers. Each
+//! worker kernel installs a [`MachBridgeClient`] as its
+//! [`macsandbox_kernel::mach_bridge::MachBridge`].
+//!
+//! Wire framing: little-endian `u32 length` followed by one tagged frame.
+//! Client -> broker tags: `1` hello, `2` send, `3` bootstrap RPC, `4` port
+//! died. Broker -> client tags: `0x80` RPC reply, `0x81` message delivery,
+//! `0x82` node died, `0x83` port died.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use macsandbox_kernel::abi::{KERN_SUCCESS, MACH_SEND_INVALID_DEST};
+use macsandbox_kernel::bootstrap::{
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE,
+    BOOTSTRAP_SUCCESS, BOOTSTRAP_UNKNOWN_SERVICE,
+};
+use macsandbox_kernel::mach_bridge::{
+    BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
+    IncomingMessage, MachBridge, OutgoingMessage, PortGid,
+};
+
+/// Environment variable carrying the supervisor broker endpoint address.
+pub const MACH_BROKER_ADDR_ENV: &str = "MACSANDBOX_MACH_BROKER_ADDR";
+/// Environment variable carrying the broker authentication token.
+pub const MACH_BROKER_TOKEN_ENV: &str = "MACSANDBOX_MACH_BROKER_TOKEN";
+
+const TAG_HELLO: u8 = 1;
+const TAG_SEND: u8 = 2;
+const TAG_BOOTSTRAP: u8 = 3;
+const TAG_PORT_DIED_REQ: u8 = 4;
+
+const TAG_RESP: u8 = 0x80;
+const TAG_DELIVER: u8 = 0x81;
+const TAG_NODE_DIED: u8 = 0x82;
+const TAG_PORT_DIED_EV: u8 = 0x83;
+
+const MAX_FRAME: usize = 32 * 1024 * 1024;
+
+fn gid_node(gid: u64) -> u32 {
+    (gid >> 32) as u32
+}
+
+/// Connection coordinates for the broker (passed to child workers).
+#[derive(Debug, Clone)]
+pub struct MachBrokerEndpoint {
+    pub addr: String,
+    pub token: String,
+}
+
+impl MachBrokerEndpoint {
+    pub fn from_env() -> Option<Self> {
+        let addr = std::env::var(MACH_BROKER_ADDR_ENV).ok()?;
+        let token = std::env::var(MACH_BROKER_TOKEN_ENV).ok()?;
+        Some(Self { addr, token })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire encoding helpers
+// ---------------------------------------------------------------------------
+
+struct WireOut(Vec<u8>);
+
+impl WireOut {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, v: &[u8]) {
+        self.u32(v.len() as u32);
+        self.0.extend_from_slice(v);
+    }
+    fn string(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+}
+
+struct WireIn<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireIn<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Some(out)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let len = self.u32()? as usize;
+        Some(self.take(len)?.to_vec())
+    }
+    fn string(&mut self) -> Option<String> {
+        let bytes = self.bytes()?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+fn encode_descriptors(out: &mut WireOut, descriptors: &[BridgeDescriptor]) {
+    out.u32(descriptors.len() as u32);
+    for d in descriptors {
+        out.u32(d.offset);
+        out.u64(d.gid);
+        out.u32(d.disposition);
+        out.u32(d.kind);
+    }
+}
+
+fn decode_descriptors(inp: &mut WireIn) -> Option<Vec<BridgeDescriptor>> {
+    let count = inp.u32()? as usize;
+    if count > 100_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(BridgeDescriptor {
+            offset: inp.u32()?,
+            gid: inp.u64()?,
+            disposition: inp.u32()?,
+            kind: inp.u32()?,
+        });
+    }
+    Some(out)
+}
+
+fn encode_outgoing(msg: &OutgoingMessage) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u64(msg.dest_gid);
+    out.u32(msg.dest_disposition);
+    match msg.reply_gid {
+        Some(gid) => {
+            out.u8(1);
+            out.u64(gid);
+        }
+        None => {
+            out.u8(0);
+            out.u64(0);
+        }
+    }
+    out.u32(msg.reply_disposition);
+    match msg.voucher_gid {
+        Some(gid) => {
+            out.u8(1);
+            out.u64(gid);
+        }
+        None => {
+            out.u8(0);
+            out.u64(0);
+        }
+    }
+    out.u32(msg.header_bits);
+    out.i32(msg.header_id);
+    out.bytes(&msg.bytes);
+    encode_descriptors(&mut out, &msg.descriptors);
+    out.u32(msg.move_receive_gids.len() as u32);
+    for gid in &msg.move_receive_gids {
+        out.u64(*gid);
+    }
+    out.i32(msg.source_pid);
+    out.u32(msg.source_uid);
+    out.u32(msg.source_euid);
+    out.0
+}
+
+fn decode_outgoing(data: &[u8]) -> Option<OutgoingMessage> {
+    let mut inp = WireIn::new(data);
+    let dest_gid = inp.u64()?;
+    let dest_disposition = inp.u32()?;
+    let _has_reply = inp.u8()?;
+    let reply_gid = inp.u64()?;
+    let reply_disposition = inp.u32()?;
+    let _has_voucher = inp.u8()?;
+    let voucher_gid = inp.u64()?;
+    let header_bits = inp.u32()?;
+    let header_id = inp.i32()?;
+    let bytes = inp.bytes()?;
+    let descriptors = decode_descriptors(&mut inp)?;
+    let moves = inp.u32()? as usize;
+    if moves > 100_000 {
+        return None;
+    }
+    let mut move_receive_gids = Vec::with_capacity(moves);
+    for _ in 0..moves {
+        move_receive_gids.push(inp.u64()?);
+    }
+    let source_pid = inp.i32()?;
+    let source_uid = inp.u32()?;
+    let source_euid = inp.u32()?;
+    Some(OutgoingMessage {
+        dest_gid,
+        dest_disposition,
+        reply_gid: (_has_reply != 0).then_some(reply_gid),
+        reply_disposition,
+        voucher_gid: (_has_voucher != 0).then_some(voucher_gid),
+        header_bits,
+        header_id,
+        bytes,
+        descriptors,
+        move_receive_gids,
+        source_pid,
+        source_uid,
+        source_euid,
+    })
+}
+
+fn encode_incoming(msg: &IncomingMessage) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u64(msg.dest_gid);
+    out.u32(msg.dest_disposition);
+    match msg.reply_gid {
+        Some(gid) => {
+            out.u8(1);
+            out.u64(gid);
+        }
+        None => {
+            out.u8(0);
+            out.u64(0);
+        }
+    }
+    out.u32(msg.reply_disposition);
+    match msg.voucher_gid {
+        Some(gid) => {
+            out.u8(1);
+            out.u64(gid);
+        }
+        None => {
+            out.u8(0);
+            out.u64(0);
+        }
+    }
+    out.u32(msg.header_bits);
+    out.i32(msg.header_id);
+    out.bytes(&msg.bytes);
+    encode_descriptors(&mut out, &msg.descriptors);
+    out.i32(msg.source_pid);
+    out.u32(msg.source_uid);
+    out.u32(msg.source_euid);
+    out.0
+}
+
+fn decode_incoming(data: &[u8]) -> Option<IncomingMessage> {
+    let mut inp = WireIn::new(data);
+    let dest_gid = inp.u64()?;
+    let dest_disposition = inp.u32()?;
+    let has_reply = inp.u8()?;
+    let reply_gid = inp.u64()?;
+    let reply_disposition = inp.u32()?;
+    let has_voucher = inp.u8()?;
+    let voucher_gid = inp.u64()?;
+    let header_bits = inp.u32()?;
+    let header_id = inp.i32()?;
+    let bytes = inp.bytes()?;
+    let descriptors = decode_descriptors(&mut inp)?;
+    let source_pid = inp.i32()?;
+    let source_uid = inp.u32()?;
+    let source_euid = inp.u32()?;
+    Some(IncomingMessage {
+        dest_gid,
+        dest_disposition,
+        reply_gid: (has_reply != 0).then_some(reply_gid),
+        reply_disposition,
+        voucher_gid: (has_voucher != 0).then_some(voucher_gid),
+        header_bits,
+        header_id,
+        bytes,
+        descriptors,
+        source_pid,
+        source_uid,
+        source_euid,
+    })
+}
+
+fn encode_bootstrap_request(req: &BootstrapRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    let op = match req.op {
+        BootstrapOp::Register => 0u8,
+        BootstrapOp::Unregister => 1,
+        BootstrapOp::LookUp => 2,
+        BootstrapOp::LookUp2 => 3,
+        BootstrapOp::CheckIn => 4,
+        BootstrapOp::CheckIn2 => 5,
+        BootstrapOp::GetPpid => 6,
+    };
+    out.u8(op);
+    out.u32(req.scope_uid);
+    out.u32(req.session_id);
+    out.string(&req.name);
+    out.u64(req.gid);
+    out.i32(req.caller_pid);
+    out.i32(req.target_pid);
+    out.u64(req.flags);
+    out.0
+}
+
+fn decode_bootstrap_request(data: &[u8]) -> Option<BootstrapRequest> {
+    let mut inp = WireIn::new(data);
+    let op = match inp.u8()? {
+        0 => BootstrapOp::Register,
+        1 => BootstrapOp::Unregister,
+        2 => BootstrapOp::LookUp,
+        3 => BootstrapOp::LookUp2,
+        4 => BootstrapOp::CheckIn,
+        5 => BootstrapOp::CheckIn2,
+        6 => BootstrapOp::GetPpid,
+        _ => return None,
+    };
+    let scope_uid = inp.u32()?;
+    let session_id = inp.u32()?;
+    let name = inp.string()?;
+    let gid = inp.u64()?;
+    let caller_pid = inp.i32()?;
+    let target_pid = inp.i32()?;
+    let flags = inp.u64()?;
+    Some(BootstrapRequest {
+        op,
+        scope_uid,
+        session_id,
+        name,
+        gid,
+        caller_pid,
+        target_pid,
+        flags,
+    })
+}
+
+fn encode_bootstrap_response(resp: &BootstrapResponse) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u64(resp.status);
+    out.u64(resp.gid);
+    out.i32(resp.pid);
+    out.0
+}
+
+fn decode_bootstrap_response(data: &[u8]) -> Option<BootstrapResponse> {
+    let mut inp = WireIn::new(data);
+    Some(BootstrapResponse {
+        status: inp.u64()?,
+        gid: inp.u64()?,
+        pid: inp.i32()?,
+    })
+}
+
+fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
+    let len = payload.len() as u32;
+    stream.write_all(&len.to_le_bytes())?;
+    stream.write_all(payload)?;
+    stream.flush()
+}
+
+fn read_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut len_bytes = [0u8; 4];
+    stream.read_exact(&mut len_bytes).ok()?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len == 0 || len > MAX_FRAME {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+// ---------------------------------------------------------------------------
+// Broker
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ServiceKey {
+    uid: u32,
+    session_id: u32,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+struct ServiceEntry {
+    gid: u64,
+    owner_node: u32,
+    pid: i32,
+    checked_in: bool,
+}
+
+struct BrokerConn {
+    writer: Arc<Mutex<TcpStream>>,
+}
+
+struct BrokerState {
+    token: String,
+    conns: BTreeMap<u32, BrokerConn>,
+    owner_overrides: HashMap<u64, u32>,
+    services: HashMap<ServiceKey, ServiceEntry>,
+    generation: u64,
+}
+
+impl BrokerState {
+    fn owner_of(&self, gid: u64) -> u32 {
+        self.owner_overrides
+            .get(&gid)
+            .copied()
+            .unwrap_or_else(|| gid_node(gid))
+    }
+}
+
+/// Supervisor-hosted Mach broker.
+pub struct MachBroker {
+    endpoint: MachBrokerEndpoint,
+    state: Arc<Mutex<BrokerState>>,
+}
+
+impl MachBroker {
+    /// Binds a loopback listener and spawns its accept/service threads.
+    pub fn start() -> Result<Self, u64> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| macsandbox_kernel::EIO)?;
+        let addr = listener
+            .local_addr()
+            .map_err(|_| macsandbox_kernel::EIO)?
+            .to_string();
+        let token = format!(
+            "{:x}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let state = Arc::new(Mutex::new(BrokerState {
+            token: token.clone(),
+            conns: BTreeMap::new(),
+            owner_overrides: HashMap::new(),
+            services: HashMap::new(),
+            generation: 1,
+        }));
+        let accept_state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("mach-broker-accept".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { break };
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(None);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    let state = Arc::clone(&accept_state);
+                    std::thread::spawn(move || {
+                        broker_connection(stream, state);
+                    });
+                }
+            })
+            .map_err(|_| macsandbox_kernel::EIO)?;
+        Ok(Self {
+            endpoint: MachBrokerEndpoint { addr, token },
+            state,
+        })
+    }
+
+    pub fn endpoint(&self) -> MachBrokerEndpoint {
+        self.endpoint.clone()
+    }
+
+    /// Notifies the broker that a supervised worker node exited so its ports
+    /// become dead names immediately.
+    pub fn node_exited(&self, node: u32) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(conn) = state.conns.remove(&node) {
+                let _ = conn.writer.lock().map(|w| w.shutdown(std::net::Shutdown::Both));
+            }
+            state.owner_overrides.retain(|_, owner| *owner != node);
+            state
+                .services
+                .retain(|_, entry| entry.owner_node != node);
+            let frame = {
+                let mut out = WireOut::new();
+                out.u8(TAG_NODE_DIED);
+                out.u32(node);
+                out.0
+            };
+            let writers: Vec<Arc<Mutex<TcpStream>>> =
+                state.conns.values().map(|c| Arc::clone(&c.writer)).collect();
+            drop(state);
+            for writer in writers {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_frame(&mut w, &frame);
+                }
+            }
+        }
+    }
+}
+
+fn send_resp(writer: &Arc<Mutex<TcpStream>>, req_id: u32, status: i64, payload: &[u8]) {
+    let mut out = WireOut::new();
+    out.u8(TAG_RESP);
+    out.u32(req_id);
+    out.u64(status as u64);
+    out.bytes(payload);
+    if let Ok(mut w) = writer.lock() {
+        let _ = write_frame(&mut w, &out.0);
+    }
+}
+
+fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
+    let Ok(write_stream) = stream.try_clone() else {
+        return;
+    };
+    let writer = Arc::new(Mutex::new(write_stream));
+    let mut reader = stream;
+    let mut node: Option<u32> = None;
+    while let Some(frame) = read_frame(&mut reader) {
+        if frame.is_empty() {
+            break;
+        }
+        match frame[0] {
+            TAG_HELLO => {
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(token) = inp.string() else { break };
+                let Some(node_id) = inp.u32() else { break };
+                let Some(pid) = inp.i32() else { break };
+                let mut state = match state.lock() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                if token != state.token || node_id == 0 {
+                    break;
+                }
+                if let Some(old) = state.conns.remove(&node_id) {
+                    let _ = old.writer.lock().map(|w| w.shutdown(std::net::Shutdown::Both));
+                }
+                state.conns.insert(
+                    node_id,
+                    BrokerConn {
+                        writer: Arc::clone(&writer),
+                    },
+                );
+                let _ = pid;
+                node = Some(node_id);
+            }
+            TAG_SEND => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let Some(payload) = inp.take(inp.data.len().saturating_sub(inp.pos)) else {
+                    break;
+                };
+                let Some(msg) = decode_outgoing(payload) else {
+                    send_resp(&writer, req_id, MACH_SEND_INVALID_DEST as i64, &[]);
+                    continue;
+                };
+                let recipient_node = {
+                    let state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    state.owner_of(msg.dest_gid)
+                };
+                let write_ok = {
+                    let state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    match state.conns.get(&recipient_node) {
+                        Some(conn) => {
+                            let incoming = IncomingMessage {
+                                dest_gid: msg.dest_gid,
+                                dest_disposition: msg.dest_disposition,
+                                reply_gid: msg.reply_gid,
+                                reply_disposition: msg.reply_disposition,
+                                voucher_gid: msg.voucher_gid,
+                                header_bits: msg.header_bits,
+                                header_id: msg.header_id,
+                                bytes: msg.bytes.clone(),
+                                descriptors: msg.descriptors.clone(),
+                                source_pid: msg.source_pid,
+                                source_uid: msg.source_uid,
+                                source_euid: msg.source_euid,
+                            };
+                            let mut out = WireOut::new();
+                            out.u8(TAG_DELIVER);
+                            out.0.extend_from_slice(&encode_incoming(&incoming));
+                            conn.writer.lock().ok().and_then(|mut w| write_frame(&mut w, &out.0).ok()).is_some()
+                        }
+                        None => false,
+                    }
+                };
+                if write_ok {
+                    if let Ok(mut state) = state.lock() {
+                        for gid in &msg.move_receive_gids {
+                            state.owner_overrides.insert(*gid, recipient_node);
+                        }
+                        let _ = sender_node;
+                    }
+                    send_resp(&writer, req_id, KERN_SUCCESS as i64, &[]);
+                } else {
+                    send_resp(&writer, req_id, MACH_SEND_INVALID_DEST as i64, &[]);
+                }
+            }
+            TAG_BOOTSTRAP => {
+                let Some(_sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(request) = decode_bootstrap_request(payload) else {
+                    send_resp(&writer, req_id, 0, &[]);
+                    continue;
+                };
+                let response = handle_bootstrap(&state, &request);
+                let encoded = encode_bootstrap_response(&response);
+                send_resp(&writer, req_id, 0, &encoded);
+            }
+            TAG_PORT_DIED_REQ => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(gid) = inp.u64() else { break };
+                let mut state = match state.lock() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                state.owner_overrides.remove(&gid);
+                state.services.retain(|_, entry| entry.gid != gid);
+                let mut out = WireOut::new();
+                out.u8(TAG_PORT_DIED_EV);
+                out.u64(gid);
+                for (conn_node, conn) in &state.conns {
+                    if *conn_node == sender_node {
+                        continue;
+                    }
+                    if let Ok(mut w) = conn.writer.lock() {
+                        let _ = write_frame(&mut w, &out.0);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    if let Some(node) = node {
+        let mut state = match state.lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        if state.conns.get(&node).is_some_and(|c| Arc::ptr_eq(&c.writer, &writer)) {
+            state.conns.remove(&node);
+            state.owner_overrides.retain(|_, owner| *owner != node);
+            state.services.retain(|_, entry| entry.owner_node != node);
+            let mut out = WireOut::new();
+            out.u8(TAG_NODE_DIED);
+            out.u32(node);
+            let writers: Vec<Arc<Mutex<TcpStream>>> =
+                state.conns.values().map(|c| Arc::clone(&c.writer)).collect();
+            drop(state);
+            for writer in writers {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = write_frame(&mut w, &out.0);
+                }
+            }
+        }
+    }
+}
+
+fn handle_bootstrap(
+    state: &Arc<Mutex<BrokerState>>,
+    request: &BootstrapRequest,
+) -> BootstrapResponse {
+    let mut state = match state.lock() {
+        Ok(s) => s,
+        Err(_) => return BootstrapResponse::default(),
+    };
+    let key = ServiceKey {
+        uid: request.scope_uid,
+        session_id: request.session_id,
+        name: request.name.clone(),
+    };
+    let name_valid = !request.name.is_empty()
+        && request.name.len() < macsandbox_kernel::bootstrap::BOOTSTRAP_MAX_NAME_LEN
+        && !request.name.as_bytes().contains(&0);
+    if !name_valid {
+        return BootstrapResponse {
+            status: BOOTSTRAP_BAD_SERVICE,
+            ..Default::default()
+        };
+    }
+    let lookup = |state: &BrokerState| {
+        let system = ServiceKey {
+            uid: 0,
+            session_id: 0,
+            name: request.name.clone(),
+        };
+        state
+            .services
+            .get(&key)
+            .or_else(|| state.services.get(&system))
+            .cloned()
+    };
+    match request.op {
+        BootstrapOp::Register | BootstrapOp::CheckIn | BootstrapOp::CheckIn2 => {
+            if request.gid == 0 {
+                return BootstrapResponse {
+                    status: BOOTSTRAP_BAD_SERVICE,
+                    ..Default::default()
+                };
+            }
+            let owner_node = gid_node(request.gid);
+            if let Some(existing) = state.services.get(&key) {
+                if request.op != BootstrapOp::Register && existing.checked_in {
+                    return BootstrapResponse {
+                        status: BOOTSTRAP_SERVICE_ACTIVE,
+                        ..Default::default()
+                    };
+                }
+                if request.op == BootstrapOp::Register && existing.owner_node != owner_node {
+                    return BootstrapResponse {
+                        status: BOOTSTRAP_NAME_IN_USE,
+                        ..Default::default()
+                    };
+                }
+            }
+            state.generation = state.generation.saturating_add(1);
+            let entry = ServiceEntry {
+                gid: request.gid,
+                owner_node,
+                pid: request.caller_pid,
+                checked_in: matches!(request.op, BootstrapOp::CheckIn | BootstrapOp::CheckIn2),
+            };
+            state.services.insert(key, entry.clone());
+            // The registered service port is now routable under its gid.
+            state.owner_overrides.remove(&request.gid);
+            BootstrapResponse {
+                status: BOOTSTRAP_SUCCESS,
+                gid: entry.gid,
+                pid: entry.pid,
+            }
+        }
+        BootstrapOp::Unregister => match state.services.remove(&key) {
+            Some(_) => BootstrapResponse {
+                status: BOOTSTRAP_SUCCESS,
+                ..Default::default()
+            },
+            None => BootstrapResponse {
+                status: BOOTSTRAP_UNKNOWN_SERVICE,
+                ..Default::default()
+            },
+        },
+        BootstrapOp::LookUp | BootstrapOp::LookUp2 => match lookup(&state) {
+            Some(entry) => BootstrapResponse {
+                status: BOOTSTRAP_SUCCESS,
+                gid: entry.gid,
+                pid: entry.pid,
+            },
+            None => BootstrapResponse {
+                status: BOOTSTRAP_UNKNOWN_SERVICE,
+                ..Default::default()
+            },
+        },
+        BootstrapOp::GetPpid => match lookup(&state) {
+            Some(entry) => BootstrapResponse {
+                status: BOOTSTRAP_SUCCESS,
+                gid: entry.gid,
+                pid: entry.pid,
+            },
+            None => BootstrapResponse {
+                status: BOOTSTRAP_UNKNOWN_SERVICE,
+                ..Default::default()
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client (implements kernel MachBridge)
+// ---------------------------------------------------------------------------
+
+struct PendingState {
+    responses: HashMap<u32, (i64, Vec<u8>)>,
+    disconnected: bool,
+}
+
+struct ClientShared {
+    writer: Mutex<TcpStream>,
+    pending: Mutex<PendingState>,
+    condvar: Condvar,
+    incoming: Mutex<Vec<BridgeEvent>>,
+    node_id: u32,
+    next_req: AtomicU32,
+    closed: AtomicBool,
+}
+
+/// Worker-side loopback bridge client.
+pub struct MachBridgeClient {
+    shared: Arc<ClientShared>,
+}
+
+impl MachBridgeClient {
+    /// Connects to the supervisor broker and announces `node_id`.
+    pub fn connect(
+        endpoint: &MachBrokerEndpoint,
+        node_id: u32,
+        pid: i32,
+    ) -> Result<Self, u64> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            match TcpStream::connect(&endpoint.addr) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return Err(macsandbox_kernel::EIO),
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut writer = stream;
+        let reader = writer.try_clone().map_err(|_| macsandbox_kernel::EIO)?;
+        let mut hello = WireOut::new();
+        hello.u8(TAG_HELLO);
+        hello.string(&endpoint.token);
+        hello.u32(node_id);
+        hello.i32(pid);
+        write_frame(&mut writer, &hello.0).map_err(|_| macsandbox_kernel::EIO)?;
+        let shared = Arc::new(ClientShared {
+            writer: Mutex::new(writer),
+            pending: Mutex::new(PendingState {
+                responses: HashMap::new(),
+                disconnected: false,
+            }),
+            condvar: Condvar::new(),
+            incoming: Mutex::new(Vec::new()),
+            node_id,
+            next_req: AtomicU32::new(1),
+            closed: AtomicBool::new(false),
+        });
+        let reader_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name(format!("mach-bridge-{node_id}"))
+            .spawn(move || client_reader(reader, reader_shared))
+            .map_err(|_| macsandbox_kernel::EIO)?;
+        Ok(Self { shared })
+    }
+
+    fn request(&self, tag: u8, body: &[u8]) -> Option<(i64, Vec<u8>)> {
+        let req_id = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
+        let mut frame = WireOut::new();
+        frame.u8(tag);
+        frame.u32(req_id);
+        frame.0.extend_from_slice(body);
+        if let Ok(mut w) = self.shared.writer.lock() {
+            write_frame(&mut w, &frame.0).ok()?;
+        } else {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pending = self.shared.pending.lock().ok()?;
+        loop {
+            if let Some(resp) = pending.responses.remove(&req_id) {
+                return Some(resp);
+            }
+            if pending.disconnected {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .shared
+                .condvar
+                .wait_timeout(pending, deadline - now)
+                .ok()?;
+            pending = guard;
+        }
+    }
+
+    fn async_frame(&self, payload: &[u8]) -> bool {
+        if let Ok(mut w) = self.shared.writer.lock() {
+            write_frame(&mut w, payload).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn node_id_u32(&self) -> u32 {
+        self.shared.node_id
+    }
+}
+
+fn client_reader(mut reader: TcpStream, shared: Arc<ClientShared>) {
+    while let Some(frame) = read_frame(&mut reader) {
+        if frame.is_empty() {
+            break;
+        }
+        match frame[0] {
+            TAG_RESP => {
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let Some(status) = inp.u64() else { break };
+                let Some(payload) = inp.bytes() else { break };
+                if let Ok(mut pending) = shared.pending.lock() {
+                    pending.responses.insert(req_id, (status as i64, payload));
+                    shared.condvar.notify_all();
+                }
+            }
+            TAG_DELIVER => {
+                if let Some(msg) = decode_incoming(&frame[1..])
+                    && let Ok(mut incoming) = shared.incoming.lock()
+                {
+                    incoming.push(BridgeEvent::Message(msg));
+                }
+            }
+            TAG_NODE_DIED => {
+                let mut inp = WireIn::new(&frame[1..]);
+                if let Some(node) = inp.u32()
+                    && let Ok(mut incoming) = shared.incoming.lock()
+                {
+                    incoming.push(BridgeEvent::NodeDied(node));
+                }
+            }
+            TAG_PORT_DIED_EV => {
+                let mut inp = WireIn::new(&frame[1..]);
+                if let Some(gid) = inp.u64()
+                    && let Ok(mut incoming) = shared.incoming.lock()
+                {
+                    incoming.push(BridgeEvent::PortDied(gid));
+                }
+            }
+            _ => break,
+        }
+    }
+    shared.closed.store(true, Ordering::SeqCst);
+    if let Ok(mut pending) = shared.pending.lock() {
+        pending.disconnected = true;
+        shared.condvar.notify_all();
+    }
+}
+
+impl MachBridge for MachBridgeClient {
+    fn node_id(&self) -> u64 {
+        u64::from(self.shared.node_id)
+    }
+
+    fn send_message(&mut self, message: OutgoingMessage) -> Result<(), u64> {
+        let body = encode_outgoing(&message);
+        let Some((status, _)) = self.request(TAG_SEND, &body) else {
+            return Err(MACH_SEND_INVALID_DEST);
+        };
+        if status == KERN_SUCCESS as i64 {
+            Ok(())
+        } else {
+            Err(status as u64)
+        }
+    }
+
+    fn bootstrap_call(&mut self, request: BootstrapRequest) -> BootstrapResponse {
+        let body = encode_bootstrap_request(&request);
+        match self.request(TAG_BOOTSTRAP, &body) {
+            Some((_, body)) => decode_bootstrap_response(&body).unwrap_or_default(),
+            None => BootstrapResponse::default(),
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<BridgeEvent> {
+        self.shared
+            .incoming
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    fn port_died(&mut self, gid: PortGid) {
+        let mut out = WireOut::new();
+        out.u8(TAG_PORT_DIED_EV);
+        out.u64(gid);
+        let _ = self.async_frame(&out.0);
+    }
+
+    fn close(&mut self) {
+        if !self.shared.closed.swap(true, Ordering::SeqCst)
+            && let Ok(w) = self.shared.writer.lock()
+        {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for MachBridgeClient {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
