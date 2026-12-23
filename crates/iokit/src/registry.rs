@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::plist::{Dictionary, Value};
+use crate::profile::PlatformIdentity;
 
 /// Default IOService plane name.
 pub const IOSERVICE_PLANE: &str = "IOService";
@@ -64,6 +65,7 @@ pub struct Registry {
     by_id: BTreeMap<u64, usize>,
     class_parents: BTreeMap<String, Option<String>>,
     next_id: u64,
+    profile: PlatformIdentity,
 }
 
 impl Default for Registry {
@@ -82,6 +84,7 @@ impl Registry {
             by_id: BTreeMap::new(),
             class_parents,
             next_id: 1,
+            profile: PlatformIdentity::VIRTUAL_MAC_2_1,
         }
     }
 
@@ -521,11 +524,25 @@ impl Registry {
         self.matching_services(matching).into_iter().next()
     }
 
+    /// Profile whose identity properties this registry was built from.
+    pub fn profile(&self) -> &PlatformIdentity {
+        &self.profile
+    }
+
     /// Builds the default plausible Apple silicon (`VirtualMac2,1`) machine.
     pub fn apple_silicon() -> Self {
+        Self::from_profile(&PlatformIdentity::VIRTUAL_MAC_2_1)
+    }
+
+    /// Builds the registry for an explicit [`PlatformIdentity`] profile.
+    ///
+    /// Switching profiles only changes the identity table (and the derived
+    /// device-tree properties); the service/user-client set stays the same.
+    pub fn from_profile(profile: &PlatformIdentity) -> Self {
         let mut reg = Self::new();
+        reg.profile = *profile;
         reg.register_classes();
-        reg.populate();
+        reg.populate(profile);
         reg
     }
 
@@ -582,35 +599,16 @@ impl Registry {
         }
     }
 
-    fn populate(&mut self) {
+    fn populate(&mut self, profile: &PlatformIdentity) {
         let root = self.add_entry("root", "IORegistryEntry", dict(&[]));
         self.link(root, IOSERVICE_PLANE, None);
         self.link(root, IOPOWER_PLANE, None);
 
         // IODeviceTree:/ (the platform expert device) and its device-tree nodes.
-        let platform_uuid = "A1B2C3D4-E5F6-4711-8899-AABBCCDDEEFF";
-        let serial = "C02VIRTUAL001";
-        let model = "VirtualMac2,1";
-        let board_id = "Mac-0000000000000001";
         let device_tree = self.add_entry(
             "device-tree",
             "IOPlatformExpertDevice",
-            dict(&[
-                ("IOPlatformUUID", Value::String(platform_uuid.into())),
-                ("IOPlatformSerialNumber", Value::String(serial.into())),
-                ("model", Value::String(model.into())),
-                ("compatible", Value::String(model.into())),
-                ("target-type", Value::String(model.into())),
-                ("product-name", Value::String(model.into())),
-                ("product", Value::String(model.into())),
-                ("manufacturer", Value::String("Apple Inc.".into())),
-                ("board-id", Value::String(board_id.into())),
-                ("IOBoardProduct", Value::String(model.into())),
-                ("serial-number", Value::String(serial.into())),
-                ("IOPlatformSerialNumber", Value::String(serial.into())),
-                ("clock-frequency", Value::Integer(24_000_000)),
-                ("memory-size", Value::Integer(8 * 1024 * 1024 * 1024)),
-            ]),
+            profile.identity_properties(),
         );
         self.link(device_tree, IODEVICETREE_PLANE, None);
         self.link(device_tree, IOSERVICE_PLANE, Some(root));
@@ -625,10 +623,16 @@ impl Registry {
             "chosen",
             "IODeviceTree",
             dict(&[
-                ("model", Value::String(model.into())),
+                ("model", Value::String(profile.model.into())),
                 ("boot-args", Value::String(String::new())),
-                ("firmware-version", Value::String(model.into())),
-                ("IOPlatformUUID", Value::String(platform_uuid.into())),
+                (
+                    "firmware-version",
+                    Value::String(profile.product_name.into()),
+                ),
+                (
+                    "IOPlatformUUID",
+                    Value::String(profile.platform_uuid.into()),
+                ),
                 ("random-seed", Value::Data(vec![0x5a; 32])),
             ]),
         );
@@ -644,11 +648,11 @@ impl Registry {
                     Value::Data({
                         let mut bytes = Vec::with_capacity(16);
                         bytes.extend_from_slice(&0u64.to_le_bytes());
-                        bytes.extend_from_slice(&(8u64 * 1024 * 1024 * 1024).to_le_bytes());
+                        bytes.extend_from_slice(&profile.memory_size.to_le_bytes());
                         bytes
                     }),
                 ),
-                ("memory-size", Value::Integer(8 * 1024 * 1024 * 1024)),
+                ("memory-size", Value::Integer(profile.memory_size as i64)),
             ]),
         );
         self.link_device_tree(memory, device_tree);
@@ -658,7 +662,10 @@ impl Registry {
             "IODeviceTree",
             dict(&[
                 ("device_type", Value::String("cpu".into())),
-                ("timebase-frequency", Value::Integer(24_000_000)),
+                (
+                    "timebase-frequency",
+                    Value::Integer(profile.timebase_frequency_hz as i64),
+                ),
                 (
                     "compatible",
                     Value::Array(vec![Value::String("cpus".into())]),
@@ -679,8 +686,14 @@ impl Registry {
                         Value::String("armv8".into()),
                     ]),
                 ),
-                ("clock-frequency", Value::Integer(3_200_000_000)),
-                ("timebase-frequency", Value::Integer(24_000_000)),
+                (
+                    "clock-frequency",
+                    Value::Integer(profile.cpu_clock_frequency_hz as i64),
+                ),
+                (
+                    "timebase-frequency",
+                    Value::Integer(profile.timebase_frequency_hz as i64),
+                ),
                 ("reg", Value::Data(vec![0, 0, 0, 0])),
             ]),
         );
@@ -710,7 +723,7 @@ impl Registry {
                     Value::Array(vec![Value::String("AppleARMPE".into())]),
                 ),
                 ("IOClass", Value::String("AppleARMPE".into())),
-                ("model", Value::String(model.into())),
+                ("model", Value::String(profile.model.into())),
             ]),
         );
         self.link_service(armpe, root);
@@ -1304,5 +1317,146 @@ mod tests {
             IOSERVICE_PLANE,
         );
         assert!(children.contains(&self_path));
+    }
+
+    #[test]
+    fn default_identity_matches_virtualmac_profile() {
+        let reg = Registry::apple_silicon();
+        let profile = PlatformIdentity::VIRTUAL_MAC_2_1;
+        assert_eq!(reg.profile(), &profile);
+        assert_eq!(profile.model, "VirtualMac2,1");
+        assert_eq!(profile.target_type, "VirtualMac2,1");
+        assert_eq!(profile.product_name, "VirtualMac2,1");
+        assert_eq!(profile.board_id, "Mac-0000000000000001");
+        assert_eq!(
+            profile.platform_uuid,
+            "A1B2C3D4-E5F6-4711-8899-AABBCCDDEEFF"
+        );
+        assert_eq!(profile.serial_number, "C02VIRTUAL001");
+        assert_eq!(profile.cpu_type, crate::profile::CPU_TYPE_ARM64);
+        assert_eq!(profile.cpu_subtype, crate::profile::CPU_SUBTYPE_ARM64E);
+        assert_eq!(profile.cpu_family, crate::profile::CPUFAMILY_ARM_COLL);
+        assert_eq!(profile.hv_vmm_present, 1);
+        assert_eq!(profile.validate(), Ok(()));
+
+        let dt_id = reg.entry_from_path("IODeviceTree:/").unwrap();
+        let dt = reg.entry(dt_id).unwrap();
+        let expected = profile.identity_properties();
+        for (key, value) in &expected {
+            assert_eq!(
+                dt.properties.get(key),
+                Some(value),
+                "device-tree property {key} must come from PlatformIdentity"
+            );
+        }
+        assert_eq!(
+            dt.properties.get("model").and_then(Value::as_str),
+            Some("VirtualMac2,1")
+        );
+        assert_eq!(
+            dt.properties.get("target-type").and_then(Value::as_str),
+            Some("VirtualMac2,1")
+        );
+        assert_eq!(
+            dt.properties.get("product-name").and_then(Value::as_str),
+            Some("VirtualMac2,1")
+        );
+        assert_eq!(
+            dt.properties.get("compatible"),
+            Some(&Value::String("VirtualMac2,1".into()))
+        );
+        assert_eq!(
+            dt.properties.get("IOPlatformUUID").and_then(Value::as_str),
+            Some(profile.platform_uuid)
+        );
+        assert_eq!(
+            dt.properties
+                .get("IOPlatformSerialNumber")
+                .and_then(Value::as_str),
+            Some(profile.serial_number)
+        );
+        assert_eq!(
+            dt.properties.get("board-id").and_then(Value::as_str),
+            Some(profile.board_id)
+        );
+
+        // Derived device-tree nodes use the same profile table.
+        let chosen = reg
+            .entry(reg.entry_from_path("IODeviceTree:/chosen").unwrap())
+            .unwrap();
+        assert_eq!(
+            chosen.properties.get("model").and_then(Value::as_str),
+            Some(profile.model)
+        );
+        let memory = reg
+            .entry(reg.entry_from_path("IODeviceTree:/memory").unwrap())
+            .unwrap();
+        assert_eq!(
+            memory.properties.get("memory-size").and_then(Value::as_i64),
+            Some(profile.memory_size as i64)
+        );
+        let cpu0 = reg
+            .entry(reg.entry_from_path("IODeviceTree:/cpus/cpu0").unwrap())
+            .unwrap();
+        assert_eq!(
+            cpu0.properties
+                .get("clock-frequency")
+                .and_then(Value::as_i64),
+            Some(profile.cpu_clock_frequency_hz as i64)
+        );
+        assert_eq!(
+            cpu0.properties
+                .get("timebase-frequency")
+                .and_then(Value::as_i64),
+            Some(profile.timebase_frequency_hz as i64)
+        );
+    }
+
+    #[test]
+    fn second_profile_is_data_driven_not_default() {
+        assert_eq!(
+            Registry::apple_silicon().profile(),
+            &PlatformIdentity::VIRTUAL_MAC_2_1
+        );
+        let profile = PlatformIdentity::MACBOOK_AIR_10_1;
+        assert_eq!(profile.validate(), Ok(()));
+        assert_eq!(profile.model, "MacBookAir10,1");
+        assert_eq!(profile.hv_vmm_present, 0);
+        assert_ne!(profile.model, PlatformIdentity::VIRTUAL_MAC_2_1.model);
+
+        let reg = Registry::from_profile(&profile);
+        assert_eq!(reg.profile(), &profile);
+        let dt_id = reg.entry_from_path("IODeviceTree:/").unwrap();
+        let dt = reg.entry(dt_id).unwrap();
+        assert_eq!(
+            dt.properties.get("model").and_then(Value::as_str),
+            Some("MacBookAir10,1")
+        );
+        assert_eq!(
+            dt.properties.get("board-id").and_then(Value::as_str),
+            Some(profile.board_id)
+        );
+        assert_eq!(
+            dt.properties.get("IOPlatformUUID").and_then(Value::as_str),
+            Some(profile.platform_uuid)
+        );
+        assert_eq!(
+            dt.properties
+                .get("IOPlatformSerialNumber")
+                .and_then(Value::as_str),
+            Some(profile.serial_number)
+        );
+        assert_eq!(
+            dt.properties.get("compatible"),
+            Some(&Value::Array(vec![
+                Value::String("MacBookAir10,1".into()),
+                Value::String("AppleARM64".into()),
+            ]))
+        );
+        // Service set is unchanged when switching the identity profile.
+        assert_eq!(
+            reg.entries().len(),
+            Registry::apple_silicon().entries().len()
+        );
     }
 }

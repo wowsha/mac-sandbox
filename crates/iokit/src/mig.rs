@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 
 use crate::plist::{self, Dictionary, Value};
+use crate::profile::PlatformIdentity;
 use crate::registry::{IODEVICETREE_PLANE, IOSERVICE_PLANE, Registry, UserClientKind};
 
 pub const IOKIT_MIG_FIRST: u32 = 2800;
@@ -228,6 +229,11 @@ impl Iokit {
     /// Creates an IOKit service with the default Apple silicon registry.
     pub fn new() -> Self {
         Self::with_registry(Registry::apple_silicon())
+    }
+
+    /// Creates an IOKit service for an explicit platform identity profile.
+    pub fn for_profile(profile: &PlatformIdentity) -> Self {
+        Self::with_registry(Registry::from_profile(profile))
     }
 
     /// Creates an IOKit service around a caller-supplied registry.

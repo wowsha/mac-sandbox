@@ -14,6 +14,7 @@
 
 pub mod mig;
 pub mod plist;
+pub mod profile;
 pub mod registry;
 
 pub use mig::{
@@ -24,4 +25,5 @@ pub use mig::{
     KIORETURN_SUCCESS, KIORETURN_TIMEOUT, KIORETURN_UNSUPPORTED, KIORETURN_VM_ERROR,
 };
 pub use plist::{Dictionary, PlistError, Value};
+pub use profile::{CPU_SUBTYPE_ARM64E, CPU_TYPE_ARM64, CPUFAMILY_ARM_COLL, PlatformIdentity};
 pub use registry::{Entry, Registry, UserClientKind};

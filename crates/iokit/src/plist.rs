@@ -131,6 +131,16 @@ impl fmt::Display for PlistError {
 
 impl std::error::Error for PlistError {}
 
+/// Maximum nesting depth accepted for XML plists. Real IOKit property lists
+/// are shallow; the limit keeps hostile input from exhausting the host stack.
+const XML_MAX_DEPTH: usize = 128;
+/// Maximum nesting depth accepted for binary plists.
+const BINARY_MAX_DEPTH: usize = 128;
+/// Maximum number of binary-plist objects expanded for one input. This also
+/// bounds object-reference DAG amplification (shared refs can otherwise make a
+/// tiny file expand exponentially).
+const BINARY_MAX_NODES: usize = 16_384;
+
 /// Parses either a binary (`bplist00`) or XML property list.
 pub fn parse(data: &[u8]) -> Result<Value, PlistError> {
     if data.starts_with(b"bplist00") {
@@ -152,7 +162,12 @@ pub fn parse(data: &[u8]) -> Result<Value, PlistError> {
 /// `<false/>` and `<date>`.
 pub fn parse_xml(data: &[u8]) -> Result<Value, PlistError> {
     let text = std::str::from_utf8(data).map_err(|_| PlistError::InvalidUtf8)?;
-    let mut parser = XmlParser { text, pos: 0 };
+    let mut parser = XmlParser {
+        text,
+        pos: 0,
+        depth: 0,
+    };
+    let mut had_plist = false;
     loop {
         parser.skip_misc();
         if parser.at_end() {
@@ -167,19 +182,31 @@ pub fn parse_xml(data: &[u8]) -> Result<Value, PlistError> {
             parser.skip_until_gt()?;
         } else if parser.starts_with("<plist") {
             parser.skip_tag()?;
+            had_plist = true;
             break;
         } else {
             break;
         }
     }
     let value = parser.parse_value()?;
-    // Tolerate trailing whitespace and </plist>.
+    if had_plist {
+        parser.skip_misc();
+        if !parser.starts_with("</plist") {
+            return Err(PlistError::Truncated("closing </plist>"));
+        }
+        parser.skip_tag()?;
+    }
+    parser.skip_misc();
+    if !parser.at_end() {
+        return Err(PlistError::Invalid("trailing XML data"));
+    }
     Ok(value)
 }
 
 struct XmlParser<'a> {
     text: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> XmlParser<'a> {
@@ -251,13 +278,36 @@ impl<'a> XmlParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Value, PlistError> {
+        if self.depth >= XML_MAX_DEPTH {
+            return Err(PlistError::Invalid("plist nesting"));
+        }
+        self.depth += 1;
+        let result = self.parse_value_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn starts_with_tag(&self, tag: &str) -> bool {
+        let rest = self.rest();
+        let Some(after) = rest.strip_prefix('<') else {
+            return false;
+        };
+        let Some(tail) = after.strip_prefix(tag) else {
+            return false;
+        };
+        matches!(
+            tail.as_bytes().first(),
+            None | Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+        )
+    }
+
+    fn parse_value_inner(&mut self) -> Result<Value, PlistError> {
         self.skip_misc();
         let rest = self.rest();
         if !rest.starts_with('<') {
             return Err(PlistError::Invalid("expected XML value"));
         }
-        let after = &rest[1..];
-        if after.starts_with("dict") {
+        if self.starts_with_tag("dict") {
             self.skip_tag()?;
             let mut dict = Dictionary::new();
             loop {
@@ -266,17 +316,17 @@ impl<'a> XmlParser<'a> {
                     self.skip_tag()?;
                     break;
                 }
-                if !self.starts_with("<key") {
+                if !self.starts_with_tag("key") {
                     return Err(PlistError::Invalid("expected <key> in dict"));
                 }
                 let key = self.read_element_text("key")?;
-                let key = decode_entities(&key);
+                let key = decode_entities(&key)?;
                 let value = self.parse_value()?;
                 dict.insert(key, value);
             }
             return Ok(Value::Dictionary(dict));
         }
-        if after.starts_with("array") {
+        if self.starts_with_tag("array") {
             self.skip_tag()?;
             let mut values = Vec::new();
             loop {
@@ -289,11 +339,11 @@ impl<'a> XmlParser<'a> {
             }
             return Ok(Value::Array(values));
         }
-        if after.starts_with("string") {
+        if self.starts_with_tag("string") {
             let text = self.read_element_text("string")?;
-            return Ok(Value::String(decode_entities(&text)));
+            return Ok(Value::String(decode_entities(&text)?));
         }
-        if after.starts_with("integer") {
+        if self.starts_with_tag("integer") {
             let text = self.read_element_text("integer")?;
             let text = text.trim();
             let value =
@@ -305,7 +355,7 @@ impl<'a> XmlParser<'a> {
                 .map_err(|_| PlistError::Invalid("integer"))?;
             return Ok(Value::Integer(value));
         }
-        if after.starts_with("real") {
+        if self.starts_with_tag("real") {
             let text = self.read_element_text("real")?;
             let value = text
                 .trim()
@@ -313,23 +363,23 @@ impl<'a> XmlParser<'a> {
                 .map_err(|_| PlistError::Invalid("real"))?;
             return Ok(Value::Real(value));
         }
-        if after.starts_with("data") {
+        if self.starts_with_tag("data") {
             let text = self.read_element_text("data")?;
             let bytes = decode_base64(&text)?;
             return Ok(Value::Data(bytes));
         }
-        if after.starts_with("date") {
+        if self.starts_with_tag("date") {
             let text = self.read_element_text("date")?;
             return Ok(Value::String(text.trim().to_string()));
         }
-        if after.starts_with("true") {
+        if self.starts_with_tag("true") {
             self.skip_tag()?;
             if self.starts_with("</true") {
                 self.skip_tag()?;
             }
             return Ok(Value::Bool(true));
         }
-        if after.starts_with("false") {
+        if self.starts_with_tag("false") {
             self.skip_tag()?;
             if self.starts_with("</false") {
                 self.skip_tag()?;
@@ -353,50 +403,47 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-fn decode_entities(text: &str) -> String {
+fn decode_entities(text: &str) -> Result<String, PlistError> {
     if !text.contains('&') {
-        return text.to_string();
+        return Ok(text.to_string());
     }
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(end) = text[i..].find(';')
-        {
-            {
-                let entity = &text[i + 1..i + end];
-                let replacement = match entity {
-                    "amp" => Some("&".to_string()),
-                    "lt" => Some("<".to_string()),
-                    "gt" => Some(">".to_string()),
-                    "quot" => Some("\"".to_string()),
-                    "apos" => Some("'".to_string()),
-                    _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                        u32::from_str_radix(&entity[2..], 16)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .map(|c| c.to_string())
-                    }
-                    _ if entity.starts_with('#') => entity[1..]
-                        .parse::<u32>()
+        if bytes[i] == b'&' {
+            let Some(end) = text[i..].find(';') else {
+                return Err(PlistError::Invalid("XML entity"));
+            };
+            let entity = &text[i + 1..i + end];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
                         .ok()
                         .and_then(char::from_u32)
-                        .map(|c| c.to_string()),
-                    _ => None,
-                };
-                if let Some(value) = replacement {
-                    out.push_str(&value);
-                    i += end + 1;
-                    continue;
                 }
-            }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            let Some(ch) = decoded else {
+                return Err(PlistError::Invalid("XML entity"));
+            };
+            out.push(ch);
+            i += end + 1;
+            continue;
         }
         let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Ok(out)
 }
 
 fn xml_escape(text: &str, out: &mut String) {
@@ -648,17 +695,33 @@ pub fn parse_binary(data: &[u8]) -> Result<Value, PlistError> {
     if offset_size == 0 || offset_size > 8 || ref_size == 0 || ref_size > 8 {
         return Err(PlistError::Invalid("trailer sizes"));
     }
-    if offset_table_offset
-        .checked_add(num_objects.saturating_mul(offset_size as u64))
-        .is_none_or(|end| end > data.len() as u64)
-    {
+    let table_len = num_objects
+        .checked_mul(offset_size as u64)
+        .ok_or(PlistError::Truncated("offset table"))?;
+    let table_end = offset_table_offset
+        .checked_add(table_len)
+        .ok_or(PlistError::Truncated("offset table"))?;
+    if table_end > data.len() as u64 {
         return Err(PlistError::Truncated("offset table"));
     }
-    let mut offsets = Vec::with_capacity(num_objects as usize);
-    for i in 0..num_objects as usize {
-        let start = offset_table_offset as usize + i * offset_size;
-        let off = read_be(&data[start..start + offset_size])?;
-        if off > data.len() as u64 {
+    let num_objects =
+        usize::try_from(num_objects).map_err(|_| PlistError::Truncated("offset table"))?;
+    let offset_table_offset =
+        usize::try_from(offset_table_offset).map_err(|_| PlistError::Truncated("offset table"))?;
+    let mut offsets = Vec::with_capacity(num_objects);
+    for i in 0..num_objects {
+        let start = i
+            .checked_mul(offset_size)
+            .and_then(|rel| offset_table_offset.checked_add(rel))
+            .ok_or(PlistError::Truncated("offset table"))?;
+        let end = start
+            .checked_add(offset_size)
+            .ok_or(PlistError::Truncated("offset table"))?;
+        let entry = data
+            .get(start..end)
+            .ok_or(PlistError::Truncated("offset table"))?;
+        let off = read_be(entry)?;
+        if off >= offset_table_offset as u64 {
             return Err(PlistError::Truncated("object offset"));
         }
         offsets.push(off as usize);
@@ -668,6 +731,8 @@ pub fn parse_binary(data: &[u8]) -> Result<Value, PlistError> {
         offsets: &offsets,
         ref_size,
         depth: 0,
+        budget: BINARY_MAX_NODES,
+        object_end: offset_table_offset,
     };
     parser.parse_object(top_object as usize)
 }
@@ -677,9 +742,25 @@ struct BinaryParser<'a> {
     offsets: &'a [usize],
     ref_size: usize,
     depth: usize,
+    budget: usize,
+    /// Objects live before the offset table; payloads may not cross it.
+    object_end: usize,
 }
 
 impl<'a> BinaryParser<'a> {
+    fn slice_at(
+        &self,
+        start: usize,
+        len: usize,
+        what: &'static str,
+    ) -> Result<&'a [u8], PlistError> {
+        let end = start.checked_add(len).ok_or(PlistError::Truncated(what))?;
+        if end > self.object_end {
+            return Err(PlistError::Truncated(what));
+        }
+        self.data.get(start..end).ok_or(PlistError::Truncated(what))
+    }
+
     fn parse_ref(&self, slice: &[u8]) -> Result<usize, PlistError> {
         if slice.len() < self.ref_size {
             return Err(PlistError::Truncated("object reference"));
@@ -703,22 +784,31 @@ impl<'a> BinaryParser<'a> {
             return Err(PlistError::Invalid("collection length marker"));
         }
         let size = 1usize << (int_marker & 0x0F);
-        if size > 16 {
+        if !matches!(size, 1 | 2 | 4 | 8) {
             return Err(PlistError::Unsupported("integer size"));
         }
-        let bytes = self
-            .data
-            .get(base + 1..base + 1 + size)
+        let bytes_start = base
+            .checked_add(1)
             .ok_or(PlistError::Truncated("collection length"))?;
+        let bytes = self.slice_at(bytes_start, size, "collection length")?;
         let value = read_be(bytes)?;
-        Ok((value as usize, base + 1 + size))
+        let next = bytes_start
+            .checked_add(size)
+            .ok_or(PlistError::Truncated("collection length"))?;
+        let value =
+            usize::try_from(value).map_err(|_| PlistError::Unsupported("collection length"))?;
+        Ok((value, next))
     }
 
     fn parse_object(&mut self, index: usize) -> Result<Value, PlistError> {
-        self.depth += 1;
-        if self.depth > 512 {
+        if self.depth >= BINARY_MAX_DEPTH {
             return Err(PlistError::Invalid("plist nesting"));
         }
+        if self.budget == 0 {
+            return Err(PlistError::Unsupported("plist node limit"));
+        }
+        self.budget -= 1;
+        self.depth += 1;
         let result = self.parse_object_inner(index);
         self.depth -= 1;
         result
@@ -729,6 +819,9 @@ impl<'a> BinaryParser<'a> {
             .offsets
             .get(index)
             .ok_or(PlistError::Invalid("object index"))?;
+        if start >= self.object_end {
+            return Err(PlistError::Truncated("object"));
+        }
         let marker = *self
             .data
             .get(start)
@@ -744,13 +837,13 @@ impl<'a> BinaryParser<'a> {
             },
             0x1 => {
                 let size = 1usize << low;
-                if size > 16 {
+                if !matches!(size, 1 | 2 | 4 | 8 | 16) {
                     return Err(PlistError::Unsupported("integer size"));
                 }
-                let bytes = self
-                    .data
-                    .get(start + 1..start + 1 + size)
+                let body = start
+                    .checked_add(1)
                     .ok_or(PlistError::Truncated("integer"))?;
+                let bytes = self.slice_at(body, size, "integer")?;
                 if size == 16 {
                     // Only values fitting in i64 are meaningful to IOKit here.
                     if bytes[..8].iter().any(|&b| b != 0) {
@@ -763,50 +856,54 @@ impl<'a> BinaryParser<'a> {
             }
             0x2 => {
                 let size = 1usize << low;
-                let bytes = self
-                    .data
-                    .get(start + 1..start + 1 + size)
-                    .ok_or(PlistError::Truncated("real"))?;
+                if !matches!(size, 4 | 8) {
+                    return Err(PlistError::Unsupported("real size"));
+                }
+                let body = start.checked_add(1).ok_or(PlistError::Truncated("real"))?;
+                let bytes = self.slice_at(body, size, "real")?;
                 if size == 4 {
                     let bits = read_be(bytes)? as u32;
                     Ok(Value::Real(f32::from_bits(bits) as f64))
-                } else if size == 8 {
-                    Ok(Value::Real(f64::from_bits(read_be(bytes)?)))
                 } else {
-                    Err(PlistError::Unsupported("real size"))
+                    Ok(Value::Real(f64::from_bits(read_be(bytes)?)))
                 }
             }
             0x3 => {
-                // Date: 8-byte big-endian double (seconds since 2001).
-                let bytes = self
-                    .data
-                    .get(start + 1..start + 9)
-                    .ok_or(PlistError::Truncated("date"))?;
+                // Date: only marker 0x33 is defined (8-byte big-endian double,
+                // seconds since 2001).
+                if marker != 0x33 {
+                    return Err(PlistError::Unsupported("date marker"));
+                }
+                let body = start.checked_add(1).ok_or(PlistError::Truncated("date"))?;
+                let bytes = self.slice_at(body, 8, "date")?;
                 let seconds = f64::from_bits(read_be(bytes)?);
                 Ok(Value::Real(seconds))
             }
             0x4 => {
-                let (len, body) = self.read_count(low, start + 1)?;
-                let bytes = self
-                    .data
-                    .get(body..body + len)
-                    .ok_or(PlistError::Truncated("data"))?;
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, body) = self.read_count(low, body_start)?;
+                let bytes = self.slice_at(body, len, "data")?;
                 Ok(Value::Data(bytes.to_vec()))
             }
             0x5 => {
-                let (len, body) = self.read_count(low, start + 1)?;
-                let bytes = self
-                    .data
-                    .get(body..body + len)
-                    .ok_or(PlistError::Truncated("ASCII string"))?;
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, body) = self.read_count(low, body_start)?;
+                let bytes = self.slice_at(body, len, "ASCII string")?;
                 Ok(Value::String(String::from_utf8_lossy(bytes).into_owned()))
             }
             0x6 => {
-                let (len, body) = self.read_count(low, start + 1)?;
-                let bytes = self
-                    .data
-                    .get(body..body + len * 2)
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, body) = self.read_count(low, body_start)?;
+                let byte_len = len
+                    .checked_mul(2)
                     .ok_or(PlistError::Truncated("UTF-16 string"))?;
+                let bytes = self.slice_at(body, byte_len, "UTF-16 string")?;
                 let units: Vec<u16> = bytes
                     .as_chunks::<2>()
                     .0
@@ -818,62 +915,80 @@ impl<'a> BinaryParser<'a> {
             }
             0x7 => {
                 // UTF-8 string (some newer writers).
-                let (len, body) = self.read_count(low, start + 1)?;
-                let bytes = self
-                    .data
-                    .get(body..body + len)
-                    .ok_or(PlistError::Truncated("UTF-8 string"))?;
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, body) = self.read_count(low, body_start)?;
+                let bytes = self.slice_at(body, len, "UTF-8 string")?;
                 let s = std::str::from_utf8(bytes).map_err(|_| PlistError::InvalidUtf8)?;
                 Ok(Value::String(s.to_string()))
             }
             0x8 => {
                 let size = low as usize + 1;
-                let bytes = self
-                    .data
-                    .get(start + 1..start + 1 + size)
-                    .ok_or(PlistError::Truncated("UID"))?;
+                if size > 8 {
+                    return Err(PlistError::Unsupported("UID size"));
+                }
+                let body = start.checked_add(1).ok_or(PlistError::Truncated("UID"))?;
+                let bytes = self.slice_at(body, size, "UID")?;
                 Ok(Value::Integer(read_be(bytes)? as i64))
             }
             0xA | 0xC => {
-                let (len, body) = self.read_count(low, start + 1)?;
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, body) = self.read_count(low, body_start)?;
+                if len > BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("array too large"));
+                }
+                let refs_bytes = len
+                    .checked_mul(self.ref_size)
+                    .ok_or(PlistError::Truncated("array refs"))?;
+                let _ = self.slice_at(body, refs_bytes, "array refs")?;
                 let mut values = Vec::with_capacity(len.min(4096));
                 let mut pos = body;
                 for _ in 0..len {
-                    let ref_index = self.parse_ref(
-                        self.data
-                            .get(pos..pos + self.ref_size)
-                            .ok_or(PlistError::Truncated("array ref"))?,
-                    )?;
-                    pos += self.ref_size;
+                    let ref_bytes = self.slice_at(pos, self.ref_size, "array ref")?;
+                    let ref_index = self.parse_ref(ref_bytes)?;
+                    pos = pos
+                        .checked_add(self.ref_size)
+                        .ok_or(PlistError::Truncated("array refs"))?;
                     values.push(self.parse_object(ref_index)?);
                 }
                 Ok(Value::Array(values))
             }
             0xD => {
-                let (len, mut pos) = self.read_count(low, start + 1)?;
+                let body_start = start
+                    .checked_add(1)
+                    .ok_or(PlistError::Truncated("object"))?;
+                let (len, pos) = self.read_count(low, body_start)?;
+                if len > BINARY_MAX_NODES {
+                    return Err(PlistError::Unsupported("dictionary too large"));
+                }
                 let keys_start = pos;
-                let values_start = keys_start
-                    .checked_add(
-                        len.checked_mul(self.ref_size)
-                            .ok_or(PlistError::Invalid("dict"))?,
-                    )
+                let refs_bytes = len
+                    .checked_mul(self.ref_size)
                     .ok_or(PlistError::Invalid("dict"))?;
+                let values_start = keys_start
+                    .checked_add(refs_bytes)
+                    .ok_or(PlistError::Truncated("dict"))?;
+                let total_bytes = refs_bytes
+                    .checked_mul(2)
+                    .ok_or(PlistError::Truncated("dict"))?;
+                let _ = self.slice_at(keys_start, total_bytes, "dict")?;
                 let mut dict = Dictionary::new();
                 let mut key_pos = keys_start;
                 let mut val_pos = values_start;
                 for _ in 0..len {
-                    let key_ref = self.parse_ref(
-                        self.data
-                            .get(key_pos..key_pos + self.ref_size)
-                            .ok_or(PlistError::Truncated("dict key ref"))?,
-                    )?;
-                    key_pos += self.ref_size;
-                    let val_ref = self.parse_ref(
-                        self.data
-                            .get(val_pos..val_pos + self.ref_size)
-                            .ok_or(PlistError::Truncated("dict value ref"))?,
-                    )?;
-                    val_pos += self.ref_size;
+                    let key_bytes = self.slice_at(key_pos, self.ref_size, "dict key ref")?;
+                    let key_ref = self.parse_ref(key_bytes)?;
+                    key_pos = key_pos
+                        .checked_add(self.ref_size)
+                        .ok_or(PlistError::Truncated("dict key ref"))?;
+                    let val_bytes = self.slice_at(val_pos, self.ref_size, "dict value ref")?;
+                    let val_ref = self.parse_ref(val_bytes)?;
+                    val_pos = val_pos
+                        .checked_add(self.ref_size)
+                        .ok_or(PlistError::Truncated("dict value ref"))?;
                     let key = match self.parse_object(key_ref)? {
                         Value::String(s) => s,
                         _ => return Err(PlistError::Invalid("dictionary key")),
@@ -881,7 +996,6 @@ impl<'a> BinaryParser<'a> {
                     let value = self.parse_object(val_ref)?;
                     dict.insert(key, value);
                 }
-                let _ = &mut pos;
                 Ok(Value::Dictionary(dict))
             }
             _ => Err(PlistError::Unsupported("binary plist marker")),
@@ -1039,5 +1153,459 @@ mod tests {
     fn parse_rejects_bad_input() {
         assert!(parse_binary(b"not a plist").is_err());
         assert!(parse_xml(b"<plist><dict><key>a</key></dict></plist>").is_err());
+    }
+
+    // -----------------------------------------------------------------
+    // Deterministic robustness / fuzz tests
+    // -----------------------------------------------------------------
+
+    fn stress_scale() -> usize {
+        std::env::var("LSE_STRESS_SCALE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn random_bytes(state: &mut u64, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let word = xorshift64(state).to_le_bytes();
+            let take = (len - out.len()).min(8);
+            out.extend_from_slice(&word[..take]);
+        }
+        out
+    }
+
+    fn write_be_at(buf: &mut [u8], start: usize, value: u64, width: usize) {
+        let bytes = value.to_be_bytes();
+        buf[start..start + width].copy_from_slice(&bytes[8 - width..]);
+    }
+
+    fn patch_trailer(buf: &mut [u8], trailer_offset: usize, value: u64, width: usize) {
+        let start = buf.len() - 32 + trailer_offset;
+        write_be_at(buf, start, value, width);
+    }
+
+    /// Builds a syntactically valid bplist wrapper around raw object bytes.
+    fn make_bplist(
+        objects: &[Vec<u8>],
+        top: usize,
+        offset_size: usize,
+        ref_size: usize,
+    ) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"bplist00");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for object in objects {
+            offsets.push(data.len() as u64);
+            data.extend_from_slice(object);
+        }
+        let offset_table_offset = data.len() as u64;
+        for offset in &offsets {
+            let mut bytes = [0u8; 8];
+            bytes[8 - offset_size..].copy_from_slice(&offset.to_be_bytes()[8 - offset_size..]);
+            data.extend_from_slice(&bytes[8 - offset_size..]);
+        }
+        data.extend_from_slice(&[0u8; 6]);
+        data.push(offset_size as u8);
+        data.push(ref_size as u8);
+        data.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+        data.extend_from_slice(&(top as u64).to_be_bytes());
+        data.extend_from_slice(&offset_table_offset.to_be_bytes());
+        data
+    }
+
+    fn int_object_marker(value: u64, width: usize) -> Vec<u8> {
+        let marker = match width {
+            1 => 0x10,
+            2 => 0x11,
+            4 => 0x12,
+            8 => 0x13,
+            _ => panic!("bad width"),
+        };
+        let mut out = vec![marker];
+        let bytes = value.to_be_bytes();
+        out.extend_from_slice(&bytes[8 - width..]);
+        out
+    }
+
+    fn count_object(marker: u8, count: u64) -> Vec<u8> {
+        let mut out = vec![marker | 0x0F];
+        out.extend_from_slice(&int_object_marker(count, 8));
+        out
+    }
+
+    #[test]
+    fn fuzz_pseudo_random_buffers_are_rejected_without_panicking() {
+        let scale = stress_scale();
+        let rounds = 10_000usize * scale;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let started = std::time::Instant::now();
+        let mut accepted = 0usize;
+        for i in 0..rounds {
+            let len = if i % 50 == 0 {
+                (xorshift64(&mut state) as usize) % 4096
+            } else {
+                (xorshift64(&mut state) as usize) % 257
+            };
+            let mut buf = random_bytes(&mut state, len);
+            // Occasionally put a real magic in front so the binary parser gets
+            // past its initial header check with random bytes following.
+            if i % 37 == 0 && buf.len() >= 8 {
+                buf[..8].copy_from_slice(b"bplist00");
+            } else if i % 53 == 0 && buf.len() >= 7 {
+                buf[..7].copy_from_slice(b"<plist>");
+            }
+            let result = parse(&buf);
+            if result.is_ok() {
+                accepted += 1;
+            }
+            // Exercise both codecs directly as well; invalid UTF-8 must fail
+            // cleanly and the binary parser must reject arbitrary headers.
+            let _ = parse_xml(&buf);
+            let _ = parse_binary(&buf);
+        }
+        assert_eq!(
+            accepted, 0,
+            "random fuzz buffers unexpectedly parsed as valid plists"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10 * scale as u64),
+            "random fuzz pass took too long"
+        );
+    }
+
+    #[test]
+    fn fuzz_mutations_truncations_and_duplications() {
+        let value = sample();
+        let xml = to_xml(&value);
+        let xml_bytes = xml.as_bytes();
+        let bin = to_binary(&value);
+        let started = std::time::Instant::now();
+
+        // Truncation at every byte boundary. Every proper binary prefix has no
+        // complete trailer; every XML prefix before the final newline lacks a
+        // complete document.
+        for len in 0..bin.len() {
+            assert!(
+                parse_binary(&bin[..len]).is_err(),
+                "truncated binary plist at {len} unexpectedly parsed"
+            );
+        }
+        assert!(parse_binary(&bin).is_ok());
+        for len in 0..xml_bytes.len() - 1 {
+            assert!(
+                parse_xml(&xml_bytes[..len]).is_err(),
+                "truncated XML plist at {len} unexpectedly parsed"
+            );
+        }
+        assert!(parse_xml(&xml_bytes[..xml_bytes.len() - 1]).is_ok());
+
+        // Single-byte flips at every offset. Some flips in string content stay
+        // valid, so only panic-freedom and bounded runtime are asserted here.
+        let masks = [0x01u8, 0x80, 0xff];
+        for idx in 0..bin.len() {
+            for mask in masks {
+                let mut mutated = bin.clone();
+                mutated[idx] ^= mask;
+                let _ = parse_binary(&mutated);
+                let _ = parse(&mutated);
+            }
+        }
+        for idx in 0..xml_bytes.len() {
+            for mask in [0x01u8, 0x80] {
+                let mut mutated = xml_bytes.to_vec();
+                mutated[idx] ^= mask;
+                let _ = parse_xml(&mutated);
+                let _ = parse(&mutated);
+            }
+        }
+
+        // Structural flips that must be rejected.
+        let mut bad_magic = bin.clone();
+        bad_magic[0] ^= 0x01;
+        assert!(parse_binary(&bad_magic).is_err());
+        let mut bad_plist = xml_bytes.to_vec();
+        bad_plist[0] = b' ';
+        assert!(parse_xml(&bad_plist).is_err());
+        for bad in [
+            xml.replace("</plist>", ""),
+            xml.replace("</dict>", "</array>"),
+            xml.replace("<string>", "<strin>"),
+            format!("{xml}<extra/>"),
+            xml.replace(">A-B-C<", ">A-B-C"),
+        ] {
+            assert!(
+                parse_xml(bad.as_bytes()).is_err(),
+                "expected malformed XML to fail: {bad:?}"
+            );
+        }
+
+        // Duplicating spans at many positions must never panic (usually it
+        // corrupts the trailer/lengths and is rejected).
+        let mut err_count = 0usize;
+        for &(start, span_len) in &[
+            (0usize, 8usize),
+            (8usize, bin.len().saturating_sub(8) / 2),
+            (bin.len() / 2, bin.len() / 4),
+        ] {
+            if span_len == 0 || start + span_len > bin.len() {
+                continue;
+            }
+            for dest in [0, 1, 8, bin.len() / 2, bin.len()] {
+                if dest > bin.len() {
+                    continue;
+                }
+                let mut duplicated = bin.clone();
+                let span = bin[start..start + span_len].to_vec();
+                duplicated.splice(dest..dest, span);
+                if parse_binary(&duplicated).is_err() {
+                    err_count += 1;
+                }
+            }
+        }
+        assert!(err_count > 0, "duplicated binary spans should be rejected");
+        for (start, span_len) in [(0usize, 20usize), (xml_bytes.len() / 2, 40usize)] {
+            if start + span_len > xml_bytes.len() {
+                continue;
+            }
+            for dest in [0, 10, xml_bytes.len() / 2, xml_bytes.len()] {
+                let mut duplicated = xml_bytes.to_vec();
+                let span = xml_bytes[start..start + span_len].to_vec();
+                duplicated.splice(dest..dest, span);
+                let _ = parse_xml(&duplicated);
+            }
+        }
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "mutation pass took too long"
+        );
+    }
+
+    #[test]
+    fn fuzz_absurd_lengths_counts_offsets_and_integer_edges() {
+        let base = to_binary(&Value::String("x".into()));
+
+        // Trailer fields: huge object count, top object, offset table offset.
+        for (trailer_offset, width, value) in [
+            (8usize, 8usize, u64::MAX), // num_objects
+            (16, 8, u64::MAX),          // top_object
+            (16, 8, 10_000),            // top_object >= num_objects
+            (24, 8, u64::MAX),          // offset_table_offset
+            (24, 8, base.len() as u64), // offset table starts at EOF
+        ] {
+            let mut mutated = base.clone();
+            patch_trailer(&mut mutated, trailer_offset, value, width);
+            assert!(
+                parse_binary(&mutated).is_err(),
+                "absurd trailer offset {trailer_offset} must fail"
+            );
+        }
+        for bad_size in [0u8, 9, 255] {
+            let mut mutated = base.clone();
+            let offset_pos = mutated.len() - 32 + 6;
+            mutated[offset_pos] = bad_size;
+            assert!(parse_binary(&mutated).is_err());
+            let mut mutated = base.clone();
+            let ref_pos = mutated.len() - 32 + 7;
+            mutated[ref_pos] = bad_size;
+            assert!(parse_binary(&mutated).is_err());
+        }
+
+        // Out-of-range object offsets in the offset table.
+        let offset_table = {
+            let trailer = &base[base.len() - 32..];
+            u64::from_be_bytes(trailer[24..32].try_into().unwrap()) as usize
+        };
+        let mut bad_offset = base.clone();
+        bad_offset[offset_table] = 0xff;
+        assert!(parse_binary(&bad_offset).is_err());
+
+        // Raw object markers with absurd counts/lengths.
+        let huge_counts = [
+            count_object(0x40, u64::MAX),   // data, len=u64::MAX
+            count_object(0x50, u64::MAX),   // ASCII string
+            count_object(0x60, u64::MAX),   // UTF-16 string (len*2 overflow)
+            count_object(0x70, u64::MAX),   // UTF-8 string
+            count_object(0xA0, u64::MAX),   // array
+            count_object(0xD0, u64::MAX),   // dict
+            count_object(0xA0, 1u64 << 40), // array beyond node limit
+            count_object(0xD0, 1u64 << 40), // dict beyond node limit
+        ];
+        for (index, object) in huge_counts.into_iter().enumerate() {
+            let mut copy = object.clone();
+            let plist = make_bplist(&[copy.clone()], 0, 1, 1);
+            assert!(
+                parse_binary(&plist).is_err(),
+                "huge object count case {index} must fail"
+            );
+            // Also ensure 16-byte integer markers inside counts fail cleanly.
+            copy.truncate(1);
+            copy.push(0x14);
+            copy.extend_from_slice(&[0u8; 16]);
+            let plist = make_bplist(&[copy], 0, 1, 1);
+            assert!(parse_binary(&plist).is_err());
+        }
+
+        // Bad integer/real/string markers and one-byte truncated objects.
+        let bad_objects: Vec<Vec<u8>> = vec![
+            vec![0x1F],       // integer with 32 KiB payload marker
+            vec![0x27],       // real with 128-byte payload marker
+            vec![0x2F],       // real with huge payload marker
+            vec![0x3F],       // date marker with odd nibble (still 8 bytes expected)
+            vec![0x90],       // UID with 1 byte missing
+            vec![0x51],       // ASCII string claiming 1 byte, none present
+            vec![0x4F, 0x10], // data count marker without count byte
+            vec![0xD1],       // dict claiming one pair, no refs
+            vec![0xA1],       // array claiming one ref, no ref
+            vec![0xA1, 0x09], // array ref to nonexistent object index
+        ];
+        for (index, object) in bad_objects.into_iter().enumerate() {
+            let plist = make_bplist(std::slice::from_ref(&object), 0, 1, 1);
+            assert!(
+                parse_binary(&plist).is_err(),
+                "bad object {index} {object:02x?} unexpectedly parsed"
+            );
+        }
+
+        // Huge offset table / object counts in the trailer with a short buffer.
+        let tiny = b"bplist00";
+        assert!(parse_binary(tiny).is_err());
+        let mut short = vec![0u8; 40];
+        short[..8].copy_from_slice(b"bplist00");
+        assert!(parse_binary(&short).is_err());
+    }
+
+    #[test]
+    fn fuzz_nesting_and_dag_amplification_are_bounded() {
+        let started = std::time::Instant::now();
+
+        // Deep XML arrays and dictionaries must hit the XML depth limit.
+        let mut xml_arrays = String::from("<plist version=\"1.0\">");
+        for _ in 0..500 {
+            xml_arrays.push_str("<array>");
+        }
+        xml_arrays.push_str("<string>x</string>");
+        for _ in 0..500 {
+            xml_arrays.push_str("</array>");
+        }
+        xml_arrays.push_str("</plist>");
+        assert!(parse_xml(xml_arrays.as_bytes()).is_err());
+
+        let mut xml_dicts = String::from("<plist version=\"1.0\">");
+        for _ in 0..300 {
+            xml_dicts.push_str("<dict><key>k</key>");
+        }
+        xml_dicts.push_str("<true/>");
+        for _ in 0..300 {
+            xml_dicts.push_str("</dict>");
+        }
+        xml_dicts.push_str("</plist>");
+        assert!(parse_xml(xml_dicts.as_bytes()).is_err());
+
+        // Deep binary array chain (objects 0..depth-1 each reference the next).
+        let depth = 600usize;
+        let mut objects = Vec::with_capacity(depth);
+        for i in 0..depth {
+            if i + 1 == depth {
+                objects.push(vec![0x09]); // true
+            } else {
+                objects.push(vec![0xA1, (i + 1) as u8]);
+            }
+        }
+        let deep = make_bplist(&objects, 0, 2, 1);
+        assert!(parse_binary(&deep).is_err());
+
+        // Binary reference DAG: each level branches 100 ways into the next;
+        // without a node budget this would expand 100^5 times.
+        let mut dag_objects: Vec<Vec<u8>> = Vec::new();
+        for level in 0..5usize {
+            let mut object = vec![0xAF];
+            object.extend_from_slice(&int_object_marker(100, 1));
+            for _ in 0..100 {
+                object.push((level + 1) as u8);
+            }
+            dag_objects.push(object);
+        }
+        dag_objects.push(vec![0x09]);
+        let dag = make_bplist(&dag_objects, 0, 2, 1);
+        assert!(dag.len() < 2048);
+        assert!(parse_binary(&dag).is_err());
+
+        // Binary dictionary DAG too: 4 levels, 30 keys and 30 branching
+        // values each. The last level references a tiny string/true pair.
+        let mut dict_objects: Vec<Vec<u8>> = Vec::new();
+        for level in 0..4usize {
+            let mut object = vec![0xDF];
+            object.extend_from_slice(&int_object_marker(30, 1));
+            let next_dict = if level + 1 < 4 { (level + 1) as u8 } else { 4 };
+            object.extend(std::iter::repeat_n(4u8, 30)); // key object 4 = "k"
+            object.extend(std::iter::repeat_n(next_dict, 30)); // next dict / true
+            dict_objects.push(object);
+        }
+        dict_objects.push(vec![0x51, b'k']);
+        dict_objects.push(vec![0x09]);
+        let dict_tree = make_bplist(&dict_objects, 0, 2, 1);
+        assert!(parse_binary(&dict_tree).is_err());
+
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "nesting/DAG robustness test took too long"
+        );
+    }
+
+    #[test]
+    fn parser_handles_random_bytes_in_every_prefix_class() {
+        // Targeted malformed inputs that historically trigger unchecked
+        // arithmetic, huge preallocations or recursion issues.
+        let cases: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"bplist00".to_vec(),
+            b"bplist00\x00".to_vec(),
+            b"bplist00".iter().copied().chain([0u8; 100]).collect(),
+            b"<plist".to_vec(),
+            b"<plist></plist>".to_vec(),
+            b"<plist><array>".to_vec(),
+            b"<plist><dict><key>a</key></dict></plist>".to_vec(),
+            b"<plist><dict><key>a</key><string>x</string></dict></plist>garbage".to_vec(),
+            b"<plist><integer>not-an-int</integer></plist>".to_vec(),
+            b"<plist><real>NaN-not</real></plist>".to_vec(),
+            b"<plist><data>!!!!</data></plist>".to_vec(),
+            b"<plist><string>&#x110000;</string></plist>".to_vec(),
+            b"<plist><string>&amp;&amp;&amp;</string></plist>".to_vec(),
+            b"<plist><true/></plist>".to_vec(),
+        ];
+        let expected = [
+            false, false, false, false, false, false, false, false, false, false, false, false,
+            false, true, true,
+        ];
+        assert_eq!(cases.len(), expected.len());
+        for (index, (case, should_parse)) in cases.iter().zip(expected).enumerate() {
+            let result = parse(case);
+            assert_eq!(
+                result.is_ok(),
+                should_parse,
+                "case {index} {case:02x?} returned {result:?}"
+            );
+        }
+        // Invalid UTF-8 must be rejected by the XML parser, not panic.
+        assert!(parse_xml(&[0xff, 0xfe, 0xfd]).is_err());
+        // Binary parser must reject arbitrary short/noisy buffers.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for len in 0..64usize {
+            let buf = random_bytes(&mut state, len);
+            assert!(parse_binary(&buf).is_err());
+        }
     }
 }
