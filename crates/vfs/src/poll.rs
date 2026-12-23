@@ -126,6 +126,30 @@ impl Vfs {
                 writable: false,
                 ..base
             }),
+            Kind::Virtual(data) => {
+                let size = data.len() as i64;
+                let remaining = (size - of.offset).max(0);
+                Ok(FdPoll {
+                    kind: FdPollKind::File,
+                    readable: can_read,
+                    writable: false,
+                    read_bytes: if can_read { remaining } else { 0 },
+                    write_bytes: 0,
+                    read_eof: can_read && remaining == 0,
+                    size,
+                    ..base
+                })
+            }
+            Kind::Stdio(slot) => Ok(FdPoll {
+                kind: FdPollKind::Device,
+                readable: can_read && *slot == 0,
+                writable: can_write && *slot != 0,
+                read_bytes: if can_read && *slot == 0 { 1 } else { 0 },
+                write_bytes: if can_write && *slot != 0 { 1 } else { 0 },
+                read_eof: false,
+                write_eof: false,
+                ..base
+            }),
             Kind::Dev(dev) => {
                 let infinite = *dev != DevKind::Null;
                 let read_bytes = if can_read && infinite { 1 } else { 0 };

@@ -103,6 +103,10 @@ pub(crate) const KERN_MIB_ASP_WILLSHUTDOWN: i32 = 1038;
 pub(crate) const KERN_MIB_AMFI_ALLOW_ONLY_PLATFORM: i32 = 1039;
 pub(crate) const KERN_MIB_SANDCASTLE_ENABLED: i32 = 1040;
 pub(crate) const KERN_MIB_SHARED_REGION_PIVOT: i32 = 1041;
+pub(crate) const KERN_MIB_SINGLEUSER: i32 = 1042;
+pub(crate) const KERN_MIB_EXCLAVES_STATUS: i32 = 1043;
+pub(crate) const KERN_MIB_EXCLAVES_BOOT_STAGE: i32 = 1044;
+pub(crate) const KERN_MIB_EXCLAVES_RELAXED_REQUIREMENTS: i32 = 1045;
 pub(crate) const KERN_MIB_SYSV_BASE: i32 = 1200;
 
 const KERN_ARGMAX: i32 = 8;
@@ -144,6 +148,8 @@ const HW_MIB_PAGESIZE32: i32 = 1011;
 const HW_MIB_FLOATINGPOINT: i32 = 1012;
 const HW_MIB_OSENVIRONMENT: i32 = 1013;
 const HW_MIB_MEMPATH: i32 = 1014;
+/// Device-tree `jetsam-properties-product-type` fallback (VirtualMac2,1).
+const HW_MIB_JETSAM_PRODUCT_TYPE: i32 = 1015;
 const HW_MIB_NPERFLEVELS: i32 = 1299;
 const HW_MIB_OPTIONAL_ARM_FEAT: i32 = 1100;
 const HW_MIB_OPTIONAL_ARMV8: i32 = 1200;
@@ -391,7 +397,24 @@ const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
         "vm.shared_region_pivot",
         &[CTL_KERN, KERN_MIB_SHARED_REGION_PIVOT],
     ),
+    ("kern.singleuser", &[CTL_KERN, KERN_MIB_SINGLEUSER]),
+    (
+        "kern.exclaves_status",
+        &[CTL_KERN, KERN_MIB_EXCLAVES_STATUS],
+    ),
+    (
+        "kern.exclaves_boot_stage",
+        &[CTL_KERN, KERN_MIB_EXCLAVES_BOOT_STAGE],
+    ),
+    (
+        "kern.exclaves_relaxed_requirements",
+        &[CTL_KERN, KERN_MIB_EXCLAVES_RELAXED_REQUIREMENTS],
+    ),
     ("hw.osenvironment", &[CTL_HW, HW_MIB_OSENVIRONMENT]),
+    (
+        "hw.jetsam_properties_product_type",
+        &[CTL_HW, HW_MIB_JETSAM_PRODUCT_TYPE],
+    ),
     ("hw.mempath", &[CTL_HW, HW_MIB_MEMPATH]),
     // kern.sysv.* (System V IPC limits; synthetic OID_AUTO ids)
     (
@@ -1170,6 +1193,10 @@ impl Kernel {
                     .unwrap_or(""),
             ),
             [CTL_KERN, KERN_MIB_SYSCALL_REJECTION_MASKS] => vec![0u8; 128],
+            [CTL_KERN, KERN_MIB_SINGLEUSER] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_EXCLAVES_STATUS] => sysctl_i32(0xFF),
+            [CTL_KERN, KERN_MIB_EXCLAVES_BOOT_STAGE] => sysctl_i32(-1),
+            [CTL_KERN, KERN_MIB_EXCLAVES_RELAXED_REQUIREMENTS] => sysctl_u64(0),
             [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE] => sysctl_i32(0),
             [CTL_KERN, KERN_MIB_AMFI_DEVELOPER_MODE]
             | [CTL_KERN, KERN_MIB_AMFI_UNSIGNED_POLICY]
@@ -1239,6 +1266,7 @@ impl Kernel {
             | [CTL_HW, HW_MIB_FLOATINGPOINT] => sysctl_i32(1),
             [CTL_HW, HW_MIB_EPHEMERAL_STORAGE] => sysctl_i32(0),
             [CTL_HW, HW_MIB_OSENVIRONMENT] => sysctl_string(""),
+            [CTL_HW, HW_MIB_JETSAM_PRODUCT_TYPE] => sysctl_string("VirtualMac2,1"),
             [CTL_HW, HW_MIB_MEMPATH] => match &self.identity.sysctl.mempath {
                 Some(path) => sysctl_string(path),
                 None => return Err(EIO),

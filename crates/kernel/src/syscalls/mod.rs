@@ -33,6 +33,7 @@ pub mod fsctl;
 pub mod fsmeta;
 pub mod fsutil;
 pub mod ipc;
+pub mod iopolicy;
 pub mod pgroup;
 pub mod mach;
 pub mod policy;

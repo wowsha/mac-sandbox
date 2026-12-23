@@ -55,7 +55,7 @@ struct CreateLookup {
 }
 
 impl Vfs {
-    fn kind_of_resolved(r: &Resolved) -> ObjKind {
+    fn kind_of_resolved(&self, r: &Resolved) -> ObjKind {
         match r {
             Resolved::Host { kind, .. } => match kind {
                 HostKind::File => ObjKind::File,
@@ -64,7 +64,20 @@ impl Vfs {
                 HostKind::Other => ObjKind::Other,
             },
             Resolved::Dev { .. } => ObjKind::Dev,
-            Resolved::DevDir { .. } => ObjKind::DevDir,
+            Resolved::DevDir { .. } | Resolved::DevFdDir { .. } => ObjKind::DevDir,
+            Resolved::DevFd { fd, .. } => {
+                if *fd < 3 {
+                    ObjKind::Dev
+                } else {
+                    match self.fd_kind(*fd) {
+                        Ok(FdKind::Dir) => ObjKind::Dir,
+                        Ok(FdKind::File | FdKind::Pipe) => ObjKind::File,
+                        Ok(FdKind::Dev) | Err(_) => ObjKind::Dev,
+                    }
+                }
+            }
+            Resolved::DevSymlink { .. } => ObjKind::Symlink,
+            Resolved::VirtualFile { .. } => ObjKind::File,
             Resolved::VirtualDir { .. } => ObjKind::Dir,
             Resolved::Socket { .. } => ObjKind::Other,
         }
@@ -89,7 +102,7 @@ impl Vfs {
         let base = self.base_from_dirfd(dirfd, path)?;
         let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
         Ok(PathObject {
-            kind: Self::kind_of_resolved(&resolved),
+            kind: self.kind_of_resolved(&resolved),
             guest_path: crate::resolved_guest(&resolved).to_string(),
         })
     }
@@ -99,11 +112,10 @@ impl Vfs {
         let file = self.file_of(fd)?;
         let of = file.borrow();
         Ok(match &of.kind {
-            crate::Kind::File(_) => FdKind::File,
+            crate::Kind::File(_) | crate::Kind::Virtual(_) => FdKind::File,
             crate::Kind::Dir(_) => FdKind::Dir,
-            crate::Kind::Dev(_) => FdKind::Dev,
+            crate::Kind::Dev(_) | crate::Kind::Stdio(_) | crate::Kind::Socket(_) => FdKind::Dev,
             crate::Kind::Pipe { .. } => FdKind::Pipe,
-            crate::Kind::Socket(_) => FdKind::Dev,
             crate::Kind::Shm { .. } => FdKind::File,
         })
     }
@@ -157,7 +169,8 @@ impl Vfs {
                 kind: HostKind::Dir,
                 ..
             } => (guest, false, Some(host)),
-            Resolved::DevDir { guest } => (guest, true, None),
+            Resolved::DevDir { guest } | Resolved::DevFdDir { guest } => (guest, true, None),
+            Resolved::VirtualDir { guest } => (guest, false, None),
             _ => return Err(err(ENOTDIR)),
         };
         let mut existing = None;
@@ -188,7 +201,9 @@ impl Vfs {
                     }
                 }
             }
-        } else if let Some(dev) = crate::DevKind::from_name(&leaf) {
+        } else if parent_is_dev
+            && let Some(dev) = crate::DevKind::from_name(&leaf)
+        {
             let _ = dev;
             existing = Some((ObjKind::Dev, crate::join_guest(&parent_guest, &leaf)));
         }
@@ -267,7 +282,7 @@ impl Vfs {
         }
         let from_base = self.base_from_dirfd(fromfd, from)?;
         let src = self.resolve(&from_base, from, false, no_follow_any)?;
-        let src_kind = Self::kind_of_resolved(&src);
+        let src_kind = self.kind_of_resolved(&src);
         let src_overlay = matches!(src, Resolved::Host { overlay: true, .. });
         let src_guest = crate::resolved_guest(&src).to_string();
 
@@ -293,7 +308,7 @@ impl Vfs {
             if flags & RENAME_EXCL != 0 {
                 return Err(err(EEXIST));
             }
-            let dst_kind = Self::kind_of_resolved(dst);
+            let dst_kind = self.kind_of_resolved(dst);
             let dst_overlay = matches!(dst, Resolved::Host { overlay: true, .. });
             let dst_guest = crate::resolved_guest(dst).to_string();
             // Cross-mount rename.
@@ -367,7 +382,7 @@ impl Vfs {
         }
         let old_base = self.base_from_dirfd(oldfd, old)?;
         let src = self.resolve(&old_base, old, follow_source, no_follow_any)?;
-        let src_kind = Self::kind_of_resolved(&src);
+        let src_kind = self.kind_of_resolved(&src);
         let src_overlay = matches!(src, Resolved::Host { overlay: true, .. });
         let src_guest = crate::resolved_guest(&src).to_string();
         if src_kind.is_dir() {
@@ -470,7 +485,7 @@ impl Vfs {
         }
         let base = self.base_from_dirfd(dirfd, path)?;
         let target = self.resolve(&base, path, false, no_follow_any)?;
-        let kind = Self::kind_of_resolved(&target);
+        let kind = self.kind_of_resolved(&target);
         let target_overlay = matches!(target, Resolved::Host { overlay: true, .. });
         let guest = crate::resolved_guest(&target).to_string();
         if Self::is_mount_root(&guest) {
@@ -505,7 +520,7 @@ impl Vfs {
         }
         let base = self.base_from_dirfd(dirfd, path)?;
         let target = self.resolve(&base, path, false, false)?;
-        let kind = Self::kind_of_resolved(&target);
+        let kind = self.kind_of_resolved(&target);
         let target_overlay = matches!(target, Resolved::Host { overlay: true, .. });
         let guest = crate::resolved_guest(&target).to_string();
         if Self::is_mount_root(&guest) {
@@ -537,7 +552,7 @@ impl Vfs {
         }
         let base = Self::split_guest(&self.cwd);
         let target = self.resolve(&base, path, true, false)?;
-        match Self::kind_of_resolved(&target) {
+        match self.kind_of_resolved(&target) {
             ObjKind::Dir | ObjKind::DevDir => Err(err(EISDIR)),
             ObjKind::Dev => Err(err(EINVAL)),
             _ => {

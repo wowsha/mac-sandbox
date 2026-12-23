@@ -2440,7 +2440,6 @@ fn unimplemented_calls_are_counted_with_stable_names() {
         (6, "close"),
         (54, "ioctl"),
         (51, "acct"),
-        (550, "map_with_linking_np"),
     ] {
         let (_, state) = call_bsd(&mut kernel, num, &[]);
         assert_err(&state, ENOSYS);
@@ -2469,10 +2468,15 @@ fn unimplemented_calls_are_counted_with_stable_names() {
         assert_eq!(kernel.unimplemented_syscalls().get(name), Some(&1));
     }
 
+    // map_with_linking_np now fails cleanly with EINVAL (no ENOSYS count).
+    let (_, state) = call_bsd(&mut kernel, SYS_MAP_WITH_LINKING_NP, &[]);
+    assert_err(&state, EINVAL);
+    assert!(!kernel.unimplemented_syscalls().contains_key("map_with_linking_np"));
+
     let report = kernel.format_unimplemented_report();
     assert!(report.contains("open: 1\n"));
     assert!(report.contains("bsd#999: 2\n"));
-    assert!(kernel.unimplemented_total() >= 9);
+    assert!(kernel.unimplemented_total() >= 8);
 }
 
 // ---------------------------------------------------------------------------

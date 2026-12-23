@@ -1021,10 +1021,21 @@ fn synthetic_devices() {
     let de = vfs.getdirentries64(devdir, &mut buf).unwrap();
     let entries = parse_dirents(&buf[..de.bytes]);
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec![".", "..", "console", "full", "null", "random", "tty", "urandom", "zero"]);
+    assert_eq!(
+        names,
+        vec![
+            ".", "..", "console", "fd", "full", "null", "random", "stderr", "stdin", "stdout",
+            "tty", "urandom", "zero"
+        ]
+    );
     for e in &entries {
         if e.name != "." && e.name != ".." {
-            assert_eq!(e.dtype, DT_CHR);
+            let expected_dtype = match e.name.as_str() {
+                "fd" => DT_DIR,
+                "stdin" | "stdout" | "stderr" => DT_LNK,
+                _ => DT_CHR,
+            };
+            assert_eq!(e.dtype, expected_dtype, "dtype for {}", e.name);
             assert_eq!(e.ino, inode_of(&format!("/dev/{}", e.name)));
         }
     }

@@ -196,9 +196,10 @@ impl Kernel {
             MACH_MSG_OVERWRITE_TRAP => self.mach_msg_overwrite_trap(state),
             MACH_MSG2_TRAP => self.mach_msg2_trap(state),
 
-            // -- vouchers --
+            // -- vouchers / exclaves --
             MACH_HOST_CREATE_VOUCHER => self.host_create_mach_voucher_trap(state),
             MACH_VOUCHER_EXTRACT_ATTR_RECIPE => self.mach_voucher_extract_attr_recipe_trap(state),
+            MACH_EXCLAVES_CTL => self.handle_mach_exclaves_ctl(state),
 
             // -- activity id / task queries --
             MACH_GENERATE_ACTIVITY_ID => self.mach_generate_activity_id(state),
@@ -525,6 +526,14 @@ impl Kernel {
             KERN_INVALID_ADDRESS
         };
         return_mach(state, kr);
+    }
+
+    /// `_exclaves_ctl_trap` (-88): the exclaves L4 proxy trap. XNU built
+    /// without `CONFIG_EXCLAVES` returns `KERN_NOT_SUPPORTED` immediately,
+    /// without inspecting the arguments; libsystem_trace and libxpc treat that
+    /// as "exclaves unavailable" and use their in-process fallback paths.
+    fn handle_mach_exclaves_ctl(&mut self, state: &mut GuestState) {
+        return_mach(state, KERN_NOT_SUPPORTED);
     }
 
     // -- misc traps ----------------------------------------------------------

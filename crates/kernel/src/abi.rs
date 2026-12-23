@@ -182,6 +182,7 @@ pub const SYS_BSDTHREAD_TERMINATE: u16 = 361;
 pub const SYS_WORKQ_OPEN: u16 = 367;
 pub const SYS_WORKQ_KERNRETURN: u16 = 368;
 pub const SYS_GETENTROPY: u16 = 500;
+pub const SYS_IOPOLICYSYS: u16 = 322;
 pub const SYS_TERMINATE_WITH_PAYLOAD: u16 = 520;
 pub const SYS_ABORT_WITH_PAYLOAD: u16 = 521;
 pub const SYS_OS_FAULT_WITH_PAYLOAD: u16 = 529;
@@ -370,6 +371,7 @@ pub const MACH_THREAD_SWITCH: u32 = 61;
 pub const MACH_CLOCK_SLEEP_TRAP: u32 = 62;
 pub const MACH_HOST_CREATE_VOUCHER: u32 = 70;
 pub const MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
+pub const MACH_EXCLAVES_CTL: u32 = 88;
 /// Notification message id for a dead send/send-once right.
 pub const MACH_NOTIFY_DEAD_NAME: i32 = 0x48;
 

@@ -414,6 +414,10 @@ impl Kernel {
                 self.sys_setpriority(state);
                 SyscallOutcome::Continue
             }
+            SYS_GETLOGIN => {
+                self.sys_getlogin(state);
+                SyscallOutcome::Continue
+            }
             SYS_SETLOGIN => {
                 self.sys_setlogin(state);
                 SyscallOutcome::Continue
@@ -987,6 +991,14 @@ impl Kernel {
             }
             eabi::SYS_PROCESS_POLICY => {
                 self.sys_process_policy(state);
+                SyscallOutcome::Continue
+            }
+            SYS_IOPOLICYSYS => {
+                self.sys_iopolicysys(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MAP_WITH_LINKING_NP => {
+                self.sys_map_with_linking_np(state);
                 SyscallOutcome::Continue
             }
 

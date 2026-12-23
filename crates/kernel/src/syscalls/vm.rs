@@ -347,6 +347,25 @@ impl Kernel {
         return_value(state, 0);
     }
 
+    /// `map_with_linking_np(550)`: `(const mwl_region *regions,
+    /// uint32_t region_count, const mwl_info_hdr *link_info,
+    /// uint32_t link_info_size)`.
+    ///
+    /// dyld uses XNU's private linking pager to map shared-cache subcaches
+    /// whose fixups are applied at page-in. This sandbox pre-maps the cache
+    /// without the pager, and dyld has a built-in in-process fallback that
+    /// triggers on any error (`__map_with_linking_np(...) failed, falling
+    /// back to linking in-process`). XNU's own invalid/unsupported pager
+    /// paths return `EINVAL` through the BSD syscall wrapper, so report that
+    /// deterministic error instead of `ENOSYS`/unimplemented accounting.
+    pub(crate) fn sys_map_with_linking_np(&mut self, state: &mut GuestState) {
+        let _regions = state.x[0];
+        let _region_count = state.x[1];
+        let _link_info = state.x[2];
+        let _link_info_size = state.x[3];
+        return_error(state, EINVAL);
+    }
+
     // -- Mach VM traps -------------------------------------------------------
 
     /// `_kernelrpc_mach_vm_allocate_trap` (-10): `(target_task, address*,

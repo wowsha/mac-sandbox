@@ -200,6 +200,10 @@ impl Vfs {
             Resolved::Host { guest, .. }
             | Resolved::Dev { guest, .. }
             | Resolved::DevDir { guest }
+            | Resolved::DevFdDir { guest }
+            | Resolved::DevFd { guest, .. }
+            | Resolved::DevSymlink { guest, .. }
+            | Resolved::VirtualFile { guest, .. }
             | Resolved::VirtualDir { guest }
             | Resolved::Socket { guest } => guest.as_str(),
         };

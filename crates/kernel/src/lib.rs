@@ -72,9 +72,13 @@ mod tests_threads;
 #[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]
+mod tests_launchdpolish;
+#[cfg(test)]
 mod tests_launchdprobe;
 #[cfg(test)]
 mod tests_waits;
+#[cfg(test)]
+mod tests_launchd_stubs;
 #[cfg(test)]
 mod tests_datafs;
 #[cfg(test)]
@@ -216,6 +220,8 @@ pub struct Kernel {
     pub threads: ThreadTable,
     /// Per-task workqueue engine state (libdispatch).
     pub workqueue: Workqueue,
+    /// Per-process/thread I/O policies set via `iopolicysys(322)`.
+    pub(crate) iopolicy: crate::syscalls::iopolicy::IoPolicyState,
     /// Signal actions, blocked mask, pending bits, alternate stack.
     pub signals: SignalState,
     /// Synthetic Mach port names handed out to the guest.
@@ -329,6 +335,7 @@ impl Kernel {
             thread: ThreadState::default(),
             threads: ThreadTable::new(1000),
             workqueue: Workqueue::new(),
+            iopolicy: crate::syscalls::iopolicy::IoPolicyState::default(),
             signals: SignalState::default(),
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),

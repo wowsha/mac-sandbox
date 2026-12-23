@@ -73,8 +73,8 @@ impl Vfs {
         let of = file.borrow();
         match &of.kind {
             Kind::Pipe { .. } | Kind::Socket(_) => Err(err(EINVAL)),
-            Kind::Dev(_) => Err(err(EPERM)),
-            Kind::File(_) | Kind::Dir(_) | Kind::Shm { .. } => Ok(()),
+            Kind::Dev(_) | Kind::Stdio(_) => Err(err(EPERM)),
+            Kind::File(_) | Kind::Dir(_) | Kind::Virtual(_) | Kind::Shm { .. } => Ok(()),
         }
     }
 

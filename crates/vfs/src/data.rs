@@ -1196,7 +1196,9 @@ impl Vfs {
                 };
                 Ok((of.guest_path.clone(), kind))
             }
-            crate::Kind::Dev(_) => Err(err(EROFS)),
+            crate::Kind::Dev(_) | crate::Kind::Stdio(_) | crate::Kind::Virtual(_) => {
+                Err(err(EROFS))
+            }
             crate::Kind::Pipe { .. } => Err(err(EINVAL)),
             crate::Kind::Socket(_) => Err(err(EINVAL)),
             crate::Kind::Shm { .. } => Err(err(EROFS)),

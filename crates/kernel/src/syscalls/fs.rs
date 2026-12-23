@@ -102,6 +102,55 @@ impl Kernel {
         }
     }
 
+    /// Resolves `path` relative to `dirfd` and, when it names a redirected
+    /// console slot via `/dev/fd/<0..2>` (or its `/dev/std*` alias), returns
+    /// `(slot, hidden_vfs_descriptor)` so the caller can operate on the real
+    /// backing descriptor.
+    fn redirected_dev_fd_at(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Option<(i32, i32)> {
+        let vfs = self.vfs.as_ref()?;
+        match vfs.dev_fd_target_at(dirfd, path, follow_final, no_follow_any) {
+            Ok(Some(slot)) if (0..3).contains(&slot) => self.stdio_redirect[slot as usize]
+                .map(|backing| (slot, backing)),
+            _ => None,
+        }
+    }
+
+    /// Opens a redirected console slot's `/dev/fd/<slot>` path by duplicating
+    /// its hidden VFS descriptor with `open_dev_fd` access/flag semantics.
+    fn open_redirected_dev_fd(
+        &mut self,
+        state: &mut GuestState,
+        dirfd: i32,
+        path: &str,
+        flags: i32,
+    ) -> bool {
+        let follow_final = flags & vabi::O_NOFOLLOW == 0;
+        let no_follow_any = flags & vabi::O_NOFOLLOW_ANY != 0;
+        let Some((slot, backing)) =
+            self.redirected_dev_fd_at(dirfd, path, follow_final, no_follow_any)
+        else {
+            return false;
+        };
+        let result = match self.vfs.as_mut() {
+            Some(vfs) => vfs.open_dev_fd(backing, flags),
+            None => Err(VfsError::new(EBADF)),
+        };
+        match result {
+            Ok(fd) => {
+                self.signals.copy_fd_flags(slot, fd);
+                return_value(state, fd as u64);
+            }
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
+        true
+    }
+
     // -- guest memory helpers ----------------------------------------------
 
     /// Reads a NUL-terminated guest path. Returns `EFAULT` when the string
@@ -172,6 +221,9 @@ impl Kernel {
                 return;
             }
         };
+        if self.open_redirected_dev_fd(state, vabi::AT_FDCWD, &path, flags) {
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -198,6 +250,9 @@ impl Kernel {
                 return;
             }
         };
+        if self.open_redirected_dev_fd(state, dirfd, &path, flags) {
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -567,6 +622,18 @@ impl Kernel {
                 return;
             }
         };
+        if let Some((slot, backing)) =
+            self.redirected_dev_fd_at(vabi::AT_FDCWD, &path, follow, false)
+        {
+            let Some(vfs) = self.vfs.as_ref() else {
+                return_error(state, ENOENT);
+                return;
+            };
+            let st = vfs.dev_fd_stat(backing, &format!("/dev/fd/{slot}"));
+            let stat_addr = state.x[1];
+            self.deliver_stat(state, stat_addr, &st);
+            return;
+        }
         let result = {
             let Some(vfs) = self.vfs.as_ref() else {
                 return_error(state, ENOENT);
@@ -634,6 +701,19 @@ impl Kernel {
                 }
             }
         };
+        let follow = flags & vabi::AT_SYMLINK_NOFOLLOW == 0;
+        let no_follow_any = flags & vabi::AT_SYMLINK_NOFOLLOW_ANY != 0;
+        if let Some((slot, backing)) =
+            self.redirected_dev_fd_at(dirfd, &path, follow, no_follow_any)
+        {
+            let Some(vfs) = self.vfs.as_ref() else {
+                return_error(state, ENOENT);
+                return;
+            };
+            let st = vfs.dev_fd_stat(backing, &format!("/dev/fd/{slot}"));
+            self.deliver_stat(state, stat_addr, &st);
+            return;
+        }
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.fstatat(dirfd, &path, flags),
             None => Err(VfsError::new(ENOENT)),
@@ -660,6 +740,19 @@ impl Kernel {
             }
         };
         let amode = state.x[1] as i32;
+        if let Some((slot, backing)) =
+            self.redirected_dev_fd_at(vabi::AT_FDCWD, &path, true, false)
+        {
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.access_dev_fd(backing, &format!("/dev/fd/{slot}"), amode),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, errno_from_vfs(e)),
+            }
+            return;
+        }
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.access(&path, amode),
             None => Err(VfsError::new(ENOENT)),
@@ -686,6 +779,21 @@ impl Kernel {
         };
         let amode = state.x[2] as i32;
         let flags = state.x[3] as i32;
+        let follow = flags & vabi::AT_SYMLINK_NOFOLLOW == 0;
+        let no_follow_any = flags & vabi::AT_SYMLINK_NOFOLLOW_ANY != 0;
+        if let Some((slot, backing)) =
+            self.redirected_dev_fd_at(dirfd, &path, follow, no_follow_any)
+        {
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.access_dev_fd(backing, &format!("/dev/fd/{slot}"), amode),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, errno_from_vfs(e)),
+            }
+            return;
+        }
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.faccessat(dirfd, &path, amode, flags),
             None => Err(VfsError::new(ENOENT)),

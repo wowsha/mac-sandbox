@@ -5,7 +5,11 @@
 //! tree). The base tree is strictly read-only: opens requesting write access
 //! to host-backed files fail with `EROFS`. A small synthetic `/dev` provides
 //! `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/random`, `/dev/full`,
-//! `/dev/console` and `/dev/tty`. A persistent per-sandbox writable Data
+//! `/dev/console`, `/dev/tty`, `/dev/fd/<n>` (opens duplicate descriptor
+//! `n`), and the `/dev/stdin`/`/dev/stdout`/`/dev/stderr` aliases. Synthetic
+//! read-only fallback files cover launchd metadata (`SystemVersionCompat.plist`,
+//! `WorkloadProperties.plist`, `/etc/sysctl.conf`) only when the base tree and
+//! Data overlay lack them. A persistent per-sandbox writable Data
 //! volume overlay maps `/private/var`, `/private/etc`, `/private/tmp` (and
 //! `/var`, `/etc`, `/tmp`, `/System/Volumes/Data/...`) to `<data>/private/...`
 //! in a caller-supplied data directory: [`Vfs::new_with_data`] attaches an
@@ -29,6 +33,7 @@
 
 pub mod abi;
 mod data;
+mod virtual_files;
 pub mod ipc;
 pub mod locks;
 pub mod meta;
@@ -47,6 +52,8 @@ mod tests_data;
 mod tests_process_host;
 #[cfg(test)]
 mod tests_fsgaps;
+#[cfg(test)]
+mod tests_launchdpolish;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -63,6 +70,7 @@ use crate::abi::*;
 use crate::data::{DATA_PREFIXES, SIDECAR_MARKER};
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
 use crate::socket::{DgramState, SocketNode};
+use crate::virtual_files as vfiles;
 
 /// One host folder mounted read-only at `/Volumes/Shared/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,9 +203,65 @@ fn resolved_guest(resolved: &Resolved) -> &str {
         Resolved::Host { guest, .. }
         | Resolved::Dev { guest, .. }
         | Resolved::DevDir { guest }
+        | Resolved::DevFdDir { guest }
+        | Resolved::DevFd { guest, .. }
+        | Resolved::DevSymlink { guest, .. }
+        | Resolved::VirtualFile { guest, .. }
         | Resolved::VirtualDir { guest }
         | Resolved::Socket { guest } => guest,
     }
+}
+
+/// Parses the decimal descriptor number of a `/dev/fd/<n>` component.
+/// Non-digit or overflowing names are treated as absent (ENOENT), matching
+/// XNU's fdesc lookup.
+fn parse_dev_fd_name(name: &str) -> Option<i32> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    name.parse::<i32>().ok().filter(|fd| *fd >= 0)
+}
+
+/// Relative symlink target for `/dev/stdin` style aliases.
+fn dev_alias_target(name: &str) -> Option<&'static str> {
+    match name {
+        "stdin" => Some("fd/0"),
+        "stdout" => Some("fd/1"),
+        "stderr" => Some("fd/2"),
+        _ => None,
+    }
+}
+
+/// Masks access bits on an fdesc stat snapshot to match the backing open
+/// descriptor's access mode (XNU's fdesc_attr behavior).
+fn mask_fdesc_mode(st: &mut Stat64, flags: i32) {
+    let acc = flags & O_ACCMODE;
+    let readable = flags & O_EVTONLY != 0 || matches!(acc, O_RDONLY | O_RDWR);
+    let writable = matches!(acc, O_WRONLY | O_RDWR);
+    if !readable {
+        st.st_mode &= !0o444;
+    }
+    if !writable {
+        st.st_mode &= !0o222;
+    }
+    // O_EXEC is not supported by the synthetic descriptors.
+    st.st_mode &= !0o111;
+}
+
+/// Synthetic character-device metadata for a console descriptor slot.
+fn console_dev_stat(guest: &str, fd: i32) -> Stat64 {
+    let mut st = Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFCHR | 0o620,
+        st_nlink: 1,
+        st_ino: inode_of(guest),
+        st_rdev: 0x0300_0000,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    };
+    let flags = if fd == 0 { O_RDONLY } else { O_WRONLY };
+    mask_fdesc_mode(&mut st, flags);
+    st
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,8 +368,29 @@ enum Resolved {
     DevDir {
         guest: String,
     },
-    /// Synthetic directory such as `/Volumes` or `/Volumes/Shared` while
-    /// shared-folder mounts are configured.
+    /// `/dev/fd`: synthetic directory listing open descriptors.
+    DevFdDir {
+        guest: String,
+    },
+    /// `/dev/fd/<n>`: duplicates descriptor `n` when opened.
+    DevFd {
+        fd: i32,
+        guest: String,
+    },
+    /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`: relative symlink to
+    /// `fd/<n>` (`lstat`/`readlink` see the link; `stat`/`open` follow it).
+    DevSymlink {
+        target: &'static str,
+        guest: String,
+    },
+    /// Read-only synthetic file used only when absent from the host tree and
+    /// Data overlay.
+    VirtualFile {
+        guest: String,
+        data: &'static [u8],
+    },
+    /// Synthetic directory such as `/Volumes`, `/Volumes/Shared`, or an
+    /// ancestor of a virtual fallback file when the host tree lacks it.
     VirtualDir {
         guest: String,
     },
@@ -345,6 +430,11 @@ enum Kind {
     File(fs::File),
     Dir(Vec<DirEntryItem>),
     Dev(DevKind),
+    /// Synthetic duplicate of a kernel console slot (`/dev/fd/0..2` when the
+    /// slot is not redirected to a VFS descriptor).
+    Stdio(i32),
+    /// Read-only synthetic file content.
+    Virtual(&'static [u8]),
     Pipe {
         state: Rc<RefCell<PipeState>>,
         writer: bool,
@@ -360,6 +450,7 @@ enum ReadTarget {
     File,
     Dir,
     Dev,
+    Stdio,
     Pipe,
     Socket,
     Shm,
@@ -369,6 +460,8 @@ enum ReadSource {
     File,
     Dir,
     Dev(DevKind),
+    Stdio(i32),
+    Virtual(&'static [u8]),
     Pipe(Rc<RefCell<PipeState>>, bool),
     Socket(SocketEndpoint),
     Shm(Rc<RefCell<ShmObject>>),
@@ -378,6 +471,8 @@ enum WriteSource {
     File,
     Dir,
     Dev(DevKind),
+    Stdio(i32),
+    Virtual,
     Pipe(Rc<RefCell<PipeState>>, bool),
     Socket(SocketEndpoint),
     Shm(Rc<RefCell<ShmObject>>),
@@ -411,6 +506,8 @@ impl OpenFile {
             Kind::File(_) => ReadTarget::File,
             Kind::Dir(_) => ReadTarget::Dir,
             Kind::Dev(_) => ReadTarget::Dev,
+            Kind::Stdio(_) => ReadTarget::Stdio,
+            Kind::Virtual(_) => ReadTarget::File,
             Kind::Pipe { .. } => ReadTarget::Pipe,
             Kind::Socket(_) => ReadTarget::Socket,
             Kind::Shm { .. } => ReadTarget::Shm,
@@ -422,6 +519,8 @@ impl OpenFile {
             Kind::File(_) => ReadSource::File,
             Kind::Dir(_) => ReadSource::Dir,
             Kind::Dev(dev) => ReadSource::Dev(*dev),
+            Kind::Stdio(slot) => ReadSource::Stdio(*slot),
+            Kind::Virtual(data) => ReadSource::Virtual(data),
             Kind::Pipe { state, writer } => ReadSource::Pipe(Rc::clone(state), *writer),
             Kind::Socket(endpoint) => ReadSource::Socket(endpoint.clone()),
             Kind::Shm { object } => ReadSource::Shm(Rc::clone(object)),
@@ -433,6 +532,8 @@ impl OpenFile {
             Kind::File(_) => WriteSource::File,
             Kind::Dir(_) => WriteSource::Dir,
             Kind::Dev(dev) => WriteSource::Dev(*dev),
+            Kind::Stdio(slot) => WriteSource::Stdio(*slot),
+            Kind::Virtual(_) => WriteSource::Virtual,
             Kind::Pipe { state, writer } => WriteSource::Pipe(Rc::clone(state), *writer),
             Kind::Socket(endpoint) => WriteSource::Socket(endpoint.clone()),
             Kind::Shm { object } => WriteSource::Shm(Rc::clone(object)),
@@ -440,7 +541,10 @@ impl OpenFile {
     }
 
     fn is_vnode(&self) -> bool {
-        matches!(self.kind, Kind::File(_) | Kind::Dir(_) | Kind::Dev(_))
+        matches!(
+            self.kind,
+            Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) | Kind::Stdio(_) | Kind::Virtual(_)
+        )
     }
 }
 
@@ -786,6 +890,11 @@ impl Vfs {
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
                 len.saturating_sub(off)
             }
+            Kind::Virtual(data) => {
+                let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
+                data.len().saturating_sub(off)
+            }
+            Kind::Stdio(_) => 0,
             Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) => {
                 let off = of.offset.max(0);
                 usize::try_from(of.stat.st_size.saturating_sub(off).max(0)).unwrap_or(0)
@@ -807,7 +916,16 @@ impl Vfs {
                 out.fill(0);
                 Ok(out.len())
             }
-            Kind::Dev(_) => Err(err(ENODEV)),
+            Kind::Dev(_) | Kind::Stdio(_) => Err(err(ENODEV)),
+            Kind::Virtual(data) => {
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= data.len() {
+                    return Ok(0);
+                }
+                let n = (data.len() - start).min(out.len());
+                out[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
             Kind::Dir(_) | Kind::Pipe { .. } | Kind::Socket(_) => Err(err(ENODEV)),
         }
     }
@@ -1017,8 +1135,37 @@ impl Vfs {
                         continue;
                     }
                     2 => {
-                        if DevKind::from_name(&cur[1]).is_none() {
+                        let name = cur[1].clone();
+                        if name == "fd" {
+                            if pending.is_empty() {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(target) = dev_alias_target(&name) {
+                            if no_follow_any {
+                                return Err(err(ELOOP));
+                            }
+                            if pending.is_empty() && !follow_final {
+                                break;
+                            }
+                            self.splice_target(&mut cur, &mut pending, target, &mut symlinks)?;
+                            continue;
+                        }
+                        if DevKind::from_name(&name).is_none() {
                             return Err(err(ENOENT));
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                        return Err(err(ENOTDIR));
+                    }
+                    3 if cur[1] == "fd" => {
+                        let Some(fd) = parse_dev_fd_name(&cur[2]) else {
+                            return Err(err(ENOENT));
+                        };
+                        if fd >= 3 && !self.fds.contains_key(&fd) {
+                            return Err(err(EBADF));
                         }
                         if pending.is_empty() {
                             break;
@@ -1050,7 +1197,19 @@ impl Vfs {
                     Err(e) => return Err(io_err(e)),
                 }
             }
-            let (host, overlay, meta) = chosen.ok_or_else(|| err(ENOENT))?;
+            let Some((host, overlay, meta)) = chosen else {
+                let guest = guest_string(&cur);
+                if pending.is_empty() && vfiles::file_at(&guest).is_some() {
+                    break;
+                }
+                if vfiles::is_dir(&guest) {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                return Err(err(ENOENT));
+            };
             let is_last = pending.is_empty();
             let ft = meta.file_type();
             let marker_target = if overlay {
@@ -1092,21 +1251,31 @@ impl Vfs {
         }
 
         if cur.first().map(String::as_str) == Some("dev") {
-            if cur.len() == 1 {
-                return Ok(Resolved::DevDir {
-                    guest: "/dev".to_string(),
-                });
-            }
-            if cur.len() == 2 {
-                return match DevKind::from_name(&cur[1]) {
-                    Some(kind) => Ok(Resolved::Dev {
-                        kind,
-                        guest: format!("/dev/{}", cur[1]),
-                    }),
+            let guest = guest_string(&cur);
+            return match cur.len() {
+                1 => Ok(Resolved::DevDir { guest }),
+                2 => {
+                    let name = cur[1].as_str();
+                    if name == "fd" {
+                        Ok(Resolved::DevFdDir { guest })
+                    } else if let Some(target) = dev_alias_target(name) {
+                        Ok(Resolved::DevSymlink { target, guest })
+                    } else {
+                        match DevKind::from_name(name) {
+                            Some(kind) => Ok(Resolved::Dev { kind, guest }),
+                            None => Err(err(ENOENT)),
+                        }
+                    }
+                }
+                3 if cur[1] == "fd" => match parse_dev_fd_name(&cur[2]) {
+                    Some(fd) if fd < 3 || self.fds.contains_key(&fd) => {
+                        Ok(Resolved::DevFd { fd, guest })
+                    }
+                    Some(_) => Err(err(EBADF)),
                     None => Err(err(ENOENT)),
-                };
-            }
-            return Err(err(ENOTDIR));
+                },
+                _ => Err(err(ENOTDIR)),
+            };
         }
         if !self.shares.is_empty()
             && cur.first().map(String::as_str) == Some("Volumes")
@@ -1127,20 +1296,31 @@ impl Vfs {
                 Err(e) => return Err(io_err(e)),
             }
         }
-        let (host, overlay, meta) = chosen.ok_or_else(|| err(ENOENT))?;
         let guest = guest_string(&cur);
-        let kind = if overlay && self.overlay_symlink_read(&guest).is_some() {
-            HostKind::Symlink
-        } else {
-            host_kind(&meta)
-        };
-        Ok(Resolved::Host {
-            host,
-            guest,
-            meta,
-            kind,
-            overlay,
-        })
+        if let Some((host, overlay, meta)) = chosen {
+            let kind = if overlay && self.overlay_symlink_read(&guest).is_some() {
+                HostKind::Symlink
+            } else {
+                host_kind(&meta)
+            };
+            return Ok(Resolved::Host {
+                host,
+                guest,
+                meta,
+                kind,
+                overlay,
+            });
+        }
+        if let Some(file) = vfiles::file_at(&guest) {
+            return Ok(Resolved::VirtualFile {
+                guest,
+                data: file.data,
+            });
+        }
+        if vfiles::is_dir(&guest) {
+            return Ok(Resolved::VirtualDir { guest });
+        }
+        Err(err(ENOENT))
     }
 
     fn resolve_from_cwd(&self, path: &str, follow_final: bool) -> Result<Resolved, VfsError> {
@@ -1168,9 +1348,12 @@ impl Vfs {
                 st_blksize: IO_BLOCK_SIZE as i32,
                 ..Default::default()
             },
-            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
-                synthetic_dir_stat(guest)
-            }
+            Resolved::DevDir { guest }
+            | Resolved::DevFdDir { guest }
+            | Resolved::VirtualDir { guest } => synthetic_dir_stat(guest),
+            Resolved::DevFd { fd, guest } => self.dev_fd_stat(*fd, guest),
+            Resolved::DevSymlink { target, guest } => synthetic_symlink_stat(guest, target.len()),
+            Resolved::VirtualFile { guest, data } => virtual_file_stat(guest, data.len()),
             Resolved::Socket { guest } => {
                 let mut st = synthetic_socket_stat(SOCK_STREAM);
                 st.st_mode = S_IFSOCK | 0o755;
@@ -1178,6 +1361,21 @@ impl Vfs {
                 st
             }
         }
+    }
+
+    /// Metadata snapshot for `/dev/fd/<fd>` (`stat` path view): follows the
+    /// backing descriptor's metadata and masks access/execute bits according
+    /// to its open mode. Console slots 0/1/2 report the synthetic console.
+    pub fn dev_fd_stat(&self, fd: i32, guest: &str) -> Stat64 {
+        if fd >= 3
+            && let Ok(mut st) = self.fstat(fd)
+        {
+            if let Ok(flags) = self.fd_status_flags(fd) {
+                mask_fdesc_mode(&mut st, flags);
+            }
+            return st;
+        }
+        console_dev_stat(guest, fd)
     }
 
     fn list_dir_items(&self, comps: &[String], guest: &str) -> Result<Vec<DirEntryItem>, VfsError> {
@@ -1195,13 +1393,36 @@ impl Vfs {
 
         let mut children: Vec<DirEntryItem> = Vec::new();
         if guest == "/dev" {
-            for dev in DevKind::SORTED {
-                let name = dev.name().to_string();
+            let mut names: Vec<(String, u8)> = DevKind::SORTED
+                .iter()
+                .map(|dev| (dev.name().to_string(), DT_CHR))
+                .collect();
+            names.push(("fd".to_string(), DT_DIR));
+            names.push(("stdin".to_string(), DT_LNK));
+            names.push(("stdout".to_string(), DT_LNK));
+            names.push(("stderr".to_string(), DT_LNK));
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, dtype) in names {
                 let child_guest = format!("/dev/{name}");
                 children.push(DirEntryItem {
                     ino: inode_of(&child_guest),
                     name,
-                    dtype: DT_CHR,
+                    dtype,
+                });
+            }
+        } else if guest == "/dev/fd" {
+            // XNU's fdesc readdir enumerates currently open descriptors in
+            // numeric order. Console slots 0/1/2 always exist in the kernel.
+            let mut fds: Vec<i32> = vec![0, 1, 2];
+            fds.extend(self.fds.keys().copied());
+            fds.sort_unstable();
+            fds.dedup();
+            for fd in fds {
+                let child_guest = format!("/dev/fd/{fd}");
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name: fd.to_string(),
+                    dtype: DT_UNKNOWN,
                 });
             }
         } else if !self.shares.is_empty() && guest == "/Volumes/Shared" {
@@ -1249,7 +1470,7 @@ impl Vfs {
                     dirs.push(host.clone());
                 }
             }
-            if dirs.is_empty() {
+            if dirs.is_empty() && !vfiles::is_dir(guest) {
                 let host = candidates
                     .first()
                     .map(|(host, _)| host.clone())
@@ -1292,6 +1513,17 @@ impl Vfs {
                     names.push(rest.to_string());
                 }
             }
+            // Virtual fallback children are listed in subdirectories (both
+            // synthetic and host-backed), but the root listing stays exactly
+            // the extracted tree plus the `/dev` mount point so `ls /` is not
+            // polluted by synthetic ancestor directories.
+            if guest != "/" {
+                for (name, _is_file) in vfiles::children_of(guest) {
+                    if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
             names.sort();
             names.dedup();
             for name in names {
@@ -1308,16 +1540,27 @@ impl Vfs {
                     continue;
                 }
                 let mut dtype = DT_UNKNOWN;
+                let mut host_found = false;
                 if self.socket_nodes.borrow().contains_key(&child_guest) {
                     dtype = DT_SOCK;
+                    host_found = true;
                 } else if self.overlay_symlink_read(&child_guest).is_some() {
                     dtype = DT_LNK;
+                    host_found = true;
                 } else {
                     for dir in &dirs {
                         if let Ok(meta) = fs::symlink_metadata(dir.join(&name)) {
                             dtype = dtype_from_meta(&meta);
+                            host_found = true;
                             break;
                         }
+                    }
+                }
+                if !host_found {
+                    if vfiles::file_at(&child_guest).is_some() {
+                        dtype = DT_REG;
+                    } else if vfiles::is_dir(&child_guest) {
+                        dtype = DT_DIR;
                     }
                 }
                 children.push(DirEntryItem {
@@ -1863,6 +2106,8 @@ impl Vfs {
                 of.stat.st_blocks = (length + 511) / 512;
                 Ok(())
             }
+            Kind::Virtual(_) => Err(err(EROFS)),
+            Kind::Stdio(_) => Err(err(ENOTTY)),
             _ => Err(err(EINVAL)),
         }
     }
@@ -1878,6 +2123,18 @@ impl Vfs {
             Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) | Kind::Shm { .. } => FdPoll {
                 readable: true,
                 writable: true,
+                hup: false,
+                err: false,
+            },
+            Kind::Virtual(_) => FdPoll {
+                readable: true,
+                writable: false,
+                hup: false,
+                err: false,
+            },
+            Kind::Stdio(slot) => FdPoll {
+                readable: *slot == 0,
+                writable: *slot != 0,
                 hup: false,
                 err: false,
             },
@@ -1980,12 +2237,17 @@ impl Vfs {
             Err(e) => return Err(e),
         };
 
+        if let Resolved::DevFd { fd, .. } = &resolved {
+            let fd = *fd;
+            return self.open_dev_fd(fd, flags);
+        }
+
         if matches!(
             &resolved,
             Resolved::Host {
                 kind: HostKind::Symlink,
                 ..
-            }
+            } | Resolved::DevSymlink { .. }
         ) {
             if flags & O_SYMLINK == 0 {
                 return Err(err(ELOOP));
@@ -2007,7 +2269,7 @@ impl Vfs {
                 Resolved::Host {
                     kind: HostKind::Symlink,
                     ..
-                }
+                } | Resolved::DevSymlink { .. }
             ) {
                 if flags & O_SYMLINK == 0 {
                     return Err(err(ELOOP));
@@ -2018,7 +2280,9 @@ impl Vfs {
         let is_overlay = matches!(&resolved, Resolved::Host { overlay: true, .. });
         let is_dir = matches!(
             &resolved,
-            Resolved::DevDir { .. } | Resolved::VirtualDir { .. }
+            Resolved::DevDir { .. }
+                | Resolved::DevFdDir { .. }
+                | Resolved::VirtualDir { .. }
         ) || matches!(
             &resolved,
             Resolved::Host {
@@ -2088,23 +2352,21 @@ impl Vfs {
                 HostKind::Symlink => return Err(err(ELOOP)),
             },
             Resolved::Dev { kind: dev, guest } => (Kind::Dev(dev), guest),
-            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
+            Resolved::DevDir { guest }
+            | Resolved::DevFdDir { guest }
+            | Resolved::VirtualDir { guest } => {
                 let comps = Self::split_guest(&guest);
                 let entries = self.list_dir_items(&comps, &guest)?;
                 (Kind::Dir(entries), guest)
             }
             Resolved::Socket { .. } => return Err(err(ENXIO)),
+            Resolved::VirtualFile { guest, data } => (Kind::Virtual(data), guest),
+            Resolved::DevFd { .. } | Resolved::DevSymlink { .. } => {
+                return Err(err(EINVAL));
+            }
         };
 
-        let status_flags = flags
-            & (O_ACCMODE
-                | O_NONBLOCK
-                | O_APPEND
-                | O_ASYNC
-                | O_SYNC
-                | O_DSYNC
-                | O_EVTONLY
-                | O_DIRECTORY);
+        let status_flags = Self::status_flags_from_open(flags);
         let mut fd_flags = 0u32;
         if flags & O_CLOEXEC != 0 {
             fd_flags |= FD_CLOEXEC;
@@ -2132,6 +2394,119 @@ impl Vfs {
             },
         );
         Ok(fd)
+    }
+
+    fn status_flags_from_open(flags: i32) -> i32 {
+        flags
+            & (O_ACCMODE
+                | O_NONBLOCK
+                | O_APPEND
+                | O_ASYNC
+                | O_SYNC
+                | O_DSYNC
+                | O_EVTONLY
+                | O_DIRECTORY)
+    }
+
+    /// Resolves `path` relative to `dirfd` and, when it names `/dev/fd/<n>`
+    /// (or `/dev/stdin|stdout|stderr` with `follow_final`), returns the
+    /// descriptor number it refers to. Used by the kernel to honor an active
+    /// stdio redirection for slots 0/1/2 before opening.
+    pub fn dev_fd_target_at(
+        &self,
+        dirfd: i32,
+        path: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<Option<i32>, VfsError> {
+        let base = self.base_from_dirfd(dirfd, path)?;
+        let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
+        Ok(match resolved {
+            Resolved::DevFd { fd, .. } => Some(fd),
+            _ => None,
+        })
+    }
+
+    /// Opens `/dev/fd/<source_fd>` semantics: duplicate the open file
+    /// description of `source_fd` (or synthesize a console stream duplicate
+    /// for slots 0/1/2). Requested access must be a subset of the source
+    /// descriptor's access mode (`EACCES` otherwise). The new descriptor
+    /// inherits the source `FD_CLOEXEC`/`FD_CLOFORK` bits plus the open
+    /// call's `O_CLOEXEC`/`O_CLOFORK` flags, matching XNU's `dupfdopen`.
+    pub fn open_dev_fd(&mut self, source_fd: i32, flags: i32) -> Result<i32, VfsError> {
+        let accmode = flags & O_ACCMODE;
+        if accmode == O_ACCMODE {
+            return Err(err(EINVAL));
+        }
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(err(EEXIST));
+        }
+        let req_read = flags & O_EVTONLY != 0 || matches!(accmode, O_RDONLY | O_RDWR);
+        let req_write = matches!(accmode, O_WRONLY | O_RDWR);
+        let status_flags = Self::status_flags_from_open(flags);
+        let mut fd_flags = 0u32;
+        if flags & O_CLOEXEC != 0 {
+            fd_flags |= FD_CLOEXEC;
+        }
+        if flags & O_CLOFORK != 0 {
+            fd_flags |= FD_CLOFORK;
+        }
+        if source_fd < 0 {
+            return Err(err(EBADF));
+        }
+        if source_fd < 3 {
+            let src_read = source_fd == 0;
+            let src_write = source_fd != 0;
+            if (req_read && !src_read) || (req_write && !src_write) {
+                return Err(err(EACCES));
+            }
+            if flags & O_DIRECTORY != 0 {
+                return Err(err(ENOTDIR));
+            }
+            let guest = format!("/dev/fd/{source_fd}");
+            let stat = self.dev_fd_stat(source_fd, &guest);
+            let fd = self.alloc_fd_from(FIRST_FD)?;
+            let ofd_id = self.next_ofd_id();
+            self.fds.insert(
+                fd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(OpenFile {
+                        kind: Kind::Stdio(source_fd),
+                        offset: 0,
+                        flags: status_flags,
+                        guest_path: guest,
+                        stat,
+                        writable: false,
+                        extra: locks::OfdState::new(ofd_id),
+                    })),
+                    fd_flags,
+                },
+            );
+            return Ok(fd);
+        }
+        let entry = self
+            .fds
+            .get(&source_fd)
+            .ok_or_else(|| err(EBADF))?;
+        let file = Rc::clone(&entry.file);
+        let source_fd_flags = entry.fd_flags;
+        let (src_flags, is_dir) = {
+            let of = file.borrow();
+            (of.flags, matches!(of.kind, Kind::Dir(_)))
+        };
+        let src_acc = src_flags & O_ACCMODE;
+        let src_read = src_flags & O_EVTONLY != 0 || matches!(src_acc, O_RDONLY | O_RDWR);
+        let src_write = matches!(src_acc, O_WRONLY | O_RDWR);
+        if (req_read && !src_read) || (req_write && !src_write) {
+            return Err(err(EACCES));
+        }
+        if flags & O_DIRECTORY != 0 && !is_dir {
+            return Err(err(ENOTDIR));
+        }
+        fd_flags |= source_fd_flags & (FD_CLOEXEC | FD_CLOFORK);
+        let newfd = self.alloc_fd_from(FIRST_FD)?;
+        self.fds.insert(newfd, FdEntry { file, fd_flags });
+        Ok(newfd)
     }
 
     /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
@@ -2340,6 +2715,35 @@ impl Vfs {
                 self.fill_dev(dev, buf)?;
                 Ok(buf.len())
             }
+            ReadSource::Stdio(slot) => {
+                drop(of);
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                if slot != 0 {
+                    return Err(err(EBADF));
+                }
+                let mut stdin = std::io::stdin().lock();
+                match std::io::Read::read(&mut stdin, buf) {
+                    Ok(n) => Ok(n),
+                    Err(_) => Err(err(EIO)),
+                }
+            }
+            ReadSource::Virtual(data) => {
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let start = usize::try_from(offset).unwrap_or(usize::MAX);
+                if start >= data.len() {
+                    return Ok(0);
+                }
+                let n = (data.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                if advance {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                Ok(n)
+            }
             ReadSource::Shm(object) => {
                 let n = object.borrow().read_at(offset as u64, buf);
                 if advance {
@@ -2432,6 +2836,28 @@ impl Vfs {
                 _ => Ok(data.len()),
             },
             WriteSource::Dir => Err(err(EISDIR)),
+            WriteSource::Stdio(slot) => {
+                if slot == 0 {
+                    return Err(err(EBADF));
+                }
+                if data.is_empty() {
+                    return Ok(0);
+                }
+                let result = if slot == 1 {
+                    let mut out = std::io::stdout().lock();
+                    std::io::Write::write_all(&mut out, data)
+                        .and_then(|()| std::io::Write::flush(&mut out))
+                } else {
+                    let mut err_out = std::io::stderr().lock();
+                    std::io::Write::write_all(&mut err_out, data)
+                        .and_then(|()| std::io::Write::flush(&mut err_out))
+                };
+                match result {
+                    Ok(()) => Ok(data.len()),
+                    Err(_) => Err(err(EIO)),
+                }
+            }
+            WriteSource::Virtual => Err(err(EROFS)),
             WriteSource::File => {
                 if !of.writable {
                     return Err(err(EROFS));
@@ -2517,7 +2943,9 @@ impl Vfs {
                     _ => Err(err(EINVAL)),
                 };
             }
-            ReadTarget::Pipe | ReadTarget::Socket => return Err(err(ESPIPE)),
+            ReadTarget::Stdio | ReadTarget::Pipe | ReadTarget::Socket => {
+                return Err(err(ESPIPE));
+            }
             _ => match whence {
                 SEEK_SET => offset,
                 SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
@@ -2731,6 +3159,27 @@ impl Vfs {
                 return Some(path);
             }
         }
+        for path in ["/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr"] {
+            if ino == inode_of(path) {
+                return Some(path.to_string());
+            }
+        }
+        for fd in self.fds.keys() {
+            let path = format!("/dev/fd/{fd}");
+            if ino == inode_of(&path) {
+                return Some(path);
+            }
+        }
+        for file in vfiles::VIRTUAL_FILES {
+            if ino == inode_of(file.path) {
+                return Some(file.path.to_string());
+            }
+        }
+        for dir in vfiles::all_dirs() {
+            if ino == inode_of(dir) {
+                return Some(dir.to_string());
+            }
+        }
         if self.data_root.is_some() && ino == inode_of("/private") {
             return Some("/private".to_string());
         }
@@ -2845,29 +3294,49 @@ impl Vfs {
         walk_base(&self.root, "/", ino, 0, has_data)
     }
 
-    fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
-        if amode & !(R_OK | W_OK | X_OK) != 0 {
-            return Err(err(EINVAL));
-        }
-        let st = self.stat_for_resolved(resolved);
-        let mode = st.st_mode;
+    fn check_mode_bits(mode: u16, amode: i32, allow_write: bool) -> Result<(), VfsError> {
         if amode & R_OK != 0 && mode & 0o444 == 0 {
             return Err(err(EACCES));
         }
         if amode & X_OK != 0 && mode & 0o111 == 0 {
             return Err(err(EACCES));
         }
-        if amode & W_OK != 0 {
-            // Host-backed objects live on the read-only tree; only synthetic
-            // devices and the writable Data overlay accept writes.
-            let writable = matches!(resolved, Resolved::Dev { .. })
-                || matches!(resolved, Resolved::Socket { .. })
-                || matches!(resolved, Resolved::Host { overlay: true, .. });
-            if !writable || mode & 0o222 == 0 {
-                return Err(err(EACCES));
-            }
+        if amode & W_OK != 0 && (!allow_write || mode & 0o222 == 0) {
+            return Err(err(EACCES));
         }
         Ok(())
+    }
+
+    fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
+        if amode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(err(EINVAL));
+        }
+        if let Resolved::DevFd { fd, guest } = resolved {
+            // fdesc getattr masks the backing descriptor's mode bits based on
+            // its open flags; access() checks those masked bits.
+            let st = self.dev_fd_stat(*fd, guest);
+            return Self::check_mode_bits(st.st_mode, amode, true);
+        }
+        let st = self.stat_for_resolved(resolved);
+        // Host-backed objects live on the read-only tree; only synthetic
+        // devices and the writable Data overlay accept writes.
+        let writable = matches!(
+            resolved,
+            Resolved::Dev { .. }
+                | Resolved::Socket { .. }
+                | Resolved::Host { overlay: true, .. }
+        );
+        Self::check_mode_bits(st.st_mode, amode, writable)
+    }
+
+    /// `access()` check against a descriptor's `/dev/fd/<n>` view. Used by the
+    /// kernel when a console slot is redirected to a hidden VFS descriptor.
+    pub fn access_dev_fd(&self, fd: i32, guest: &str, amode: i32) -> Result<(), VfsError> {
+        if amode & !(R_OK | W_OK | X_OK) != 0 {
+            return Err(err(EINVAL));
+        }
+        let st = self.dev_fd_stat(fd, guest);
+        Self::check_mode_bits(st.st_mode, amode, true)
     }
 
     /// `access(path, amode)`: checks existence plus read/execute bits; write
@@ -2919,6 +3388,7 @@ impl Vfs {
                 HostKind::File => soft_link_target(host, meta).ok_or(err(EINVAL))?,
                 _ => return Err(err(EINVAL)),
             },
+            Resolved::DevSymlink { target, .. } => (*target).to_string(),
             _ => return Err(err(EINVAL)),
         };
         let bytes = target.as_bytes();
@@ -2953,7 +3423,17 @@ impl Vfs {
                 kind: HostKind::Dir,
                 ..
             } => guest,
-            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => guest,
+            Resolved::DevDir { guest }
+            | Resolved::DevFdDir { guest }
+            | Resolved::VirtualDir { guest } => guest,
+            Resolved::DevFd { fd, .. } => {
+                let file = self.file_of(fd)?;
+                let of = file.borrow();
+                if !matches!(of.kind, Kind::Dir(_)) {
+                    return Err(err(ENOTDIR));
+                }
+                of.guest_path.clone()
+            }
             _ => return Err(err(ENOTDIR)),
         };
         self.cwd = guest;
@@ -3163,6 +3643,33 @@ fn system_time_parts(t: Option<SystemTime>) -> (i64, i64) {
                 (-secs - 1, 1_000_000_000 - nanos)
             }
         }
+    }
+}
+
+fn synthetic_symlink_stat(guest: &str, target_len: usize) -> Stat64 {
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFLNK | 0o755,
+        st_nlink: 1,
+        st_ino: inode_of(guest),
+        st_size: target_len as i64,
+        st_blocks: (target_len as i64).saturating_add(511) / 512,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
+    }
+}
+
+fn virtual_file_stat(guest: &str, len: usize) -> Stat64 {
+    let size = len as i64;
+    Stat64 {
+        st_dev: ROOT_DEV,
+        st_mode: S_IFREG | 0o644,
+        st_nlink: 1,
+        st_ino: inode_of(guest),
+        st_size: size,
+        st_blocks: size.saturating_add(511) / 512,
+        st_blksize: IO_BLOCK_SIZE as i32,
+        ..Default::default()
     }
 }
 
