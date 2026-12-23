@@ -38,6 +38,7 @@ pub mod ipc;
 pub mod locks;
 pub mod meta;
 pub mod net;
+pub mod net_stack;
 mod poll;
 mod socket;
 pub mod statfs;
@@ -59,6 +60,8 @@ mod tests_launchdpolish;
 mod tests_process_host;
 #[cfg(test)]
 mod tests_broker;
+#[cfg(test)]
+mod tests_net_broker;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -635,6 +638,11 @@ impl OpenFile {
                 | SocketEndpoint::BrokerStream { handle, .. }
                 | SocketEndpoint::BrokerDatagram { handle, .. },
             ) => Some(*handle),
+            Kind::Socket(SocketEndpoint::Net(ops)) => ops
+                .try_borrow()
+                .ok()
+                .and_then(|o| o.broker_binding())
+                .map(|(_, handle)| handle),
             _ => None,
         }
     }
@@ -650,6 +658,9 @@ impl OpenFile {
                 | SocketEndpoint::BrokerStream { client, handle, .. }
                 | SocketEndpoint::BrokerDatagram { client, handle, .. },
             ) => Some((client.clone(), *handle)),
+            Kind::Socket(SocketEndpoint::Net(ops)) => {
+                ops.try_borrow().ok().and_then(|o| o.broker_binding())
+            }
             _ => None,
         }
     }
@@ -4452,6 +4463,21 @@ fn build_claimed_openfile(
                 flags,
                 guest_path: format!("shm:{name}"),
                 stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+        ClaimedKind::Net { domain, sock_type } => {
+            let ops: Rc<RefCell<dyn NetSocketOps>> = Rc::new(RefCell::new(
+                crate::net::BrokerNetSocket::new(client.clone(), handle, domain, sock_type),
+            ));
+            let guest_path = if domain == 30 { "socket6" } else { "socket4" };
+            OpenFile {
+                kind: Kind::Socket(SocketEndpoint::Net(ops)),
+                offset: 0,
+                flags,
+                guest_path: guest_path.to_string(),
+                stat: synthetic_socket_stat(sock_type),
                 writable: false,
                 extra: locks::OfdState::new(ofd),
             }

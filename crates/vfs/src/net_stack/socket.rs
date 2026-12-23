@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use macsandbox_vfs::{NetAddr, NetPoll, NetSocketOps, VfsError};
+use crate::{NetAddr, NetPoll, NetSocketOps, VfsError};
 
 use crate::abi::*;
 
@@ -128,7 +128,7 @@ pub(crate) enum Transport {
     Udp(Rc<RefCell<UdpEndpoint>>),
 }
 
-pub(crate) struct NetSocket {
+pub struct NetSocket {
     core: Rc<RefCell<NetCore>>,
     domain: i32,
     sock_type: i32,
@@ -167,7 +167,7 @@ fn with_port(mut addr: NetAddr, port: u16) -> NetAddr {
 }
 
 impl NetSocket {
-    pub(crate) fn create(
+    pub fn create(
         core: Rc<RefCell<NetCore>>,
         domain: i32,
         sock_type: i32,

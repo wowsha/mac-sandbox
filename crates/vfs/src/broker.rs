@@ -21,9 +21,11 @@
 //! Readiness is queried synchronously (`poll`), matching the nonblocking
 //! sandbox contract (`EAGAIN` instead of blocking).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -31,6 +33,8 @@ use std::time::Duration;
 
 use crate::abi::*;
 use crate::ipc::{SOCKET_CAPACITY, SOCKET_DGRAM_MAX_QUEUE, SocketType, SHM_MAX_SIZE};
+use crate::net::{NetAddr, NetPoll, NetSocketOps};
+use crate::net_stack::{NetCore, NetSocket};
 use crate::VfsError;
 
 const MAX_FRAME: usize = 512 * 1024 * 1024;
@@ -94,6 +98,11 @@ pub enum ClaimedKind {
         mode: u16,
         ino: u64,
     },
+    /// AF_INET/AF_INET6 loopback socket served by the shared network broker.
+    Net {
+        domain: i32,
+        sock_type: i32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +127,7 @@ enum HKind {
     Listener,
     Dgram,
     Shm,
+    Net,
 }
 
 struct Message {
@@ -315,12 +325,43 @@ struct ShmState {
     unlinked: bool,
 }
 
+/// Shared AF_INET/AF_INET6 loopback namespace. All access is serialized by
+/// the enclosing `BrokerState` mutex; the `Send` wrapper lets the broker
+/// state live behind the server threads' `Arc<Mutex<...>>` even though the
+/// in-memory socket state uses `Rc`/`RefCell` internally.
+struct NetNamespace {
+    core: Rc<RefCell<NetCore>>,
+}
+
+// SAFETY: every access to the wrapped `Rc` state happens while holding the
+// `BrokerState` mutex, so no two broker threads touch it concurrently.
+unsafe impl Send for NetNamespace {}
+
+impl NetNamespace {
+    fn new() -> Self {
+        Self {
+            core: Rc::new(RefCell::new(NetCore::new())),
+        }
+    }
+}
+
+struct NetObject(Rc<RefCell<dyn NetSocketOps>>);
+
+// SAFETY: see `NetNamespace`; all access is serialized by `BrokerState`.
+unsafe impl Send for NetObject {}
+
+struct NetState {
+    sock: NetObject,
+    refs: usize,
+}
+
 enum Object {
     Pipe(PipeState),
     Stream(StreamState),
     Listener(ListenerState),
     Dgram(DgramState),
     Shm(ShmState),
+    Net(NetState),
 }
 
 #[derive(Default)]
@@ -338,6 +379,8 @@ struct BrokerState {
     namespace: BTreeMap<String, u64>,
     /// POSIX shm name -> object id.
     shm_names: BTreeMap<String, u64>,
+    /// Shared loopback IPv4/IPv6 namespace for all broker sessions.
+    net: NetNamespace,
     /// Latest published process-record blobs (encoded by the runtime),
     /// keyed by pid, for cross-worker `proc_info`/`sysctl` enumeration.
     processes: BTreeMap<i32, Vec<u8>>,
@@ -353,6 +396,7 @@ impl BrokerState {
             sessions: BTreeMap::new(),
             namespace: BTreeMap::new(),
             shm_names: BTreeMap::new(),
+            net: NetNamespace::new(),
             processes: BTreeMap::new(),
             next_id: 1,
             next_shm_ino: 0x5348_4d00_0000_0000,
@@ -417,6 +461,7 @@ impl BrokerState {
             (Object::Listener(l), HKind::Listener) => l.refs += 1,
             (Object::Dgram(d), HKind::Dgram) => d.refs += 1,
             (Object::Shm(s), HKind::Shm) => s.refs += 1,
+            (Object::Net(n), HKind::Net) => n.refs += 1,
             _ => return false,
         }
         true
@@ -475,6 +520,12 @@ impl BrokerState {
                     remove = true;
                 }
             }
+            Some(Object::Net(n)) => {
+                n.refs = n.refs.saturating_sub(1);
+                if n.refs == 0 {
+                    remove = true;
+                }
+            }
             None => {}
         }
         if remove {
@@ -484,6 +535,10 @@ impl BrokerState {
                 while let Some(msg) = d.queue.pop_front() {
                     pending_fds.extend(msg.fds);
                 }
+            } else if let Some(Object::Net(n)) = self.objects.remove(&obj)
+                && let Ok(mut sock) = n.sock.0.try_borrow_mut()
+            {
+                sock.close();
             }
         }
         for fd in pending_fds {
@@ -580,6 +635,13 @@ impl BrokerState {
                 mode: s.mode,
                 ino: s.ino,
             },
+            (Object::Net(n), HKind::Net) => {
+                let sock = n.sock.0.borrow();
+                ClaimedKind::Net {
+                    domain: sock.domain(),
+                    sock_type: sock.socket_type(),
+                }
+            }
             _ => return Err(err(EINVAL)),
         })
     }
@@ -1442,6 +1504,158 @@ impl BrokerState {
         Ok(s.data.len())
     }
 
+    // -- AF_INET/AF_INET6 loopback sockets ---------------------------------
+
+    fn net_create(
+        &mut self,
+        session: u64,
+        domain: i32,
+        sock_type: i32,
+        proto: i32,
+    ) -> Result<u64, VfsError> {
+        let ops = NetSocket::create(Rc::clone(&self.net.core), domain, sock_type, proto);
+        let obj = self.alloc_id();
+        self.objects.insert(
+            obj,
+            Object::Net(NetState {
+                sock: NetObject(ops),
+                refs: 0,
+            }),
+        );
+        self.acquire_ref(obj, HKind::Net);
+        Ok(self.insert_handle(Some(session), None, obj, HKind::Net))
+    }
+
+    fn net_ops_for(
+        &self,
+        session: u64,
+        handle: u64,
+    ) -> Result<Rc<RefCell<dyn NetSocketOps>>, VfsError> {
+        let h = self.owned_handle(session, handle)?;
+        if h.kind != HKind::Net {
+            return Err(err(EBADF));
+        }
+        match self.objects.get(&h.obj) {
+            Some(Object::Net(n)) => Ok(n.sock.0.clone()),
+            _ => Err(err(EBADF)),
+        }
+    }
+
+    fn net_bind(&mut self, session: u64, handle: u64, addr: NetAddr) -> Result<(), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().bind(addr)
+    }
+
+    fn net_connect(&mut self, session: u64, handle: u64, addr: NetAddr) -> Result<(), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().connect(addr)
+    }
+
+    fn net_listen(&mut self, session: u64, handle: u64, backlog: i32) -> Result<(), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().listen(backlog)
+    }
+
+    fn net_accept(
+        &mut self,
+        session: u64,
+        handle: u64,
+    ) -> Result<(u64, NetAddr), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        let (new_ops, peer) = ops.borrow_mut().accept()?;
+        let obj = self.alloc_id();
+        self.objects.insert(
+            obj,
+            Object::Net(NetState {
+                sock: NetObject(new_ops),
+                refs: 0,
+            }),
+        );
+        self.acquire_ref(obj, HKind::Net);
+        let new_handle = self.insert_handle(Some(session), None, obj, HKind::Net);
+        Ok((new_handle, peer))
+    }
+
+    fn net_sendto(
+        &mut self,
+        session: u64,
+        handle: u64,
+        data: &[u8],
+        flags: i32,
+        dest: Option<NetAddr>,
+    ) -> Result<usize, VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().sendto(data, flags, dest)
+    }
+
+    fn net_recvfrom(
+        &mut self,
+        session: u64,
+        handle: u64,
+        max: usize,
+        flags: i32,
+    ) -> Result<(Vec<u8>, Option<NetAddr>), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        let mut buf = vec![0u8; max.min(16 * 1024 * 1024)];
+        let (n, source) = ops.borrow_mut().recvfrom(&mut buf, flags)?;
+        buf.truncate(n);
+        Ok((buf, source))
+    }
+
+    fn net_write(
+        &mut self,
+        session: u64,
+        handle: u64,
+        data: &[u8],
+    ) -> Result<usize, VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().write(data)
+    }
+
+    fn net_shutdown(
+        &mut self,
+        session: u64,
+        handle: u64,
+        how: i32,
+    ) -> Result<(), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().shutdown(how)
+    }
+
+    fn net_getsockname(&mut self, session: u64, handle: u64) -> Result<NetAddr, VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow().getsockname()
+    }
+
+    fn net_getpeername(&mut self, session: u64, handle: u64) -> Result<NetAddr, VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow().getpeername()
+    }
+
+    fn net_setsockopt(
+        &mut self,
+        session: u64,
+        handle: u64,
+        level: i32,
+        name: i32,
+        value: &[u8],
+    ) -> Result<(), VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().setsockopt(level, name, value)
+    }
+
+    fn net_getsockopt(
+        &mut self,
+        session: u64,
+        handle: u64,
+        level: i32,
+        name: i32,
+        valsize: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        let ops = self.net_ops_for(session, handle)?;
+        ops.borrow_mut().getsockopt(level, name, valsize)
+    }
+
     // -- readiness ----------------------------------------------------------
 
     fn poll(&self, session: u64, handle: u64) -> Result<BrokerPoll, VfsError> {
@@ -1486,6 +1700,19 @@ impl BrokerState {
                 read_eof: false,
                 write_eof: false,
             },
+            (Object::Net(n), HKind::Net) => {
+                let p: NetPoll = n.sock.0.borrow().poll();
+                BrokerPoll {
+                    readable: p.readable,
+                    writable: p.writable,
+                    hup: p.hup,
+                    err: p.err,
+                    read_bytes: p.read_bytes as u64,
+                    write_bytes: p.write_bytes as u64,
+                    read_eof: p.read_eof,
+                    write_eof: p.write_eof,
+                }
+            }
             _ => return Err(err(EINVAL)),
         })
     }
@@ -1660,6 +1887,11 @@ fn encode_claimed(out: &mut Vec<u8>, c: &ClaimedHandle) {
             put_u32(out, *mode as u32);
             put_u64(out, *ino);
         }
+        ClaimedKind::Net { domain, sock_type } => {
+            put_u8(out, 5);
+            put_i32(out, *domain);
+            put_i32(out, *sock_type);
+        }
     }
 }
 
@@ -1689,9 +1921,72 @@ fn decode_claimed(rd: &mut Rd<'_>) -> Option<ClaimedHandle> {
             mode: rd.u32()? as u16,
             ino: rd.u64()?,
         },
+        5 => ClaimedKind::Net {
+            domain: rd.i32()?,
+            sock_type: rd.i32()?,
+        },
         _ => return None,
     };
     Some(ClaimedHandle { handle, kind })
+}
+
+fn put_net_addr(out: &mut Vec<u8>, addr: NetAddr) {
+    match addr {
+        NetAddr::V4 { addr, port } => {
+            put_u8(out, 4);
+            out.extend_from_slice(&addr);
+            out.extend_from_slice(&port.to_le_bytes());
+        }
+        NetAddr::V6 {
+            addr,
+            port,
+            scope_id,
+        } => {
+            put_u8(out, 6);
+            out.extend_from_slice(&addr);
+            out.extend_from_slice(&port.to_le_bytes());
+            put_u32(out, scope_id);
+        }
+    }
+}
+
+fn put_opt_net_addr(out: &mut Vec<u8>, addr: Option<NetAddr>) {
+    match addr {
+        Some(a) => {
+            put_u8(out, 1);
+            put_net_addr(out, a);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn decode_net_addr(rd: &mut Rd<'_>) -> Option<NetAddr> {
+    match rd.u8()? {
+        4 => {
+            let addr: [u8; 4] = rd.take(4)?.try_into().ok()?;
+            let port = u16::from_le_bytes(rd.take(2)?.try_into().ok()?);
+            Some(NetAddr::V4 { addr, port })
+        }
+        6 => {
+            let addr: [u8; 16] = rd.take(16)?.try_into().ok()?;
+            let port = u16::from_le_bytes(rd.take(2)?.try_into().ok()?);
+            let scope_id = rd.u32()?;
+            Some(NetAddr::V6 {
+                addr,
+                port,
+                scope_id,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_opt_net_addr(rd: &mut Rd<'_>) -> Option<Option<NetAddr>> {
+    if rd.bool()? {
+        Some(Some(decode_net_addr(rd)?))
+    } else {
+        Some(None)
+    }
 }
 
 fn sock_type_from_wire(v: i32) -> Option<SocketType> {
@@ -1729,6 +2024,19 @@ const OP_CLAIM_HANDLE: u32 = 27;
 const OP_CANCEL_TOKEN: u32 = 28;
 const OP_PUBLISH_PROCESS: u32 = 29;
 const OP_LIST_PROCESSES: u32 = 30;
+const OP_NET_CREATE: u32 = 31;
+const OP_NET_BIND: u32 = 32;
+const OP_NET_CONNECT: u32 = 33;
+const OP_NET_LISTEN: u32 = 34;
+const OP_NET_ACCEPT: u32 = 35;
+const OP_NET_SENDTO: u32 = 36;
+const OP_NET_RECVFROM: u32 = 37;
+const OP_NET_WRITE: u32 = 38;
+const OP_NET_SHUTDOWN: u32 = 39;
+const OP_NET_GETSOCKNAME: u32 = 40;
+const OP_NET_GETPEERNAME: u32 = 41;
+const OP_NET_SETSOCKOPT: u32 = 42;
+const OP_NET_GETSOCKOPT: u32 = 43;
 
 fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> {
     let mut rd = Rd::new(req);
@@ -1965,6 +2273,99 @@ fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> 
                 for blob in state.processes.values() {
                     put_bytes(&mut out, blob);
                 }
+            }
+            OP_NET_CREATE => {
+                let domain = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let sock_type = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let proto = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let handle = state.net_create(session, domain, sock_type, proto)?;
+                put_u32(&mut out, 0);
+                put_u64(&mut out, handle);
+            }
+            OP_NET_BIND => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let addr = decode_net_addr(&mut rd).ok_or_else(|| err(EINVAL))?;
+                state.net_bind(session, handle, addr)?;
+                put_u32(&mut out, 0);
+            }
+            OP_NET_CONNECT => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let addr = decode_net_addr(&mut rd).ok_or_else(|| err(EINVAL))?;
+                state.net_connect(session, handle, addr)?;
+                put_u32(&mut out, 0);
+            }
+            OP_NET_LISTEN => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let backlog = rd.i32().ok_or_else(|| err(EINVAL))?;
+                state.net_listen(session, handle, backlog)?;
+                put_u32(&mut out, 0);
+            }
+            OP_NET_ACCEPT => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let (new_handle, peer) = state.net_accept(session, handle)?;
+                put_u32(&mut out, 0);
+                put_u64(&mut out, new_handle);
+                put_net_addr(&mut out, peer);
+            }
+            OP_NET_SENDTO => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let flags = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let data = rd.bytes().ok_or_else(|| err(EINVAL))?;
+                let dest = decode_opt_net_addr(&mut rd).ok_or_else(|| err(EINVAL))?;
+                let n = state.net_sendto(session, handle, &data, flags, dest)?;
+                put_u32(&mut out, 0);
+                put_u32(&mut out, n as u32);
+            }
+            OP_NET_RECVFROM => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let max = rd.u32().ok_or_else(|| err(EINVAL))? as usize;
+                let flags = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let (data, source) = state.net_recvfrom(session, handle, max, flags)?;
+                put_u32(&mut out, 0);
+                put_bytes(&mut out, &data);
+                put_opt_net_addr(&mut out, source);
+            }
+            OP_NET_WRITE => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let data = rd.bytes().ok_or_else(|| err(EINVAL))?;
+                let n = state.net_write(session, handle, &data)?;
+                put_u32(&mut out, 0);
+                put_u32(&mut out, n as u32);
+            }
+            OP_NET_SHUTDOWN => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let how = rd.i32().ok_or_else(|| err(EINVAL))?;
+                state.net_shutdown(session, handle, how)?;
+                put_u32(&mut out, 0);
+            }
+            OP_NET_GETSOCKNAME => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let addr = state.net_getsockname(session, handle)?;
+                put_u32(&mut out, 0);
+                put_net_addr(&mut out, addr);
+            }
+            OP_NET_GETPEERNAME => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let addr = state.net_getpeername(session, handle)?;
+                put_u32(&mut out, 0);
+                put_net_addr(&mut out, addr);
+            }
+            OP_NET_SETSOCKOPT => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let level = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let name = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let value = rd.bytes().ok_or_else(|| err(EINVAL))?;
+                state.net_setsockopt(session, handle, level, name, &value)?;
+                put_u32(&mut out, 0);
+            }
+            OP_NET_GETSOCKOPT => {
+                let handle = rd.u64().ok_or_else(|| err(EINVAL))?;
+                let level = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let name = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let valsize = rd.u32().ok_or_else(|| err(EINVAL))? as usize;
+                let value = state.net_getsockopt(session, handle, level, name, valsize)?;
+                put_u32(&mut out, 0);
+                put_bytes(&mut out, &value);
             }
             _ => return Err(err(ENOSYS)),
         }
@@ -2492,6 +2893,158 @@ impl BrokerClient {
         put_u32(&mut req, OP_CANCEL_TOKEN);
         put_u64(&mut req, token);
         let _ = self.call(&req);
+    }
+
+    pub fn net_create(&self, domain: i32, sock_type: i32, proto: i32) -> Result<u64, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_CREATE);
+        put_i32(&mut req, domain);
+        put_i32(&mut req, sock_type);
+        put_i32(&mut req, proto);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        rd.u64().ok_or_else(|| err(EIO))
+    }
+
+    pub fn net_bind(&self, handle: u64, addr: NetAddr) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_BIND);
+        put_u64(&mut req, handle);
+        put_net_addr(&mut req, addr);
+        self.call(&req).map(|_| ())
+    }
+
+    pub fn net_connect(&self, handle: u64, addr: NetAddr) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_CONNECT);
+        put_u64(&mut req, handle);
+        put_net_addr(&mut req, addr);
+        self.call(&req).map(|_| ())
+    }
+
+    pub fn net_listen(&self, handle: u64, backlog: i32) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_LISTEN);
+        put_u64(&mut req, handle);
+        put_i32(&mut req, backlog);
+        self.call(&req).map(|_| ())
+    }
+
+    pub fn net_accept(&self, handle: u64) -> Result<(u64, NetAddr), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_ACCEPT);
+        put_u64(&mut req, handle);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        let new_handle = rd.u64().ok_or_else(|| err(EIO))?;
+        let peer = decode_net_addr(&mut rd).ok_or_else(|| err(EIO))?;
+        Ok((new_handle, peer))
+    }
+
+    pub fn net_sendto(
+        &self,
+        handle: u64,
+        data: &[u8],
+        flags: i32,
+        dest: Option<NetAddr>,
+    ) -> Result<usize, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_SENDTO);
+        put_u64(&mut req, handle);
+        put_i32(&mut req, flags);
+        put_bytes(&mut req, data);
+        put_opt_net_addr(&mut req, dest);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        rd.u32().map(|v| v as usize).ok_or_else(|| err(EIO))
+    }
+
+    pub fn net_recvfrom(
+        &self,
+        handle: u64,
+        max: usize,
+        flags: i32,
+    ) -> Result<(Vec<u8>, Option<NetAddr>), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_RECVFROM);
+        put_u64(&mut req, handle);
+        put_u32(&mut req, max.min(u32::MAX as usize) as u32);
+        put_i32(&mut req, flags);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        let data = rd.bytes().ok_or_else(|| err(EIO))?;
+        let source = decode_opt_net_addr(&mut rd).ok_or_else(|| err(EIO))?;
+        Ok((data, source))
+    }
+
+    pub fn net_write(&self, handle: u64, data: &[u8]) -> Result<usize, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_WRITE);
+        put_u64(&mut req, handle);
+        put_bytes(&mut req, data);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        rd.u32().map(|v| v as usize).ok_or_else(|| err(EIO))
+    }
+
+    pub fn net_shutdown(&self, handle: u64, how: i32) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_SHUTDOWN);
+        put_u64(&mut req, handle);
+        put_i32(&mut req, how);
+        self.call(&req).map(|_| ())
+    }
+
+    pub fn net_getsockname(&self, handle: u64) -> Result<NetAddr, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_GETSOCKNAME);
+        put_u64(&mut req, handle);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        decode_net_addr(&mut rd).ok_or_else(|| err(EIO))
+    }
+
+    pub fn net_getpeername(&self, handle: u64) -> Result<NetAddr, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_GETPEERNAME);
+        put_u64(&mut req, handle);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        decode_net_addr(&mut rd).ok_or_else(|| err(EIO))
+    }
+
+    pub fn net_setsockopt(
+        &self,
+        handle: u64,
+        level: i32,
+        name: i32,
+        value: &[u8],
+    ) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_SETSOCKOPT);
+        put_u64(&mut req, handle);
+        put_i32(&mut req, level);
+        put_i32(&mut req, name);
+        put_bytes(&mut req, value);
+        self.call(&req).map(|_| ())
+    }
+
+    pub fn net_getsockopt(
+        &self,
+        handle: u64,
+        level: i32,
+        name: i32,
+        valsize: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_NET_GETSOCKOPT);
+        put_u64(&mut req, handle);
+        put_i32(&mut req, level);
+        put_i32(&mut req, name);
+        put_u32(&mut req, valsize.min(u32::MAX as usize) as u32);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        rd.bytes().ok_or_else(|| err(EIO))
     }
 
     /// Publishes the latest encoded process record for `pid`.

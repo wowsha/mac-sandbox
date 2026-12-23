@@ -617,9 +617,16 @@ pub const GETDIRENTRIES64_EOF: u32 = 1 << 0;
 // ---------------------------------------------------------------------------
 
 pub const AF_UNIX: i32 = 1;
+pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 30;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_SEQPACKET: i32 = 5;
+
+pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_TCP: i32 = 6;
+pub const IPPROTO_UDP: i32 = 17;
+pub const IPPROTO_IPV6: i32 = 41;
 
 pub const SOL_SOCKET: i32 = 0xffff;
 pub const SOL_LOCAL: i32 = 0;
@@ -627,12 +634,16 @@ pub const LOCAL_PEERCRED: i32 = 1;
 pub const LOCAL_PEERPID: i32 = 2;
 pub const LOCAL_PEEREPID: i32 = 3;
 pub const SO_ACCEPTCONN: i32 = 0x0002;
+pub const SO_DEBUG: i32 = 0x0001;
 pub const SO_REUSEADDR: i32 = 0x0004;
 pub const SO_KEEPALIVE: i32 = 0x0008;
 /// Compatibility alias for `SO_PASSCRED` (not present in the Darwin SDK).
 pub const SO_PASSCRED: i32 = 0x0010;
+pub const SO_DONTROUTE: i32 = 0x0010;
 pub const SO_BROADCAST: i32 = 0x0020;
+pub const SO_USELOOPBACK: i32 = 0x0040;
 pub const SO_LINGER: i32 = 0x0080;
+pub const SO_LINGER_SEC: i32 = 0x1080;
 pub const SO_OOBINLINE: i32 = 0x0100;
 pub const SO_REUSEPORT: i32 = 0x0200;
 pub const SO_SNDBUF: i32 = 0x1001;
@@ -645,6 +656,57 @@ pub const SO_LABEL: i32 = 0x1010;
 pub const SO_NREAD: i32 = 0x1020;
 pub const SO_NOSIGPIPE: i32 = 0x1022;
 pub const SO_NWRITE: i32 = 0x1024;
+
+pub const TCP_NODELAY: i32 = 0x01;
+pub const TCP_MAXSEG: i32 = 0x02;
+pub const TCP_NOPUSH: i32 = 0x04;
+pub const TCP_NOOPT: i32 = 0x08;
+pub const TCP_KEEPALIVE: i32 = 0x10;
+pub const TCP_CONNECTIONTIMEOUT: i32 = 0x20;
+pub const TCP_RXT_CONNDROPTIME: i32 = 0x80;
+pub const TCP_RXT_FINDROP: i32 = 0x100;
+pub const TCP_KEEPINTVL: i32 = 0x101;
+pub const TCP_KEEPCNT: i32 = 0x102;
+pub const TCP_SENDMOREACKS: i32 = 0x103;
+pub const TCP_ENABLE_ECN: i32 = 0x104;
+pub const TCP_FASTOPEN: i32 = 0x105;
+pub const TCP_CONNECTION_INFO: i32 = 0x106;
+pub const TCP_INFO: i32 = TCP_CONNECTION_INFO;
+pub const TCP_NOTSENT_LOWAT: i32 = 0x201;
+
+pub const IP_OPTIONS: i32 = 1;
+pub const IP_HDRINCL: i32 = 2;
+pub const IP_TOS: i32 = 3;
+pub const IP_TTL: i32 = 4;
+pub const IP_RECVOPTS: i32 = 5;
+pub const IP_RECVRETOPTS: i32 = 6;
+pub const IP_RECVDSTADDR: i32 = 7;
+pub const IP_MULTICAST_IF: i32 = 9;
+pub const IP_MULTICAST_TTL: i32 = 10;
+pub const IP_MULTICAST_LOOP: i32 = 11;
+pub const IP_ADD_MEMBERSHIP: i32 = 12;
+pub const IP_DROP_MEMBERSHIP: i32 = 13;
+pub const IP_RECVIF: i32 = 20;
+pub const IP_RECVTTL: i32 = 24;
+pub const IP_RECVTOS: i32 = 27;
+
+pub const IPV6_UNICAST_HOPS: i32 = 4;
+pub const IPV6_MULTICAST_IF: i32 = 9;
+pub const IPV6_MULTICAST_HOPS: i32 = 10;
+pub const IPV6_MULTICAST_LOOP: i32 = 11;
+pub const IPV6_JOIN_GROUP: i32 = 12;
+pub const IPV6_LEAVE_GROUP: i32 = 13;
+pub const IPV6_V6ONLY: i32 = 27;
+pub const IPV6_TCLASS: i32 = 36;
+pub const IPV6_RECVHOPLIMIT: i32 = 37;
+pub const IPV6_RECVPKTINFO: i32 = 61;
+
+pub const IFF_UP: u16 = 0x1;
+pub const IFF_BROADCAST: u16 = 0x2;
+pub const IFF_LOOPBACK: u16 = 0x8;
+pub const IFF_RUNNING: u16 = 0x40;
+pub const IFF_NOARP: u16 = 0x80;
+pub const IFF_MULTICAST: u16 = 0x8000;
 
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;

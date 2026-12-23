@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use macsandbox_vfs::{NetAddr, NetPoll, VfsError};
+use crate::{NetAddr, NetPoll, VfsError};
 
 use crate::abi::*;
 

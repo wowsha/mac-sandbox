@@ -6,11 +6,10 @@ use std::rc::Rc;
 
 use macsandbox_arch::GuestState;
 use macsandbox_vfs::abi as vfsabi;
+use macsandbox_vfs::net::BrokerNetSocket;
 use macsandbox_vfs::{NetAddr, NetSocketOps, VfsError};
 
-use super::config;
-use super::socket::NetSocket;
-use super::unspecified;
+use super::{NetSocket, config, unspecified};
 use crate::Kernel;
 use crate::abi::*;
 use crate::syscalls::{return_error, return_value};
@@ -326,7 +325,18 @@ impl Kernel {
                 (SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
                 _ => return Err(EPROTOTYPE),
             };
-            let ops = NetSocket::create(self.net.core(), domain, sock_type, proto);
+            let ops: Rc<RefCell<dyn NetSocketOps>> = match self.vfs.as_ref().and_then(|v| v.broker())
+            {
+                Some(client) => {
+                    let handle = client
+                        .net_create(domain, sock_type, proto)
+                        .map_err(verr)?;
+                    Rc::new(RefCell::new(BrokerNetSocket::new(
+                        client, handle, domain, sock_type,
+                    )))
+                }
+                None => NetSocket::create(self.net.core(), domain, sock_type, proto),
+            };
             let vfs = self.vfs.as_mut().ok_or(EBADF)?;
             vfs.install_net_socket(ops).map_err(verr)
         })();

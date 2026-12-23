@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use macsandbox_vfs::{NetAddr, NetPoll, VfsError};
+use crate::{NetAddr, NetPoll, VfsError};
 
 use crate::abi::*;
 
