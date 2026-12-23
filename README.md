@@ -217,8 +217,10 @@ limitations. Highlights:
   stall or exit early.
 - Filesystem is mostly read-only in `main` (no writable `/tmp` overlay yet);
   many advanced `fcntl`/xattr/statfs calls return `ENOTSUP`/`EROFS`.
-- CPU feature reporting is still minimal and the timebase is not yet matched
-  to Apple Silicon's 24 MHz counter — see KNOWN_ISSUES.md.
+- CPU feature reporting now matches what the JIT/runtime fallback executes
+  (LSE, PAuth, AES/SHA/CRC32/DotProd/FlagM/LRCPC2/... report 1; unimplemented
+  extensions report 0), and the guest clock uses Apple Silicon's 24 MHz
+  counter (`timebase` 125/3, `CNTFRQ_EL0`/`CNTPCT_EL0`/`CNTVCT_EL0`).
 
 ## Troubleshooting
 

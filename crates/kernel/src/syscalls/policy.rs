@@ -1306,7 +1306,7 @@ impl Kernel {
         };
         let total = one_size;
         let mut out = vec![0u8; total];
-        let user_time = self.absolute_time_ns();
+        let user_time = self.absolute_time_ticks();
         let fill_time = |entry: &mut [u8]| match kind {
             THSC_CPI | THSC_CPI_PER_PERF_LEVEL => {}
             THSC_TIME_CPI | THSC_TIME_CPI_PER_PERF_LEVEL => {

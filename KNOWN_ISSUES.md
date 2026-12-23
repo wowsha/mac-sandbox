@@ -52,16 +52,21 @@ what to expect when trying real macOS software.
 - **GPU / desktop:** no Metal, no WindowServer, no launchd/loginwindow, no GPU
   sidecar. A software-rendered desktop is a long-term goal; the planned
   reims-vGPU relay will live in a separate LGPL process.
-- **Time/clock:** the kernel currently reports a synthetic nanosecond clock
-  (`mach_timebase_info` = {1, 1}, `hw.tbfrequency` = 1 GHz) instead of Apple
-  Silicon's 24 MHz counter (`timebase` 125/3). The `CNTFRQ`/`CNTVCT` counter
-  registers read by some code are not yet matched to that 24 MHz clock.
-- **CPU feature reporting:** currently only `FEAT_LSE` and `FEAT_PAuth` are
-  reported as available (the emulator also executes other instructions, but
-  the `hw.optional.arm.FEAT_*` table reports many as 0). Software that probes
-  these sysctls may take slow/unsupported paths; software that assumes an
-  Apple Silicon baseline may use instructions whose reporting is not yet
-  accurate.
+- **Time/clock:** the guest clock uses Apple Silicon's 24 MHz counter:
+  `mach_timebase_info` = {125, 3}, `hw.tbfrequency` = 24,000,000,
+  `mach_absolute_time`/continuous/approximate and `thread_selfusage`/
+  `thread_selfcounts` are 24 MHz ticks, `CNTFRQ_EL0` reads 24,000,000, and
+  `CNTPCT_EL0`/`CNTVCT_EL0` advance at 24 MHz consistently with the kernel
+  clock. Suspend time is not modelled (`mach_continuous_time` == absolute);
+  tick conversions round down to whole ticks.
+- **CPU feature reporting:** the `hw.optional.arm.FEAT_*` / `armv8_*` table
+  now mirrors what the JIT plus our runtime fallback actually execute:
+  LSE, PAuth (+PACIMP/SB), AES, PMULL, SHA1/256/512/3, SM3/SM4, CRC32,
+  DotProd, FCMA, FlagM/FlagM2, LRCPC/LRCPC2 and DPB/DPB2 report 1;
+  unimplemented extensions (FP16 arithmetic, RDM, FHM, JSCVT, FRINTTS, BF16,
+  I8MM, MTE, CSV2/3, SVE/SME, LSE2 until unaligned atomics are enabled)
+  report 0. A few hint-space PAC/BTI forms rely on the opaque-signature model
+  and are treated as NOPs.
 - **AMFI / code signing:** `csops` and related policy calls are permissive
   stubs; `__mac_syscall("AMFI", ...)` currently returns `ENOPOLICY`. Some
   callers may treat that as a hard failure; expected behavior is being
