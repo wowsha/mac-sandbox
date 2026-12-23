@@ -72,6 +72,24 @@ pub struct BrokerPoll {
     pub write_eof: bool,
 }
 
+/// Cross-worker signal request queued by the broker for a target pid.
+///
+/// The sender resolves the target through published process records and asks
+/// the broker to enqueue this request. The target runtime drains it during its
+/// process-host poll and validates `can_signal` unless `privileged` is set
+/// (kernel-generated tty signals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSignal {
+    pub target_pid: i32,
+    pub signal: u32,
+    pub sender_pid: i32,
+    pub sender_uid: u32,
+    pub sender_euid: u32,
+    pub sender_suid: u32,
+    pub sender_sid: i32,
+    pub privileged: bool,
+}
+
 /// Metadata for a broker handle claimed into a worker session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimedKind {
@@ -384,6 +402,11 @@ struct BrokerState {
     /// Latest published process-record blobs (encoded by the runtime),
     /// keyed by pid, for cross-worker `proc_info`/`sysctl` enumeration.
     processes: BTreeMap<i32, Vec<u8>>,
+    /// Broker session that most recently published each process record, used
+    /// to drop records when a worker session closes.
+    process_publishers: BTreeMap<i32, u64>,
+    /// Pending cross-worker signal requests keyed by target pid.
+    pending_signals: BTreeMap<i32, VecDeque<ProcessSignal>>,
     next_id: u64,
     next_shm_ino: u64,
 }
@@ -398,6 +421,8 @@ impl BrokerState {
             shm_names: BTreeMap::new(),
             net: NetNamespace::new(),
             processes: BTreeMap::new(),
+            process_publishers: BTreeMap::new(),
+            pending_signals: BTreeMap::new(),
             next_id: 1,
             next_shm_ino: 0x5348_4d00_0000_0000,
         }
@@ -576,6 +601,50 @@ impl BrokerState {
         for id in s.exports {
             self.close_handle_internal(id);
         }
+        let owned: Vec<i32> = self
+            .process_publishers
+            .iter()
+            .filter(|(_, publisher)| **publisher == session)
+            .map(|(pid, _)| *pid)
+            .collect();
+        for pid in owned {
+            self.processes.remove(&pid);
+            self.process_publishers.remove(&pid);
+            self.pending_signals.remove(&pid);
+        }
+    }
+
+    fn publish_process(&mut self, session: u64, pid: i32, blob: &[u8]) {
+        self.processes.insert(pid, blob.to_vec());
+        self.process_publishers.insert(pid, session);
+    }
+
+    fn unpublish_process(&mut self, pid: i32) {
+        self.processes.remove(&pid);
+        self.process_publishers.remove(&pid);
+        self.pending_signals.remove(&pid);
+    }
+
+    fn send_process_signal(&mut self, req: ProcessSignal) -> Result<(), VfsError> {
+        if req.signal >= 32 {
+            return Err(err(EINVAL));
+        }
+        if !self.processes.contains_key(&req.target_pid) {
+            return Err(err(ESRCH));
+        }
+        let queue = self.pending_signals.entry(req.target_pid).or_default();
+        if queue.len() >= 4096 {
+            return Err(err(EAGAIN));
+        }
+        queue.push_back(req);
+        Ok(())
+    }
+
+    fn take_process_signals(&mut self, pid: i32) -> Vec<ProcessSignal> {
+        self.pending_signals
+            .remove(&pid)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default()
     }
 
     fn claim_token(&mut self, session: u64, token: u64) -> Result<ClaimedHandle, VfsError> {
@@ -2037,6 +2106,9 @@ const OP_NET_GETSOCKNAME: u32 = 40;
 const OP_NET_GETPEERNAME: u32 = 41;
 const OP_NET_SETSOCKOPT: u32 = 42;
 const OP_NET_GETSOCKOPT: u32 = 43;
+const OP_UNPUBLISH_PROCESS: u32 = 44;
+const OP_SEND_PROCESS_SIGNAL: u32 = 45;
+const OP_TAKE_PROCESS_SIGNALS: u32 = 46;
 
 fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> {
     let mut rd = Rd::new(req);
@@ -2264,7 +2336,7 @@ fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> 
             OP_PUBLISH_PROCESS => {
                 let pid = rd.i32().ok_or_else(|| err(EINVAL))?;
                 let blob = rd.bytes().ok_or_else(|| err(EINVAL))?;
-                state.processes.insert(pid, blob);
+                state.publish_process(session, pid, &blob);
                 put_u32(&mut out, 0);
             }
             OP_LIST_PROCESSES => {
@@ -2272,6 +2344,41 @@ fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> 
                 put_u32(&mut out, state.processes.len() as u32);
                 for blob in state.processes.values() {
                     put_bytes(&mut out, blob);
+                }
+            }
+            OP_UNPUBLISH_PROCESS => {
+                let pid = rd.i32().ok_or_else(|| err(EINVAL))?;
+                state.unpublish_process(pid);
+                put_u32(&mut out, 0);
+            }
+            OP_SEND_PROCESS_SIGNAL => {
+                let req = ProcessSignal {
+                    target_pid: rd.i32().ok_or_else(|| err(EINVAL))?,
+                    signal: rd.u32().ok_or_else(|| err(EINVAL))?,
+                    sender_pid: rd.i32().ok_or_else(|| err(EINVAL))?,
+                    sender_uid: rd.u32().ok_or_else(|| err(EINVAL))?,
+                    sender_euid: rd.u32().ok_or_else(|| err(EINVAL))?,
+                    sender_suid: rd.u32().ok_or_else(|| err(EINVAL))?,
+                    sender_sid: rd.i32().ok_or_else(|| err(EINVAL))?,
+                    privileged: rd.bool().ok_or_else(|| err(EINVAL))?,
+                };
+                state.send_process_signal(req)?;
+                put_u32(&mut out, 0);
+            }
+            OP_TAKE_PROCESS_SIGNALS => {
+                let pid = rd.i32().ok_or_else(|| err(EINVAL))?;
+                let signals = state.take_process_signals(pid);
+                put_u32(&mut out, 0);
+                put_u32(&mut out, signals.len() as u32);
+                for sig in signals {
+                    put_i32(&mut out, sig.target_pid);
+                    put_u32(&mut out, sig.signal);
+                    put_i32(&mut out, sig.sender_pid);
+                    put_u32(&mut out, sig.sender_uid);
+                    put_u32(&mut out, sig.sender_euid);
+                    put_u32(&mut out, sig.sender_suid);
+                    put_i32(&mut out, sig.sender_sid);
+                    put_u8(&mut out, u8::from(sig.privileged));
                 }
             }
             OP_NET_CREATE => {
@@ -3069,6 +3176,56 @@ impl BrokerClient {
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             out.push(rd.bytes().ok_or_else(|| err(EIO))?);
+        }
+        Ok(out)
+    }
+
+    /// Removes a previously published process record (reaped or exited).
+    pub fn unpublish_process(&self, pid: i32) -> Result<(), VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_UNPUBLISH_PROCESS);
+        put_i32(&mut req, pid);
+        self.call(&req).map(|_| ())
+    }
+
+    /// Enqueues a cross-worker signal request for `req.target_pid`.
+    pub fn send_process_signal(&self, req: &ProcessSignal) -> Result<(), VfsError> {
+        let mut payload = Vec::new();
+        put_u32(&mut payload, OP_SEND_PROCESS_SIGNAL);
+        put_i32(&mut payload, req.target_pid);
+        put_u32(&mut payload, req.signal);
+        put_i32(&mut payload, req.sender_pid);
+        put_u32(&mut payload, req.sender_uid);
+        put_u32(&mut payload, req.sender_euid);
+        put_u32(&mut payload, req.sender_suid);
+        put_i32(&mut payload, req.sender_sid);
+        put_u8(&mut payload, u8::from(req.privileged));
+        self.call(&payload).map(|_| ())
+    }
+
+    /// Drains cross-worker signal requests queued for `pid`.
+    pub fn take_process_signals(&self, pid: i32) -> Result<Vec<ProcessSignal>, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_TAKE_PROCESS_SIGNALS);
+        put_i32(&mut req, pid);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        let count = rd.u32().ok_or_else(|| err(EIO))? as usize;
+        if count > 4096 {
+            return Err(err(EIO));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(ProcessSignal {
+                target_pid: rd.i32().ok_or_else(|| err(EIO))?,
+                signal: rd.u32().ok_or_else(|| err(EIO))?,
+                sender_pid: rd.i32().ok_or_else(|| err(EIO))?,
+                sender_uid: rd.u32().ok_or_else(|| err(EIO))?,
+                sender_euid: rd.u32().ok_or_else(|| err(EIO))?,
+                sender_suid: rd.u32().ok_or_else(|| err(EIO))?,
+                sender_sid: rd.i32().ok_or_else(|| err(EIO))?,
+                privileged: rd.bool().ok_or_else(|| err(EIO))?,
+            });
         }
         Ok(out)
     }

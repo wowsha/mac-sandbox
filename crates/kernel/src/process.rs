@@ -69,8 +69,8 @@ use crate::abi::*;
 use crate::limits::{RLIMIT_NLIMITS, Rlimit, default_limits};
 use crate::ports::TASK_SELF_PORT;
 use crate::signals::{
-    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGCHLD, SIGCONT, SigInfo,
-    SignalCred, SignalState,
+    CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGHUP, SIGCHLD, SIGCONT,
+    SigInfo, SignalCred, SignalState,
 };
 use crate::threads::ThreadTable;
 use crate::{Kernel, Workqueue};
@@ -1377,6 +1377,30 @@ pub trait ProcessHost {
     fn needs_poll(&self) -> bool {
         false
     }
+
+    /// Propagates a parent's `setpgid(child, pgid)` to a child worker so its
+    /// own kernel and tty job-control checks see the new process group.
+    /// Default: no-op (single-process/mock hosts).
+    fn set_child_pgid(&mut self, _kernel: &mut Kernel, _pid: i32, _pgid: i32) {}
+
+    /// Routes a signal to a process owned by another host worker through the
+    /// supervisor/broker. `privileged` marks kernel-generated tty signals that
+    /// bypass the receiver's `can_signal` check. Default: `ENOSYS`.
+    fn send_remote_signal(
+        &mut self,
+        _kernel: &mut Kernel,
+        _target_pid: i32,
+        _signal: u32,
+        _sender: SignalCred,
+        _privileged: bool,
+    ) -> Result<(), u64> {
+        Err(ENOSYS)
+    }
+
+    /// Called after the kernel removes a child record (reap or `SA_NOCLDWAIT`)
+    /// so the supervisor can remove its published process record. Default:
+    /// no-op.
+    fn on_child_reaped(&mut self, _kernel: &mut Kernel, _pid: i32) {}
 }
 
 /// Signal summary used for `kill`-style reporting: `SigInfo::user`.
@@ -1730,6 +1754,11 @@ impl Kernel {
     fn mark_current_exit(&mut self, exit: ExitStatus) {
         self.sync_current_process();
         let pid = self.pid;
+        // A session leader's exit hangs up its controlling terminal: detach
+        // the session and deliver SIGHUP/SIGCONT to the foreground group.
+        if pid != 1 && self.sid == pid {
+            self.tty_hangup_session(pid);
+        }
         let exit_code = exit.shell_code();
         self.kqueue_notify_proc_event(pid, NOTE_EXIT, exit_code);
         let status_arg = match exit {
@@ -1935,6 +1964,7 @@ impl Kernel {
                 }
                 if auto_reap_action {
                     self.processes.remove_record(child_pid);
+                    self.notify_host_child_reaped(child_pid);
                 }
             }
             if parent_is_current {
@@ -1947,7 +1977,7 @@ impl Kernel {
         }
     }
 
-    fn notify_host_child_event(&mut self, pid: i32, event: ChildEvent) {
+    pub(crate) fn notify_host_child_event(&mut self, pid: i32, event: ChildEvent) {
         if self.process_host.is_none() {
             return;
         }
@@ -1973,6 +2003,99 @@ impl Kernel {
             h.signal_child(self, pid, signal, sender_pid, sender_uid);
         }
         self.process_host = host;
+    }
+
+    pub(crate) fn notify_host_set_child_pgid(&mut self, pid: i32, pgid: i32) {
+        if self.process_host.is_none() {
+            return;
+        }
+        let mut host = self.process_host.take();
+        if let Some(h) = host.as_mut() {
+            h.set_child_pgid(self, pid, pgid);
+        }
+        self.process_host = host;
+    }
+
+    pub(crate) fn notify_host_remote_signal(
+        &mut self,
+        target_pid: i32,
+        signal: u32,
+        sender: SignalCred,
+        privileged: bool,
+    ) -> Result<(), u64> {
+        if self.process_host.is_none() {
+            return Err(ESRCH);
+        }
+        let mut host = self.process_host.take();
+        let result = match host.as_mut() {
+            Some(h) => h.send_remote_signal(self, target_pid, signal, sender, privileged),
+            None => Err(ESRCH),
+        };
+        self.process_host = host;
+        result
+    }
+
+    pub(crate) fn notify_host_child_reaped(&mut self, pid: i32) {
+        if self.process_host.is_none() {
+            return;
+        }
+        let mut host = self.process_host.take();
+        if let Some(h) = host.as_mut() {
+            h.on_child_reaped(self, pid);
+        }
+        self.process_host = host;
+    }
+
+    /// Refreshes job-control fields of a local child record from the record
+    /// the child itself published (`setpgid`/`setsid`/controlling tty).
+    /// Lifecycle state and exit status stay owned by the local supervisor.
+    pub fn refresh_remote_process_fields(&mut self, published: &ProcessRecord) {
+        if published.pid == self.pid {
+            return;
+        }
+        if let Some(rec) = self.processes.get_mut(published.pid)
+            && rec.state != ProcessState::Zombie
+        {
+            rec.pgid = published.pgid;
+            rec.sid = published.sid;
+            rec.controlling_tty = published.controlling_tty.clone();
+        }
+    }
+
+    /// Parent worker/supervisor disappeared: reparent to PID1 (guest view).
+    /// An orphaned process group containing a stopped member gets the POSIX
+    /// SIGHUP + SIGCONT wakeup.
+    pub fn on_parent_gone(&mut self) {
+        if self.pid == 1 || self.ppid == 0 || self.ppid == 1 {
+            return;
+        }
+        self.ppid = 1;
+        self.sync_current_process();
+        if let Some(rec) = self.processes.get_mut(self.pid) {
+            rec.ppid = 1;
+        }
+        let pgid = self.pgid;
+        let any_stopped = self
+            .processes
+            .records()
+            .any(|r| r.pgid == pgid && r.state == ProcessState::Stopped);
+        if any_stopped {
+            self.deliver_signal_to_pgrp_all(pgid, SIGHUP, 0, 0, true);
+            self.deliver_signal_to_pgrp_all(pgid, SIGCONT, 0, 0, true);
+        }
+    }
+
+    /// Supervisor instruction: adopt a new process group for the current
+    /// (child) process, mirroring the parent's `setpgid` record update.
+    pub fn apply_supervisor_pgid(&mut self, pgid: i32) {
+        if pgid <= 0 {
+            return;
+        }
+        self.pgid = pgid;
+        self.sync_current_process();
+        if let Some(rec) = self.processes.get_mut(self.pid) {
+            rec.pgid = pgid;
+        }
     }
 
     /// Replaces the current process's image metadata (`execve` /
@@ -2077,6 +2200,7 @@ impl Kernel {
         if attrs.has(POSIX_SPAWN_SETSID) {
             rec.sid = pid;
             rec.pgid = pid;
+            rec.controlling_tty = None;
             self.sid = pid;
             self.pgid = pid;
         } else if attrs.has(POSIX_SPAWN_SETPGROUP) {

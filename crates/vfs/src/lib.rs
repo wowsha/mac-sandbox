@@ -64,6 +64,8 @@ mod tests_process_host;
 #[cfg(test)]
 mod tests_broker;
 #[cfg(test)]
+mod tests_jobctrl;
+#[cfg(test)]
 mod tests_net_broker;
 
 use std::cell::RefCell;

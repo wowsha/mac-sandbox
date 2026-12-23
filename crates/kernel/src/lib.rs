@@ -117,6 +117,8 @@ pub mod tty;
 mod tests_tty;
 #[cfg(test)]
 mod tests_pty;
+#[cfg(test)]
+mod tests_jobctrl;
 mod workqueue;
 
 use std::collections::BTreeMap;

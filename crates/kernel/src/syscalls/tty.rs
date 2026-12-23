@@ -205,6 +205,48 @@ impl Kernel {
         }
     }
 
+    /// Session-leader exit / terminal hangup: detach `sid` from every
+    /// controlling terminal whose foreground group was that session and send
+    /// SIGHUP + SIGCONT to the orphaned foreground process group (including
+    /// members published by other host workers).
+    pub(crate) fn tty_hangup_session(&mut self, sid: i32) {
+        let mut hangup_fgs: Vec<i32> = Vec::new();
+        if let Some(tty) = self.tty.as_mut()
+            && tty.controlling_sessions.remove(&sid)
+            && tty.controlling_sessions.is_empty()
+        {
+            let fg = tty.fg_pgid;
+            tty.fg_pgid = 0;
+            if fg > 0 {
+                hangup_fgs.push(fg);
+            }
+        }
+        let ids: Vec<u32> = self.ptys.keys().copied().collect();
+        for id in ids {
+            if let Some(pty) = self.ptys.get_mut(&id)
+                && pty.slave.controlling_sessions.remove(&sid)
+                && pty.slave.controlling_sessions.is_empty()
+            {
+                let fg = pty.slave.fg_pgid;
+                pty.slave.fg_pgid = 0;
+                if fg > 0 {
+                    hangup_fgs.push(fg);
+                }
+            }
+        }
+        for rec in self.processes.records_mut() {
+            if rec.sid == sid {
+                rec.controlling_tty = None;
+            }
+        }
+        hangup_fgs.sort_unstable();
+        hangup_fgs.dedup();
+        for fg in hangup_fgs {
+            self.deliver_tty_signal_to_pgrp(fg, SIGHUP);
+            self.deliver_tty_signal_to_pgrp(fg, SIGCONT);
+        }
+    }
+
     fn acquire_controlling_tty(&mut self, endpoint: TtyEndpoint, path: &str, force_fg: bool) {
         let sid = self.sid;
         let pgid = self.pgid;
@@ -760,20 +802,53 @@ impl Kernel {
     }
 
     fn deliver_tty_signal_to_pgrp(&mut self, fg: i32, sig: u32) {
-        if fg == 0 || fg == self.pgid {
+        if fg == 0 {
             self.signals
                 .post_process(sig, SigInfo::user(sig, 0, self.uid));
             self.kqueue_notify_signal(sig);
             return;
         }
-        let targets: Vec<i32> = self
+        self.deliver_signal_to_pgrp_all(fg, sig, 0, self.uid, true);
+    }
+
+    fn pgrp_exists_any(&self, pgid: i32) -> bool {
+        if self.processes.records().any(|r| r.pgid == pgid) {
+            return true;
+        }
+        self.process_host.as_ref().is_some_and(|host| {
+            host.published_processes()
+                .into_iter()
+                .any(|r| r.pgid == pgid)
+        })
+    }
+
+    fn pgrp_exists_in_session_any(&self, pgid: i32, sid: i32) -> bool {
+        if self
             .processes
             .records()
-            .filter(|r| r.pgid == fg && r.state.is_alive() && r.pid != self.pid)
-            .map(|r| r.pid)
-            .collect();
-        for pid in targets {
-            self.kernel_deliver_signal(pid, sig, 0, 0);
+            .any(|r| r.pgid == pgid && r.sid == sid)
+        {
+            return true;
+        }
+        self.process_host.as_ref().is_some_and(|host| {
+            host.published_processes()
+                .into_iter()
+                .any(|r| r.pgid == pgid && r.sid == sid)
+        })
+    }
+
+    /// Returns true (and posts SIGTTOU to the caller's group) when a
+    /// background process attempts a terminal-modifying operation and
+    /// SIGTTOU is neither ignored nor blocked.
+    fn background_tty_op_blocked(&mut self) -> bool {
+        if !self.signals.is_ignored(SIGTTOU) && !self.signals.is_blocked(SIGTTOU) {
+            let pgid = self.pgid;
+            let pid = self.pid;
+            let uid = self.uid;
+            self.deliver_signal_to_pgrp_all(pgid, SIGTTOU, pid, uid, true);
+            true
+        } else {
+            false
         }
     }
 
@@ -839,9 +914,10 @@ impl Kernel {
             };
         }
         if self.endpoint_is_background(info.endpoint) {
-            self.signals
-                .post_process(SIGTTIN, SigInfo::user(SIGTTIN, self.pid, self.uid));
-            self.kqueue_notify_signal(SIGTTIN);
+            let pgid = self.pgid;
+            let pid = self.pid;
+            let uid = self.uid;
+            self.deliver_signal_to_pgrp_all(pgid, SIGTTIN, pid, uid, true);
             return Err(EINTR);
         }
         let nonblock = nonblock_override.unwrap_or(info.nonblock);
@@ -985,9 +1061,10 @@ impl Kernel {
                     .endpoint_tty(endpoint)
                     .is_some_and(|t| t.termios.c_lflag & TOSTOP != 0)
             {
-                self.signals
-                    .post_process(SIGTTOU, SigInfo::user(SIGTTOU, self.pid, self.uid));
-                self.kqueue_notify_signal(SIGTTOU);
+                let pgid = self.pgid;
+                let pid = self.pid;
+                let uid = self.uid;
+                self.deliver_signal_to_pgrp_all(pgid, SIGTTOU, pid, uid, true);
                 return Err(EINTR);
             }
             let Some(tty) = self.endpoint_tty_mut(endpoint) else {
@@ -1139,6 +1216,12 @@ impl Kernel {
                     return_error(state, EINVAL);
                     return true;
                 };
+                if self.endpoint_is_background(endpoint)
+                    && self.background_tty_op_blocked()
+                {
+                    return_error(state, EINTR);
+                    return true;
+                }
                 if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.set_termios(new_termios, req == TIOCSETAF);
                 }
@@ -1194,18 +1277,19 @@ impl Kernel {
                     || self.endpoint_controlling_current(endpoint);
                 if !allowed {
                     Err(ENOTTY)
+                } else if self.endpoint_is_background(endpoint)
+                    && self.background_tty_op_blocked()
+                {
+                    Err(EINTR)
                 } else {
                     match self.ioctl_get_i32(arg) {
                         Err(e) => Err(e),
                         Ok(new_pgid) if new_pgid <= 0 => Err(EINVAL),
                         Ok(new_pgid) => {
                             let ok = new_pgid == self.pgid
-                                || self
-                                    .processes
-                                    .records()
-                                    .any(|r| r.pgid == new_pgid && r.sid == self.sid);
+                                || self.pgrp_exists_in_session_any(new_pgid, self.sid);
                             let belongs_other_session =
-                                !ok && self.processes.records().any(|r| r.pgid == new_pgid);
+                                !ok && self.pgrp_exists_any(new_pgid);
                             if ok {
                                 if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                                     tty.fg_pgid = new_pgid;

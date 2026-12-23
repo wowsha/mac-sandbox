@@ -487,6 +487,7 @@ impl Kernel {
         if attrs.has(POSIX_SPAWN_SETSID) {
             child.sid = child_pid;
             child.pgid = child_pid;
+            child.controlling_tty = None;
         }
 
         if !self.processes.insert_record(child.clone()) {
@@ -782,9 +783,20 @@ impl Kernel {
     }
 
     fn pgid_exists_in_session(&self, pgid: i32, sid: i32) -> bool {
-        self.processes
+        if self
+            .processes
             .records()
-            .any(|r| r.pgid == pgid && r.sid == sid)
+            .any(|r| r.pgid == pgid && r.sid == sid && r.state.is_alive())
+        {
+            return true;
+        }
+        self.process_host
+            .as_ref()
+            .is_some_and(|host| {
+                host.published_processes()
+                    .into_iter()
+                    .any(|r| r.pgid == pgid && r.sid == sid && r.state.is_alive())
+            })
     }
 
     // -----------------------------------------------------------------------
@@ -847,8 +859,11 @@ impl Kernel {
             if let Some(rec) = self.processes.get_mut(self_pid) {
                 rec.pgid = new_pgid;
             }
-        } else if let Some(rec) = self.processes.get_mut(target_pid) {
-            rec.pgid = new_pgid;
+        } else {
+            if let Some(rec) = self.processes.get_mut(target_pid) {
+                rec.pgid = new_pgid;
+            }
+            self.notify_host_set_child_pgid(target_pid, new_pgid);
         }
         return_value(state, 0);
     }
@@ -883,7 +898,7 @@ impl Kernel {
             return_value(state, self.pgid as u64);
             return;
         }
-        match self.processes.get(pid) {
+        match self.snapshot_for_pid(pid) {
             Some(rec) => return_value(state, rec.pgid as u64),
             None => return_error(state, ESRCH),
         }
@@ -896,7 +911,7 @@ impl Kernel {
             return_value(state, self.sid as u64);
             return;
         }
-        match self.processes.get(pid) {
+        match self.snapshot_for_pid(pid) {
             Some(rec) => return_value(state, rec.sid as u64),
             None => return_error(state, ESRCH),
         }
@@ -1373,6 +1388,7 @@ impl Kernel {
         {
             parent.children_rusage.add(&child.rusage);
         }
+        self.notify_host_child_reaped(child_pid);
         self.sync_current_process();
         // XNU conformance: when a blocked SIGCHLD is pending and no children
         // remain, clear the pending SIGCHLD bit.

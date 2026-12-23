@@ -37,9 +37,9 @@ use macsandbox_kernel::process::{
     AuditRef, ChildEvent, ExitStatus, FdOwnership, FdTableOwner, ProcessRecord, ProcessState,
     SpawnFileAction, SpawnKind, SpawnRequest, SpawnResult,
 };
-use macsandbox_kernel::signals::{DefaultAction, SigInfo, default_action};
+use macsandbox_kernel::signals::{DefaultAction, SigInfo, SignalCred, default_action};
 use macsandbox_kernel::{
-    EIO, ENOSYS, ExecRequest, ForkMemoryAlloc, ForkMemoryRun, ForkMemorySnapshot, Kernel,
+    EIO, ENOSYS, ESRCH, ExecRequest, ForkMemoryAlloc, ForkMemoryRun, ForkMemorySnapshot, Kernel,
     ProcessHost, Rlimit, SignalState,
 };
 
@@ -50,7 +50,9 @@ use crate::mach_broker::{
 /// Darwin `NSIG` (signals 1..NSIG are valid).
 const NSIG: usize = 32;
 use macsandbox_vfs::FdSnapshot;
-use macsandbox_vfs::broker::{BrokerClient, BrokerEndpoint, BrokerServer};
+use macsandbox_vfs::broker::{
+    BrokerClient, BrokerEndpoint, BrokerServer, ProcessSignal,
+};
 
 /// Environment variable carrying the supervisor control endpoint address.
 pub const WORKER_ADDR_ENV: &str = "MACSANDBOX_WORKER_ADDR";
@@ -232,6 +234,12 @@ pub struct RuntimeProcessHost {
     /// Discovery file written when this host owns a data-root-scoped broker;
     /// removed on drop.
     broker_endpoint_file: Option<PathBuf>,
+    /// Last broker poll for remote signals/metadata (throttled to avoid a
+    /// loopback round trip on every process-host poll).
+    remote_poll_last: Option<Instant>,
+    metadata_poll_last: Option<Instant>,
+    /// Last pid whose own record this host published (for explicit cleanup).
+    published_self_pid: Option<i32>,
 }
 
 impl RuntimeProcessHost {
@@ -259,6 +267,9 @@ impl RuntimeProcessHost {
             broker_admin,
             last_self_blob: None,
             broker_endpoint_file: None,
+            remote_poll_last: None,
+            metadata_poll_last: None,
+            published_self_pid: None,
         }
     }
 
@@ -291,6 +302,9 @@ impl RuntimeProcessHost {
                 broker_admin: Some(admin),
                 last_self_blob: None,
                 broker_endpoint_file: None,
+                remote_poll_last: None,
+                metadata_poll_last: None,
+                published_self_pid: None,
             };
         }
         let (broker_server, broker, broker_admin, broker_endpoint_file) =
@@ -319,6 +333,9 @@ impl RuntimeProcessHost {
             broker_admin,
             last_self_blob: None,
             broker_endpoint_file,
+            remote_poll_last: None,
+            metadata_poll_last: None,
+            published_self_pid: None,
         }
     }
 
@@ -344,6 +361,9 @@ impl RuntimeProcessHost {
             broker_admin: None,
             last_self_blob: None,
             broker_endpoint_file: None,
+            remote_poll_last: None,
+            metadata_poll_last: None,
+            published_self_pid: None,
         }
     }
 
@@ -526,7 +546,7 @@ impl RuntimeProcessHost {
         let Some(mut up) = self.upstream.take() else {
             return;
         };
-        let lines = pump_lines(&up.stream, &mut up.rx_buf);
+        let (lines, closed) = pump_lines(&up.stream, &mut up.rx_buf);
         for line in lines {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.is_empty() {
@@ -535,7 +555,7 @@ impl RuntimeProcessHost {
             match parts[0] {
                 "SIG" => {
                     if let Some(sig) = parts.get(1).and_then(|v| v.parse::<u32>().ok())
-                        && let Some(event) = apply_self_signal(kernel, sig)
+                        && let Some(event) = apply_self_signal(kernel, sig, 0, 0)
                         && matches!(
                             event,
                             ChildEvent::Exited(_)
@@ -559,10 +579,95 @@ impl RuntimeProcessHost {
                         rec.continued = true;
                     }
                 }
+                "PGID" => {
+                    if let Some(pgid) = parts.get(1).and_then(|v| v.parse::<i32>().ok()) {
+                        kernel.apply_supervisor_pgid(pgid);
+                    }
+                }
                 _ => {}
             }
         }
-        self.upstream = Some(up);
+        if closed {
+            // Parent worker/supervisor vanished: reparent to PID1 in the
+            // guest view and publish the updated self record.
+            kernel.on_parent_gone();
+            let rec = kernel.current_process_snapshot();
+            self.publish_record(&rec);
+        } else {
+            self.upstream = Some(up);
+        }
+    }
+
+    /// Drains signals routed through the shared broker (siblings, parent,
+    /// process groups) and refreshes job-control fields of local children
+    /// from their published records. Throttled to one broker round trip per
+    /// short interval since the runtime polls the host around every syscall.
+    fn poll_remote(&mut self, kernel: &mut Kernel) {
+        let Some(admin) = self.broker_admin.clone() else {
+            return;
+        };
+        let now = Instant::now();
+        let signal_due = self
+            .remote_poll_last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(1));
+        let metadata_due = self
+            .metadata_poll_last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(10));
+        if !signal_due && !metadata_due {
+            return;
+        }
+        let self_pid = kernel.pid;
+        if signal_due {
+            self.remote_poll_last = Some(now);
+            if let Ok(reqs) = admin.take_process_signals(self_pid) {
+                for req in reqs {
+                    if req.target_pid != self_pid || req.signal >= NSIG as u32 {
+                        continue;
+                    }
+                    if !req.privileged {
+                        let sender = SignalCred {
+                            pid: req.sender_pid,
+                            uid: req.sender_uid,
+                            euid: req.sender_euid,
+                            svuid: req.sender_suid,
+                            sid: req.sender_sid,
+                        };
+                        let target = kernel.current_process_snapshot().signal_cred();
+                        if !macsandbox_kernel::signals::can_signal(
+                            &sender,
+                            &target,
+                            req.signal,
+                        ) {
+                            continue;
+                        }
+                    }
+                    if req.signal == 0 {
+                        continue;
+                    }
+                    if let Some(event) =
+                        apply_self_signal(kernel, req.signal, req.sender_pid, req.sender_uid)
+                    {
+                        if self.self_pid != 0 {
+                            self.send_upstream_event(self_pid, event);
+                        }
+                        let rec = kernel.current_process_snapshot();
+                        self.publish_record(&rec);
+                    }
+                }
+            }
+        }
+        if metadata_due {
+            self.metadata_poll_last = Some(now);
+            if let Ok(blobs) = admin.list_processes() {
+                for blob in blobs {
+                    if let Some(rec) = decode_record(&mut WireReader::new(&blob))
+                        && rec.pid != self_pid
+                    {
+                        kernel.refresh_remote_process_fields(&rec);
+                    }
+                }
+            }
+        }
     }
 
     fn send_explicit_upstream(&self, stream: &Arc<Mutex<TcpStream>>, pid: i32, event: ChildEvent) {
@@ -575,7 +680,7 @@ impl RuntimeProcessHost {
             let mut events: Vec<ChildEvent> = Vec::new();
             let mut exited = false;
             if let Some(worker) = self.workers.get_mut(&pid) {
-                let lines = pump_lines(&worker.stream, &mut worker.rx_buf);
+                let (lines, _closed) = pump_lines(&worker.stream, &mut worker.rx_buf);
                 for line in lines {
                     if let Some((event_pid, event)) = parse_event_line(&line)
                         && event_pid == pid
@@ -598,6 +703,24 @@ impl RuntimeProcessHost {
                 continue;
             }
             for event in events {
+                // Ignore stop/continue echoes for a state transition the
+                // supervisor already applied when it forwarded the signal.
+                if let Some(rec) = kernel.process_record(pid).cloned() {
+                    match event {
+                        ChildEvent::Stopped(sig)
+                            if rec.state == ProcessState::Stopped
+                                && rec.stop_signal == Some(sig) =>
+                        {
+                            continue;
+                        }
+                        ChildEvent::Continued
+                            if rec.state == ProcessState::Runnable && rec.continued =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 let final_event = matches!(
                     event,
                     ChildEvent::Exited(_) | ChildEvent::Signaled { .. }
@@ -633,23 +756,37 @@ impl RuntimeProcessHost {
     }
 }
 
-fn apply_self_signal(kernel: &mut Kernel, sig: u32) -> Option<ChildEvent> {
+fn apply_self_signal(
+    kernel: &mut Kernel,
+    sig: u32,
+    sender_pid: i32,
+    sender_uid: u32,
+) -> Option<ChildEvent> {
     if !(1..NSIG as u32).contains(&sig) {
         return None;
     }
     if sig == macsandbox_kernel::signals::SIGCONT {
+        let action = kernel.signals.action(sig);
+        let rec_before = kernel.current_process().state;
+        let was_stopped = kernel.signals.stopped
+            || matches!(rec_before, ProcessState::Stopped | ProcessState::Suspended);
         kernel.signals.resume_from_stop();
         let rec = kernel.current_process_mut();
         rec.state = ProcessState::Runnable;
         rec.stop_signal = None;
         rec.continued = true;
-        return Some(ChildEvent::Continued);
+        if action.is_caught() {
+            kernel
+                .signals
+                .post_process(sig, SigInfo::user(sig, sender_pid, sender_uid));
+        }
+        return was_stopped.then_some(ChildEvent::Continued);
     }
     let action = kernel.signals.action(sig);
     if action.is_caught() {
         kernel
             .signals
-            .post_process(sig, SigInfo::user(sig, 0, 0));
+            .post_process(sig, SigInfo::user(sig, sender_pid, sender_uid));
         return None;
     }
     match default_action(sig) {
@@ -787,13 +924,14 @@ impl ProcessHost for RuntimeProcessHost {
             return;
         }
         if self.self_pid != 0 && matches!(event, ChildEvent::Signaled { .. }) {
-            // Kernel-induced termination of a grandchild: forward explicitly.
+            // Kernel-induced termination of a grandchild: ensure the host
+            // worker is killed for SIGKILL (signal_child already forwarded
+            // the signal line, so do not duplicate it here).
             if let Some(worker) = self.workers.get_mut(&pid) {
                 let signal = match event {
                     ChildEvent::Signaled { signal, .. } => signal,
                     _ => 0,
                 };
-                let _ = write_line(&worker.stream, &format!("SIG {signal}"));
                 if signal == macsandbox_kernel::signals::SIGKILL {
                     worker.expected_signal = Some(signal);
                     let _ = worker.child.kill();
@@ -801,15 +939,9 @@ impl ProcessHost for RuntimeProcessHost {
             }
             return;
         }
-        match event {
-            ChildEvent::Stopped(sig) => {
-                self.send_worker_line(pid, &format!("SIG {sig}"));
-            }
-            ChildEvent::Continued => {
-                self.send_worker_line(pid, "CONT");
-            }
-            _ => {}
-        }
+        // Stop/continue/signal forwarding for child workers happens in
+        // `signal_child` (kernel_deliver_signal), so on_child_event only
+        // publishes the updated local record.
         let _ = kernel;
     }
 
@@ -839,8 +971,10 @@ impl ProcessHost for RuntimeProcessHost {
             if self.last_self_blob.as_deref() != Some(blob.as_slice()) {
                 let _ = admin.publish_process(rec.pid, &blob);
                 self.last_self_blob = Some(blob);
+                self.published_self_pid = Some(rec.pid);
             }
         }
+        self.poll_remote(kernel);
         self.poll_upstream(kernel);
         self.poll_workers(kernel);
     }
@@ -861,10 +995,53 @@ impl ProcessHost for RuntimeProcessHost {
     fn needs_poll(&self) -> bool {
         !self.workers.is_empty() || self.upstream.is_some()
     }
+
+    fn set_child_pgid(&mut self, _kernel: &mut Kernel, pid: i32, pgid: i32) {
+        if pgid > 0 {
+            self.send_worker_line(pid, &format!("PGID {pgid}"));
+        }
+    }
+
+    fn send_remote_signal(
+        &mut self,
+        _kernel: &mut Kernel,
+        target_pid: i32,
+        signal: u32,
+        sender: SignalCred,
+        privileged: bool,
+    ) -> Result<(), u64> {
+        let Some(admin) = &self.broker_admin else {
+            return Err(ESRCH);
+        };
+        let req = ProcessSignal {
+            target_pid,
+            signal,
+            sender_pid: sender.pid,
+            sender_uid: sender.uid,
+            sender_euid: sender.euid,
+            sender_suid: sender.svuid,
+            sender_sid: sender.sid,
+            privileged,
+        };
+        admin
+            .send_process_signal(&req)
+            .map_err(|e| e.errno())
+    }
+
+    fn on_child_reaped(&mut self, _kernel: &mut Kernel, pid: i32) {
+        if let Some(admin) = &self.broker_admin {
+            let _ = admin.unpublish_process(pid);
+        }
+    }
 }
 
 impl Drop for RuntimeProcessHost {
     fn drop(&mut self) {
+        if let Some(pid) = self.published_self_pid.take()
+            && let Some(admin) = &self.broker_admin
+        {
+            let _ = admin.unpublish_process(pid);
+        }
         if let Some(path) = &self.broker_endpoint_file {
             let _ = std::fs::remove_file(path);
         }
@@ -936,15 +1113,19 @@ fn parse_event_line(line: &str) -> Option<(i32, ChildEvent)> {
 // Nonblocking line I/O helpers
 // ---------------------------------------------------------------------------
 
-fn pump_lines(stream: &Arc<Mutex<TcpStream>>, rx_buf: &mut Vec<u8>) -> Vec<String> {
+fn pump_lines(stream: &Arc<Mutex<TcpStream>>, rx_buf: &mut Vec<u8>) -> (Vec<String>, bool) {
     let mut guard = match stream.lock() {
         Ok(g) => g,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), true),
     };
     let mut tmp = [0u8; 4096];
+    let mut closed = false;
     loop {
         match guard.read(&mut tmp) {
-            Ok(0) => break,
+            Ok(0) => {
+                closed = true;
+                break;
+            }
             Ok(n) => {
                 rx_buf.extend_from_slice(&tmp[..n]);
                 if rx_buf.len() > 1024 * 1024 {
@@ -953,7 +1134,10 @@ fn pump_lines(stream: &Arc<Mutex<TcpStream>>, rx_buf: &mut Vec<u8>) -> Vec<Strin
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => {
+                closed = true;
+                break;
+            }
         }
     }
     let mut lines = Vec::new();
@@ -966,7 +1150,7 @@ fn pump_lines(stream: &Arc<Mutex<TcpStream>>, rx_buf: &mut Vec<u8>) -> Vec<Strin
             lines.push(text);
         }
     }
-    lines
+    (lines, closed)
 }
 
 fn write_line(stream: &Arc<Mutex<TcpStream>>, line: &str) -> bool {

@@ -276,14 +276,15 @@ impl Kernel {
 
     /// `kill(37)`: `(int pid, int signum, int posix)`.
     ///
-    /// Targets are resolved against the process table: `pid > 0` selects one
-    /// process (zombies report success, missing pids `ESRCH`), `pid == 0`
-    /// selects the caller's process group, `pid == -1` broadcasts (excluding
-    /// pid 1 and, when `posix == 0`, the caller), and `pid < -1` selects the
-    /// process group `-pid`. `cansignal` permissions apply per target; pid 1
-    /// cannot be signalled from another process even by root. For non-running
-    /// target records default actions update the record state immediately so
-    /// `wait4`/`waitid` and the supervisor observe terminate/stop/continue.
+    /// Targets are resolved against the local process table first and then
+    /// against process records published by other host workers. `pid > 0`
+    /// selects one process (zombies report success, missing pids `ESRCH`),
+    /// `pid == 0` selects the caller's process group, `pid == -1` broadcasts
+    /// (excluding pid 1), and `pid < -1` selects process group `-pid`.
+    /// `cansignal` permissions apply per target; pid 1 cannot be signalled
+    /// from another process even by root. Local non-running target records
+    /// update immediately; remote targets are routed through the supervisor
+    /// broker via [`Kernel::notify_host_remote_signal`].
     pub(crate) fn sys_kill(&mut self, state: &mut GuestState) {
         let pid = state.x[0] as i32;
         let sig = state.x[1] as i32;
@@ -303,67 +304,64 @@ impl Kernel {
             svuid: self.svuid,
             sid: self.sid,
         };
-        let mut targets: Vec<i32> = Vec::new();
+        let published = self
+            .process_host
+            .as_ref()
+            .map(|host| host.published_processes())
+            .unwrap_or_default();
+        let local_pids: std::collections::BTreeSet<i32> =
+            self.processes.records().map(|r| r.pid).collect();
         let not_found = |posix: bool| if posix { EPERM } else { ESRCH };
+
+        let mut local_targets: Vec<i32> = Vec::new();
+        let mut remote_targets: Vec<i32> = Vec::new();
 
         if pid > 0 {
             if pid == sender_pid {
-                targets.push(pid);
+                local_targets.push(pid);
+            } else if let Some(rec) = self.processes.get(pid) {
+                if rec.state == ProcessState::Zombie {
+                    // POSIX: signalling a zombie succeeds.
+                    return_value(state, 0);
+                    return;
+                }
+                if !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
+                    return_error(state, EPERM);
+                    return;
+                }
+                local_targets.push(pid);
+            } else if let Some(rec) = published.iter().find(|r| r.pid == pid) {
+                if rec.state == ProcessState::Zombie {
+                    return_value(state, 0);
+                    return;
+                }
+                if !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
+                    return_error(state, EPERM);
+                    return;
+                }
+                if signal == 0 {
+                    return_value(state, 0);
+                    return;
+                }
+                match self.notify_host_remote_signal(pid, signal, sender_cred, false) {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e),
+                }
+                return;
             } else {
-                match self.processes.get(pid) {
-                    None => {
-                        return_error(state, ESRCH);
-                        return;
-                    }
-                    Some(rec) if rec.state == ProcessState::Zombie => {
-                        // POSIX: signalling a zombie succeeds.
-                        return_value(state, 0);
-                        return;
-                    }
-                    Some(rec) => {
-                        if !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
-                            return_error(state, EPERM);
-                            return;
-                        }
-                        targets.push(pid);
-                    }
-                }
-            }
-        } else if pid == 0 {
-            let pgid = self.pgid;
-            for rec in self.processes.records() {
-                if rec.pgid != pgid || rec.pid == 1 || rec.state == ProcessState::Zombie {
-                    continue;
-                }
-                if rec.pid == sender_pid
-                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
-                {
-                    targets.push(rec.pid);
-                }
-            }
-            if targets.is_empty() {
-                return_error(state, not_found(posix));
+                return_error(state, ESRCH);
                 return;
             }
-        } else if pid == -1 {
-            for rec in self.processes.records() {
-                if rec.pid <= 1 {
-                    continue;
-                }
-                if rec.pid != sender_pid
-                    && !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
-                {
-                    continue;
-                }
-                targets.push(rec.pid);
-            }
-            if targets.is_empty() {
-                return_error(state, not_found(posix));
-                return;
-            }
-        } else {
-            let pgid = pid.unsigned_abs() as i32;
-            if !self.processes.records().any(|r| r.pgid == pgid) {
+        } else if pid == 0 || pid < -1 {
+            let pgid = if pid == 0 {
+                self.pgid
+            } else {
+                pid.unsigned_abs() as i32
+            };
+            if pid < -1
+                && !self.processes.records().any(|r| r.pgid == pgid)
+                && !published.iter().any(|r| r.pgid == pgid)
+            {
                 return_error(state, ESRCH);
                 return;
             }
@@ -371,22 +369,132 @@ impl Kernel {
                 if rec.pgid != pgid || rec.pid == 1 || rec.state == ProcessState::Zombie {
                     continue;
                 }
-                if crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
-                    targets.push(rec.pid);
+                if rec.pid == sender_pid
+                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    local_targets.push(rec.pid);
                 }
             }
-            if targets.is_empty() {
+            for rec in &published {
+                if local_pids.contains(&rec.pid)
+                    || rec.pgid != pgid
+                    || rec.pid <= 1
+                    || rec.state == ProcessState::Zombie
+                {
+                    continue;
+                }
+                if rec.pid == sender_pid
+                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    remote_targets.push(rec.pid);
+                }
+            }
+            if local_targets.is_empty() && remote_targets.is_empty() {
+                return_error(state, not_found(posix));
+                return;
+            }
+        } else {
+            // pid == -1: broadcast to every permitted process except pid 1.
+            for rec in self.processes.records() {
+                if rec.pid <= 1 || rec.state == ProcessState::Zombie {
+                    continue;
+                }
+                if rec.pid == sender_pid
+                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    local_targets.push(rec.pid);
+                }
+            }
+            for rec in &published {
+                if local_pids.contains(&rec.pid)
+                    || rec.pid <= 1
+                    || rec.state == ProcessState::Zombie
+                {
+                    continue;
+                }
+                if rec.pid == sender_pid
+                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    remote_targets.push(rec.pid);
+                }
+            }
+            if local_targets.is_empty() && remote_targets.is_empty() {
                 return_error(state, not_found(posix));
                 return;
             }
         }
 
-        for target in targets {
+        for target in local_targets {
             if signal != 0 {
                 self.kernel_deliver_signal(target, signal, sender_pid, sender_uid);
             }
         }
+        if signal != 0 {
+            for target in remote_targets {
+                let _ = self.notify_host_remote_signal(target, signal, sender_cred, false);
+            }
+        }
         return_value(state, 0);
+    }
+
+    /// Delivers a kernel/tty-generated signal to every live member of a
+    /// process group, both in this kernel's table and across host workers
+    /// (via published process records). Returns true if any member matched.
+    pub(crate) fn deliver_signal_to_pgrp_all(
+        &mut self,
+        pgid: i32,
+        sig: u32,
+        sender_pid: i32,
+        sender_uid: u32,
+        privileged: bool,
+    ) -> bool {
+        if pgid <= 0 || sig == 0 || sig >= NSIG as u32 {
+            return false;
+        }
+        self.sync_current_process();
+        let local_targets: Vec<i32> = self
+            .processes
+            .records()
+            .filter(|r| r.pgid == pgid && r.pid != 1 && r.state.is_alive())
+            .map(|r| r.pid)
+            .collect();
+        let local_set: std::collections::BTreeSet<i32> =
+            local_targets.iter().copied().collect();
+        let mut any = false;
+        for target in local_targets {
+            self.kernel_deliver_signal(target, sig, sender_pid, sender_uid);
+            any = true;
+        }
+        let sender = SignalCred {
+            pid: sender_pid,
+            uid: sender_uid,
+            euid: self.euid,
+            svuid: self.svuid,
+            sid: self.sid,
+        };
+        let published = self
+            .process_host
+            .as_ref()
+            .map(|host| host.published_processes())
+            .unwrap_or_default();
+        for rec in published {
+            if rec.pgid != pgid || rec.pid <= 1 || !rec.state.is_alive() {
+                continue;
+            }
+            if local_set.contains(&rec.pid) {
+                continue;
+            }
+            if !privileged && !crate::signals::can_signal(&sender, &rec.signal_cred(), sig) {
+                continue;
+            }
+            if self
+                .notify_host_remote_signal(rec.pid, sig, sender, privileged)
+                .is_ok()
+            {
+                any = true;
+            }
+        }
+        any
     }
 
     /// `sigsuspend(111)` / `sigsuspend_nocancel(410)`:
@@ -697,11 +805,16 @@ impl Kernel {
                 rec.run_state = crate::threads::ThreadRunState::Stopped;
             }
         }
+        self.notify_host_child_event(pid, crate::process::ChildEvent::Stopped(signal));
     }
 
     fn mark_process_signal_continue(&mut self) {
         self.sync_current_process();
         let pid = self.pid;
+        let was_stopped = self
+            .processes
+            .get(pid)
+            .is_some_and(|rec| rec.state == ProcessState::Stopped);
         if let Some(rec) = self.processes.get_mut(pid) {
             rec.state = ProcessState::Runnable;
             rec.stop_signal = None;
@@ -719,6 +832,9 @@ impl Kernel {
                     crate::threads::ThreadRunState::Running
                 };
             }
+        }
+        if was_stopped {
+            self.notify_host_child_event(pid, crate::process::ChildEvent::Continued);
         }
     }
 
