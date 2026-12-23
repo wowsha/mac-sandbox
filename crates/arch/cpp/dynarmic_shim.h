@@ -1,6 +1,7 @@
 #ifndef MACSANDBOX_DYNARMIC_SHIM_H
 #define MACSANDBOX_DYNARMIC_SHIM_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -8,6 +9,7 @@ extern "C" {
 #endif
 
 typedef struct DynShim DynShim;
+typedef struct DynMonitor DynMonitor;
 
 /* Result flags returned by dyn_shim_run. */
 #define DYN_HALT_SVC 1u
@@ -15,9 +17,25 @@ typedef struct DynShim DynShim;
 #define DYN_HALT_FALLBACK 4u
 #define DYN_HALT_OTHER 8u
 #define DYN_HALT_MEMORY_FAULT 16u
+#define DYN_HALT_STOP 32u
+
+/* Shared exclusive monitor for multiple JIT instances (one processor id per
+   concurrently running guest thread). */
+DynMonitor *dyn_monitor_create(size_t processor_count);
+void dyn_monitor_destroy(DynMonitor *monitor);
 
 DynShim *dyn_shim_create(void);
+/* Creates a JIT attached to a shared monitor with a fixed processor id.
+   `monitor` must outlive the shim; `code_cache_size` is in bytes. */
+DynShim *dyn_shim_create_with_monitor(DynMonitor *monitor, size_t processor_id,
+                                      size_t code_cache_size);
 void dyn_shim_destroy(DynShim *shim);
+/* Clears this processor's exclusive reservation in the shared monitor and
+   the JIT's local exclusive flag. Call only when the shim is not executing. */
+void dyn_shim_clear_exclusive_state(DynShim *shim);
+/* Asynchronously requests that dyn_shim_run return DYN_HALT_STOP. Safe to
+   call from any thread while the shim is running or idle. */
+void dyn_shim_request_halt(DynShim *shim);
 /* Sets the value returned by CNTPCT_EL0 at this instant; it advances at 24 MHz. */
 void dyn_shim_set_clock_base(DynShim *shim, uint64_t ticks);
 
@@ -32,6 +50,13 @@ typedef uint8_t (*DynMemoryValidator)(void *context, uint64_t vaddr,
                                       uint64_t size, uint8_t access);
 void dyn_shim_set_memory_validator(DynShim *shim, void *context,
                                    DynMemoryValidator validator);
+/* Like dyn_shim_set_memory_validator, but a successful validation must be
+   balanced by `release(context)` after the guest memory access completes.
+   The validator is not required to release on failure. */
+typedef void (*DynMemoryValidatorRelease)(void *context);
+void dyn_shim_set_memory_validator_ex(DynShim *shim, void *context,
+                                      DynMemoryValidator validator,
+                                      DynMemoryValidatorRelease release);
 
 void dyn_shim_get_gprs(const DynShim *shim, uint64_t out[31]);
 void dyn_shim_set_gprs(DynShim *shim, const uint64_t in[31]);

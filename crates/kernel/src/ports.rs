@@ -124,7 +124,12 @@ struct PortName {
 
 impl PortName {
     fn is_empty(&self) -> bool {
-        self.object == 0 && self.dead_name == 0
+        self.send == 0
+            && self.send_once == 0
+            && !self.receive
+            && !self.port_set
+            && self.dead_name == 0
+            && self.dn_notify.is_none()
     }
 
     fn type_bits(&self) -> u32 {

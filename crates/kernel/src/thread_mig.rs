@@ -548,6 +548,7 @@ fn create_thread(
         let _ = kernel.ports.deallocate(port);
         return Err(KERN_RESOURCE_SHORTAGE);
     };
+    kernel.push_thread_event(crate::threads::ThreadEvent::Create { tid });
     Ok((port, tid))
 }
 

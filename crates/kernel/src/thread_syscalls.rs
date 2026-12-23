@@ -344,11 +344,12 @@ impl Kernel {
             }
         }
 
-        let Some(_tid) = self.threads.insert(record) else {
+        let Some(tid) = self.threads.insert(record) else {
             self.ports.deallocate(port);
             return_error(state, ENOMEM);
             return;
         };
+        self.push_thread_event(crate::threads::ThreadEvent::Create { tid });
         return_value(state, pthread);
     }
 
@@ -388,13 +389,27 @@ impl Kernel {
             .threads
             .record(tid)
             .and_then(|record| record.workq_worker);
-        let _ = self.threads.mark_current_terminated(0);
+        let own_port = self.threads.record(tid).map(|record| record.port);
+        let was_active = self.threads.mark_current_terminated(0);
+        if was_active {
+            self.push_thread_event(crate::threads::ThreadEvent::Exit { tid, status: 0 });
+        }
         if let Some(wid) = worker_id {
             self.workqueue.worker_terminate(wid);
             self.sync_workqueue_workers();
         }
+        // Deallocate an explicitly passed port, and this thread's own
+        // synthetic Mach thread port (leaving the pinned main self port).
         if port != MACH_PORT_NULL && port != THREAD_SELF_PORT && self.ports.is_valid(port) {
             let _ = self.ports.deallocate(port);
+        }
+        if let Some(own) = own_port
+            && own != port
+            && own != MACH_PORT_NULL
+            && own != THREAD_SELF_PORT
+            && self.ports.is_valid(own)
+        {
+            let _ = self.ports.deallocate(own);
         }
         self.sync_legacy_thread_identity();
         return_value(state, 0);
@@ -626,6 +641,80 @@ impl Kernel {
 
     // -- workqueue <-> thread table integration -----------------------------
 
+    /// Runtime hook: materializes a real guest stack, `pthread_t` and starting
+    /// register state for a workqueue worker record that
+    /// [`Self::sync_workqueue_workers`] published with only bookkeeping.
+    ///
+    /// Returns false if the record is missing, registration lacks a `wqthread`
+    /// entry point, or the guest stack cannot be mapped.
+    pub fn prepare_workqueue_thread(&mut self, tid: u64) -> bool {
+        let Some(record) = self.threads.record(tid).cloned() else {
+            return false;
+        };
+        if record.cpu_state.pc != 0 {
+            return true;
+        }
+        let reg = self.threads.registration.clone();
+        if (!reg.registered && !self.thread.pthread_registered) || reg.wqthread == 0 {
+            return false;
+        }
+        const WORKQ_STACK_SIZE: usize = 512 * 1024;
+        let stack_base = match self.memory.map_anon(WORKQ_STACK_SIZE, 0) {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        };
+        let stack_top = stack_base + WORKQ_STACK_SIZE as u64;
+        let pthsize = if reg.pthsize != 0 {
+            u64::from(reg.pthsize)
+        } else {
+            0x1000
+        };
+        let pthsize = pthsize.clamp(0x100, WORKQ_STACK_SIZE as u64);
+        let pthread = (stack_top - pthsize) & !0xF;
+        let tsd_base = if reg.tsd_offset != 0 {
+            pthread + u64::from(reg.tsd_offset)
+        } else {
+            0
+        };
+        if tsd_base != 0 && reg.mach_thread_self_offset != 0 {
+            let addr = tsd_base.wrapping_add(u64::from(reg.mach_thread_self_offset));
+            if !self.memory.write_u64(addr, u64::from(record.port)) {
+                let _ = self.memory.unmap(stack_base, WORKQ_STACK_SIZE);
+                return false;
+            }
+        }
+        let Some(worker) = self.threads.record_mut(tid) else {
+            let _ = self.memory.unmap(stack_base, WORKQ_STACK_SIZE);
+            return false;
+        };
+        worker.pthread = pthread;
+        worker.cthread_self = tsd_base;
+        worker.stack = stack_top;
+        worker.stack_bottom = stack_base;
+        worker.stack_size = WORKQ_STACK_SIZE as u64;
+        let mut cpu = ArmThreadState64 {
+            pc: reg.wqthread,
+            sp: stack_top,
+            ..Default::default()
+        };
+        // `_pthread_wqthread` starts with `pthread_t self`, the upcall flags
+        // and the workqueue stack/Mach port in registers; the kernel also
+        // publishes the thread port into TSD slot MACH_THREAD_SELF.
+        cpu.x[0] = pthread;
+        cpu.x[1] = u64::from(record.start_flags);
+        cpu.x[2] = stack_top;
+        cpu.x[3] = u64::from(record.port);
+        cpu.x[4] = u64::from(record.qos);
+        cpu.x[5] = tsd_base;
+        worker.cpu_state = cpu;
+        let worker_id = worker.workq_worker;
+        if let Some(wid) = worker_id {
+            self.workqueue
+                .set_worker_stack(wid, pthread, stack_top, stack_base);
+        }
+        true
+    }
+
     /// Publishes new workers as thread records/ports and mirrors worker state
     /// into existing thread records (and vice versa for worker termination).
     pub fn sync_workqueue_workers(&mut self) {
@@ -639,9 +728,10 @@ impl Kernel {
                 .filter(|w| w.tid == 0 && w.state != WorkqWorkerState::Terminated)
                 .map(|w| (w.id, w.qos, w.upcall_flags))
                 .collect();
-            for (wid, qos, _flags) in new_workers {
+            for (wid, qos, flags) in new_workers {
                 let port = self.ports.allocate_send_right(PortKind::Thread);
                 let mut record = ThreadRecord::new_workqueue(self.pid, port, qos, wid);
+                record.start_flags = flags;
                 if let Some(w) = self.workqueue.workers.get(&wid) {
                     record.run_state = match w.state {
                         WorkqWorkerState::Parked | WorkqWorkerState::Blocked => {
@@ -656,6 +746,7 @@ impl Kernel {
                         w.tid = tid;
                         w.port = port;
                     }
+                    self.push_thread_event(crate::threads::ThreadEvent::Create { tid });
                     changed = true;
                 } else {
                     let _ = self.ports.deallocate(port);
@@ -802,6 +893,7 @@ impl Kernel {
             self.workqueue.worker_terminate(wid);
         }
         if was_active {
+            self.push_thread_event(crate::threads::ThreadEvent::Exit { tid, status });
             self.sync_workqueue_workers();
             if tid == self.threads.current_tid() {
                 self.sync_legacy_thread_identity();

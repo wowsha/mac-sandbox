@@ -13,20 +13,42 @@ use crate::GuestState;
 /// `size` bytes at `addr` are allowed for the `access` bitmask (1=read,
 /// 2=write, 4=execute). With no validator installed every access faults.
 pub type MemoryValidator = unsafe extern "C" fn(*mut c_void, u64, u64, u8) -> u8;
+/// Releases a read lease acquired successfully by a [`MemoryValidator`].
+pub type MemoryValidatorRelease = unsafe extern "C" fn(*mut c_void);
 
 #[repr(C)]
 struct DynShim {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+struct DynMonitor {
+    _private: [u8; 0],
+}
+
 unsafe extern "C" {
+    fn dyn_monitor_create(processor_count: usize) -> *mut DynMonitor;
+    fn dyn_monitor_destroy(monitor: *mut DynMonitor);
     fn dyn_shim_create() -> *mut DynShim;
+    fn dyn_shim_create_with_monitor(
+        monitor: *mut DynMonitor,
+        processor_id: usize,
+        code_cache_size: usize,
+    ) -> *mut DynShim;
     fn dyn_shim_destroy(shim: *mut DynShim);
+    fn dyn_shim_clear_exclusive_state(shim: *mut DynShim);
+    fn dyn_shim_request_halt(shim: *mut DynShim);
     fn dyn_shim_set_clock_base(shim: *mut DynShim, ticks: u64);
     fn dyn_shim_set_memory_validator(
         shim: *mut DynShim,
         context: *mut c_void,
         validate: Option<MemoryValidator>,
+    );
+    fn dyn_shim_set_memory_validator_ex(
+        shim: *mut DynShim,
+        context: *mut c_void,
+        validate: Option<MemoryValidator>,
+        release: Option<MemoryValidatorRelease>,
     );
 
     fn dyn_shim_get_gprs(shim: *const DynShim, out: *mut u64);
@@ -114,6 +136,7 @@ const HALT_SVC: u32 = 1;
 const HALT_EXCEPTION: u32 = 2;
 const HALT_FALLBACK: u32 = 4;
 const HALT_MEMORY_FAULT: u32 = 16;
+const HALT_STOP: u32 = 32;
 
 /// Why the JIT stopped running.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +149,8 @@ pub enum Halt {
     Fallback { pc: u64 },
     /// The guest accessed an address outside the mapped guest address space.
     MemoryFault { pc: u64, addr: u64 },
+    /// Execution was asynchronously stopped (`ExecutorControl::request_halt`).
+    Stop,
     /// Any other halt reason.
     Other(u32),
 }
@@ -146,22 +171,132 @@ impl fmt::Display for ExecError {
 
 impl std::error::Error for ExecError {}
 
+/// An exclusive monitor shared by several JIT instances. Each concurrently
+/// running guest thread gets a unique processor id in `[0, processor_count)`.
+pub struct SharedMonitor {
+    raw: *mut DynMonitor,
+    processor_count: usize,
+}
+
+// The Dynarmic ExclusiveMonitor uses an internal spinlock; it is safe to use
+// from several JIT host threads through shared Shims.
+unsafe impl Send for SharedMonitor {}
+unsafe impl Sync for SharedMonitor {}
+
+impl SharedMonitor {
+    pub fn new(processor_count: usize) -> Result<Self, ExecError> {
+        let raw = unsafe { dyn_monitor_create(processor_count) };
+        if raw.is_null() {
+            return Err(ExecError::CreateFailed);
+        }
+        Ok(Self {
+            raw,
+            processor_count,
+        })
+    }
+
+    /// Number of processor slots this monitor supports.
+    pub fn processor_count(&self) -> usize {
+        // The C++ side validates processor ids against this count; expose it
+        // from the constructor contract by probing a shim? Keep a stored copy.
+        self.processor_count
+    }
+}
+
+impl Drop for SharedMonitor {
+    fn drop(&mut self) {
+        unsafe { dyn_monitor_destroy(self.raw) };
+    }
+}
+
+/// A copyable handle for cross-thread control of an executor's JIT instance.
+/// It is only valid while the owning [`Executor`] is alive; the runtime keeps
+/// its registry synchronized so handles never outlive the shim.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutorControl {
+    shim: usize,
+}
+
+unsafe impl Send for ExecutorControl {}
+unsafe impl Sync for ExecutorControl {}
+
+impl ExecutorControl {
+    /// Requests that a running `Executor::run` return [`Halt::Stop`].
+    pub fn request_halt(self) {
+        unsafe { dyn_shim_request_halt(self.shim as *mut DynShim) };
+    }
+
+    /// Discards all translated code in the JIT instance. Safe to call while
+    /// another thread is executing in the JIT.
+    pub fn clear_cache(self) {
+        unsafe { dyn_shim_clear_cache(self.shim as *mut DynShim) };
+    }
+}
+
 /// One Dynarmic JIT instance, owning its own register file and code cache.
 pub struct Executor {
     shim: *mut DynShim,
+    // Keep the shared monitor alive for at least as long as the shim.
+    _monitor: Option<std::sync::Arc<SharedMonitor>>,
+    processor_id: usize,
 }
 
-// The executor is used from the thread that runs the sandbox.
+// The JIT instance is used by one host thread at a time; cross-thread cache
+// invalidation/halt goes through ExecutorControl's thread-safe shim calls.
 unsafe impl Send for Executor {}
 
 impl Executor {
-    /// Creates a new JIT instance. Call once per sandbox.
+    /// Creates a new standalone JIT instance with its own monitor and 128 MiB
+    /// code cache.
     pub fn new() -> Result<Self, ExecError> {
         let shim = unsafe { dyn_shim_create() };
         if shim.is_null() {
             return Err(ExecError::CreateFailed);
         }
-        Ok(Self { shim })
+        Ok(Self {
+            shim,
+            _monitor: None,
+            processor_id: 0,
+        })
+    }
+
+    /// Creates a JIT instance sharing `monitor` with other executors under
+    /// the unique `processor_id`, using `code_cache_size` bytes of code cache.
+    pub fn new_shared(
+        monitor: std::sync::Arc<SharedMonitor>,
+        processor_id: usize,
+        code_cache_size: usize,
+    ) -> Result<Self, ExecError> {
+        let shim =
+            unsafe { dyn_shim_create_with_monitor(monitor.raw, processor_id, code_cache_size) };
+        if shim.is_null() {
+            return Err(ExecError::CreateFailed);
+        }
+        Ok(Self {
+            shim,
+            _monitor: Some(monitor),
+            processor_id,
+        })
+    }
+
+    /// Fixed processor id in the shared exclusive monitor.
+    pub fn processor_id(&self) -> usize {
+        self.processor_id
+    }
+
+    /// Returns the cross-thread control handle for this executor.
+    #[doc(hidden)]
+    pub fn control(&self) -> ExecutorControl {
+        ExecutorControl {
+            shim: self.shim as usize,
+        }
+    }
+
+    /// Clears this thread's exclusive reservation in the shared monitor and
+    /// the JIT-local exclusive flag. Call when the thread stops running.
+    pub fn clear_exclusive_state(&mut self) {
+        unsafe { dyn_shim_clear_exclusive_state(self.shim) };
     }
 
     /// Sets the value that guest reads of `CNTPCT_EL0` (and the runtime's
@@ -221,6 +356,9 @@ impl Executor {
             let pc = unsafe { dyn_shim_last_fault_pc(self.shim) };
             let addr = unsafe { dyn_shim_last_fault_addr(self.shim) };
             return Halt::MemoryFault { pc, addr };
+        }
+        if flags & HALT_STOP != 0 {
+            return Halt::Stop;
         }
         Halt::Other(flags)
     }
@@ -284,9 +422,28 @@ impl Executor {
         unsafe { dyn_shim_set_memory_validator(self.shim, context, validate) };
     }
 
+    /// Installs a memory validator whose successful checks acquire a lease
+    /// that is released by `release(context)` after the guest memory access
+    /// finishes. The runtime's shared page table uses this to synchronize
+    /// mapping changes with in-flight JIT memory callbacks.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::set_memory_validator`]; `release` must be
+    /// safe to call with `context` after every successful validation.
+    pub unsafe fn set_memory_validator_with_release(
+        &mut self,
+        context: *mut c_void,
+        validate: Option<MemoryValidator>,
+        release: Option<MemoryValidatorRelease>,
+    ) {
+        unsafe {
+            dyn_shim_set_memory_validator_ex(self.shim, context, validate, release);
+        }
+    }
+
     /// Removes the memory validator; subsequent guest memory accesses fault.
     pub fn clear_memory_validator(&mut self) {
-        unsafe { dyn_shim_set_memory_validator(self.shim, std::ptr::null_mut(), None) };
+        unsafe { dyn_shim_set_memory_validator_ex(self.shim, std::ptr::null_mut(), None, None) };
     }
 
     /// Discards all translated code.

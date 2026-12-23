@@ -8,6 +8,7 @@
 #include "dynarmic_shim.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -169,15 +170,41 @@ public:
     std::uint64_t last_fetch_fault_addr = 0;
 
     // Guest memory permission gate. Default deny until the sandbox installs
-    // a validator backed by its page table.
+    // a validator backed by its page table. A successful check may acquire a
+    // shared read lease in the memory backend; when `release_validator` is
+    // installed it is called after the actual host memory access, keeping
+    // concurrent munmap/mprotect from racing the access.
     void *validator_context = nullptr;
     DynMemoryValidator validator = nullptr;
+    DynMemoryValidatorRelease release_validator = nullptr;
+    // Set asynchronously by dyn_shim_request_halt().
+    std::atomic<bool> halt_requested{false};
 
     bool CheckMemory(VAddr vaddr, std::uint64_t size, std::uint8_t access) {
         if (validator == nullptr) return false;
         if (vaddr > ~static_cast<std::uint64_t>(0) - size) return false;
         return validator(validator_context, static_cast<std::uint64_t>(vaddr), size, access) != 0;
     }
+
+    void ReleaseMemory() {
+        if (validator != nullptr && release_validator != nullptr) {
+            release_validator(validator_context);
+        }
+    }
+
+    struct MemoryAccessGuard {
+        ShimCallbacks *self;
+        bool allowed;
+        MemoryAccessGuard(ShimCallbacks *s, VAddr vaddr, std::uint64_t size,
+                          std::uint8_t access)
+            : self(s), allowed(s->CheckMemory(vaddr, size, access)) {}
+        ~MemoryAccessGuard() {
+            if (allowed) self->ReleaseMemory();
+        }
+        explicit operator bool() const { return allowed; }
+        MemoryAccessGuard(const MemoryAccessGuard &) = delete;
+        MemoryAccessGuard &operator=(const MemoryAccessGuard &) = delete;
+    };
 
     void RecordFault(VAddr vaddr) {
         fault_pending = true;
@@ -191,7 +218,8 @@ public:
     // --- memory -----------------------------------------------------------
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
-        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_EXEC)) {
+        MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_EXEC);
+        if (!guard) {
             // Do not report a fault here: Dynarmic's
             // A64MergeInterpretBlocksPass probes the instruction after an
             // Interpret terminal, including bytes past the end of a mapped
@@ -210,7 +238,8 @@ public:
     }
 
     std::uint8_t MemoryRead8(VAddr vaddr) override {
-        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_READ)) {
+        MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_READ);
+        if (!guard) {
             RecordFault(vaddr);
             return 0;
         }
@@ -220,7 +249,8 @@ public:
     }
 
     std::uint16_t MemoryRead16(VAddr vaddr) override {
-        if (!CheckMemory(vaddr, 2, DYN_MEM_ACCESS_READ)) {
+        MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_READ);
+        if (!guard) {
             RecordFault(vaddr);
             return 0;
         }
@@ -230,7 +260,8 @@ public:
     }
 
     std::uint32_t MemoryRead32(VAddr vaddr) override {
-        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_READ)) {
+        MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_READ);
+        if (!guard) {
             RecordFault(vaddr);
             return 0;
         }
@@ -240,7 +271,8 @@ public:
     }
 
     std::uint64_t MemoryRead64(VAddr vaddr) override {
-        if (!CheckMemory(vaddr, 8, DYN_MEM_ACCESS_READ)) {
+        MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_READ);
+        if (!guard) {
             RecordFault(vaddr);
             return 0;
         }
@@ -250,8 +282,9 @@ public:
     }
 
     Vector MemoryRead128(VAddr vaddr) override {
+        MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_READ);
         Vector value{};
-        if (!CheckMemory(vaddr, 16, DYN_MEM_ACCESS_READ)) {
+        if (!guard) {
             RecordFault(vaddr);
             return value;
         }
@@ -260,7 +293,8 @@ public:
     }
 
     void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
-        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return;
         }
@@ -268,7 +302,8 @@ public:
     }
 
     void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
-        if (!CheckMemory(vaddr, 2, DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return;
         }
@@ -276,7 +311,8 @@ public:
     }
 
     void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
-        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return;
         }
@@ -284,7 +320,8 @@ public:
     }
 
     void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
-        if (!CheckMemory(vaddr, 8, DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return;
         }
@@ -292,7 +329,8 @@ public:
     }
 
     void MemoryWrite128(VAddr vaddr, Vector value) override {
-        if (!CheckMemory(vaddr, 16, DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return;
         }
@@ -307,7 +345,9 @@ public:
 
     bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value,
                                std::uint8_t expected) override {
-        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
+        MemoryAccessGuard guard(this, vaddr, 1,
+                                DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return false;
         }
@@ -316,8 +356,13 @@ public:
 
     bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value,
                                 std::uint16_t expected) override {
-        if ((vaddr & 1) != 0 ||
-            !CheckMemory(vaddr, 2, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
+        if ((vaddr & 1) != 0) {
+            RecordFault(vaddr);
+            return false;
+        }
+        MemoryAccessGuard guard(this, vaddr, 2,
+                                DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return false;
         }
@@ -326,8 +371,13 @@ public:
 
     bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value,
                                 std::uint32_t expected) override {
-        if ((vaddr & 3) != 0 ||
-            !CheckMemory(vaddr, 4, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
+        if ((vaddr & 3) != 0) {
+            RecordFault(vaddr);
+            return false;
+        }
+        MemoryAccessGuard guard(this, vaddr, 4,
+                                DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return false;
         }
@@ -336,8 +386,13 @@ public:
 
     bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value,
                                 std::uint64_t expected) override {
-        if ((vaddr & 7) != 0 ||
-            !CheckMemory(vaddr, 8, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
+        if ((vaddr & 7) != 0) {
+            RecordFault(vaddr);
+            return false;
+        }
+        MemoryAccessGuard guard(this, vaddr, 8,
+                                DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return false;
         }
@@ -346,8 +401,13 @@ public:
 
     bool MemoryWriteExclusive128(VAddr vaddr, Vector value,
                                  Vector expected) override {
-        if ((vaddr & 15) != 0 ||
-            !CheckMemory(vaddr, 16, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
+        if ((vaddr & 15) != 0) {
+            RecordFault(vaddr);
+            return false;
+        }
+        MemoryAccessGuard guard(this, vaddr, 16,
+                                DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
+        if (!guard) {
             RecordFault(vaddr);
             return false;
         }
@@ -401,23 +461,37 @@ public:
 
 }  // namespace
 
+struct DynMonitor {
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> monitor;
+};
+
 struct DynShim {
     // Pointed to by the JIT for MSR/MRS TPIDR_EL0 and TPIDRRO_EL0; must stay
     // alive for as long as `jit` does.
     std::uint64_t tpidr_el0 = 0;
     std::uint64_t tpidrro_el0 = 0;
 
-    std::unique_ptr<Dynarmic::ExclusiveMonitor> monitor;
+    std::unique_ptr<Dynarmic::ExclusiveMonitor> owned_monitor;
+    Dynarmic::ExclusiveMonitor *monitor = nullptr;
+    std::size_t processor_id = 0;
     ShimCallbacks callbacks;
     std::unique_ptr<Jit> jit;
 
-    DynShim() {
-        monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
+    DynShim(Dynarmic::ExclusiveMonitor *shared_monitor, std::size_t pid,
+            std::size_t code_cache_size)
+        : processor_id(pid) {
+        if (shared_monitor != nullptr) {
+            monitor = shared_monitor;
+        } else {
+            owned_monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(1);
+            monitor = owned_monitor.get();
+            processor_id = 0;
+        }
 
         Dynarmic::A64::UserConfig conf{};
         conf.callbacks = &callbacks;
-        conf.processor_id = 0;
-        conf.global_monitor = monitor.get();
+        conf.processor_id = processor_id;
+        conf.global_monitor = monitor;
         conf.enable_cycle_counting = false;
         conf.define_unpredictable_behaviour = false;
         conf.hook_data_cache_operations = false;
@@ -427,7 +501,7 @@ struct DynShim {
         conf.wall_clock_cntpct = true;
         conf.tpidr_el0 = &tpidr_el0;
         conf.tpidrro_el0 = &tpidrro_el0;
-        conf.code_cache_size = 128 * 1024 * 1024;
+        conf.code_cache_size = code_cache_size;
 
         jit = std::make_unique<Jit>(conf);
         callbacks.jit = jit.get();
@@ -436,9 +510,46 @@ struct DynShim {
 
 extern "C" {
 
+DynMonitor *dyn_monitor_create(size_t processor_count) {
+    try {
+        if (processor_count == 0) return nullptr;
+        auto *monitor = new DynMonitor();
+        monitor->monitor = std::make_unique<Dynarmic::ExclusiveMonitor>(processor_count);
+        return monitor;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "dynarmic_shim: monitor create failed: %s\n", e.what());
+        return nullptr;
+    } catch (...) {
+        std::fprintf(stderr, "dynarmic_shim: monitor create failed: unknown exception\n");
+        return nullptr;
+    }
+}
+
+void dyn_monitor_destroy(DynMonitor *monitor) {
+    delete monitor;
+}
+
 DynShim *dyn_shim_create(void) {
     try {
-        return new DynShim();
+        return new DynShim(nullptr, 0, 128 * 1024 * 1024);
+    } catch (const Xbyak::Error &e) {
+        std::fprintf(stderr, "dynarmic_shim: xbyak error %d: %s\n", static_cast<int>(e), e.what());
+        return nullptr;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "dynarmic_shim: create failed: %s\n", e.what());
+        return nullptr;
+    } catch (...) {
+        std::fprintf(stderr, "dynarmic_shim: create failed: unknown exception\n");
+        return nullptr;
+    }
+}
+
+DynShim *dyn_shim_create_with_monitor(DynMonitor *monitor, size_t processor_id,
+                                      size_t code_cache_size) {
+    if (monitor == nullptr || !monitor->monitor) return nullptr;
+    if (processor_id >= monitor->monitor->GetProcessorCount()) return nullptr;
+    try {
+        return new DynShim(monitor->monitor.get(), processor_id, code_cache_size);
     } catch (const Xbyak::Error &e) {
         std::fprintf(stderr, "dynarmic_shim: xbyak error %d: %s\n", static_cast<int>(e), e.what());
         return nullptr;
@@ -455,6 +566,22 @@ void dyn_shim_destroy(DynShim *shim) {
     delete shim;
 }
 
+void dyn_shim_clear_exclusive_state(DynShim *shim) {
+    if (!shim || !shim->jit) return;
+    shim->jit->ClearExclusiveState();
+    if (shim->monitor != nullptr) {
+        shim->monitor->ClearProcessor(shim->processor_id);
+    }
+}
+
+void dyn_shim_request_halt(DynShim *shim) {
+    if (!shim) return;
+    shim->callbacks.halt_requested.store(true, std::memory_order_release);
+    if (shim->jit) {
+        shim->jit->HaltExecution(HaltReason::UserDefined1);
+    }
+}
+
 void dyn_shim_set_clock_base(DynShim *shim, std::uint64_t ticks) {
     if (shim) {
         shim->callbacks.SetClockBase(ticks);
@@ -466,6 +593,16 @@ void dyn_shim_set_memory_validator(DynShim *shim, void *context,
     if (!shim) return;
     shim->callbacks.validator_context = validator ? context : nullptr;
     shim->callbacks.validator = validator;
+    shim->callbacks.release_validator = nullptr;
+}
+
+void dyn_shim_set_memory_validator_ex(DynShim *shim, void *context,
+                                      DynMemoryValidator validator,
+                                      DynMemoryValidatorRelease release) {
+    if (!shim) return;
+    shim->callbacks.validator_context = validator ? context : nullptr;
+    shim->callbacks.validator = validator;
+    shim->callbacks.release_validator = validator ? release : nullptr;
 }
 
 void dyn_shim_get_gprs(const DynShim *shim, std::uint64_t out[31]) {
@@ -560,6 +697,9 @@ std::uint32_t dyn_shim_run(DynShim *shim) {
     if (!shim || !shim->jit) return DYN_HALT_OTHER;
 
     for (;;) {
+        if (shim->callbacks.halt_requested.load(std::memory_order_acquire)) {
+            return DYN_HALT_STOP;
+        }
         shim->callbacks.svc_pending = false;
         shim->callbacks.exc_pending = false;
         shim->callbacks.fallback_pending = false;
@@ -570,6 +710,9 @@ std::uint32_t dyn_shim_run(DynShim *shim) {
         shim->jit->ClearHalt(HaltReason::UserDefined1);
         shim->jit->ClearHalt(HaltReason::UserDefined2);
 
+        if (shim->callbacks.halt_requested.load(std::memory_order_acquire)) {
+            return DYN_HALT_STOP;
+        }
         if (shim->callbacks.fault_pending) return DYN_HALT_MEMORY_FAULT;
         if (shim->callbacks.svc_pending) return DYN_HALT_SVC;
         if (shim->callbacks.exc_pending) return DYN_HALT_EXCEPTION;

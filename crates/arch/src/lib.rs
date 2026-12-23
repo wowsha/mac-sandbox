@@ -10,5 +10,8 @@ mod dynarmic;
 
 #[doc(hidden)]
 pub use dynarmic::test_exclusive_store;
-pub use dynarmic::{ExecError, Executor, Halt, MemoryValidator};
+pub use dynarmic::{
+    ExecError, Executor, ExecutorControl, Halt, MemoryValidator, MemoryValidatorRelease,
+    SharedMonitor,
+};
 pub use state::GuestState;

@@ -3,9 +3,11 @@
 //! Dynarmic JIT, and dispatches `svc` exits to the kernel layer.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
-use macsandbox_arch::{ExecError, Executor, GuestState, Halt};
-use macsandbox_kernel::{ExecRequest, Kernel, KernelError, SyscallOutcome};
+use macsandbox_arch::{ExecError, Executor, GuestState, SharedMonitor};
+use macsandbox_kernel::{ExecRequest, Kernel, KernelError};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod commpage;
@@ -16,6 +18,7 @@ mod pac;
 pub mod process_host;
 pub mod shared_cache;
 pub mod startup;
+mod threads;
 
 #[cfg(test)]
 mod tests_pid1;
@@ -41,6 +44,9 @@ const GUEST_PAGE: u64 = 0x4000;
 pub struct Sandbox {
     pub kernel: Kernel,
     executor: Executor,
+    /// Shared Dynarmic exclusive monitor used by the main executor and all
+    /// guest worker executors.
+    monitor: Arc<SharedMonitor>,
     /// Print syscalls to stderr (and enable kernel tracing).
     pub trace: bool,
     /// How the commpage was placed in guest memory (or that it is absent).
@@ -64,13 +70,16 @@ impl Sandbox {
                 RunError::Kernel(e)
             });
         }
-        let mut executor = Executor::new()?;
+        let monitor = Arc::new(SharedMonitor::new(threads::MAX_GUEST_THREADS)?);
+        let mut executor =
+            Executor::new_shared(Arc::clone(&monitor), 0, threads::MAIN_CODE_CACHE_SIZE)?;
         // Re-base the JIT's 24 MHz counter on the kernel's elapsed raw ticks so
         // CNTPCT_EL0/CNTVCT_EL0 + TIME_BASE_OFFSET track mach_absolute_time.
         executor.set_timebase_ticks(kernel.elapsed_timebase_ticks());
         let mut sandbox = Self {
             kernel,
             executor,
+            monitor,
             trace: false,
             commpage: CommPageMapping::Unavailable,
         };
@@ -284,6 +293,8 @@ impl Sandbox {
     /// (process record, VFS, credentials, descriptors, host hook) stays
     /// intact; the caller remaps the shared cache and new image.
     pub fn reset_for_exec(&mut self) {
+        self.executor.clear_memory_validator();
+        self.executor.clear_exclusive_state();
         self.kernel.memory = macsandbox_kernel::GuestMemory::new();
         self.commpage = CommPageMapping::Unavailable;
         self.executor.clear_cache();
@@ -307,217 +318,12 @@ impl Sandbox {
         })
     }
 
-    fn run_state_outcome(&mut self, mut state: GuestState) -> Result<RunOutcome, RunError> {
-        let mut last_generation = self.kernel.memory.generation();
-        loop {
-            self.kernel.poll_process_host();
-            if let Some(exit) = self.kernel.current_exit_status() {
-                return Ok(RunOutcome::Exited(exit.shell_code()));
-            }
-            // Guest mprotect/mmap/munmap syscalls can change execute
-            // permissions; drop translated blocks so stale NoExecute blocks
-            // from a previous permission state are not reused.
-            let generation = self.kernel.memory.generation();
-            if generation != last_generation {
-                self.executor.clear_cache();
-                last_generation = generation;
-            }
-            // The JIT may only touch pages present in the guest page table with
-            // the required R/W/X permission. The pointer stays valid for the
-            // duration of this run call; kernel syscalls mutate memory only
-            // between runs.
-            let memory_ptr = &self.kernel.memory as *const _ as *mut std::ffi::c_void;
-            // SAFETY: `kernel.memory` is live for the duration of this run
-            // call and is not mutated while the JIT executes.
-            unsafe {
-                self.executor.set_memory_validator(
-                    memory_ptr,
-                    Some(macsandbox_kernel::validate_guest_memory),
-                );
-            }
-            let halt = self.executor.run(&mut state);
-            self.executor.clear_memory_validator();
-            match halt {
-                Halt::Svc { .. } => {
-                    let outcome = self.kernel.handle_syscall(&mut state);
-                    if self.kernel.memory.host_collision() {
-                        return Err(RunError::HostAddressCollision);
-                    }
-                    // Probe/cthread traps can update the thread's TSD base; the
-                    // JIT owns TPIDRRO_EL0, so reflect the change there.
-                    let tsd_base = self.kernel.thread.cthread_self;
-                    if self.executor.tpidrro_el0() != tsd_base {
-                        self.executor.set_tpidrro_el0(tsd_base);
-                    }
-                    self.kernel.poll_process_host();
-                    if let Some(exit) = self.kernel.current_exit_status() {
-                        return Ok(RunOutcome::Exited(exit.shell_code()));
-                    }
-                    if let Some(request) = self.kernel.take_pending_exec() {
-                        return Ok(RunOutcome::Exec(Box::new(request)));
-                    }
-                    match outcome {
-                        SyscallOutcome::Continue => {}
-                        SyscallOutcome::Exit(code) => return Ok(RunOutcome::Exited(code)),
-                        // Blocking waits are disabled (set_blocking_waits(false))
-                        // in this single-threaded runtime; a scheduler that
-                        // enables them must park the thread and call
-                        // Kernel::resume_blocked_thread.
-                        SyscallOutcome::Blocked(_) => {}
-                    }
-                }
-                Halt::Exception { pc, kind } => {
-                    eprintln!(
-                        "[runtime] guest exception kind={kind} pc={pc:#x} state.pc={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x29={:#x} x30={:#x}",
-                        state.pc,
-                        state.sp,
-                        state.x[0],
-                        state.x[1],
-                        state.x[2],
-                        state.x[8],
-                        state.x[16],
-                        state.x[19],
-                        state.x[20],
-                        state.x[21],
-                        state.x[29],
-                        state.x[30],
-                    );
-                    let mut fp = state.x[29];
-                    let mut frames = Vec::new();
-                    for _ in 0..12 {
-                        if fp == 0 {
-                            break;
-                        }
-                        let Some(saved_fp) = self.kernel.memory.read_u64(fp) else {
-                            break;
-                        };
-                        let Some(lr) = self.kernel.memory.read_u64(fp + 8) else {
-                            break;
-                        };
-                        frames.push(format!("{lr:#x}"));
-                        if saved_fp <= fp || saved_fp - fp > 0x10000 {
-                            break;
-                        }
-                        fp = saved_fp;
-                    }
-                    if !frames.is_empty() {
-                        eprintln!("[runtime] guest frames: {}", frames.join(" <- "));
-                    }
-                    return Err(RunError::GuestException { pc, kind });
-                }
-                Halt::MemoryFault { pc, addr } => {
-                    eprintln!(
-                        "[runtime] guest memory fault addr={addr:#x} state.pc={:#x} hint_pc={pc:#x} sp={:#x} x0={:#x} x1={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x25={:#x} x26={:#x} x27={:#x} x28={:#x} x29={:#x} x30={:#x}",
-                        state.pc,
-                        state.sp,
-                        state.x[0],
-                        state.x[1],
-                        state.x[8],
-                        state.x[16],
-                        state.x[19],
-                        state.x[20],
-                        state.x[21],
-                        state.x[22],
-                        state.x[23],
-                        state.x[24],
-                        state.x[25],
-                        state.x[26],
-                        state.x[27],
-                        state.x[28],
-                        state.x[29],
-                        state.x[30],
-                    );
-                    let mut fp = state.x[29];
-                    let mut frames = Vec::new();
-                    for _ in 0..12 {
-                        if fp == 0 {
-                            break;
-                        }
-                        let Some(saved_fp) = self.kernel.memory.read_u64(fp) else {
-                            break;
-                        };
-                        let Some(lr) = self.kernel.memory.read_u64(fp + 8) else {
-                            break;
-                        };
-                        frames.push(format!("{lr:#x}"));
-                        if saved_fp <= fp || saved_fp - fp > 0x10000 {
-                            break;
-                        }
-                        fp = saved_fp;
-                    }
-                    if !frames.is_empty() {
-                        eprintln!("[runtime] guest frames: {}", frames.join(" <- "));
-                    }
-                    if std::env::var_os("MACSANDBOX_DEBUG_CACHE").is_some() {
-                        for &a in &[0x1ed921658u64, 0x1ed921678, 0x1e21308b0, 0x1e21308b8] {
-                            eprintln!(
-                                "[runtime-debug] mem[{a:#x}] = {:#x?}",
-                                self.kernel.memory.read_u64(a)
-                            );
-                        }
-                        eprintln!(
-                            "[runtime-debug] fault region {:?}; x16 region {:?}; x23 region {:?}",
-                            self.kernel.memory.region_containing(addr),
-                            self.kernel.memory.region_containing(state.x[16] & !1),
-                            self.kernel.memory.region_containing(state.x[23])
-                        );
-                        for &base in &[0x7480c00000u64, 0x7480c00880] {
-                            let mut vals = Vec::new();
-                            for off in (0..0x60).step_by(8) {
-                                vals.push(format!(
-                                    "{:016x}",
-                                    self.kernel.memory.read_u64(base + off).unwrap_or(0)
-                                ));
-                            }
-                            eprintln!("[runtime-debug] heap {base:#x}: {}", vals.join(" "));
-                        }
-                    }
-                    return Err(RunError::GuestMemoryFault { pc, addr });
-                }
-                Halt::Fallback { pc } => {
-                    let Some(word) = self.kernel.memory.read_code_u32(pc) else {
-                        return Err(RunError::UnsupportedInstruction { pc });
-                    };
-                    if std::env::var_os("MACSANDBOX_DEBUG_PAC").is_some()
-                        && (0x180409000..0x18040a000).contains(&pc)
-                    {
-                        eprintln!(
-                            "[pac-debug] fallback pc={pc:#x} state.pc={:#x} word={word:#010x} x16={:#x} x17={:#x} x21={:#x} x23={:#x} x26={:#x}",
-                            state.pc,
-                            state.x[16],
-                            state.x[17],
-                            state.x[21],
-                            state.x[23],
-                            state.x[26],
-                        );
-                    }
-                    if counter::emulate_cntvct_read(
-                        &mut state,
-                        word,
-                        self.kernel.elapsed_timebase_ticks(),
-                    ) {
-                        continue;
-                    }
-                    match pac::emulate(&mut state, &mut self.kernel.memory, word) {
-                        pac::EmulateOutcome::Emulated => continue,
-                        pac::EmulateOutcome::MemoryFault(addr) => {
-                            return Err(RunError::GuestMemoryFault { pc, addr });
-                        }
-                        pac::EmulateOutcome::Unsupported => {
-                            eprintln!(
-                                "[runtime] unsupported guest instruction {word:#010x} at {pc:#x}"
-                            );
-                            return Err(RunError::UnsupportedInstruction { pc });
-                        }
-                    }
-                }
-                Halt::Other(flags) => {
-                    return Err(RunError::Executor(format!(
-                        "unexpected Dynarmic halt flags {flags:#x}"
-                    )));
-                }
-            }
-        }
+    fn run_state_outcome(&mut self, state: GuestState) -> Result<RunOutcome, RunError> {
+        let runtime = threads::RuntimeShared::new(&mut self.kernel, Arc::clone(&self.monitor));
+        let main_stop = Arc::new(AtomicBool::new(false));
+        runtime
+            .run_main(1, state, &mut self.executor, main_stop)
+            .map_err(RunError::from)
     }
 }
 

@@ -9,6 +9,8 @@
 
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Permission bit: guest page may be read.
 pub const PAGE_READ: u8 = 1;
@@ -133,6 +135,178 @@ impl HostAlloc {
     }
 }
 
+/// Immutable snapshot of the guest page table read lock-free by the JIT
+/// memory validator. Published snapshots are replaced under a writer lease
+/// and freed only when no validator reader can still observe them.
+#[derive(Debug)]
+struct PageTableSnapshot {
+    runs: Vec<PageRun>,
+}
+
+/// Synchronizes lock-free page-table validation with page-table/host-memory
+/// mutations.
+///
+/// Readers (JIT memory callbacks) acquire a lease with two atomic operations;
+/// writers (mmap/mprotect/munmap) set `writer_active`, wait for in-flight
+/// accesses to finish, mutate host mappings and publish a new snapshot, then
+/// release the writer lease. New readers spin briefly behind a writer instead
+/// of racing host unmaps. This is a tiny reader-writer gate with no OS lock
+/// on the hot validation path.
+#[derive(Debug)]
+struct PageTableShared {
+    current: AtomicPtr<PageTableSnapshot>,
+    readers: AtomicUsize,
+    writer_active: AtomicUsize,
+}
+
+impl PageTableShared {
+    fn new() -> Self {
+        let initial = Box::into_raw(Box::new(PageTableSnapshot { runs: Vec::new() }));
+        Self {
+            current: AtomicPtr::new(initial),
+            readers: AtomicUsize::new(0),
+            writer_active: AtomicUsize::new(0),
+        }
+    }
+
+    /// Acquires a read lease, blocking (spinning) while a writer is active.
+    fn acquire_read(&self) {
+        loop {
+            if self.writer_active.load(Ordering::SeqCst) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            self.readers.fetch_add(1, Ordering::SeqCst);
+            if self.writer_active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            self.readers.fetch_sub(1, Ordering::SeqCst);
+            std::hint::spin_loop();
+        }
+    }
+
+    fn release_read(&self) {
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn read(&self) -> ReadLease<'_> {
+        self.acquire_read();
+        ReadLease { shared: self }
+    }
+
+    /// Current immutable page-table runs. Caller must hold a read lease (or
+    /// otherwise prevent writers from swapping the snapshot).
+    fn runs(&self) -> &[PageRun] {
+        let ptr = self.current.load(Ordering::SeqCst);
+        debug_assert!(!ptr.is_null());
+        // SAFETY: writers only free the old snapshot after all read leases are
+        // released, and initial snapshot is non-null.
+        unsafe { &(*ptr).runs }
+    }
+
+    /// Begins a writer critical section: waits until all in-flight JIT memory
+    /// accesses have released their leases and prevents new ones from
+    /// starting. Callers serialize writers (kernel operations are serialized
+    /// under the runtime's kernel lock).
+    fn begin_write(&self) -> WriteLease<'_> {
+        while self
+            .writer_active
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        while self.readers.load(Ordering::SeqCst) != 0 {
+            std::hint::spin_loop();
+        }
+        WriteLease { shared: self }
+    }
+
+    fn replace_snapshot(&self, runs: &[PageRun]) {
+        let new = Box::into_raw(Box::new(PageTableSnapshot {
+            runs: runs.to_vec(),
+        }));
+        let old = self.current.swap(new, Ordering::SeqCst);
+        if !old.is_null() {
+            // SAFETY: no reader holds the old snapshot: writers waited for
+            // readers to drain before beginning and block new readers.
+            unsafe {
+                drop(Box::from_raw(old));
+            }
+        }
+    }
+}
+
+struct ReadLease<'a> {
+    shared: &'a PageTableShared,
+}
+
+impl Drop for ReadLease<'_> {
+    fn drop(&mut self) {
+        self.shared.release_read();
+    }
+}
+
+/// Validates `[addr, addr+len)` with permission mask `bits` against immutable
+/// page-table runs. Caller must guarantee `runs` is the active snapshot.
+fn validate_runs(runs: &[PageRun], addr: u64, len: u64, bits: u8) -> bool {
+    if bits == 0 || bits & !(PAGE_READ | PAGE_WRITE | PAGE_EXEC) != 0 {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
+    let mut page = addr & !(PAGE_SIZE as u64 - 1);
+    loop {
+        // Runs are sorted and non-overlapping: partition_point locates the
+        // first run starting above `page`; the candidate is the one before it.
+        let index = runs.partition_point(|r| r.start <= page);
+        if index == 0 {
+            return false;
+        }
+        let run = runs[index - 1];
+        if page >= run.end {
+            return false;
+        }
+        if run.perms & bits != bits {
+            return false;
+        }
+        if run.end > last_page {
+            return true;
+        }
+        page = run.end;
+        if page == 0 {
+            return true;
+        }
+    }
+}
+
+struct WriteLease<'a> {
+    shared: &'a PageTableShared,
+}
+
+impl Drop for WriteLease<'_> {
+    fn drop(&mut self) {
+        self.shared.writer_active.store(0, Ordering::SeqCst);
+    }
+}
+
+impl Drop for PageTableShared {
+    fn drop(&mut self) {
+        let ptr = *self.current.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: uniquely owned at drop, no readers remain.
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
 /// Tracks mapped guest memory pages and their permissions.
 pub struct GuestMemory {
     runs: Vec<PageRun>,
@@ -146,6 +320,8 @@ pub struct GuestMemory {
     /// [`crate::RunError`]-level relayout so the CLI can retry with a fresh
     /// host address-space layout.
     host_collision: bool,
+    /// Shared lock-free snapshot used by JIT memory validators on any thread.
+    shared: Arc<PageTableShared>,
 }
 
 impl Default for GuestMemory {
@@ -161,6 +337,7 @@ impl GuestMemory {
             allocs: Vec::new(),
             generation: 0,
             host_collision: false,
+            shared: Arc::new(PageTableShared::new()),
         }
     }
 
@@ -309,6 +486,8 @@ impl GuestMemory {
         data: &[u8],
         writable: bool,
     ) -> Result<(), MemoryError> {
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         let size = (end - addr) as usize;
         let ptr = match platform::map_fixed(addr, size) {
             Ok(ptr) => ptr,
@@ -352,6 +531,8 @@ impl GuestMemory {
         data: &[u8],
         writable: bool,
     ) -> Result<(), MemoryError> {
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         let size = (end - addr) as usize;
         debug_assert!(alloc.start <= addr && end <= alloc.end());
         // Make the range host-writable (committing reserved Windows pages if
@@ -397,6 +578,8 @@ impl GuestMemory {
         if self.overlaps_allocs(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         if let Err(err) = platform::reserve(addr, size) {
             if matches!(err, MemoryError::HostMappingOccupied { .. }) {
                 self.host_collision = true;
@@ -423,6 +606,8 @@ impl GuestMemory {
         if size == 0 {
             return Err(MemoryError::InvalidRange { addr: hint, size });
         }
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         let (addr, _ptr) = platform::map_anon(size, hint, &self.allocs)?;
         let Some(end) = addr.checked_add(size as u64) else {
             platform::unmap(addr, size);
@@ -456,6 +641,8 @@ impl GuestMemory {
         if !self.overlaps_runs(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         self.remove_runs(addr, end);
 
         let mut index = 0;
@@ -502,6 +689,8 @@ impl GuestMemory {
         if !self.range_mapped(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         platform::protect(addr, size, prot)?;
         self.set_runs(addr, end, prot as u8);
         Ok(())
@@ -632,6 +821,7 @@ impl GuestMemory {
         }
         self.runs = coalesced;
         self.generation = self.generation.wrapping_add(1);
+        self.shared.replace_snapshot(&self.runs);
     }
 
     fn remove_runs(&mut self, start: u64, end: u64) {
@@ -658,6 +848,7 @@ impl GuestMemory {
         }
         self.runs = updated;
         self.generation = self.generation.wrapping_add(1);
+        self.shared.replace_snapshot(&self.runs);
     }
 
     // -- access validation -------------------------------------------------
@@ -667,33 +858,8 @@ impl GuestMemory {
     /// `PAGE_EXEC`). Empty ranges succeed; overflow and zero/unknown masks
     /// fail closed.
     pub fn validate_bits(&self, addr: u64, len: u64, bits: u8) -> bool {
-        if bits == 0 || bits & !(PAGE_READ | PAGE_WRITE | PAGE_EXEC) != 0 {
-            return false;
-        }
-        if len == 0 {
-            return true;
-        }
-        let Some(end) = addr.checked_add(len) else {
-            return false;
-        };
-        let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
-        let mut page = addr & !(PAGE_SIZE as u64 - 1);
-        loop {
-            let Some(index) = self.run_index_containing(page) else {
-                return false;
-            };
-            let run = self.runs[index];
-            if run.perms & bits != bits {
-                return false;
-            }
-            if run.end > last_page {
-                return true;
-            }
-            page = run.end;
-            if page == 0 {
-                return true;
-            }
-        }
+        let _lease = self.shared.read();
+        validate_runs(self.shared.runs(), addr, len, bits)
     }
 
     /// Validates an access of `Access` kind over `[addr, addr + len)`.
@@ -718,17 +884,27 @@ impl GuestMemory {
 
     /// Returns `(start, len)` of the page-table run containing `addr`.
     pub fn region_containing(&self, addr: u64) -> Option<(u64, u64)> {
-        let index = self.run_index_containing(addr)?;
-        let run = self.runs[index];
-        Some((run.start, run.end - run.start))
+        let _lease = self.shared.read();
+        let runs = self.shared.runs();
+        let index = runs.partition_point(|r| r.start <= addr);
+        if index == 0 {
+            return None;
+        }
+        let run = runs[index - 1];
+        (addr < run.end).then(|| (run.start, run.end - run.start))
     }
 
     /// Returns `(start, len)` of the contiguous readable run containing
     /// `addr`, if any. Used for bounded C-string copyin.
     pub fn readable_region_containing(&self, addr: u64) -> Option<(u64, u64)> {
-        let index = self.run_index_containing(addr)?;
-        let run = self.runs[index];
-        if run.perms & PAGE_READ == 0 {
+        let _lease = self.shared.read();
+        let runs = self.shared.runs();
+        let index = runs.partition_point(|r| r.start <= addr);
+        if index == 0 {
+            return None;
+        }
+        let run = runs[index - 1];
+        if addr >= run.end || run.perms & PAGE_READ == 0 {
             return None;
         }
         Some((run.start, run.end - run.start))
@@ -736,7 +912,8 @@ impl GuestMemory {
 
     /// Total bytes currently mapped (present in the page table).
     pub fn total_mapped_bytes(&self) -> u64 {
-        self.runs.iter().map(|r| r.end - r.start).sum()
+        let _lease = self.shared.read();
+        self.shared.runs().iter().map(|r| r.end - r.start).sum()
     }
 
     /// True if `[addr, addr + len)` is mapped readable.
@@ -828,6 +1005,15 @@ impl GuestMemory {
     pub fn owns_address(&self, addr: u64) -> bool {
         self.alloc_index_containing(addr).is_some()
     }
+
+    /// Stable context pointer for the guarded JIT memory validator
+    /// ([`validate_guest_memory_guarded`] / [`release_guest_memory_guarded`]).
+    /// The returned pointer stays valid while this `GuestMemory` is alive and
+    /// does not alias the mutable mapping bookkeeping, so multiple JIT host
+    /// threads may validate concurrently while a kernel thread mutates maps.
+    pub fn validator_context(&self) -> *mut c_void {
+        Arc::as_ptr(&self.shared) as *mut PageTableShared as *mut c_void
+    }
 }
 
 impl Drop for GuestMemory {
@@ -860,6 +1046,51 @@ pub unsafe extern "C" fn validate_guest_memory(
     // run (memory permissions only change in syscalls between runs).
     let memory = unsafe { &*(context as *const GuestMemory) };
     u8::from(memory.validate_bits(addr, size, access))
+}
+
+/// Guarded JIT memory validator paired with [`release_guest_memory_guarded`].
+/// `context` must be a pointer returned by [`GuestMemory::validator_context`].
+///
+/// On success the callback holds a shared page-table read lease that keeps
+/// host pages mapped and unchanged until the JIT callback invokes the release
+/// function after completing the actual guest memory access. On failure no
+/// lease is left held (the release callback must not be called).
+///
+/// # Safety
+/// `context` must be null or a live validator context pointer.
+pub unsafe extern "C" fn validate_guest_memory_guarded(
+    context: *mut c_void,
+    addr: u64,
+    size: u64,
+    access: u8,
+) -> u8 {
+    if context.is_null() {
+        return 0;
+    }
+    // SAFETY: context comes from `GuestMemory::validator_context()` and the
+    // GuestMemory (and thus its Arc) outlives every running executor.
+    let shared = unsafe { &*(context as *const PageTableShared) };
+    shared.acquire_read();
+    let allowed = validate_runs(shared.runs(), addr, size, access);
+    if !allowed {
+        shared.release_read();
+    }
+    u8::from(allowed)
+}
+
+/// Releases the read lease acquired by a successful
+/// [`validate_guest_memory_guarded`] call.
+///
+/// # Safety
+/// `context` must be null or the context passed to a successful guarded
+/// validation that has not been released yet.
+pub unsafe extern "C" fn release_guest_memory_guarded(context: *mut c_void) {
+    if context.is_null() {
+        return;
+    }
+    // SAFETY: same provenance/lifetime as validate_guest_memory_guarded.
+    let shared = unsafe { &*(context as *const PageTableShared) };
+    shared.release_read();
 }
 
 /// Size of a host/guest page-table granule.

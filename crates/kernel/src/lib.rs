@@ -62,11 +62,15 @@ mod tests_unixsock;
 #[cfg(test)]
 mod tests_memory_security;
 #[cfg(test)]
+mod tests_memory_threads;
+#[cfg(test)]
 mod tests_process;
 #[cfg(test)]
 mod tests_process_host;
 #[cfg(test)]
 mod tests_sysctlcs;
+#[cfg(test)]
+mod tests_thread_runtime;
 #[cfg(test)]
 mod tests_threads;
 #[cfg(test)]
@@ -105,7 +109,8 @@ pub use crate::bootstrap::BootstrapRegistry;
 pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{
-    Access, GuestMemory, MemoryError, PAGE_EXEC, PAGE_READ, PAGE_WRITE, validate_guest_memory,
+    Access, GuestMemory, MemoryError, PAGE_EXEC, PAGE_READ, PAGE_WRITE,
+    release_guest_memory_guarded, validate_guest_memory, validate_guest_memory_guarded,
 };
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
 pub use crate::process::{
@@ -121,8 +126,8 @@ pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
 pub use crate::wait::{KqueueKey, WaitInfo, WaitKind, WaitWake};
 pub use crate::threads::{
-    ArmThreadState64, PthreadRegistrationInfo, ThreadOrigin, ThreadRecord, ThreadRunState,
-    ThreadTable,
+    ArmThreadState64, PthreadRegistrationInfo, ThreadEvent, ThreadOrigin, ThreadRecord,
+    ThreadRunState, ThreadTable,
 };
 pub use crate::workqueue::{
     KEVENT_QOS_S_SIZE, WQ_KEVENT_LIST_BYTES, WorkqKeventReturn, WorkqRequest, WorkqReturnOutcome,
@@ -284,6 +289,8 @@ pub struct Kernel {
     special_ports: BTreeMap<u32, u32>,
     /// Address of the task's deferred-reclamation ring buffer, if allocated.
     deferred_reclamation_buffer: Option<u64>,
+    /// Kernel-to-runtime thread lifecycle notifications (create/exit).
+    pending_thread_events: Vec<crate::threads::ThreadEvent>,
 
     // -- time --
     clock: ClockState,
@@ -356,6 +363,7 @@ impl Kernel {
             shared_region_size: None,
             special_ports: BTreeMap::new(),
             deferred_reclamation_buffer: None,
+            pending_thread_events: Vec::new(),
             clock: ClockState::new(),
             bsd_syscall_count: 0,
             mach_trap_count: 0,

@@ -102,6 +102,18 @@ impl PthreadRegistrationInfo {
     }
 }
 
+/// Kernel-to-runtime notifications produced by thread syscalls and Mach
+/// thread services. The runtime drains these after each syscall (under its
+/// kernel lock) to start host workers for new guest threads and to stop
+/// workers whose records were terminated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadEvent {
+    /// A new thread record was inserted (its `cpu_state` is populated).
+    Create { tid: u64 },
+    /// A thread was marked terminated (by itself or another thread).
+    Exit { tid: u64, status: i32 },
+}
+
 /// Where a thread record came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadOrigin {
@@ -693,4 +705,20 @@ pub fn make_priority_from_qos(qos: u8, relpri: i32, flags: u32) -> u32 {
         pp |= ((relpri as u8).wrapping_sub(1)) as u32 & PTHREAD_PRIORITY_PRIORITY_MASK;
     }
     pp
+}
+
+impl crate::Kernel {
+    /// Drains pending kernel-to-runtime thread creation/exit notifications.
+    pub fn drain_thread_events(&mut self) -> Vec<ThreadEvent> {
+        std::mem::take(&mut self.pending_thread_events)
+    }
+
+    /// Returns pending thread events without consuming them (tests/diagnostics).
+    pub fn pending_thread_events(&self) -> &[ThreadEvent] {
+        &self.pending_thread_events
+    }
+
+    pub(crate) fn push_thread_event(&mut self, event: ThreadEvent) {
+        self.pending_thread_events.push(event);
+    }
 }
