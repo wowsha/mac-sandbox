@@ -4776,3 +4776,69 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     let (_, state) = call_bsd(&mut read_only, SYS_MKDIR, &[p_ro_dir, 0o755]);
     assert_err(&state, EROFS);
 }
+
+#[test]
+fn iokit_mig_hook_routes_matching_service() {
+    let mut kernel = Kernel::new();
+    let msg = map_scratch(&mut kernel, 0x4000);
+    let reply_port = kernel
+        .ports
+        .allocate_receive(crate::ports::PortKind::ReplyPort);
+
+    let mut dict = std::collections::BTreeMap::new();
+    dict.insert(
+        "IOProviderClass".to_string(),
+        macsandbox_iokit::Value::String("AppleSMC".into()),
+    );
+    let matching = macsandbox_iokit::plist::to_binary(&macsandbox_iokit::Value::Dictionary(dict));
+    let mut request = Vec::new();
+    request.extend_from_slice(&0x1513u32.to_le_bytes());
+    let send_size = 36 + matching.len().div_ceil(4) * 4;
+    request.extend_from_slice(&(send_size as u32).to_le_bytes());
+    request.extend_from_slice(&0x101u32.to_le_bytes());
+    request.extend_from_slice(&reply_port.to_le_bytes());
+    request.extend_from_slice(&0u32.to_le_bytes());
+    request.extend_from_slice(&2880u32.to_le_bytes());
+    request.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+    request.extend_from_slice(&(matching.len() as u32).to_le_bytes());
+    request.extend_from_slice(&matching);
+    while request.len() < send_size {
+        request.push(0);
+    }
+    write_guest(&mut kernel, msg, &request);
+
+    let bits_and_size = 0x1513u64 | ((send_size as u64) << 32);
+    let remote_and_local = 0x101u64 | (u64::from(reply_port) << 32);
+    let voucher_and_id = 2880u64 << 32;
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[
+            msg,
+            0x2_0000_0003,
+            bits_and_size,
+            remote_and_local,
+            voucher_and_id,
+            0,
+            0x400,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    let reply = kernel.memory.read_bytes(msg, 40).expect("reply bytes");
+    let bits = u32::from_le_bytes(reply[0..4].try_into().unwrap());
+    let size = u32::from_le_bytes(reply[4..8].try_into().unwrap());
+    let id = u32::from_le_bytes(reply[20..24].try_into().unwrap());
+    let count = u32::from_le_bytes(reply[24..28].try_into().unwrap());
+    let port = u32::from_le_bytes(reply[28..32].try_into().unwrap());
+    assert_eq!(bits & 0x8000_0000, 0x8000_0000);
+    assert_eq!(size, 40);
+    assert_eq!(id, 2980);
+    assert_eq!(count, 1);
+    let entry_id = kernel.iokit.entry_for_port(port).expect("service port");
+    assert_eq!(
+        kernel.iokit.registry.entry(entry_id).unwrap().name,
+        "AppleSMC"
+    );
+}

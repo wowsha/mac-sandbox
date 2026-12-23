@@ -178,6 +178,8 @@ pub struct Kernel {
     /// Mach bootstrap name-service registry (bootstrap_register/look_up/
     /// check_in and MIG dispatch shapes, per user/session scope).
     pub bootstrap: BootstrapRegistry,
+    /// IOKit registry and MIG service (IOKit user clients and registry calls).
+    pub iokit: macsandbox_iokit::Iokit,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
@@ -248,6 +250,7 @@ impl Kernel {
             signals: SignalState::default(),
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
+            iokit: macsandbox_iokit::Iokit::new(),
             limits: limits::default_limits(),
             sync: sync::SyncState::new(),
             vfs: None,

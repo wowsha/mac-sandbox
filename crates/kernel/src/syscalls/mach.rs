@@ -18,6 +18,7 @@
 //! canonical trap name (or `mach#-N` when not in the XNU trap table).
 
 use macsandbox_arch::GuestState;
+use macsandbox_iokit::{IOKIT_MIG_FIRST, IOKIT_MIG_LAST};
 
 use super::{TrapKind, mach_trap_name, return_mach, write_u32, write_u64};
 use crate::abi::*;
@@ -196,6 +197,21 @@ impl Kernel {
             }
             super::ext_abi::MACH_TASK_NAME_FOR_PID => {
                 self.handle_task_for_pid_trap(state, true);
+            }
+
+            // -- IOKit fast trap: user clients use MIG io_connect_method for now --
+            // A null connection is an invalid argument (historic
+            // unimplemented-trap accounting); real connections fall back to
+            // KERN_FAILURE until the IOKit fast path is wired.
+            MACH_IOKIT_USER_CLIENT => {
+                if state.x[0] == 0 {
+                    return self.unimplemented_mach(
+                        MACH_IOKIT_USER_CLIENT,
+                        state,
+                        KERN_INVALID_ARGUMENT,
+                    );
+                }
+                return_mach(state, KERN_FAILURE);
             }
 
             // -- yield / PFZ --
@@ -740,10 +756,13 @@ impl Kernel {
                 }
             }
 
-            // Kernel-object MIG calls (host/task/thread service ports).
+            // Kernel-object MIG calls (host/task/thread service ports, IOKit).
+            let is_iokit = (IOKIT_MIG_FIRST..=IOKIT_MIG_LAST).contains(&(h.id as u32));
             if rcv
-                && self.ports.is_kernel_service(h.remote)
-                && (call.options & MACH64_SEND_KOBJECT_CALL != 0 || is_kobject_id(h.id))
+                && (self.ports.is_kernel_service(h.remote) || is_iokit)
+                && (call.options & MACH64_SEND_KOBJECT_CALL != 0
+                    || is_kobject_id(h.id)
+                    || is_iokit)
                 && let Some(kr) = self.handle_kobject_mig(
                     h.id,
                     h.remote,
@@ -940,6 +959,11 @@ impl Kernel {
         rcv_size: u32,
         state: &mut GuestState,
     ) -> Option<u64> {
+        if (IOKIT_MIG_FIRST..=IOKIT_MIG_LAST).contains(&(msg_id as u32))
+            && self.complete_iokit_mig(data, send_size, rcv_size)
+        {
+            return Some(KERN_SUCCESS);
+        }
         if let Some(kr) =
             crate::thread_mig::dispatch(self, msg_id, remote, data, send_size, rcv_size)
         {
@@ -1453,6 +1477,49 @@ impl Kernel {
         reply[24..28].copy_from_slice(&1u32.to_le_bytes());
         reply[28..32].copy_from_slice(&port_name.to_le_bytes());
         reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Dispatches an IOKit MIG request (ids 2800-2890) through
+    /// [`macsandbox_iokit::Iokit::handle_mig`] and writes its reply back into
+    /// the caller's message buffer.
+    ///
+    /// Out-of-line reply blobs use pseudo addresses in the reply's
+    /// `mach_msg_ool_descriptor_t`; we map a guest anon region per blob and
+    /// patch the descriptor address so the caller sees a real guest VA.
+    fn complete_iokit_mig(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 24 {
+            return false;
+        }
+        let Some(request) = self.memory.read_bytes(data, send_size as usize) else {
+            return false;
+        };
+        let mut reply = self.iokit.handle_mig(request);
+        if reply.is_empty() || reply.len() > rcv_size as usize {
+            let _ = self.iokit.take_ool_blobs();
+            return false;
+        }
+        for (pseudo, blob) in self.iokit.take_ool_blobs() {
+            let len = blob.len().max(1) as u64;
+            let size = len.div_ceil(GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE;
+            let Ok(address) = self.memory.map_anon(size as usize, 0) else {
+                return false;
+            };
+            if !self.memory.write_bytes(address, &blob) {
+                return false;
+            }
+            let needle = pseudo.to_le_bytes();
+            let replacement = address.to_le_bytes();
+            let mut offset = 0usize;
+            while offset + 8 <= reply.len() {
+                if reply[offset..offset + 8] == needle {
+                    reply[offset..offset + 8].copy_from_slice(&replacement);
+                    offset += 8;
+                } else {
+                    offset += 1;
+                }
+            }
+        }
         self.memory.write_bytes(data, &reply)
     }
 }

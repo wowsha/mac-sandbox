@@ -1631,10 +1631,15 @@ name = "macsandbox-fixture"
 version = "0.0.1"
 
 [[package]]
+name = "macsandbox-iokit"
+version = "0.0.1"
+
+[[package]]
 name = "macsandbox-kernel"
 version = "0.0.1"
 dependencies = [
  "macsandbox-arch",
+ "macsandbox-iokit",
  "macsandbox-loader",
  "macsandbox-vfs",
 ]
