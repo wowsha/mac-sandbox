@@ -1325,21 +1325,16 @@ impl Kernel {
         send_size: u32,
         rcv_size: u32,
     ) -> bool {
-        if data == 0 || send_size < 32 || rcv_size < 44 {
+        if data == 0 || send_size < 24 || rcv_size < 44 {
             return false;
         }
         let Some(clock_id) = self.clock_service_id(remote) else {
             return self.mig_simple_reply(data, rcv_size, 1000, KERN_INVALID_ARGUMENT);
         };
-        let ndr = self
-            .memory
-            .read_bytes(data + 24, 8)
-            .map(|b| {
-                let mut out = [0u8; 8];
-                out.copy_from_slice(b);
-                out
-            })
-            .unwrap_or([0, 0, 0, 0, 1, 0, 0, 0]);
+        // Real kobject MIG calls (launchd's libsyscall) may omit the NDR
+        // record from the fast-path request (send_size == 24); the reply
+        // still carries the canonical little-endian NDR record.
+        let ndr = [0u8, 0, 0, 0, 1, 0, 0, 0];
         let total_ns = match clock_id {
             0 => self.absolute_time_ns(),
             1 => self.wall_time().as_nanos().min(u64::MAX as u128) as u64,
