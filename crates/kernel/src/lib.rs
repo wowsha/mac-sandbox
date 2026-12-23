@@ -95,6 +95,8 @@ mod threads;
 pub mod tty;
 #[cfg(test)]
 mod tests_tty;
+#[cfg(test)]
+mod tests_pty;
 mod workqueue;
 
 use std::collections::BTreeMap;
@@ -276,8 +278,11 @@ pub struct Kernel {
     /// keeps the pre-tty synthetic console behavior (host stdin/stdout,
     /// `isatty` false).
     pub tty: Option<tty::Tty>,
+    /// Pseudo-terminal pairs keyed by pty id (`/dev/ptmx` clones and
+    /// `/dev/pts/<id>` slaves). Each pair owns an independent slave [`tty::Tty`].
+    pub(crate) ptys: BTreeMap<u32, tty::Pty>,
     /// Kernel tty descriptors opened at fd >= 3 (`/dev/console`, `/dev/tty`,
-    /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`).
+    /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/pts/N`).
     pub(crate) tty_fds: BTreeMap<i32, tty::TtyFd>,
     /// `dup2` of a tty descriptor onto stdin/stdout/stderr overrides the
     /// default console-stream tty access for that slot.
@@ -372,6 +377,7 @@ impl Kernel {
             vfs: None,
             stdio_redirect: [None; 3],
             tty: None,
+            ptys: BTreeMap::new(),
             tty_fds: BTreeMap::new(),
             stdio_tty: [None, None, None],
             stdio_nonblock: [false; 3],

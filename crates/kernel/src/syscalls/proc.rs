@@ -185,7 +185,8 @@ impl Kernel {
 
     /// `getrlimit(194)`: `(int which, struct rlimit *rlp)`.
     pub(crate) fn sys_getrlimit(&mut self, state: &mut GuestState) {
-        let which = state.x[0] as u32 as usize;
+        // Clear the POSIX compatibility flag like XNU's getrlimit.
+        let which = ((state.x[0] as u32) & !0x1000) as usize;
         let rlp = state.x[1];
         if which >= RLIMIT_NLIMITS {
             return_error(state, EINVAL);
@@ -212,7 +213,8 @@ impl Kernel {
     /// current hard limit needs root (`EPERM`). Lowering the hard limit is
     /// allowed (and irreversible, as on a real system).
     pub(crate) fn sys_setrlimit(&mut self, state: &mut GuestState) {
-        let which = state.x[0] as u32 as usize;
+        // Clear the POSIX compatibility flag like XNU's setrlimit.
+        let which = ((state.x[0] as u32) & !0x1000) as usize;
         let rlp = state.x[1];
         if which >= RLIMIT_NLIMITS {
             return_error(state, EINVAL);

@@ -2154,7 +2154,8 @@ impl Kernel {
             return (EvalResult::Remove, false);
         };
         if self.is_tty_fd(fd) {
-            let (readable, writable) = self.tty_poll_ready(fd).unwrap_or((false, false));
+            let (readable, writable, hup) =
+                self.tty_poll_ready(fd).unwrap_or((false, false, false));
             let active = match filter {
                 EVFILT_READ => readable,
                 EVFILT_WRITE => writable,
@@ -2164,12 +2165,12 @@ impl Kernel {
                 return (EvalResult::Inactive, false);
             }
             let out_data = if filter == EVFILT_READ {
-                let avail = self
-                    .tty
-                    .as_ref()
-                    .map(|t| t.readable_bytes() as i64)
-                    .unwrap_or(0);
-                avail.max(1)
+                let avail = self.tty_fd_queued(fd) as i64;
+                if hup && avail == 0 {
+                    0
+                } else {
+                    avail.max(1)
+                }
             } else {
                 1
             };
@@ -2177,7 +2178,7 @@ impl Kernel {
                 EvalResult::Active(EvalOut {
                     data: out_data,
                     fflags: 0,
-                    flags: 0,
+                    flags: if hup { EV_EOF } else { 0 },
                 }),
                 false,
             );

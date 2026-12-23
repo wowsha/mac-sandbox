@@ -1024,14 +1024,14 @@ fn synthetic_devices() {
     assert_eq!(
         names,
         vec![
-            ".", "..", "console", "fd", "full", "null", "random", "stderr", "stdin", "stdout",
-            "tty", "urandom", "zero"
+            ".", "..", "console", "fd", "full", "null", "ptmx", "pts", "random", "stderr", "stdin",
+            "stdout", "tty", "urandom", "zero"
         ]
     );
     for e in &entries {
         if e.name != "." && e.name != ".." {
             let expected_dtype = match e.name.as_str() {
-                "fd" => DT_DIR,
+                "fd" | "pts" => DT_DIR,
                 "stdin" | "stdout" | "stderr" => DT_LNK,
                 _ => DT_CHR,
             };

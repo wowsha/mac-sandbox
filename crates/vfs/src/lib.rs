@@ -33,13 +33,13 @@
 
 pub mod abi;
 mod data;
-mod virtual_files;
 pub mod ipc;
 pub mod locks;
 pub mod meta;
 mod poll;
 mod socket;
 pub mod statfs;
+mod virtual_files;
 pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
@@ -49,11 +49,11 @@ mod tests;
 #[cfg(test)]
 mod tests_data;
 #[cfg(test)]
-mod tests_process_host;
-#[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]
 mod tests_launchdpolish;
+#[cfg(test)]
+mod tests_process_host;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -204,6 +204,8 @@ fn resolved_guest(resolved: &Resolved) -> &str {
         | Resolved::Dev { guest, .. }
         | Resolved::DevDir { guest }
         | Resolved::DevFdDir { guest }
+        | Resolved::DevPtsDir { guest }
+        | Resolved::DevPts { guest, .. }
         | Resolved::DevFd { guest, .. }
         | Resolved::DevSymlink { guest, .. }
         | Resolved::VirtualFile { guest, .. }
@@ -273,14 +275,16 @@ enum DevKind {
     Full,
     Console,
     Tty,
+    Ptmx,
 }
 
 impl DevKind {
     /// Devices in sorted name order.
-    const SORTED: [DevKind; 7] = [
+    const SORTED: [DevKind; 8] = [
         DevKind::Console,
         DevKind::Full,
         DevKind::Null,
+        DevKind::Ptmx,
         DevKind::Random,
         DevKind::Tty,
         DevKind::Urandom,
@@ -296,6 +300,7 @@ impl DevKind {
             "full" => Some(Self::Full),
             "console" => Some(Self::Console),
             "tty" => Some(Self::Tty),
+            "ptmx" => Some(Self::Ptmx),
             _ => None,
         }
     }
@@ -309,6 +314,7 @@ impl DevKind {
             Self::Full => "full",
             Self::Console => "console",
             Self::Tty => "tty",
+            Self::Ptmx => "ptmx",
         }
     }
 
@@ -321,11 +327,12 @@ impl DevKind {
             Self::Full => 0x0300_0006,
             Self::Console => 0x0300_0007,
             Self::Tty => 0x0300_0008,
+            Self::Ptmx => 0x1100_0000,
         }
     }
 
     fn is_tty_like(self) -> bool {
-        matches!(self, Self::Console | Self::Tty)
+        matches!(self, Self::Console | Self::Tty | Self::Ptmx)
     }
 }
 
@@ -375,6 +382,15 @@ enum Resolved {
     /// `/dev/fd/<n>`: duplicates descriptor `n` when opened.
     DevFd {
         fd: i32,
+        guest: String,
+    },
+    /// `/dev/pts`: synthetic directory of pty slave nodes.
+    DevPtsDir {
+        guest: String,
+    },
+    /// `/dev/pts/<n>`: synthetic pty slave character device.
+    DevPts {
+        id: u32,
         guest: String,
     },
     /// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`: relative symlink to
@@ -567,8 +583,7 @@ impl Drop for OpenFile {
                 }
             }
             Kind::Socket(SocketEndpoint::Unconnected {
-                local: Some(node),
-                ..
+                local: Some(node), ..
             }) => {
                 if let Ok(mut n) = node.try_borrow_mut() {
                     n.close();
@@ -1136,7 +1151,7 @@ impl Vfs {
                     }
                     2 => {
                         let name = cur[1].clone();
-                        if name == "fd" {
+                        if name == "fd" || name == "pts" {
                             if pending.is_empty() {
                                 break;
                             }
@@ -1166,6 +1181,15 @@ impl Vfs {
                         };
                         if fd >= 3 && !self.fds.contains_key(&fd) {
                             return Err(err(EBADF));
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                        return Err(err(ENOTDIR));
+                    }
+                    3 if cur[1] == "pts" => {
+                        if parse_dev_fd_name(&cur[2]).is_none() {
+                            return Err(err(ENOENT));
                         }
                         if pending.is_empty() {
                             break;
@@ -1258,6 +1282,8 @@ impl Vfs {
                     let name = cur[1].as_str();
                     if name == "fd" {
                         Ok(Resolved::DevFdDir { guest })
+                    } else if name == "pts" {
+                        Ok(Resolved::DevPtsDir { guest })
                     } else if let Some(target) = dev_alias_target(name) {
                         Ok(Resolved::DevSymlink { target, guest })
                     } else {
@@ -1273,6 +1299,12 @@ impl Vfs {
                     }
                     Some(_) => Err(err(EBADF)),
                     None => Err(err(ENOENT)),
+                },
+                3 if cur[1] == "pts" => match cur[2].parse::<u32>() {
+                    Ok(id) if !cur[2].is_empty() && cur[2].bytes().all(|b| b.is_ascii_digit()) => {
+                        Ok(Resolved::DevPts { id, guest })
+                    }
+                    _ => Err(err(ENOENT)),
                 },
                 _ => Err(err(ENOTDIR)),
             };
@@ -1348,8 +1380,18 @@ impl Vfs {
                 st_blksize: IO_BLOCK_SIZE as i32,
                 ..Default::default()
             },
+            Resolved::DevPts { id, guest } => Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: S_IFCHR | 0o620,
+                st_nlink: 1,
+                st_ino: inode_of(guest),
+                st_rdev: 0x1000_0000 | *id as i32,
+                st_blksize: IO_BLOCK_SIZE as i32,
+                ..Default::default()
+            },
             Resolved::DevDir { guest }
             | Resolved::DevFdDir { guest }
+            | Resolved::DevPtsDir { guest }
             | Resolved::VirtualDir { guest } => synthetic_dir_stat(guest),
             Resolved::DevFd { fd, guest } => self.dev_fd_stat(*fd, guest),
             Resolved::DevSymlink { target, guest } => synthetic_symlink_stat(guest, target.len()),
@@ -1398,6 +1440,7 @@ impl Vfs {
                 .map(|dev| (dev.name().to_string(), DT_CHR))
                 .collect();
             names.push(("fd".to_string(), DT_DIR));
+            names.push(("pts".to_string(), DT_DIR));
             names.push(("stdin".to_string(), DT_LNK));
             names.push(("stdout".to_string(), DT_LNK));
             names.push(("stderr".to_string(), DT_LNK));
@@ -1410,6 +1453,10 @@ impl Vfs {
                     dtype,
                 });
             }
+        } else if guest == "/dev/pts" {
+            // Pseudo-terminal slave directory. Dynamic slave nodes are
+            // synthesized by the kernel tty layer when opened/stat'ed; the
+            // directory itself lists only . and ..
         } else if guest == "/dev/fd" {
             // XNU's fdesc readdir enumerates currently open descriptors in
             // numeric order. Console slots 0/1/2 always exist in the kernel.
@@ -1955,8 +2002,7 @@ impl Vfs {
                         let of = file.borrow();
                         i32::from(match &of.kind {
                             Kind::Socket(SocketEndpoint::Unconnected {
-                                local: Some(node),
-                                ..
+                                local: Some(node), ..
                             }) => node.borrow().listening,
                             _ => false,
                         })
@@ -2282,6 +2328,7 @@ impl Vfs {
             &resolved,
             Resolved::DevDir { .. }
                 | Resolved::DevFdDir { .. }
+                | Resolved::DevPtsDir { .. }
                 | Resolved::VirtualDir { .. }
         ) || matches!(
             &resolved,
@@ -2290,7 +2337,7 @@ impl Vfs {
                 ..
             }
         );
-        let is_dev = matches!(&resolved, Resolved::Dev { .. });
+        let is_dev = matches!(&resolved, Resolved::Dev { .. } | Resolved::DevPts { .. });
 
         if write_intent {
             if is_dir {
@@ -2352,8 +2399,10 @@ impl Vfs {
                 HostKind::Symlink => return Err(err(ELOOP)),
             },
             Resolved::Dev { kind: dev, guest } => (Kind::Dev(dev), guest),
+            Resolved::DevPts { guest, .. } => (Kind::Dev(DevKind::Tty), guest),
             Resolved::DevDir { guest }
             | Resolved::DevFdDir { guest }
+            | Resolved::DevPtsDir { guest }
             | Resolved::VirtualDir { guest } => {
                 let comps = Self::split_guest(&guest);
                 let entries = self.list_dir_items(&comps, &guest)?;
@@ -2484,10 +2533,7 @@ impl Vfs {
             );
             return Ok(fd);
         }
-        let entry = self
-            .fds
-            .get(&source_fd)
-            .ok_or_else(|| err(EBADF))?;
+        let entry = self.fds.get(&source_fd).ok_or_else(|| err(EBADF))?;
         let file = Rc::clone(&entry.file);
         let source_fd_flags = entry.fd_flags;
         let (src_flags, is_dir) = {
@@ -2666,7 +2712,7 @@ impl Vfs {
                     i += n;
                 }
             }
-            DevKind::Console | DevKind::Tty => return Err(err(EAGAIN)),
+            DevKind::Console | DevKind::Tty | DevKind::Ptmx => return Err(err(EAGAIN)),
         }
         Ok(())
     }
@@ -2765,9 +2811,7 @@ impl Vfs {
                     return Err(err(ESPIPE));
                 }
                 match endpoint {
-                    SocketEndpoint::Pair { state, index } => {
-                        state.borrow_mut().read(index, buf)
-                    }
+                    SocketEndpoint::Pair { state, index } => state.borrow_mut().read(index, buf),
                     SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
                     SocketEndpoint::Datagram { state, .. } => {
                         let mut st = state.borrow_mut();
@@ -3323,6 +3367,7 @@ impl Vfs {
         let writable = matches!(
             resolved,
             Resolved::Dev { .. }
+                | Resolved::DevPts { .. }
                 | Resolved::Socket { .. }
                 | Resolved::Host { overlay: true, .. }
         );
@@ -3425,6 +3470,7 @@ impl Vfs {
             } => guest,
             Resolved::DevDir { guest }
             | Resolved::DevFdDir { guest }
+            | Resolved::DevPtsDir { guest }
             | Resolved::VirtualDir { guest } => guest,
             Resolved::DevFd { fd, .. } => {
                 let file = self.file_of(fd)?;

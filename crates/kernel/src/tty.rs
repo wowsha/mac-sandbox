@@ -1,9 +1,11 @@
 //! Kernel TTY subsystem: termios state, line discipline, controlling-terminal
-//! bookkeeping and the host console backend.
+//! bookkeeping, the host console backend and BSD pseudo-terminals.
 //!
-//! A [`Tty`] is the kernel-side terminal object attached to the guest's
-//! synthetic console streams (fds 0/1/2) and to `/dev/console`, `/dev/tty`,
-//! `/dev/stdin`, `/dev/stdout` and `/dev/stderr`. It owns:
+//! A [`Tty`] is the kernel-side terminal object. The console tty is attached to
+//! the guest's synthetic console streams (fds 0/1/2) and to `/dev/console`,
+//! `/dev/tty`, `/dev/stdin`, `/dev/stdout` and `/dev/stderr`; each
+//! [`Pty`] slave is a separate [`Tty`] instance behind `/dev/pts/N`. Each tty
+//! owns:
 //!
 //! * Darwin `struct termios` state (`c_iflag`/`c_oflag`/`c_cflag`/`c_lflag`,
 //!   the 20-byte `c_cc` control-character array and the speed fields) plus the
@@ -23,11 +25,14 @@
 //! consoles. When no tty is attached the kernel keeps its previous synthetic
 //! console behavior (host stdin/stdout reads/writes, `isatty` false).
 //!
-//! This module only models one terminal object and a single guest execution
-//! context; scheduler integration for stopped jobs (`SIGTTIN`/`SIGTTOU`
-//! parking) is left to the runtime thread/job-control work.
+//! This module models multiple independent terminal objects (the console tty
+//! plus any number of pty slave ttys). Scheduler integration for stopped jobs
+//! (`SIGTTIN`/`SIGTTOU` parking) is left to the runtime thread/job-control
+//! work.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
 use std::time::Duration;
 
 use crate::signals::{SIGINT, SIGQUIT, SIGTSTP};
@@ -145,6 +150,23 @@ pub const TIOCMBIC: u64 = 0x8004_746b;
 pub const FIOASYNC: u64 = 0x8004_667d;
 pub const TIOCSDRAINWAIT: u64 = 0x8004_7457;
 pub const TIOCGDRAINWAIT: u64 = 0x4004_7456;
+// BSD pty ioctls (`<sys/ttycom.h>` on Darwin arm64).
+pub const TIOCPTYGRANT: u64 = 0x2000_7454;
+pub const TIOCPTYGNAME: u64 = 0x4080_7453;
+pub const TIOCPTYUNLK: u64 = 0x2000_7452;
+pub const TIOCPKT: u64 = 0x8004_7470;
+pub const TIOCSIG: u64 = 0x2000_745f;
+pub const TIOCGPTN: u64 = 0x4004_7430;
+pub const TIOCSPTLCK: u64 = 0x8004_7431;
+/// `TIOCPKT` status-byte flags.
+pub const TIOCPKT_DATA: u8 = 0x00;
+pub const TIOCPKT_FLUSHREAD: u8 = 0x01;
+pub const TIOCPKT_FLUSHWRITE: u8 = 0x02;
+pub const TIOCPKT_STOP: u8 = 0x04;
+pub const TIOCPKT_START: u8 = 0x08;
+pub const TIOCPKT_NOSTOP: u8 = 0x10;
+pub const TIOCPKT_DOSTOP: u8 = 0x20;
+pub const TIOCPKT_IOCTL: u8 = 0x40;
 
 /// Standard `B*` speed constants (`c_ispeed`/`c_ospeed` hold the numeric baud).
 pub const B9600: u64 = 9600;
@@ -1006,9 +1028,22 @@ pub enum TtyRead {
     Error(u64),
 }
 
+/// Which terminal end a kernel tty descriptor refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TtyEndpoint {
+    /// The host console / synthetic stdio terminal.
+    #[default]
+    Console,
+    /// The master (mux) side of pseudo-terminal `id`.
+    PtyMaster(u32),
+    /// The slave (replica) side of pseudo-terminal `id`.
+    PtySlave(u32),
+}
+
 /// One kernel tty descriptor opened through `/dev/console`, `/dev/tty`,
-/// `/dev/stdin`, `/dev/stdout` or `/dev/stderr` (fds >= 3). The VFS reserves
-/// the descriptor number so it shares the guest fd table with files/pipes.
+/// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx` or `/dev/pts/N`
+/// (fds >= 3). The VFS reserves the descriptor number so it shares the guest
+/// fd table with files/pipes.
 #[derive(Debug, Clone)]
 pub struct TtyFd {
     pub path: String,
@@ -1017,6 +1052,7 @@ pub struct TtyFd {
     pub nonblock: bool,
     pub cloexec: bool,
     pub stderr: bool,
+    pub endpoint: TtyEndpoint,
 }
 
 impl TtyFd {
@@ -1030,7 +1066,13 @@ impl TtyFd {
             nonblock: flags & O_NONBLOCK != 0,
             cloexec: flags & O_CLOEXEC != 0,
             stderr: path == "/dev/stderr",
+            endpoint: TtyEndpoint::Console,
         }
+    }
+
+    pub fn with_endpoint(mut self, endpoint: TtyEndpoint) -> Self {
+        self.endpoint = endpoint;
+        self
     }
 }
 
@@ -1144,6 +1186,14 @@ impl Tty {
         !self.pending_signals.is_empty()
     }
 
+    /// Snapshot of queued line-discipline signals (without consuming them),
+    /// used by the pty master path to deliver signals to the current
+    /// foreground pgrp immediately while keeping the slave's next read
+    /// interruptible with EINTR.
+    pub fn pending_signal_list(&self) -> Vec<u32> {
+        self.pending_signals.iter().copied().collect()
+    }
+
     /// Number of bytes immediately readable (`FIONREAD`): completed lines or
     /// raw queued bytes.
     pub fn readable_bytes(&self) -> usize {
@@ -1199,6 +1249,26 @@ impl Tty {
     /// Puts one byte into the line discipline (used by `TIOCSTI`).
     pub fn inject_byte(&mut self, byte: u8) {
         self.feed_byte(byte);
+    }
+
+    /// Feeds bytes arriving from a pty master into this terminal's line
+    /// discipline (canonical editing, echo, signal characters, ...).
+    pub fn receive_input(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.feed_byte(byte);
+        }
+    }
+
+    /// Marks the terminal as hung up (pty master closed): queued input is
+    /// flushed, reads report EOF and subsequent slave writes fail with EIO.
+    pub fn hangup(&mut self) {
+        self.pending.clear();
+        self.line.clear();
+        self.pending_signals.clear();
+        self.eof_pending = false;
+        self.lnext = false;
+        self.output_stopped = false;
+        self.backend_eof = true;
     }
 
     // -- output -------------------------------------------------------------
@@ -1685,5 +1755,219 @@ impl Tty {
 impl Drop for Tty {
     fn drop(&mut self) {
         self.deactivate();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BSD pseudo-terminals (master/slave pairs)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of concurrently allocated pty pairs (matches the 3-digit
+/// `/dev/ttysNNN` / practical `/dev/pts/N` space).
+pub const PTY_MAX: u32 = 1024;
+
+/// Canonical slave node path reported by `TIOCPTYGNAME` / `ptsname`.
+pub fn pty_slave_path(id: u32) -> String {
+    format!("/dev/pts/{id}")
+}
+
+/// Legacy Darwin-style alias (`/dev/ttysNNN`) accepted on open/stat.
+pub fn pty_legacy_path(id: u32) -> String {
+    format!("/dev/ttys{id:03}")
+}
+
+/// Shared queues between the master side and the slave tty's backend.
+#[derive(Debug, Default)]
+pub struct PtyQueues {
+    /// Bytes emitted by the slave (after output processing and echo), ready
+    /// to be read from the master.
+    pub output: VecDeque<u8>,
+    /// Status bytes queued for `TIOCPKT` packet-mode reads.
+    pub packet_events: VecDeque<u8>,
+    /// The last master descriptor was closed: slave hangup state.
+    pub master_closed: bool,
+    /// The last slave descriptor was closed: master sees EOF/EIO.
+    pub slave_closed: bool,
+}
+
+/// Backend attached to a pty slave [`Tty`].
+struct PtyBackend {
+    queues: Rc<RefCell<PtyQueues>>,
+}
+
+impl TtyBackend for PtyBackend {
+    fn poll_input(&mut self) -> bool {
+        false
+    }
+
+    fn read_input(&mut self, _block: bool) -> TtyInput {
+        TtyInput::WouldBlock
+    }
+
+    fn write_output(&mut self, data: &[u8], _is_stderr: bool) -> Result<(), u64> {
+        let mut q = self.queues.borrow_mut();
+        if q.master_closed {
+            return Err(crate::abi::EIO);
+        }
+        q.output.extend(data.iter().copied());
+        Ok(())
+    }
+
+    fn window_size(&mut self) -> Winsize {
+        Winsize::default()
+    }
+}
+
+/// One pseudo-terminal pair: slave terminal state plus master-side queues.
+pub struct Pty {
+    pub id: u32,
+    /// `grantpt`/`TIOCPTYGRANT` has been called.
+    pub granted: bool,
+    /// `unlockpt`/`TIOCPTYUNLK` has cleared the slave-open lock.
+    pub unlocked: bool,
+    /// Number of open descriptors referencing the master endpoint.
+    pub master_fds: usize,
+    /// Number of open descriptors referencing the slave endpoint.
+    pub slave_fds: usize,
+    pub master_open: bool,
+    pub slave_open: bool,
+    pub master_closed: bool,
+    pub slave_closed: bool,
+    pub slave_ever_opened: bool,
+    /// Packet mode (`TIOCPKT`) enabled on the master.
+    pub packet_mode: bool,
+    pub queues: Rc<RefCell<PtyQueues>>,
+    /// Slave terminal object (line discipline, termios, winsize, job control).
+    pub slave: Tty,
+}
+
+impl Pty {
+    pub fn new(id: u32) -> Self {
+        let queues = Rc::new(RefCell::new(PtyQueues::default()));
+        let slave = Self::make_slave(&queues);
+        Self {
+            id,
+            granted: false,
+            unlocked: false,
+            master_fds: 0,
+            slave_fds: 0,
+            master_open: false,
+            slave_open: false,
+            master_closed: false,
+            slave_closed: false,
+            slave_ever_opened: false,
+            packet_mode: false,
+            queues,
+            slave,
+        }
+    }
+
+    fn make_slave(queues: &Rc<RefCell<PtyQueues>>) -> Tty {
+        Tty::new(Box::new(PtyBackend {
+            queues: Rc::clone(queues),
+        }))
+    }
+
+    /// Resets the slave terminal for a fresh open after the previous slave
+    /// end was closed while the master stayed open, preserving any
+    /// controlling-terminal/session association.
+    pub fn reset_slave(&mut self) {
+        let sessions = std::mem::take(&mut self.slave.controlling_sessions);
+        let fg_pgid = self.slave.fg_pgid;
+        let mut slave = Self::make_slave(&self.queues);
+        if !sessions.is_empty() {
+            slave.controlling_sessions = sessions;
+            slave.fg_pgid = fg_pgid;
+        }
+        self.slave = slave;
+    }
+
+    /// Master-side write: feeds the slave line discipline. Returns EIO once
+    /// the slave end was opened and then closed; before the first slave open
+    /// bytes are queued so a subsequent slave open can read them.
+    pub fn master_write(&mut self, data: &[u8]) -> Result<usize, u64> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.slave_closed && !self.slave_open {
+            return Err(crate::abi::EIO);
+        }
+        if self.master_closed {
+            return Err(crate::abi::EIO);
+        }
+        self.slave.receive_input(data);
+        Ok(data.len())
+    }
+
+    /// Master-side read: drains the slave's output queue. In packet mode
+    /// each data read starts with a `TIOCPKT_DATA` status byte and pending
+    /// status events are returned as single-byte packets.
+    pub fn master_read(&mut self, out: &mut [u8], _nonblock: bool) -> TtyRead {
+        if out.is_empty() {
+            return TtyRead::Bytes(0);
+        }
+        let mut q = self.queues.borrow_mut();
+        if self.packet_mode {
+            if let Some(ev) = q.packet_events.pop_front() {
+                out[0] = ev;
+                return TtyRead::Bytes(1);
+            }
+            if !q.output.is_empty() {
+                out[0] = TIOCPKT_DATA;
+                if out.len() == 1 {
+                    return TtyRead::Bytes(1);
+                }
+                let n = (out.len() - 1).min(q.output.len());
+                for slot in out[1..1 + n].iter_mut() {
+                    *slot = q.output.pop_front().unwrap_or(0);
+                }
+                return TtyRead::Bytes(n + 1);
+            }
+        } else if !q.output.is_empty() {
+            let n = out.len().min(q.output.len());
+            for slot in out[..n].iter_mut() {
+                *slot = q.output.pop_front().unwrap_or(0);
+            }
+            return TtyRead::Bytes(n);
+        }
+        if q.slave_closed || self.slave_closed {
+            TtyRead::Eof
+        } else {
+            TtyRead::WouldBlock
+        }
+    }
+
+    pub fn master_readable(&mut self) -> bool {
+        let q = self.queues.borrow();
+        !q.output.is_empty()
+            || (self.packet_mode && !q.packet_events.is_empty())
+            || q.slave_closed
+            || self.slave_closed
+    }
+
+    pub fn master_writable(&self) -> bool {
+        self.slave_open && !self.slave_closed
+    }
+
+    pub fn master_hup(&self) -> bool {
+        self.slave_closed || self.queues.borrow().slave_closed
+    }
+
+    pub fn master_queued(&self) -> usize {
+        let q = self.queues.borrow();
+        q.output.len()
+            + if self.packet_mode {
+                q.packet_events.len()
+            } else {
+                0
+            }
+    }
+
+    /// Notifies the master side that the last master descriptor closed:
+    /// subsequent slave writes fail with EIO and slave reads see EOF.
+    pub fn hangup_slave(&mut self) {
+        self.master_closed = true;
+        self.queues.borrow_mut().master_closed = true;
+        self.slave.hangup();
     }
 }

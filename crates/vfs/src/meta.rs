@@ -63,8 +63,10 @@ impl Vfs {
                 HostKind::Symlink => ObjKind::Symlink,
                 HostKind::Other => ObjKind::Other,
             },
-            Resolved::Dev { .. } => ObjKind::Dev,
-            Resolved::DevDir { .. } | Resolved::DevFdDir { .. } => ObjKind::DevDir,
+            Resolved::Dev { .. } | Resolved::DevPts { .. } => ObjKind::Dev,
+            Resolved::DevDir { .. } | Resolved::DevFdDir { .. } | Resolved::DevPtsDir { .. } => {
+                ObjKind::DevDir
+            }
             Resolved::DevFd { fd, .. } => {
                 if *fd < 3 {
                     ObjKind::Dev
@@ -201,9 +203,7 @@ impl Vfs {
                     }
                 }
             }
-        } else if parent_is_dev
-            && let Some(dev) = crate::DevKind::from_name(&leaf)
-        {
+        } else if parent_is_dev && let Some(dev) = crate::DevKind::from_name(&leaf) {
             let _ = dev;
             existing = Some((ObjKind::Dev, crate::join_guest(&parent_guest, &leaf)));
         }

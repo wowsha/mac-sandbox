@@ -117,8 +117,9 @@ impl Kernel {
     ) -> Option<(i32, i32)> {
         let vfs = self.vfs.as_ref()?;
         match vfs.dev_fd_target_at(dirfd, path, follow_final, no_follow_any) {
-            Ok(Some(slot)) if (0..3).contains(&slot) => self.stdio_redirect[slot as usize]
-                .map(|backing| (slot, backing)),
+            Ok(Some(slot)) if (0..3).contains(&slot) => {
+                self.stdio_redirect[slot as usize].map(|backing| (slot, backing))
+            }
             _ => None,
         }
     }
@@ -308,9 +309,18 @@ impl Kernel {
             return;
         }
         if fd < 3 {
+            if self.stdio_tty[fd as usize].is_some() {
+                self.stdio_tty[fd as usize] = None;
+                self.stdio_nonblock[fd as usize] = false;
+                self.signals.forget_fd(fd);
+                self.sync_ptys();
+                return_value(state, 0);
+                return;
+            }
             if self.stdio_redirect[fd as usize].is_some() {
                 self.stdio_tty[fd as usize] = None;
                 let backing = self.stdio_redirect[fd as usize].take().unwrap();
+                self.sync_ptys();
                 if let Some(vfs) = self.vfs.as_mut() {
                     match vfs.close(backing) {
                         Ok(()) => {
@@ -436,6 +446,7 @@ impl Kernel {
                     self.clear_stdio_redirect(to);
                     self.stdio_redirect[to as usize] = Some(backing);
                     self.signals.copy_fd_flags(from, to);
+                    self.sync_ptys();
                     return_value(state, to as u64);
                 }
                 Err(e) => return_error(state, errno_from_vfs(e)),
@@ -726,6 +737,13 @@ impl Kernel {
                 return;
             }
         };
+        if let Some(result) = self.pty_path_stat(&path, follow) {
+            match result {
+                Ok(st) => self.deliver_stat(state, state.x[1], &st),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if let Some((slot, backing)) =
             self.redirected_dev_fd_at(vabi::AT_FDCWD, &path, follow, false)
         {
@@ -771,7 +789,14 @@ impl Kernel {
         let st = if fd < 0 {
             Err(VfsError::new(EBADF))
         } else if fd < 3 {
-            Ok(console_stat(fd))
+            if self.stdio_tty[fd as usize].is_some() {
+                match self.tty_fd_stat(fd) {
+                    Some(st) => Ok(st),
+                    None => Ok(console_stat(fd)),
+                }
+            } else {
+                Ok(console_stat(fd))
+            }
         } else if let Some(st) = self.tty_fd_stat(fd) {
             Ok(st)
         } else {
@@ -809,6 +834,23 @@ impl Kernel {
         };
         let follow = flags & vabi::AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & vabi::AT_SYMLINK_NOFOLLOW_ANY != 0;
+        let lookup =
+            if flags & vabi::AT_FDONLY == 0 && !path.starts_with('/') && dirfd != vabi::AT_FDCWD {
+                self.vfs
+                    .as_ref()
+                    .and_then(|vfs| vfs.fd_path(dirfd))
+                    .map(|base| format!("{}/{}", base.trim_end_matches('/'), path))
+                    .unwrap_or_else(|| path.clone())
+            } else {
+                path.clone()
+            };
+        if let Some(result) = self.pty_path_stat(&lookup, follow) {
+            match result {
+                Ok(st) => self.deliver_stat(state, stat_addr, &st),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if let Some((slot, backing)) =
             self.redirected_dev_fd_at(dirfd, &path, follow, no_follow_any)
         {
@@ -846,8 +888,14 @@ impl Kernel {
             }
         };
         let amode = state.x[1] as i32;
-        if let Some((slot, backing)) =
-            self.redirected_dev_fd_at(vabi::AT_FDCWD, &path, true, false)
+        if let Some(result) = self.pty_path_access(&path, amode) {
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
+        if let Some((slot, backing)) = self.redirected_dev_fd_at(vabi::AT_FDCWD, &path, true, false)
         {
             let result = match self.vfs.as_ref() {
                 Some(vfs) => vfs.access_dev_fd(backing, &format!("/dev/fd/{slot}"), amode),
@@ -887,6 +935,22 @@ impl Kernel {
         let flags = state.x[3] as i32;
         let follow = flags & vabi::AT_SYMLINK_NOFOLLOW == 0;
         let no_follow_any = flags & vabi::AT_SYMLINK_NOFOLLOW_ANY != 0;
+        let lookup = if !path.starts_with('/') && dirfd != vabi::AT_FDCWD {
+            self.vfs
+                .as_ref()
+                .and_then(|vfs| vfs.fd_path(dirfd))
+                .map(|base| format!("{}/{}", base.trim_end_matches('/'), path))
+                .unwrap_or_else(|| path.clone())
+        } else {
+            path.clone()
+        };
+        if let Some(result) = self.pty_path_access(&lookup, amode) {
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         if let Some((slot, backing)) =
             self.redirected_dev_fd_at(dirfd, &path, follow, no_follow_any)
         {

@@ -1,8 +1,11 @@
-//! Kernel-side wiring for the TTY subsystem: attaching backends, opening
-//! `/dev/console` and `/dev/tty`, routing reads/writes/ioctls/fcntls and
-//! delivering terminal-generated signals to the foreground process group.
+//! Kernel-side wiring for the TTY subsystem: attaching backends, managing
+//! the console tty and BSD pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`),
+//! routing reads/writes/ioctls/fcntls and delivering terminal-generated
+//! signals to the foreground process group.
 //!
 //! The state object and line discipline live in [`crate::tty`].
+
+use std::time::Duration;
 
 use macsandbox_arch::GuestState;
 use macsandbox_vfs::ROOT_DEV;
@@ -16,12 +19,15 @@ use crate::signals::{SIGCONT, SIGHUP, SIGTTIN, SIGTTOU, SIGWINCH, SigInfo};
 use crate::tty::{self as ttymod};
 use crate::tty::{
     FIOASYNC, TIOCDRAIN, TIOCEXCL, TIOCFLUSH, TIOCGDRAINWAIT, TIOCGETA, TIOCGETD, TIOCGPGRP,
-    TIOCGWINSZ, TIOCIXOFF, TIOCIXON, TIOCMBIC, TIOCMBIS, TIOCMGET, TIOCMSET, TIOCNOTTY, TIOCNXCL,
-    TIOCOUTQ, TIOCSCTTY, TIOCSDRAINWAIT, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSETD, TIOCSPGRP,
-    TIOCSTART, TIOCSTAT, TIOCSTI, TIOCSTOP, TIOCSWINSZ, TOSTOP, TtyBackend, TtyFd, TtyRead,
+    TIOCGPTN, TIOCGWINSZ, TIOCIXOFF, TIOCIXON, TIOCMBIC, TIOCMBIS, TIOCMGET, TIOCMSET, TIOCNOTTY,
+    TIOCNXCL, TIOCOUTQ, TIOCPKT, TIOCPTYGNAME, TIOCPTYGRANT, TIOCPTYUNLK, TIOCSCTTY,
+    TIOCSDRAINWAIT, TIOCSETA, TIOCSETAF, TIOCSETAW, TIOCSETD, TIOCSIG, TIOCSPGRP, TIOCSPTLCK,
+    TIOCSTART, TIOCSTAT, TIOCSTI, TIOCSTOP, TIOCSWINSZ, TOSTOP, TtyBackend, TtyEndpoint, TtyFd,
+    TtyRead, pty_slave_path,
 };
 
 const FREAD: i32 = 0x1;
+const FWRITE: i32 = 0x2;
 const F_UNLCK: i16 = 2;
 const FLOCK_SIZE: usize = 24;
 const FLOCK_OFF_TYPE: usize = 20;
@@ -65,6 +71,13 @@ fn normalize_guest_path(cwd: &str, path: &str) -> String {
     }
 }
 
+/// Parsed pseudo-terminal path under `/dev`.
+enum PtyPath {
+    Ptmx,
+    PtsDir,
+    Slave(u32),
+}
+
 impl Kernel {
     // -- attachment ---------------------------------------------------------
 
@@ -104,11 +117,68 @@ impl Kernel {
         self.tty.is_some()
     }
 
-    /// True when the current session's controlling terminal is this tty.
-    pub fn tty_controlling_current(&self) -> bool {
-        self.tty
+    /// The controlling terminal endpoint of the current session, if any.
+    pub fn tty_controlling_endpoint(&self) -> Option<TtyEndpoint> {
+        if self
+            .tty
             .as_ref()
             .is_some_and(|t| t.controlling_sessions.contains(&self.sid))
+        {
+            return Some(TtyEndpoint::Console);
+        }
+        for (id, pty) in &self.ptys {
+            if pty.slave.controlling_sessions.contains(&self.sid) {
+                return Some(TtyEndpoint::PtySlave(*id));
+            }
+        }
+        None
+    }
+
+    /// True when the current session's controlling terminal is a tty.
+    pub fn tty_controlling_current(&self) -> bool {
+        self.tty_controlling_endpoint().is_some()
+    }
+
+    fn endpoint_controlling_current(&self, endpoint: TtyEndpoint) -> bool {
+        match endpoint {
+            TtyEndpoint::Console => self
+                .tty
+                .as_ref()
+                .is_some_and(|t| t.controlling_sessions.contains(&self.sid)),
+            TtyEndpoint::PtySlave(id) | TtyEndpoint::PtyMaster(id) => self
+                .ptys
+                .get(&id)
+                .is_some_and(|p| p.slave.controlling_sessions.contains(&self.sid)),
+        }
+    }
+
+    fn endpoint_tty(&self, endpoint: TtyEndpoint) -> Option<&ttymod::Tty> {
+        match endpoint {
+            TtyEndpoint::Console => self.tty.as_ref(),
+            TtyEndpoint::PtySlave(id) | TtyEndpoint::PtyMaster(id) => {
+                self.ptys.get(&id).map(|p| &p.slave)
+            }
+        }
+    }
+
+    fn endpoint_tty_mut(&mut self, endpoint: TtyEndpoint) -> Option<&mut ttymod::Tty> {
+        match endpoint {
+            TtyEndpoint::Console => self.tty.as_mut(),
+            TtyEndpoint::PtySlave(id) | TtyEndpoint::PtyMaster(id) => {
+                self.ptys.get_mut(&id).map(|p| &mut p.slave)
+            }
+        }
+    }
+
+    fn endpoint_fg_pgid(&self, endpoint: TtyEndpoint) -> i32 {
+        self.endpoint_tty(endpoint).map(|t| t.fg_pgid).unwrap_or(0)
+    }
+
+    fn endpoint_path(endpoint: TtyEndpoint) -> String {
+        match endpoint {
+            TtyEndpoint::Console => "/dev/console".to_string(),
+            TtyEndpoint::PtySlave(id) | TtyEndpoint::PtyMaster(id) => pty_slave_path(id),
+        }
     }
 
     /// Detaches `sid`'s controlling terminal association (used by `setsid`).
@@ -119,6 +189,15 @@ impl Kernel {
                 tty.fg_pgid = 0;
             }
         }
+        let ids: Vec<u32> = self.ptys.keys().copied().collect();
+        for id in ids {
+            if let Some(pty) = self.ptys.get_mut(&id) {
+                pty.slave.controlling_sessions.remove(&sid);
+                if pty.slave.controlling_sessions.is_empty() {
+                    pty.slave.fg_pgid = 0;
+                }
+            }
+        }
         for rec in self.processes.records_mut() {
             if rec.sid == sid {
                 rec.controlling_tty = None;
@@ -126,16 +205,107 @@ impl Kernel {
         }
     }
 
+    fn acquire_controlling_tty(&mut self, endpoint: TtyEndpoint, path: &str, force_fg: bool) {
+        let sid = self.sid;
+        let pgid = self.pgid;
+        let pid = self.pid;
+        if let Some(tty) = self.endpoint_tty_mut(endpoint) {
+            tty.controlling_sessions.insert(sid);
+            if force_fg || tty.fg_pgid == 0 {
+                tty.fg_pgid = pgid;
+            }
+        }
+        if let Some(rec) = self.processes.get_mut(pid) {
+            rec.controlling_tty = Some(path.to_string());
+        }
+    }
+
+    // -- pty registry -------------------------------------------------------
+
+    fn endpoint_fd_count(&self, endpoint: TtyEndpoint) -> usize {
+        self.tty_fds
+            .values()
+            .filter(|i| i.endpoint == endpoint)
+            .count()
+            + self
+                .stdio_tty
+                .iter()
+                .flatten()
+                .filter(|i| i.endpoint == endpoint)
+                .count()
+    }
+
+    /// Recomputes pty master/slave descriptor counts after any tty fd table
+    /// change, triggering slave hangup on master close and releasing fully
+    /// closed pairs (their ids become reusable).
+    pub(crate) fn sync_ptys(&mut self) {
+        if self.ptys.is_empty() {
+            return;
+        }
+        let ids: Vec<u32> = self.ptys.keys().copied().collect();
+        let mut hangup_fgs: Vec<i32> = Vec::new();
+        let mut remove: Vec<u32> = Vec::new();
+        for id in ids {
+            let master_fds = self.endpoint_fd_count(TtyEndpoint::PtyMaster(id));
+            let slave_fds = self.endpoint_fd_count(TtyEndpoint::PtySlave(id));
+            let Some(pty) = self.ptys.get_mut(&id) else {
+                continue;
+            };
+            let old_m = pty.master_fds;
+            let old_s = pty.slave_fds;
+            pty.master_fds = master_fds;
+            pty.slave_fds = slave_fds;
+            if old_m == 0 && master_fds > 0 {
+                pty.master_open = true;
+                pty.master_closed = false;
+                pty.queues.borrow_mut().master_closed = false;
+            }
+            if old_m > 0 && master_fds == 0 && !pty.master_closed {
+                pty.master_open = false;
+                pty.master_closed = true;
+                let fg = pty.slave.fg_pgid;
+                pty.hangup_slave();
+                hangup_fgs.push(fg);
+            }
+            if old_s > 0 && slave_fds == 0 && !pty.slave_closed {
+                pty.slave_open = false;
+                pty.slave_closed = true;
+                pty.queues.borrow_mut().slave_closed = true;
+            }
+            if old_s == 0 && slave_fds > 0 {
+                if pty.slave_closed {
+                    pty.reset_slave();
+                    pty.slave_closed = false;
+                    pty.queues.borrow_mut().slave_closed = false;
+                }
+                pty.slave_open = true;
+                pty.slave_ever_opened = true;
+                pty.slave_closed = false;
+            }
+            if master_fds == 0 && slave_fds == 0 && (old_m > 0 || old_s > 0) {
+                remove.push(id);
+            }
+        }
+        for id in remove {
+            self.ptys.remove(&id);
+        }
+        for fg in hangup_fgs {
+            self.deliver_tty_signal_to_pgrp(fg, SIGHUP);
+            self.deliver_tty_signal_to_pgrp(fg, SIGCONT);
+        }
+    }
+
     // -- descriptor classification -----------------------------------------
 
-    /// True when `fd` is backed by the kernel tty (console streams 0/1/2 in
+    /// True when `fd` is backed by a kernel tty (console streams 0/1/2 in
     /// console mode, tty overrides installed by dup2, or kernel tty fds >= 3).
     pub(crate) fn is_tty_fd(&self, fd: i32) -> bool {
-        if self.tty.is_none() || fd < 0 {
+        if fd < 0 {
             return false;
         }
         if fd < 3 {
-            self.stdio_redirect[fd as usize].is_none()
+            self.stdio_tty[fd as usize].is_some()
+                || (self.tty.is_some() && self.stdio_redirect[fd as usize].is_none())
         } else {
             self.tty_fds.contains_key(&fd)
         }
@@ -157,6 +327,7 @@ impl Kernel {
                 nonblock: self.stdio_nonblock[fd as usize],
                 cloexec: false,
                 stderr: fd == 2,
+                endpoint: TtyEndpoint::Console,
             });
         }
         self.tty_fds.get(&fd).cloned()
@@ -191,84 +362,279 @@ impl Kernel {
                 vfs.release_fd(fd);
             }
             self.signals.forget_fd(fd);
+            self.sync_ptys();
             true
         } else {
             false
         }
     }
 
-    /// `stat64` metadata for a kernel tty descriptor >= 3.
+    /// `stat64` metadata for a kernel tty descriptor (console or pty).
     pub(crate) fn tty_fd_stat(&self, fd: i32) -> Option<Stat64> {
         let info = self.tty_fd_info(fd)?;
-        let rdev = if info.path == "/dev/console" || info.path.starts_with("/dev/std") {
-            0x0300_0007
-        } else {
-            0x0300_0008
-        };
-        Some(Stat64 {
-            st_dev: ROOT_DEV,
-            st_mode: vabi::S_IFCHR | 0o620,
-            st_nlink: 1,
-            st_ino: 0x5454_5900_0000_0000 | (fd as u64 + 1),
-            st_rdev: rdev,
-            st_blksize: 4096,
-            ..Default::default()
+        match info.endpoint {
+            TtyEndpoint::PtyMaster(_) => Some(Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: vabi::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_ino: 0x5054_4d58_0000_0001,
+                st_rdev: 0x1100_0000,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
+            TtyEndpoint::PtySlave(id) => Some(Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: vabi::S_IFCHR | 0o620,
+                st_nlink: 1,
+                st_ino: 0x5054_5300_0001_0000 | id as u64,
+                st_rdev: 0x1000_0000 | id as i32,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
+            TtyEndpoint::Console => {
+                let rdev = if info.path == "/dev/console" || info.path.starts_with("/dev/std") {
+                    0x0300_0007
+                } else {
+                    0x0300_0008
+                };
+                Some(Stat64 {
+                    st_dev: ROOT_DEV,
+                    st_mode: vabi::S_IFCHR | 0o620,
+                    st_nlink: 1,
+                    st_ino: 0x5454_5900_0000_0000 | (fd as u64 + 1),
+                    st_rdev: rdev,
+                    st_blksize: 4096,
+                    ..Default::default()
+                })
+            }
+        }
+    }
+
+    // -- pty path metadata (`stat`/`access`) --------------------------------
+
+    fn classify_pty_path(&self, canonical: &str) -> Option<Result<PtyPath, u64>> {
+        if canonical == "/dev/ptmx" {
+            return Some(Ok(PtyPath::Ptmx));
+        }
+        if canonical == "/dev/pts" {
+            return Some(Ok(PtyPath::PtsDir));
+        }
+        if let Some(rest) = canonical.strip_prefix("/dev/pts/") {
+            if !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(id) = rest.parse::<u32>()
+                && self.ptys.contains_key(&id)
+            {
+                return Some(Ok(PtyPath::Slave(id)));
+            }
+            return Some(Err(ENOENT));
+        }
+        if canonical == "/dev/ttys" {
+            return Some(Err(ENOENT));
+        }
+        if let Some(rest) = canonical.strip_prefix("/dev/ttys") {
+            if !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(id) = rest.parse::<u32>()
+                && self.ptys.contains_key(&id)
+            {
+                return Some(Ok(PtyPath::Slave(id)));
+            }
+            return Some(Err(ENOENT));
+        }
+        None
+    }
+
+    /// Synthetic metadata for `/dev/ptmx`, `/dev/pts` and `/dev/pts/<id>`
+    /// (plus the `/dev/ttysNNN` alias). Returns `None` for other paths.
+    pub(crate) fn pty_path_stat(&self, path: &str, _follow: bool) -> Option<Result<Stat64, u64>> {
+        let cwd: String = self
+            .vfs
+            .as_ref()
+            .map(|v| v.getcwd().to_owned())
+            .unwrap_or_else(|| "/".to_string());
+        let canonical = normalize_guest_path(&cwd, path);
+        let parsed = self.classify_pty_path(&canonical)?;
+        Some(match parsed {
+            Err(e) => Err(e),
+            Ok(PtyPath::Ptmx) => Ok(Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: vabi::S_IFCHR | 0o666,
+                st_nlink: 1,
+                st_ino: 0x5054_4d58_0000_0001,
+                st_rdev: 0x1100_0000,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
+            Ok(PtyPath::PtsDir) => Ok(Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: vabi::S_IFDIR | 0o755,
+                st_nlink: 2,
+                st_ino: 0x5054_5300_0000_0000,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
+            Ok(PtyPath::Slave(id)) => Ok(Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: vabi::S_IFCHR | 0o620,
+                st_nlink: 1,
+                st_ino: 0x5054_5300_0001_0000 | id as u64,
+                st_rdev: 0x1000_0000 | id as i32,
+                st_blksize: 4096,
+                ..Default::default()
+            }),
         })
     }
 
-    /// Returns the canonical path when `path` names one of the kernel tty
-    /// special files (`/dev/console`, `/dev/tty`, `/dev/stdin/out/err`).
-    fn special_tty_path(&self, path: &str) -> Option<&'static str> {
-        let cwd: String = match self.vfs.as_ref() {
-            Some(vfs) => vfs.getcwd().to_owned(),
-            None => "/".to_string(),
-        };
+    /// `access`/`faccessat` for the synthetic pty device nodes.
+    pub(crate) fn pty_path_access(&self, path: &str, amode: i32) -> Option<Result<(), u64>> {
+        let cwd: String = self
+            .vfs
+            .as_ref()
+            .map(|v| v.getcwd().to_owned())
+            .unwrap_or_else(|| "/".to_string());
         let canonical = normalize_guest_path(&cwd, path);
-        match canonical.as_str() {
-            "/dev/console" => Some("/dev/console"),
-            "/dev/tty" => Some("/dev/tty"),
-            "/dev/stdin" => Some("/dev/stdin"),
-            "/dev/stdout" => Some("/dev/stdout"),
-            "/dev/stderr" => Some("/dev/stderr"),
-            _ => None,
-        }
-    }
-
-    /// Intercepts opens of the tty special files. Returns `None` to let the
-    /// normal VFS open path run (`/dev/console` without an attached tty keeps
-    /// its previous placeholder device behavior).
-    pub(crate) fn tty_try_open(&mut self, path: &str, flags: i32) -> Option<Result<i32, u64>> {
-        let name = self.special_tty_path(path)?;
-        match name {
-            "/dev/console" => {
-                self.tty.as_ref()?;
-            }
-            "/dev/tty" => {
-                if self.tty.is_none() || !self.tty_controlling_current() {
-                    return Some(Err(ENXIO));
+        let parsed = self.classify_pty_path(&canonical)?;
+        Some(match parsed {
+            Err(e) => Err(e),
+            Ok(PtyPath::Ptmx) | Ok(PtyPath::Slave(_)) => {
+                if amode & vabi::X_OK != 0 && amode & (vabi::R_OK | vabi::W_OK) == 0 {
+                    Err(EACCES)
+                } else {
+                    Ok(())
                 }
             }
-            _ => {
-                // Without an attached console, let the VFS resolve
-                // /dev/stdin|stdout|stderr through its /dev/fd aliases
-                // (redirected slots and the synthetic console).
-                self.tty.as_ref()?;
-            }
+            Ok(PtyPath::PtsDir) => Ok(()),
+        })
+    }
+
+    // -- open routing -------------------------------------------------------
+
+    fn open_tty_endpoint(
+        &mut self,
+        endpoint: TtyEndpoint,
+        path: &str,
+        flags: i32,
+    ) -> Result<i32, u64> {
+        let fd = match self.vfs.as_mut() {
+            Some(vfs) => vfs.reserve_fd().map_err(|e| e.errno())?,
+            None => return Err(EBADF),
+        };
+        let info = TtyFd::from_open_flags(path, flags).with_endpoint(endpoint);
+        self.tty_fds.insert(fd, info);
+        self.sync_ptys();
+        Ok(fd)
+    }
+
+    fn open_ptmx(&mut self, flags: i32) -> Result<i32, u64> {
+        let id = (0..ttymod::PTY_MAX)
+            .find(|id| !self.ptys.contains_key(id))
+            .ok_or(EMFILE)?;
+        let fd = match self.vfs.as_mut() {
+            Some(vfs) => vfs.reserve_fd().map_err(|e| e.errno())?,
+            None => return Err(EBADF),
+        };
+        self.ptys.insert(id, ttymod::Pty::new(id));
+        let info =
+            TtyFd::from_open_flags("/dev/ptmx", flags).with_endpoint(TtyEndpoint::PtyMaster(id));
+        self.tty_fds.insert(fd, info);
+        self.sync_ptys();
+        Ok(fd)
+    }
+
+    fn open_pty_slave(&mut self, id: u32, flags: i32) -> Result<i32, u64> {
+        let Some(pty) = self.ptys.get(&id) else {
+            return Err(ENXIO);
+        };
+        if !pty.unlocked {
+            return Err(EIO);
         }
+        if pty.slave_open && pty.slave.exclusive && self.euid == 0 {
+            return Err(EBUSY);
+        }
+        let fd = match self.vfs.as_mut() {
+            Some(vfs) => vfs.reserve_fd().map_err(|e| e.errno())?,
+            None => return Err(EBADF),
+        };
+        let path = pty_slave_path(id);
+        let info = TtyFd::from_open_flags(&path, flags).with_endpoint(TtyEndpoint::PtySlave(id));
+        self.tty_fds.insert(fd, info);
+        self.sync_ptys();
+        if flags & vabi::O_NOCTTY == 0
+            && self.sid == self.pid
+            && self.tty_controlling_endpoint().is_none()
+        {
+            self.acquire_controlling_tty(TtyEndpoint::PtySlave(id), &path, true);
+        }
+        Ok(fd)
+    }
+
+    /// Intercepts opens of the tty special files and synthetic pty nodes.
+    /// Returns `None` to let the normal VFS open path run (`/dev/console`
+    /// without an attached tty keeps its previous placeholder behavior).
+    pub(crate) fn tty_try_open(&mut self, path: &str, flags: i32) -> Option<Result<i32, u64>> {
+        let cwd: String = self
+            .vfs
+            .as_ref()
+            .map(|v| v.getcwd().to_owned())
+            .unwrap_or_else(|| "/".to_string());
+        let canonical = normalize_guest_path(&cwd, path);
+
+        enum Target {
+            Console(&'static str),
+            Ctty,
+            Ptmx,
+            Slave(u32),
+        }
+        let target = match canonical.as_str() {
+            "/dev/console" => {
+                self.tty.as_ref()?;
+                Target::Console("/dev/console")
+            }
+            "/dev/tty" => Target::Ctty,
+            "/dev/stdin" => {
+                self.tty.as_ref()?;
+                Target::Console("/dev/stdin")
+            }
+            "/dev/stdout" => {
+                self.tty.as_ref()?;
+                Target::Console("/dev/stdout")
+            }
+            "/dev/stderr" => {
+                self.tty.as_ref()?;
+                Target::Console("/dev/stderr")
+            }
+            "/dev/ptmx" => Target::Ptmx,
+            _ => match self.classify_pty_path(&canonical) {
+                Some(Ok(PtyPath::Slave(id))) => Target::Slave(id),
+                Some(Err(e)) => return Some(Err(e)),
+                Some(Ok(PtyPath::Ptmx)) => Target::Ptmx,
+                // Directories are handled by the VFS open path.
+                Some(Ok(PtyPath::PtsDir)) => return None,
+                None => return None,
+            },
+        };
+
         // Access mode must be valid (O_RDONLY/O_WRONLY/O_RDWR).
         if flags & vabi::O_ACCMODE == vabi::O_ACCMODE {
             return Some(Err(EINVAL));
         }
-        let fd = match self.vfs.as_mut() {
-            Some(vfs) => match vfs.reserve_fd() {
-                Ok(fd) => fd,
-                Err(e) => return Some(Err(e.errno())),
-            },
-            None => return Some(Err(EBADF)),
-        };
-        let info = TtyFd::from_open_flags(name, flags);
-        self.tty_fds.insert(fd, info);
-        Some(Ok(fd))
+        match target {
+            Target::Ptmx => Some(self.open_ptmx(flags)),
+            Target::Slave(id) => Some(self.open_pty_slave(id, flags)),
+            Target::Ctty => {
+                let Some(endpoint) = self.tty_controlling_endpoint() else {
+                    return Some(Err(ENXIO));
+                };
+                if endpoint == TtyEndpoint::Console && self.tty.is_none() {
+                    return Some(Err(ENXIO));
+                }
+                Some(self.open_tty_endpoint(endpoint, "/dev/tty", flags))
+            }
+            Target::Console(name) => {
+                Some(self.open_tty_endpoint(TtyEndpoint::Console, name, flags))
+            }
+        }
     }
 
     // -- dup helpers --------------------------------------------------------
@@ -325,6 +691,7 @@ impl Kernel {
         let mut new_info = info;
         new_info.cloexec = cloexec;
         self.tty_fds.insert(newfd, new_info);
+        self.sync_ptys();
         Some(Ok(newfd))
     }
 
@@ -355,12 +722,14 @@ impl Kernel {
                 self.clear_stdio_redirect(to);
                 self.stdio_tty[to as usize] = Some(info);
                 self.stdio_nonblock[to as usize] = false;
+                self.sync_ptys();
                 return Some(Ok(to));
             }
             if let Err(e) = self.claim_tty_fd_slot(to) {
                 return Some(Err(e));
             }
             self.tty_fds.insert(to, info);
+            self.sync_ptys();
             return Some(Ok(to));
         }
         // Target is tty but source is not: release the target tty slot so the
@@ -368,6 +737,7 @@ impl Kernel {
         if to < 3 {
             self.stdio_tty[to as usize] = None;
             self.stdio_nonblock[to as usize] = false;
+            self.sync_ptys();
             return None;
         }
         if self.tty_fds.remove(&to).is_some() {
@@ -378,15 +748,14 @@ impl Kernel {
             }
             self.signals.forget_fd(to);
         }
+        self.sync_ptys();
         None
     }
 
     // -- signal delivery ----------------------------------------------------
 
-    /// Delivers one terminal-generated signal to the foreground process
-    /// group (or to the current process in the single-process model).
-    pub(crate) fn deliver_tty_signal_to_fg(&mut self, sig: u32) {
-        let fg = self.tty.as_ref().map(|t| t.fg_pgid).unwrap_or(0);
+    fn deliver_signal_to_endpoint(&mut self, endpoint: TtyEndpoint, sig: u32) {
+        let fg = self.endpoint_fg_pgid(endpoint);
         self.deliver_tty_signal_to_pgrp(fg, sig);
     }
 
@@ -408,21 +777,21 @@ impl Kernel {
         }
     }
 
-    pub(crate) fn deliver_tty_pending_signals(&mut self) {
-        let signals = match self.tty.as_mut() {
-            Some(tty) => tty.take_signals(),
-            None => return,
+    fn deliver_endpoint_signals(&mut self, endpoint: TtyEndpoint) {
+        let (signals, fg) = {
+            let Some(tty) = self.endpoint_tty_mut(endpoint) else {
+                return;
+            };
+            (tty.take_signals(), tty.fg_pgid)
         };
         for sig in signals {
-            self.deliver_tty_signal_to_fg(sig);
+            self.deliver_tty_signal_to_pgrp(fg, sig);
         }
     }
 
-    fn tty_is_background(&self) -> bool {
-        match self.tty.as_ref() {
-            Some(tty) => tty.fg_pgid != 0 && tty.fg_pgid != self.pgid,
-            None => false,
-        }
+    fn endpoint_is_background(&self, endpoint: TtyEndpoint) -> bool {
+        let fg = self.endpoint_fg_pgid(endpoint);
+        fg != 0 && fg != self.pgid
     }
 
     // -- read / write / poll ------------------------------------------------
@@ -436,18 +805,32 @@ impl Kernel {
         if !info.readable {
             return Err(EBADF);
         }
-        if self.tty_is_background() {
+        if let TtyEndpoint::PtyMaster(id) = info.endpoint {
+            let result = match self.ptys.get_mut(&id) {
+                Some(pty) => pty.master_read(out, info.nonblock),
+                None => return Err(EIO),
+            };
+            return match result {
+                TtyRead::Bytes(n) => Ok(n),
+                TtyRead::Eof => Ok(0),
+                TtyRead::WouldBlock => Err(EAGAIN),
+                TtyRead::Interrupted => Err(EINTR),
+                TtyRead::Error(e) => Err(e),
+            };
+        }
+        if self.endpoint_is_background(info.endpoint) {
             self.signals
                 .post_process(SIGTTIN, SigInfo::user(SIGTTIN, self.pid, self.uid));
             self.kqueue_notify_signal(SIGTTIN);
             return Err(EINTR);
         }
         let nonblock = info.nonblock;
-        let Some(tty) = self.tty.as_mut() else {
+        let endpoint = info.endpoint;
+        let Some(tty) = self.endpoint_tty_mut(endpoint) else {
             return Err(EBADF);
         };
         let result = tty.read(out, nonblock);
-        self.deliver_tty_pending_signals();
+        self.deliver_endpoint_signals(endpoint);
         match result {
             TtyRead::Bytes(n) => Ok(n),
             TtyRead::Eof => Ok(0),
@@ -457,7 +840,8 @@ impl Kernel {
         }
     }
 
-    /// Writes to a kernel tty descriptor with termios output processing.
+    /// Writes to a kernel tty descriptor with termios output processing
+    /// (slave/console) or feeding the slave line discipline (master).
     pub(crate) fn tty_write_fd(&mut self, fd: i32, data: &[u8]) -> Result<usize, u64> {
         let Some(info) = self.tty_fd_info(fd) else {
             return Err(EBADF);
@@ -465,44 +849,113 @@ impl Kernel {
         if !info.writable {
             return Err(EBADF);
         }
-        if self.tty_is_background()
-            && self
-                .tty
-                .as_ref()
-                .is_some_and(|t| t.termios.c_lflag & TOSTOP != 0)
-        {
-            self.signals
-                .post_process(SIGTTOU, SigInfo::user(SIGTTOU, self.pid, self.uid));
-            self.kqueue_notify_signal(SIGTTOU);
-            return Err(EINTR);
-        }
-        let Some(tty) = self.tty.as_mut() else {
-            return Err(EBADF);
-        };
-        let result = tty.write(data, info.stderr);
-        self.deliver_tty_pending_signals();
-        match result {
-            Ok(n) => Ok(n),
-            Err(e) => Err(e),
+        if let TtyEndpoint::PtyMaster(id) = info.endpoint {
+            let result = match self.ptys.get_mut(&id) {
+                Some(pty) => pty.master_write(data),
+                None => return Err(EIO),
+            };
+            match result {
+                Ok(n) => {
+                    // Deliver signal characters to the slave foreground pgrp
+                    // now, but leave them queued in the slave tty so the
+                    // slave's next read returns EINTR.
+                    let (signals, fg) = match self.ptys.get(&id) {
+                        Some(pty) => (pty.slave.pending_signal_list(), pty.slave.fg_pgid),
+                        None => (Vec::new(), 0),
+                    };
+                    for sig in signals {
+                        self.deliver_tty_signal_to_pgrp(fg, sig);
+                    }
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let endpoint = info.endpoint;
+            if self.endpoint_is_background(endpoint)
+                && self
+                    .endpoint_tty(endpoint)
+                    .is_some_and(|t| t.termios.c_lflag & TOSTOP != 0)
+            {
+                self.signals
+                    .post_process(SIGTTOU, SigInfo::user(SIGTTOU, self.pid, self.uid));
+                self.kqueue_notify_signal(SIGTTOU);
+                return Err(EINTR);
+            }
+            let Some(tty) = self.endpoint_tty_mut(endpoint) else {
+                return Err(EBADF);
+            };
+            let result = tty.write(data, info.stderr);
+            self.deliver_endpoint_signals(endpoint);
+            match result {
+                Ok(n) => Ok(n),
+                Err(e) => Err(e),
+            }
         }
     }
 
-    /// Polls the backend non-blockingly and returns `(readable, writable)`
-    /// for a tty fd, or `None` when `fd` is not a tty.
-    pub(crate) fn tty_poll_ready(&mut self, fd: i32) -> Option<(bool, bool)> {
+    /// Polls non-blockingly and returns `(readable, writable, hup)` for a tty
+    /// fd, or `None` when `fd` is not a tty.
+    pub(crate) fn tty_poll_ready(&mut self, fd: i32) -> Option<(bool, bool, bool)> {
         let info = self.tty_fd_info(fd)?;
-        let readable = if info.readable {
-            self.tty.as_mut().is_some_and(|tty| tty.poll_readable())
-        } else {
-            false
+        let endpoint = info.endpoint;
+        let (readable, writable, hup) = match endpoint {
+            TtyEndpoint::PtyMaster(id) => {
+                let pty = self.ptys.get_mut(&id)?;
+                (
+                    pty.master_readable(),
+                    pty.master_writable(),
+                    pty.master_hup(),
+                )
+            }
+            _ => {
+                let master_closed = match endpoint {
+                    TtyEndpoint::PtySlave(id) => self
+                        .ptys
+                        .get(&id)
+                        .is_some_and(|p| p.master_closed || p.queues.borrow().master_closed),
+                    _ => false,
+                };
+                let readable = if info.readable {
+                    self.endpoint_tty_mut(endpoint)
+                        .is_some_and(|tty| tty.poll_readable())
+                } else {
+                    false
+                };
+                let hup = master_closed;
+                (readable, info.writable && !master_closed, hup)
+            }
         };
-        self.deliver_tty_pending_signals();
-        Some((readable, info.writable))
+        if !matches!(endpoint, TtyEndpoint::PtyMaster(_)) {
+            self.deliver_endpoint_signals(endpoint);
+        }
+        Some((readable, writable, hup))
+    }
+
+    /// Available bytes reported as kevent `data`/`FIONREAD` for a tty fd.
+    pub(crate) fn tty_fd_queued(&self, fd: i32) -> usize {
+        match self.tty_fd_info(fd).map(|i| i.endpoint) {
+            Some(TtyEndpoint::PtyMaster(id)) => {
+                self.ptys.get(&id).map(|p| p.master_queued()).unwrap_or(0)
+            }
+            Some(ep) => self
+                .endpoint_tty(ep)
+                .map(|t| t.readable_bytes())
+                .unwrap_or(0),
+            None => 0,
+        }
     }
 
     /// Waits for host input on a tty fd up to `timeout` (used by select/poll
     /// when no descriptor is ready yet).
-    pub(crate) fn tty_wait_input(&mut self, timeout: Option<std::time::Duration>) -> bool {
+    pub(crate) fn tty_wait_input(&mut self, timeout: Option<Duration>) -> bool {
+        let any_pty_ready = self
+            .ptys
+            .values_mut()
+            .any(|p| p.master_readable() || p.slave.poll_readable());
+        if any_pty_ready {
+            return true;
+        }
         match self.tty.as_mut() {
             Some(tty) => tty.wait_input(timeout),
             None => false,
@@ -535,13 +988,20 @@ impl Kernel {
         let Some(info) = self.tty_fd_info(fd) else {
             return false;
         };
+        let endpoint = info.endpoint;
         let result: Result<(), u64> = match req {
             FIONREAD => {
-                let n = self
-                    .tty
-                    .as_ref()
-                    .map(|t| t.readable_bytes() as i32)
-                    .unwrap_or(0);
+                let n = match endpoint {
+                    TtyEndpoint::PtyMaster(id) => self
+                        .ptys
+                        .get(&id)
+                        .map(|p| p.master_queued() as i32)
+                        .unwrap_or(0),
+                    ep => self
+                        .endpoint_tty(ep)
+                        .map(|t| t.readable_bytes() as i32)
+                        .unwrap_or(0),
+                };
                 self.ioctl_put_i32(arg, n)
             }
             FIONBIO => match self.ioctl_get_i32(arg) {
@@ -552,7 +1012,7 @@ impl Kernel {
                 Err(e) => Err(e),
             },
             TIOCGETA => {
-                let bytes = match self.tty.as_ref() {
+                let bytes = match self.endpoint_tty(endpoint) {
                     Some(tty) => tty.termios.encode(),
                     None => return true,
                 };
@@ -571,7 +1031,7 @@ impl Kernel {
                     return_error(state, EINVAL);
                     return true;
                 };
-                if let Some(tty) = self.tty.as_mut() {
+                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.set_termios(new_termios, req == TIOCSETAF);
                 }
                 Ok(())
@@ -583,7 +1043,7 @@ impl Kernel {
                 Err(e) => Err(e),
             },
             TIOCGWINSZ => {
-                let ws = match self.tty.as_mut() {
+                let ws = match self.endpoint_tty_mut(endpoint) {
                     Some(tty) => tty.refresh_winsize(),
                     None => ttymod::Winsize::default(),
                 };
@@ -602,25 +1062,29 @@ impl Kernel {
                     return_error(state, EINVAL);
                     return true;
                 };
-                let changed = match self.tty.as_mut() {
+                let changed = match self.endpoint_tty_mut(endpoint) {
                     Some(tty) => tty.set_winsize(ws),
                     None => false,
                 };
                 if changed {
-                    self.deliver_tty_signal_to_fg(SIGWINCH);
+                    self.deliver_signal_to_endpoint(endpoint, SIGWINCH);
                 }
                 Ok(())
             }
             TIOCGPGRP => {
-                if !self.tty_controlling_current() {
+                if !matches!(endpoint, TtyEndpoint::PtyMaster(_))
+                    && !self.endpoint_controlling_current(endpoint)
+                {
                     Err(ENOTTY)
                 } else {
-                    let pgid = self.tty.as_ref().map(|t| t.fg_pgid).unwrap_or(0);
+                    let pgid = self.endpoint_fg_pgid(endpoint);
                     self.ioctl_put_i32(arg, pgid)
                 }
             }
             TIOCSPGRP => {
-                if !self.tty_controlling_current() {
+                let allowed = matches!(endpoint, TtyEndpoint::PtyMaster(_))
+                    || self.endpoint_controlling_current(endpoint);
+                if !allowed {
                     Err(ENOTTY)
                 } else {
                     match self.ioctl_get_i32(arg) {
@@ -635,7 +1099,7 @@ impl Kernel {
                             let belongs_other_session =
                                 !ok && self.processes.records().any(|r| r.pgid == new_pgid);
                             if ok {
-                                if let Some(tty) = self.tty.as_mut() {
+                                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                                     tty.fg_pgid = new_pgid;
                                 }
                                 Ok(())
@@ -649,43 +1113,54 @@ impl Kernel {
                 }
             }
             TIOCSCTTY => {
+                // On Darwin the master ioctl path falls through to the slave
+                // line discipline once the replica is open.
+                let effective = match endpoint {
+                    TtyEndpoint::PtyMaster(id) if self.ptys.contains_key(&id) => {
+                        TtyEndpoint::PtySlave(id)
+                    }
+                    other => other,
+                };
                 if self.sid != self.pid {
                     Err(EPERM)
-                } else if self.tty_controlling_current() {
+                } else if self.endpoint_controlling_current(effective) {
                     Ok(())
+                } else if let Some(other) = self.tty_controlling_endpoint() {
+                    if other == effective {
+                        Ok(())
+                    } else {
+                        Err(EPERM)
+                    }
                 } else {
                     let occupied = self
-                        .tty
-                        .as_ref()
+                        .endpoint_tty(effective)
                         .is_some_and(|t| !t.controlling_sessions.is_empty());
                     if occupied {
                         Err(EPERM)
                     } else {
-                        let sid = self.sid;
-                        let pgid = self.pgid;
-                        let pid = self.pid;
-                        if let Some(tty) = self.tty.as_mut() {
-                            tty.controlling_sessions.insert(sid);
-                            if tty.fg_pgid == 0 {
-                                tty.fg_pgid = pgid;
-                            }
-                        }
-                        if let Some(rec) = self.processes.get_mut(pid) {
-                            rec.controlling_tty = Some("/dev/console".to_string());
-                        }
+                        let path = Self::endpoint_path(effective);
+                        self.acquire_controlling_tty(effective, &path, false);
                         Ok(())
                     }
                 }
             }
             TIOCNOTTY => {
-                if !self.tty_controlling_current() {
+                let effective = match endpoint {
+                    TtyEndpoint::PtyMaster(id) if self.ptys.contains_key(&id) => {
+                        TtyEndpoint::PtySlave(id)
+                    }
+                    other => other,
+                };
+                if matches!(effective, TtyEndpoint::PtyMaster(_))
+                    || !self.endpoint_controlling_current(effective)
+                {
                     Err(ENOTTY)
                 } else {
-                    let old_fg = self.tty.as_ref().map(|t| t.fg_pgid).unwrap_or(0);
+                    let old_fg = self.endpoint_fg_pgid(effective);
                     let is_leader = self.sid == self.pid;
                     let sid = self.sid;
                     let pid = self.pid;
-                    if let Some(tty) = self.tty.as_mut() {
+                    if let Some(tty) = self.endpoint_tty_mut(effective) {
                         tty.controlling_sessions.remove(&sid);
                         if is_leader {
                             tty.fg_pgid = 0;
@@ -705,24 +1180,32 @@ impl Kernel {
             }
             TIOCFLUSH => match self.ioctl_get_i32(arg) {
                 Ok(flags) => {
-                    let flags = if flags == 0 { FREAD | 0x2 } else { flags };
+                    let flags = if flags == 0 { FREAD | FWRITE } else { flags };
                     if flags & FREAD != 0
-                        && let Some(tty) = self.tty.as_mut()
+                        && let Some(tty) = self.endpoint_tty_mut(endpoint)
                     {
                         tty.flush_input();
+                    }
+                    if flags & FWRITE != 0
+                        && let TtyEndpoint::PtyMaster(id) | TtyEndpoint::PtySlave(id) = endpoint
+                        && let Some(pty) = self.ptys.get_mut(&id)
+                    {
+                        let mut q = pty.queues.borrow_mut();
+                        q.output.clear();
+                        q.packet_events.clear();
                     }
                     Ok(())
                 }
                 Err(e) => Err(e),
             },
             TIOCSTART | TIOCIXON => {
-                if let Some(tty) = self.tty.as_mut() {
+                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.start_output();
                 }
                 Ok(())
             }
             TIOCSTOP | TIOCIXOFF => {
-                if let Some(tty) = self.tty.as_mut() {
+                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.stop_output();
                 }
                 Ok(())
@@ -734,40 +1217,127 @@ impl Kernel {
             FIOGETOWN => self.ioctl_put_i32(arg, 0),
             TIOCDRAIN | TIOCSTAT => Ok(()),
             TIOCEXCL => {
-                if let Some(tty) = self.tty.as_mut() {
+                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.exclusive = true;
                 }
                 Ok(())
             }
             TIOCNXCL => {
-                if let Some(tty) = self.tty.as_mut() {
+                if let Some(tty) = self.endpoint_tty_mut(endpoint) {
                     tty.exclusive = false;
                 }
                 Ok(())
             }
             TIOCMSET | TIOCMBIS | TIOCMBIC | FIOASYNC | TIOCSDRAINWAIT => {
-                // Modem/async/drain-wait settings are accepted no-ops on the
-                // synthetic console.
+                // Modem/async/drain-wait settings are accepted no-ops.
                 match self.memory.read_u32(arg) {
                     Some(_) => Ok(()),
                     None => Err(EFAULT),
                 }
             }
             TIOCSTI => {
-                let Some(bytes) = self.memory.read_bytes(arg, 1) else {
+                let Some(byte) = self.memory.read_bytes(arg, 1).map(|b| b[0]) else {
                     return_error(state, EFAULT);
                     return true;
                 };
                 if self.euid != 0 && !info.readable {
                     Err(EPERM)
                 } else {
-                    if let Some(tty) = self.tty.as_mut() {
-                        tty.inject_byte(bytes[0]);
+                    if let Some(tty) = self.endpoint_tty_mut(endpoint) {
+                        tty.inject_byte(byte);
                     }
-                    self.deliver_tty_pending_signals();
+                    self.deliver_endpoint_signals(endpoint);
                     Ok(())
                 }
             }
+            TIOCPTYGRANT => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    if let Some(pty) = self.ptys.get_mut(&id) {
+                        pty.granted = true;
+                        Ok(())
+                    } else {
+                        Err(EIO)
+                    }
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCPTYUNLK => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    if let Some(pty) = self.ptys.get_mut(&id) {
+                        pty.unlocked = true;
+                        Ok(())
+                    } else {
+                        Err(EIO)
+                    }
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCPTYGNAME => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    let mut name = [0u8; 128];
+                    let path = pty_slave_path(id);
+                    let bytes = path.as_bytes();
+                    let n = bytes.len().min(name.len() - 1);
+                    name[..n].copy_from_slice(&bytes[..n]);
+                    if self.memory.write_bytes(arg, &name) {
+                        Ok(())
+                    } else {
+                        Err(EFAULT)
+                    }
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCGPTN => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    self.ioctl_put_i32(arg, id as i32)
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCSPTLCK => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    match self.ioctl_get_i32(arg) {
+                        Ok(v) => {
+                            if let Some(pty) = self.ptys.get_mut(&id) {
+                                pty.unlocked = v == 0;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCPKT => {
+                if let TtyEndpoint::PtyMaster(id) = endpoint {
+                    match self.ioctl_get_i32(arg) {
+                        Ok(v) => {
+                            if let Some(pty) = self.ptys.get_mut(&id) {
+                                pty.packet_mode = v != 0;
+                                if v == 0 {
+                                    pty.queues.borrow_mut().packet_events.clear();
+                                }
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err(ENOTTY)
+                }
+            }
+            TIOCSIG => match self.ioctl_get_i32(arg) {
+                Ok(sig) if (1..32).contains(&sig) => {
+                    self.deliver_signal_to_endpoint(endpoint, sig as u32);
+                    Ok(())
+                }
+                Ok(_) => Err(EINVAL),
+                Err(e) => Err(e),
+            },
             _ => Err(ENOTTY),
         };
         match result {
@@ -780,19 +1350,20 @@ impl Kernel {
     // -- fcntl --------------------------------------------------------------
 
     fn tty_status_flags(&self, fd: i32, info: &TtyFd) -> u64 {
-        let access = if fd < 3 && info.path == "/dev/console" {
-            if fd == 0 {
+        let access =
+            if fd < 3 && info.path == "/dev/console" && info.endpoint == TtyEndpoint::Console {
+                if fd == 0 {
+                    vabi::O_RDONLY
+                } else {
+                    vabi::O_WRONLY
+                }
+            } else if info.readable && info.writable {
+                vabi::O_RDWR
+            } else if info.readable {
                 vabi::O_RDONLY
             } else {
                 vabi::O_WRONLY
-            }
-        } else if info.readable && info.writable {
-            vabi::O_RDWR
-        } else if info.readable {
-            vabi::O_RDONLY
-        } else {
-            vabi::O_WRONLY
-        };
+            };
         let mut flags = access as u64;
         if info.nonblock {
             flags |= vabi::O_NONBLOCK as u64;

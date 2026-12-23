@@ -133,11 +133,11 @@ impl Kernel {
             return None;
         }
         if self.is_tty_fd(fd) {
-            let (readable, writable) = self.tty_poll_ready(fd)?;
+            let (readable, writable, hup) = self.tty_poll_ready(fd)?;
             return Some(FdPoll {
                 readable,
                 writable,
-                hup: false,
+                hup,
                 err: false,
             });
         }

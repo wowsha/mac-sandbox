@@ -201,6 +201,8 @@ impl Vfs {
             | Resolved::Dev { guest, .. }
             | Resolved::DevDir { guest }
             | Resolved::DevFdDir { guest }
+            | Resolved::DevPtsDir { guest }
+            | Resolved::DevPts { guest, .. }
             | Resolved::DevFd { guest, .. }
             | Resolved::DevSymlink { guest, .. }
             | Resolved::VirtualFile { guest, .. }

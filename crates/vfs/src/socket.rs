@@ -165,9 +165,11 @@ impl Vfs {
         } => guest.clone(),
         Resolved::DevDir { guest }
         | Resolved::DevFdDir { guest }
+        | Resolved::DevPtsDir { guest }
         | Resolved::VirtualDir { guest } => guest.clone(),
         Resolved::Host { .. }
         | Resolved::Dev { .. }
+        | Resolved::DevPts { .. }
         | Resolved::DevFd { .. }
         | Resolved::DevSymlink { .. }
         | Resolved::VirtualFile { .. }
