@@ -71,8 +71,12 @@ work yet and what to expect when trying real macOS software.
   dyld/libsystem_trace (90/91 policy flags → 0, 95 trust-cache lookup → not
   found, 96 bootarg state, 97–105 validation/stubs; invalid pointers →
   `EFAULT`), while unknown AMFI calls and other policy names return
-  `ENOPOLICY`; Sandbox/Quarantine are permissive. There is no real AMFI
-  enforcement, trust cache or signing-key state.
+  `ENOPOLICY`; Sandbox/Quarantine are permissive. `csops` exposes XML
+  entitlements, cdhash, identity/team and superblob data, but
+  `CS_OPS_DER_ENTITLEMENTS_BLOB` reports no blob (zero header) because
+  advertising one sends macOS 27 startup into an XPC/dyld-introspection loop
+  when no bootstrap server is running. There is no real AMFI enforcement,
+  trust cache or signing-key state.
 - **Sysctls / identity:** most macOS sysctls used by libSystem/Foundation and
   launchd are implemented (including 24 MHz timebase fields, launchd boot
   strings, `kern.initproc_spawned`, `kern.roots_installed`,
@@ -119,22 +123,25 @@ work yet and what to expect when trying real macOS software.
 
 ## Real-binary status
 
-Earlier milestone builds (with an extracted macOS 27.3 arm64 system image and
-dyld cache) exited 0 for:
+Verified on the current merged kernel (macOS 27.3 arm64 userland + dyld cache):
 
-- `/bin/ls -l /`, `/bin/date`, `zsh -f -c 'echo hi'`.
+- `/bin/ls -l /` — exit 0, full root listing.
+- `/bin/date` — exit 0.
+- `zsh -f -c 'echo hi'` — exit 0, prints `hi`.
 
-After merging the kernel thread/workqueue/sync/signal branches, a rebuilt
-`macsandbox-run` exercises libSystem paths that expect a working runtime
-scheduler/blocking primitives (e.g. `psynch`/threads); expect stalls or failures
-until the runtime multi-thread/signal scheduler and launchd prerequisites are
-wired. Use `--trace` to see the last syscall/Mach trap.
+Note: `CS_OPS_DER_ENTITLEMENTS_BLOB` intentionally reports no attached blob.
+Advertising the minimal DER entitlements blob instead makes macOS 27 startup
+enter an XPC/dyld introspection path that spins without a bootstrap server,
+although XML entitlements remain available via `CS_OPS_ENTITLEMENTS_BLOB`.
 
 Longer-term gaps seen during development:
 
-- `zsh` redirection needs a writable filesystem plus console fd handling.
-- Shell pipelines need `fork`/`exec`, real pipes and `SIGPIPE` delivery.
-- `ps`, `top`, `ioreg`, `launchctl` and other system tools need process/fork,
+- Tools needing bootstrap/XPC services (`ls -l` works, but XPC activation and
+  launchd services do not) stall waiting for replies.
+- `zsh` redirection needs a persistent writable filesystem plus console fd
+  handling; shell pipelines need `fork`/`exec`, real pipes and `SIGPIPE`
+  delivery.
+- `ps`, `top`, `ioreg`, `launchctl`, and other system tools need process/fork,
   IOKit device drivers, sockets and launchd services.
 
 ## Build and Dynarmic

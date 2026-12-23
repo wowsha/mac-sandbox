@@ -3,11 +3,13 @@
 //! The synthetic process is unsigned/ad-hoc but always accepted: it reports a
 //! valid platform binary by default (`Kernel::cs_flags` = `CS_VALID |
 //! CS_PLATFORM_BINARY`), deterministic 20-byte cdhashes, and real
-//! `CS_GenericBlob` binaries for entitlements (`0xfade7171` + XML plist),
-//! DER entitlements (`0xfade7172`), and the embedded-signature blob
-//! (`0xfade0cc0` superblob). The entitlements plist is an empty dictionary
-//! unless the debug entitlement is enabled, in which case it contains
-//! `get-task-allow=true`.
+//! `CS_GenericBlob` binaries for entitlements (`0xfade7171` + XML plist).
+//! `CS_OPS_DER_ENTITLEMENTS_BLOB` intentionally returns the empty zero blob:
+//! advertising a DER entitlements blob makes macOS 27 startup take an XPC /
+//! dyld-introspection path that loops without a bootstrap server. The embedded
+//! signature blob (`0xfade0cc0` superblob) is still synthesised. The
+//! entitlements plist is an empty dictionary unless the debug entitlement is
+//! enabled, in which case it contains `get-task-allow=true`.
 //!
 //! Supported operations: STATUS, MARKINVALID, MARKHARD, MARKKILL, PIDPATH,
 //! CDHASH, PIDOFFSET, ENTITLEMENTS_BLOB, MARKRESTRICT, SET_STATUS, BLOB,
@@ -196,8 +198,12 @@ impl Kernel {
                 copy_blob_out(self, useraddr, usersize, Some(&blob))
             }
             CS_OPS_DER_ENTITLEMENTS_BLOB => {
-                let blob = self.identity.der_entitlements_blob();
-                copy_blob_out(self, useraddr, usersize, Some(&blob))
+                // No DER entitlements are attached. Returning the old
+                // zero-length generic-blob header keeps libsystem_secinit /
+                // libxpc on the plain path; advertising the minimal empty DER
+                // sequence made macOS 27's startup walk into a dyld
+                // introspection loop with no bootstrap/XPC server present.
+                copy_blob_out(self, useraddr, usersize, None)
             }
             CS_OPS_BLOB => {
                 let blob = self.identity.code_signature_blob();

@@ -3688,7 +3688,9 @@ fn csops_audittoken_blobs_and_proc_info_uniqid() {
     );
     assert_err(&state, ESRCH);
 
-    // DER entitlements blob is a real CS_GenericBlob (magic 0xfade7172).
+    // DER entitlements: no blob is attached, so csops returns the 8-byte
+    // zero generic-blob header (advertising a DER blob without bootstrap/XPC
+    // support sends macOS 27 startup into a dyld introspection loop).
     write_guest(&mut kernel, buf, &[0xAA; 64]);
     let (_, state) = call_bsd(
         &mut kernel,
@@ -3696,9 +3698,7 @@ fn csops_audittoken_blobs_and_proc_info_uniqid() {
         &[0, CS_OPS_DER_ENTITLEMENTS_BLOB as u64, buf, 64],
     );
     assert_ok(&state, 0);
-    let der = read_bytes_guest(&kernel, buf, 8);
-    assert_eq!(&der[0..4], &[0xfa, 0xde, 0x71, 0x72]);
-    assert_eq!(u32::from_be_bytes([der[4], der[5], der[6], der[7]]), 10);
+    assert_eq!(read_bytes_guest(&kernel, buf, 8), [0u8; 8]);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_CSOPS,

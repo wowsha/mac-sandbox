@@ -785,13 +785,12 @@ fn csops_flags_blobs_identity_and_mutation_ops() {
     let state = csops(&mut kernel, 0, CS_OPS_ENTITLEMENTS_BLOB, 0x10, 512);
     assert_err(&state, EFAULT);
 
-    // DER entitlements blob magic.
+    // DER entitlements stack flavour: intentionally no attached blob (zero
+    // generic-blob header); see codesign.rs for why.
     write_guest(&mut kernel, buf, &[0u8; 64]);
     let state = csops(&mut kernel, 0, CS_OPS_DER_ENTITLEMENTS_BLOB, buf, 64);
     assert_ok(&state, 0);
-    let der = read_bytes_guest(&kernel, buf, 8);
-    assert_eq!(&der[0..4], &[0xfa, 0xde, 0x71, 0x72]);
-    assert_eq!(u32::from_be_bytes(der[4..8].try_into().unwrap()), 10);
+    assert_eq!(read_bytes_guest(&kernel, buf, 8), [0u8; 8]);
 
     // Embedded signature superblob wraps the entitlements blob.
     write_guest(&mut kernel, buf, &[0u8; 512]);

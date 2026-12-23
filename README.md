@@ -40,6 +40,9 @@ download the IPSW from Apple with your consent).
 - Launcher GUI (setup wizard, storage/cache/CPU settings, **Sandbox rules**
   tab with capability toggles and shared folders), Apple catalog acquisition
   (IPSW download/verification) and DMG/APFS extraction tools.
+- Verified on the current merged kernel with an extracted macOS 27.3 arm64
+  system image and dyld cache: `/bin/ls -l /`, `/bin/date`, and
+  `zsh -f -c 'echo hi'` all exit 0.
 
 The kernel-side thread, workqueue, kqueue/ulock/psynch and signal primitives
 are implemented and tested, but the runtime still executes **one guest thread
