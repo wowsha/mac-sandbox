@@ -1587,8 +1587,22 @@ impl Vfs {
                 file.borrow_mut().extra.passcred = v != 0;
                 Ok(())
             }
+            SO_SNDBUF | SO_RCVBUF => {
+                let v = int_value()?;
+                if v < 0 {
+                    return Err(err(EINVAL));
+                }
+                let file = self.file_of(fd)?;
+                let mut of = file.borrow_mut();
+                if name == SO_SNDBUF {
+                    of.extra.sndbuf = Some(v as usize);
+                } else {
+                    of.extra.rcvbuf = Some(v as usize);
+                }
+                Ok(())
+            }
             SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE
-            | SO_SNDBUF | SO_RCVBUF | SO_SNDTIMEO | SO_RCVTIMEO => {
+            | SO_SNDTIMEO | SO_RCVTIMEO => {
                 let _ = int_value()?;
                 Ok(())
             }
@@ -1676,7 +1690,17 @@ impl Vfs {
                     if valsize < 4 {
                         return Err(err(EINVAL));
                     }
-                    Ok((ipc::SOCKET_CAPACITY as i32).to_le_bytes().to_vec())
+                    let file = self.file_of(fd)?;
+                    let configured = {
+                        let of = file.borrow();
+                        if name == SO_SNDBUF {
+                            of.extra.sndbuf
+                        } else {
+                            of.extra.rcvbuf
+                        }
+                    };
+                    let value = configured.unwrap_or(ipc::SOCKET_CAPACITY);
+                    Ok((value.min(i32::MAX as usize) as i32).to_le_bytes().to_vec())
                 }
                 SO_ACCEPTCONN | SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST
                 | SO_OOBINLINE => {

@@ -802,6 +802,51 @@ fn seqpacket_boundaries_and_sendmsg_recvmsg() {
         kernel.pid
     );
 
+    // SO_SNDBUF/SO_RCVBUF/SO_PASSCRED set/get round-trips.
+    write_guest(&mut kernel, val, &8192i32.to_le_bytes());
+    assert_ok(
+        &call_bsd(
+            &mut kernel,
+            SYS_SETSOCKOPT,
+            &[s0 as u64, SOL_SOCKET as u64, SO_SNDBUF as u64, val, 4],
+        ),
+        0,
+    );
+    write_guest(&mut kernel, val, &4096i32.to_le_bytes());
+    assert_ok(
+        &call_bsd(
+            &mut kernel,
+            SYS_SETSOCKOPT,
+            &[s0 as u64, SOL_SOCKET as u64, SO_RCVBUF as u64, val, 4],
+        ),
+        0,
+    );
+    write_guest(&mut kernel, val, &1i32.to_le_bytes());
+    assert_ok(
+        &call_bsd(
+            &mut kernel,
+            SYS_SETSOCKOPT,
+            &[s0 as u64, SOL_SOCKET as u64, SO_PASSCRED as u64, val, 4],
+        ),
+        0,
+    );
+    for (name, expected) in [
+        (SO_SNDBUF, 8192i32),
+        (SO_RCVBUF, 4096i32),
+        (SO_PASSCRED, 1i32),
+    ] {
+        write_guest(&mut kernel, len, &4u32.to_le_bytes());
+        assert_ok(
+            &call_bsd(
+                &mut kernel,
+                SYS_GETSOCKOPT,
+                &[s0 as u64, SOL_SOCKET as u64, name as u64, val, len],
+            ),
+            0,
+        );
+        assert_eq!(kernel.memory.read_u32(val).unwrap() as i32, expected);
+    }
+
     // SO_NOSIGPIPE suppresses SIGPIPE on a broken socket write.
     call_bsd(&mut kernel, SYS_CLOSE, &[s1 as u64]);
     // Drain any pending signal state then write.
