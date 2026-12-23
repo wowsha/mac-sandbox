@@ -7,11 +7,13 @@
 //! wizard, the launcher tabs and the dialogs, and applies user actions.
 
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke};
+
+use macsandbox_policy::{Capability, Policy};
 
 use crate::model::{self, BudgetUsage, DiskSpaceLevel, Limits, Settings, WizardStep};
 use crate::settings::ConfigStore;
@@ -52,17 +54,25 @@ enum MainTab {
     Sandboxes,
     Storage,
     Download,
+    Sandbox,
     About,
 }
 
 impl MainTab {
-    const ALL: [Self; 4] = [Self::Sandboxes, Self::Storage, Self::Download, Self::About];
+    const ALL: [Self; 5] = [
+        Self::Sandboxes,
+        Self::Storage,
+        Self::Download,
+        Self::Sandbox,
+        Self::About,
+    ];
 
     fn title(self) -> &'static str {
         match self {
             Self::Sandboxes => "Sandboxes",
             Self::Storage => "Storage & caches",
             Self::Download => "Download",
+            Self::Sandbox => "Sandbox rules",
             Self::About => "About",
         }
     }
@@ -208,6 +218,25 @@ struct UsageScanState {
     dirty: bool,
 }
 
+/// Input state for the shared-folder editor in the Sandbox rules UI.
+struct RulesEditorState {
+    path_input: String,
+    name_input: String,
+    read_only: bool,
+    error: Option<String>,
+}
+
+impl Default for RulesEditorState {
+    fn default() -> Self {
+        Self {
+            path_input: String::new(),
+            name_input: String::new(),
+            read_only: true,
+            error: None,
+        }
+    }
+}
+
 /// State of the sandbox list dialogs.
 #[derive(Default)]
 struct SandboxUiState {
@@ -256,6 +285,7 @@ pub struct LauncherApp {
     tab: MainTab,
     usage: UsageScanState,
     sandbox_ui: SandboxUiState,
+    rules_editor: RulesEditorState,
     sandboxes: Vec<model::Sandbox>,
     free: FreeSpaceProbe,
     toast: Option<Toast>,
@@ -300,6 +330,7 @@ impl LauncherApp {
             tab: MainTab::Sandboxes,
             usage: UsageScanState::default(),
             sandbox_ui: SandboxUiState::default(),
+            rules_editor: RulesEditorState::default(),
             sandboxes: Vec::new(),
             free: FreeSpaceProbe::spawn(),
             toast: None,
@@ -416,13 +447,21 @@ impl LauncherApp {
                 errors.extend(probing);
                 errors
             }
-            WizardStep::Caches => model::validate_step(step, draft, self.physical_cores, free),
+            WizardStep::Caches | WizardStep::Sandbox => {
+                model::validate_step(step, draft, self.physical_cores, free)
+            }
             WizardStep::Finish => {
                 let mut errors =
                     model::validate_step(WizardStep::Storage, draft, self.physical_cores, free);
                 errors.extend(probing);
                 errors.extend(model::validate_step(
                     WizardStep::Caches,
+                    draft,
+                    self.physical_cores,
+                    free,
+                ));
+                errors.extend(model::validate_step(
+                    WizardStep::Sandbox,
                     draft,
                     self.physical_cores,
                     free,
@@ -475,6 +514,12 @@ impl LauncherApp {
             model::validate_step(WizardStep::Storage, &draft, self.physical_cores, free);
         errors.extend(model::validate_step(
             WizardStep::Caches,
+            &draft,
+            self.physical_cores,
+            free,
+        ));
+        errors.extend(model::validate_step(
+            WizardStep::Sandbox,
             &draft,
             self.physical_cores,
             free,
@@ -700,6 +745,13 @@ impl LauncherApp {
                 }
                 self.wizard_caches(ui);
             }
+            WizardStep::Sandbox => {
+                for err in errors {
+                    banner(ui, ERR, "Invalid sandbox rule", err);
+                    ui.add_space(6.0);
+                }
+                self.wizard_sandbox(ui);
+            }
             WizardStep::Download => self.wizard_download(ui),
             WizardStep::Finish => {
                 for err in errors {
@@ -728,6 +780,10 @@ impl LauncherApp {
             bullet(
                 ui,
                 "Caches and CPU: size limits for downloads, AOT code, shaders, the JIT disk cache and logs, and how many host cores guest threads and JIT workers may share.",
+            );
+            bullet(
+                ui,
+                "Sandbox rules: what guest programs may use on this computer - internet and Wi-Fi (allowed by default), clipboard, shared folders, audio, USB, camera, notifications and GPU.",
             );
             bullet(
                 ui,
@@ -1064,6 +1120,23 @@ impl LauncherApp {
                 );
             }
         });
+    }
+
+    fn wizard_sandbox(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "Sandbox rules");
+        subtitle(
+            ui,
+            "Decide what the guest may use on this computer. Internet and Wi-Fi are allowed by default and can be turned off here; everything host-related is denied unless you allow it.",
+        );
+        ui.add_space(6.0);
+        let data_root = self.wizard.draft.data_root.clone();
+        sandbox_rules_ui(
+            ui,
+            &mut self.wizard.draft.sandbox,
+            &mut self.rules_editor,
+            &data_root,
+            "wizard",
+        );
     }
 
     fn wizard_download(&mut self, ui: &mut egui::Ui) {
@@ -1417,6 +1490,7 @@ impl LauncherApp {
                                 MainTab::Sandboxes => self.sandboxes_tab(ui),
                                 MainTab::Storage => self.storage_tab(ui),
                                 MainTab::Download => self.download_tab(ui),
+                                MainTab::Sandbox => self.sandbox_tab(ui),
                                 MainTab::About => self.about_tab(ui),
                             }
                         });
@@ -1855,6 +1929,31 @@ impl LauncherApp {
         }
     }
 
+    fn sandbox_tab(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "Sandbox rules");
+        subtitle(
+            ui,
+            "What the guest may use on this computer. Internet and Wi-Fi are allowed by default; everything host-related is denied unless you allow it. Changes are saved immediately.",
+        );
+        ui.add_space(6.0);
+        let data_root = self.settings.data_root.clone();
+        let mut policy = self.settings.sandbox.clone();
+        let mut editor = std::mem::take(&mut self.rules_editor);
+        sandbox_rules_ui(ui, &mut policy, &mut editor, &data_root, "tab");
+        self.rules_editor = editor;
+        if policy != self.settings.sandbox {
+            self.settings.sandbox = policy;
+            let saved = self.store.save(&self.settings);
+            match saved {
+                Ok(()) => self.set_toast("Sandbox rules saved."),
+                Err(err) => self.set_toast_error(format!(
+                    "Could not save sandbox rules to {}: {err}",
+                    self.store.path().display()
+                )),
+            }
+        }
+    }
+
     fn about_tab(&mut self, ui: &mut egui::Ui) {
         heading(ui, "About & status");
         subtitle(
@@ -2175,6 +2274,203 @@ impl eframe::App for LauncherApp {
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
+
+/// Draws the sandbox capability toggles and the shared-folder editor, mutating
+/// `policy` in place. The caller persists or submits the policy.
+fn sandbox_rules_ui(
+    ui: &mut egui::Ui,
+    policy: &mut Policy,
+    editor: &mut RulesEditorState,
+    data_root: &Path,
+    id_salt: &str,
+) {
+    card(ui, |ui| {
+        card_title(ui, "Network and capabilities");
+        ui.label(
+            RichText::new(
+                "Internet and Wi-Fi access is allowed by default but controlled here; turn it off to refuse guest network sockets. Clipboard, shared folders, host file import, USB, camera and microphone are denied unless enabled.",
+            )
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new(format!("{id_salt}_capabilities"))
+            .num_columns(2)
+            .spacing([18.0, 8.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for cap in Capability::ALL {
+                    if cap == Capability::SharedFolders {
+                        continue;
+                    }
+                    let mut allowed = policy.allow(cap);
+                    if ui
+                        .checkbox(&mut allowed, RichText::new(cap.label()).strong())
+                        .changed()
+                    {
+                        policy.set(cap, allowed);
+                    }
+                    ui.label(RichText::new(cap.description()).small().color(MUTED));
+                    ui.end_row();
+                }
+            });
+    });
+    ui.add_space(10.0);
+
+    card(ui, |ui| {
+        card_title(ui, "Shared folders");
+        ui.label(
+            RichText::new(
+                "Only folders you list here are visible to the guest, one read-only view each at /Volumes/Shared/<name>. The rest of this computer, including your home folder, system folders and macsandbox storage, stays hidden.",
+            )
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        if policy.shared_folders.is_empty() {
+            ui.label(
+                RichText::new("No shared folders. Shared-folder access is denied.").color(MUTED),
+            );
+        } else {
+            let mut remove: Option<String> = None;
+            let mut toggles: Vec<(usize, bool)> = Vec::new();
+            for (index, folder) in policy.shared_folders.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("/Volumes/Shared/{}", folder.name))
+                            .monospace()
+                            .color(ACCENT),
+                    );
+                    ui.label(
+                        RichText::new(folder.host_path.display().to_string())
+                            .monospace()
+                            .small()
+                            .color(MUTED),
+                    );
+                    let mut read_only = folder.read_only;
+                    if ui.checkbox(&mut read_only, "Read-only").changed() {
+                        toggles.push((index, read_only));
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(folder.name.clone());
+                    }
+                });
+            }
+            for (index, read_only) in toggles {
+                policy.shared_folders[index].read_only = read_only;
+            }
+            if let Some(name) = remove {
+                policy.remove_shared_folder(&name);
+            }
+        }
+        ui.add_space(8.0);
+        ui.label(RichText::new("Add a host folder").strong());
+        ui.horizontal(|ui| {
+            let browse_width = if sys::NATIVE_DIALOG_AVAILABLE {
+                100.0
+            } else {
+                0.0
+            };
+            let edit_width = (ui.available_width() - browse_width - 8.0).max(200.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut editor.path_input)
+                    .desired_width(edit_width)
+                    .hint_text(r"D:\Shared\Docs"),
+            );
+            if sys::NATIVE_DIALOG_AVAILABLE && ui.button("Browse...").clicked() {
+                let typed = model::normalize_path_input(&editor.path_input);
+                let start = if typed.as_os_str().is_empty() {
+                    data_root.to_path_buf()
+                } else {
+                    typed
+                };
+                if let Some(picked) =
+                    sys::pick_folder(&start, "Choose a host folder to share read-only")
+                {
+                    let name = picked
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    editor.path_input = picked.display().to_string();
+                    if editor.name_input.trim().is_empty() {
+                        editor.name_input = name;
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut editor.name_input)
+                    .desired_width(180.0)
+                    .hint_text("Name (optional)"),
+            );
+            ui.checkbox(&mut editor.read_only, "Read-only");
+            if ui.button("Add shared folder").clicked() {
+                let path = model::normalize_path_input(&editor.path_input);
+                if path.as_os_str().is_empty() {
+                    editor.error = Some("Enter a host folder path to share.".to_owned());
+                } else {
+                    let name = editor.name_input.trim();
+                    let name_opt = (!name.is_empty()).then_some(name);
+                    match model::add_shared_folder(policy, data_root, &path, name_opt) {
+                        Ok(_) => {
+                            if let Some(folder) = policy.shared_folders.last_mut() {
+                                folder.read_only = editor.read_only;
+                            }
+                            editor.path_input.clear();
+                            editor.name_input.clear();
+                            editor.read_only = true;
+                            editor.error = None;
+                        }
+                        Err(err) => editor.error = Some(err),
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("Stored read-only inside the guest; writes fail with EROFS.")
+                    .small()
+                    .color(MUTED),
+            );
+        });
+        if let Some(err) = &editor.error {
+            ui.add_space(6.0);
+            banner(ui, ERR, "Cannot share this folder", err);
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "Blocked on purpose: drive roots, Windows and Program Files, AppData, your home folder itself, credentials folders and the macsandbox data folder. Pick a dedicated folder such as D:\\Shared\\Docs.",
+            )
+            .small()
+            .color(MUTED),
+        );
+    });
+    ui.add_space(10.0);
+
+    let denied = Capability::ALL
+        .iter()
+        .filter(|cap| !policy.allow(**cap))
+        .count();
+    let summary = format!(
+        "Network {} - {} of {} capabilities allowed, {} shared folder{}.",
+        if policy.network { "allowed" } else { "blocked" },
+        Capability::ALL.len() - denied,
+        Capability::ALL.len(),
+        policy.shared_folders.len(),
+        if policy.shared_folders.len() == 1 {
+            ""
+        } else {
+            "s"
+        }
+    );
+    banner(
+        ui,
+        if policy.network { OK } else { WARN },
+        "Current limits",
+        &summary,
+    );
+}
 
 fn apply_theme(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::Dark);

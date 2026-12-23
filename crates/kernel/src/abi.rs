@@ -170,6 +170,70 @@ pub const SYS_FSTATFS64: u16 = 346;
 pub const SYS_GETATTRLISTBULK: u16 = 461;
 pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
 
+// -- network-capable BSD syscalls (Darwin numbers). The socket layer is not
+//    implemented yet; while `Policy::network` is false these are refused with
+//    EPERM, otherwise they fall through to the unimplemented (ENOSYS) path.
+pub const SYS_RECVMSG: u16 = 27;
+pub const SYS_SENDMSG: u16 = 28;
+pub const SYS_RECVFROM: u16 = 29;
+pub const SYS_ACCEPT: u16 = 30;
+pub const SYS_GETPEERNAME: u16 = 31;
+pub const SYS_GETSOCKNAME: u16 = 32;
+pub const SYS_CONNECT: u16 = 98;
+pub const SYS_BIND: u16 = 104;
+pub const SYS_LISTEN: u16 = 106;
+pub const SYS_SENDTO: u16 = 133;
+pub const SYS_SENDMSG_NOCANCEL: u16 = 402;
+pub const SYS_RECVMSG_NOCANCEL: u16 = 401;
+pub const SYS_RECVFROM_NOCANCEL: u16 = 403;
+pub const SYS_ACCEPT_NOCANCEL: u16 = 404;
+pub const SYS_CONNECT_NOCANCEL: u16 = 409;
+pub const SYS_SENDTO_NOCANCEL: u16 = 413;
+pub const SYS_PID_SHUTDOWN_SOCKETS: u16 = 436;
+pub const SYS_CONNECTX: u16 = 447;
+pub const SYS_DISCONNECTX: u16 = 448;
+pub const SYS_PEELOFF: u16 = 449;
+pub const SYS_SOCKET_DELEGATE: u16 = 450;
+pub const SYS_RECVMSG_X: u16 = 480;
+pub const SYS_SENDMSG_X: u16 = 481;
+
+/// Every BSD syscall that requires `Capability::Network`.
+pub const NETWORK_SYSCALLS: &[u16] = &[
+    SYS_RECVMSG,
+    SYS_SENDMSG,
+    SYS_RECVFROM,
+    SYS_ACCEPT,
+    SYS_GETPEERNAME,
+    SYS_GETSOCKNAME,
+    SYS_SOCKET,
+    SYS_CONNECT,
+    SYS_BIND,
+    SYS_SETSOCKOPT,
+    SYS_LISTEN,
+    SYS_GETSOCKOPT,
+    SYS_SENDTO,
+    SYS_SHUTDOWN,
+    SYS_SOCKETPAIR,
+    SYS_RECVMSG_NOCANCEL,
+    SYS_SENDMSG_NOCANCEL,
+    SYS_RECVFROM_NOCANCEL,
+    SYS_ACCEPT_NOCANCEL,
+    SYS_CONNECT_NOCANCEL,
+    SYS_SENDTO_NOCANCEL,
+    SYS_PID_SHUTDOWN_SOCKETS,
+    SYS_CONNECTX,
+    SYS_DISCONNECTX,
+    SYS_PEELOFF,
+    SYS_SOCKET_DELEGATE,
+    SYS_RECVMSG_X,
+    SYS_SENDMSG_X,
+];
+
+/// True when `number` is a network-capable BSD syscall.
+pub fn is_network_syscall(number: u16) -> bool {
+    NETWORK_SYSCALLS.contains(&number)
+}
+
 // Additional BSD syscall numbers used by the fs / process-info families.
 pub const SYS_CROSSARCH_TRAP: u16 = 38;
 pub const SYS_UNLINK: u16 = 10;

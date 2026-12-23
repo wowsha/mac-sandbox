@@ -199,7 +199,8 @@ impl Vfs {
         let guest = match &resolved {
             Resolved::Host { guest, .. }
             | Resolved::Dev { guest, .. }
-            | Resolved::DevDir { guest } => guest.as_str(),
+            | Resolved::DevDir { guest }
+            | Resolved::VirtualDir { guest } => guest.as_str(),
         };
         Ok(self.mount_for_guest_path(guest, owner))
     }

@@ -1622,6 +1622,7 @@ name = "macsandbox-cli"
 version = "0.0.1"
 dependencies = [
  "macsandbox-loader",
+ "macsandbox-policy",
  "macsandbox-runtime",
  "macsandbox-vfs",
 ]
@@ -1641,6 +1642,7 @@ dependencies = [
  "macsandbox-arch",
  "macsandbox-iokit",
  "macsandbox-loader",
+ "macsandbox-policy",
  "macsandbox-vfs",
 ]
 
@@ -1650,6 +1652,7 @@ version = "0.0.1"
 dependencies = [
  "dirs",
  "eframe",
+ "macsandbox-policy",
  "rfd",
  "serde",
  "sysinfo",
@@ -1662,6 +1665,15 @@ name = "macsandbox-loader"
 version = "0.0.1"
 dependencies = [
  "macsandbox-fixture",
+]
+
+[[package]]
+name = "macsandbox-policy"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -1696,6 +1708,9 @@ dependencies = [
 [[package]]
 name = "macsandbox-vfs"
 version = "0.0.1"
+dependencies = [
+ "macsandbox-policy",
+]
 
 [[package]]
 name = "memchr"

@@ -65,6 +65,7 @@ impl Vfs {
             },
             Resolved::Dev { .. } => ObjKind::Dev,
             Resolved::DevDir { .. } => ObjKind::DevDir,
+            Resolved::VirtualDir { .. } => ObjKind::Dir,
         }
     }
 

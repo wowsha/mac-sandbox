@@ -1,9 +1,14 @@
 //! `macsandbox-run`: runs one arm64 Mach-O image on the user-mode sandbox.
 //!
 //! Usage:
-//!   macsandbox-run [--trace] <image.macho>
+//!   macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>
 //!   macsandbox-run --userland <os-root> --cache-dir <dyld-dir>
-//!                  [--arch arm64e] [--trace] <path-to-main> [args...]
+//!                  [--arch arm64e] [--trace] [--network on|off]
+//!                  [--config <config.toml>] <path-to-main> [args...]
+//!
+//! `--config` loads the `[sandbox]` rules (and `data_root`) from a launcher
+//! config.toml; `--network on|off` overrides the network rule. Without them
+//! the standard policy applies (network allowed, shared folders empty).
 //!
 //! In the first form a single self-contained Mach-O image is mapped and run
 //! from its entry point (the M1 hello path). In the second form the dyld
@@ -17,18 +22,21 @@ use std::process::ExitCode;
 
 use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
+use macsandbox_policy::Policy;
 use macsandbox_runtime::{
     LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] <path-to-main> [args...]";
 
 struct Options {
     trace: bool,
     userland: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     arch: String,
+    config: Option<PathBuf>,
+    network: Option<bool>,
     positional: Vec<String>,
 }
 
@@ -38,6 +46,8 @@ fn parse_args() -> Result<Options, String> {
         userland: None,
         cache_dir: None,
         arch: "arm64e".to_string(),
+        config: None,
+        network: None,
         positional: Vec::new(),
     };
     let mut args = std::env::args().skip(1);
@@ -62,6 +72,24 @@ fn parse_args() -> Result<Options, String> {
                     .ok_or_else(|| "--arch requires an architecture name".to_string())?;
                 options.arch = value;
             }
+            "--config" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--config requires a config.toml path".to_string())?;
+                options.config = Some(PathBuf::from(value));
+            }
+            "--network" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--network requires on or off".to_string())?;
+                options.network = Some(match value.as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    other => {
+                        return Err(format!("--network must be on or off (got {other:?})"));
+                    }
+                });
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0);
@@ -73,6 +101,35 @@ fn parse_args() -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+/// Builds the sandbox policy from `--config` (the launcher's `[sandbox]`
+/// section) and the `--network` override. Shared folders in a loaded config
+/// are re-validated and dropped if invalid or overlapping `data_root`.
+fn resolve_policy(options: &Options) -> Result<Policy, String> {
+    let mut policy = match &options.config {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+            let (loaded, data_root) = Policy::from_app_config_toml(&text)
+                .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+            let mut policy = loaded;
+            if let Some(root) = data_root {
+                let dropped = policy.retain_valid(&[root]);
+                if options.trace {
+                    for message in dropped {
+                        eprintln!("[policy] {message}");
+                    }
+                }
+            }
+            policy
+        }
+        None => Policy::standard(),
+    };
+    if let Some(network) = options.network {
+        policy.network = network;
+    }
+    Ok(policy)
 }
 
 /// Derives the guest path (`/bin/ls`) of a host executable path relative to
@@ -100,7 +157,7 @@ fn guest_path_for(userland: &Path, host_path: &Path) -> String {
     format!("/{name}")
 }
 
-fn run_userland(options: &Options) -> ExitCode {
+fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
     let (Some(userland), Some(cache_dir)) = (&options.userland, &options.cache_dir) else {
         eprintln!("macsandbox-run: --userland and --cache-dir must be given together");
         eprintln!("{USAGE}");
@@ -145,6 +202,7 @@ fn run_userland(options: &Options) -> ExitCode {
     };
     sandbox.trace = options.trace;
     sandbox.kernel.trace = options.trace;
+    sandbox.kernel.set_policy(policy.clone());
     sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
 
     let guest_path = guest_path_for(userland, &main_host_path);
@@ -224,7 +282,7 @@ fn run_userland(options: &Options) -> ExitCode {
     }
 }
 
-fn run_image(options: &Options) -> ExitCode {
+fn run_image(options: &Options, policy: &Policy) -> ExitCode {
     let Some(path) = options.positional.first() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -256,6 +314,7 @@ fn run_image(options: &Options) -> ExitCode {
     };
     sandbox.trace = options.trace;
     sandbox.kernel.trace = options.trace;
+    sandbox.kernel.set_policy(policy.clone());
 
     match sandbox.run(entry) {
         Ok(code) => {
@@ -288,9 +347,16 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
+    let policy = match resolve_policy(&options) {
+        Ok(policy) => policy,
+        Err(message) => {
+            eprintln!("macsandbox-run: {message}");
+            return ExitCode::from(2);
+        }
+    };
     if options.userland.is_some() || options.cache_dir.is_some() {
-        run_userland(&options)
+        run_userland(&options, &policy)
     } else {
-        run_image(&options)
+        run_image(&options, &policy)
     }
 }

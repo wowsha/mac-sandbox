@@ -68,6 +68,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use macsandbox_loader::MachO;
+use macsandbox_policy::{DenialLog, Policy};
 
 pub use crate::abi::{
     EACCES, EBADF, EFAULT, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC, ENOSYS,
@@ -189,6 +190,12 @@ pub struct Kernel {
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
     pub vfs: Option<Vfs>,
+    /// Sandbox capability rules. Network-capable syscalls are refused with
+    /// `EPERM` while `policy.network` is false; the attached VFS mounts
+    /// `policy.shared_folders` read-only at `/Volumes/Shared/<name>`.
+    pub policy: Policy,
+    /// Bounded audit log of actions refused by the sandbox policy.
+    denials: DenialLog,
     /// Base of the pre-mapped dyld shared cache region reported by
     /// `shared_region_check_np` (294), or `None` when no shared region is
     /// attached.
@@ -254,6 +261,8 @@ impl Kernel {
             limits: limits::default_limits(),
             sync: sync::SyncState::new(),
             vfs: None,
+            policy: Policy::standard(),
+            denials: DenialLog::default(),
             shared_region_base: None,
             shared_region_size: None,
             special_ports: BTreeMap::new(),
@@ -286,16 +295,58 @@ impl Kernel {
     }
 
     /// Attaches a host-backed read-only VFS; file syscalls then serve guest
-    /// paths from it via descriptors 3 and up.
-    pub fn attach_vfs(&mut self, vfs: Vfs) {
+    /// paths from it via descriptors 3 and up. Any shared folders already in
+    /// [`Self::policy`] are mounted into the VFS at `/Volumes/Shared/<name>`.
+    pub fn attach_vfs(&mut self, mut vfs: Vfs) {
+        vfs.mount_policy_shares(&self.policy);
         self.vfs = Some(vfs);
     }
 
     /// Creates a kernel with `vfs` already attached.
     pub fn with_vfs(vfs: Vfs) -> Self {
         let mut kernel = Self::new();
-        kernel.vfs = Some(vfs);
+        kernel.attach_vfs(vfs);
         kernel
+    }
+
+    /// Replaces the sandbox policy and remounts shared folders if a VFS is
+    /// already attached.
+    pub fn set_policy(&mut self, policy: Policy) {
+        self.policy = policy;
+        if let Some(vfs) = &mut self.vfs {
+            vfs.mount_policy_shares(&self.policy);
+        }
+    }
+
+    /// Creates a kernel with `policy` already installed.
+    pub fn with_policy(policy: Policy) -> Self {
+        let mut kernel = Self::new();
+        kernel.set_policy(policy);
+        kernel
+    }
+
+    /// Creates a kernel with `vfs` attached and `policy` installed (shared
+    /// folders in the policy are mounted into the VFS).
+    pub fn with_vfs_and_policy(vfs: Vfs, policy: Policy) -> Self {
+        let mut kernel = Self::new();
+        kernel.set_policy(policy);
+        kernel.attach_vfs(vfs);
+        kernel
+    }
+
+    /// Audit log of refusals recorded by the policy gate (newest first).
+    pub fn denials(&self) -> &DenialLog {
+        &self.denials
+    }
+
+    /// Records a policy refusal in the audit log (used by the network gate
+    /// here and available to future VFS/host integrations).
+    pub(crate) fn record_denial(
+        &mut self,
+        capability: Option<macsandbox_policy::Capability>,
+        reason: impl Into<String>,
+    ) {
+        self.denials.record(capability, reason);
     }
 
     /// Current guest working directory in the attached VFS, if any.

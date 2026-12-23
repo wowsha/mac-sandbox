@@ -19,6 +19,19 @@ use crate::{Kernel, SyscallOutcome};
 
 impl Kernel {
     pub(crate) fn dispatch_bsd(&mut self, number: u16, state: &mut GuestState) -> SyscallOutcome {
+        // Capability gate for network-capable syscalls: deny before any AF_UNIX
+        // or socket-stack implementation can run.
+        if is_network_syscall(number)
+            && let Err(denied) = self.policy.check_network()
+        {
+            let name = bsd_syscall_name(number).unwrap_or("network syscall");
+            self.record_denial(
+                Some(denied.capability),
+                format!("{name} denied: network access is disabled by sandbox policy"),
+            );
+            return_error(state, EPERM);
+            return SyscallOutcome::Continue;
+        }
         if let Some(outcome) = self.dispatch_fs_extra(number, state) {
             return outcome;
         }
@@ -867,11 +880,40 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
 
+            // -- network-capable syscalls: gated by the sandbox policy. While
+            //    Capability::Network is denied they fail with EPERM (the
+            //    Darwin sandbox convention) and are recorded in the denial
+            //    log; when allowed they reach the not-yet-implemented path
+            //    (ENOSYS, counted for observability). A future socket stack
+            //    must keep this gate in front of it. --
+            _ if is_network_syscall(number) => {
+                self.sys_network_syscall(number, state);
+                SyscallOutcome::Continue
+            }
+
             // Everything else (VFS, sockets, Mach message-adjacent BSD calls,
             // psynch/semaphores, kqueue/ulock, shared_region_map, ...) is not
             // implemented yet: ENOSYS and counted for observability.
             _ => self.unimplemented_bsd(number, state),
         }
+    }
+
+    /// Policy gate for network-capable BSD syscalls.
+    ///
+    /// Denied by `Policy::network == false`: `EPERM` plus an entry in the
+    /// kernel's denial log. Allowed: the call still has no implementation in
+    /// this milestone, so it is recorded as unimplemented and returns `ENOSYS`.
+    fn sys_network_syscall(&mut self, number: u16, state: &mut GuestState) {
+        if let Err(denied) = self.policy.check_network() {
+            let name = bsd_syscall_name(number).unwrap_or("network syscall");
+            self.record_denial(
+                Some(denied.capability),
+                format!("{name} denied: network access is disabled by sandbox policy"),
+            );
+            return_error(state, EPERM);
+            return;
+        }
+        self.unimplemented_bsd(number, state);
     }
 
     /// Records an unimplemented BSD syscall under its canonical name and

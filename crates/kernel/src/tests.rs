@@ -4842,3 +4842,201 @@ fn iokit_mig_hook_routes_matching_service() {
         "AppleSMC"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Sandbox policy enforcement (network gate + shared-folder mounts)
+// ---------------------------------------------------------------------------
+
+use macsandbox_policy::Policy;
+
+struct ShareScratch {
+    dir: std::path::PathBuf,
+}
+
+impl ShareScratch {
+    fn new() -> Self {
+        static NEXT_SHARE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        std::fs::create_dir_all(&base).expect("create share base");
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let dir = base.join(format!(
+            "kernel-share-{}-{}",
+            std::process::id(),
+            NEXT_SHARE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create share dir");
+        Self { dir }
+    }
+
+    fn write(&self, rel: &str, bytes: &[u8]) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("parent");
+        }
+        std::fs::write(p, bytes).expect("write share file");
+    }
+}
+
+impl Drop for ShareScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn network_syscalls_are_gated_by_policy() {
+    // Default policy allows network: the socket layer is still unimplemented,
+    // so socket() reaches the ENOSYS path and is counted.
+    let mut kernel = Kernel::new();
+    assert!(kernel.policy.network);
+    let (outcome, state) = call_bsd(&mut kernel, SYS_SOCKET, &[2, 1, 0]);
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("socket"), Some(&1));
+    assert!(kernel.denials().is_empty());
+
+    // Turning network off refuses socket-like calls with EPERM and records the
+    // denial instead of counting them as unimplemented.
+    kernel.set_policy(Policy::deny_all());
+    for (number, name) in [
+        (SYS_SOCKET, "socket"),
+        (SYS_CONNECT, "connect"),
+        (SYS_SENDTO, "sendto"),
+        (SYS_RECVFROM, "recvfrom"),
+        (SYS_SOCKETPAIR, "socketpair"),
+        (SYS_BIND, "bind"),
+        (SYS_LISTEN, "listen"),
+        (SYS_ACCEPT, "accept"),
+    ] {
+        let (_, state) = call_bsd(&mut kernel, number, &[0, 0, 0]);
+        assert_err(&state, EPERM);
+        assert_eq!(
+            kernel.unimplemented_syscalls().get(name),
+            if name == "socket" { Some(&1) } else { None },
+            "{name} must not be counted as unimplemented while denied"
+        );
+    }
+    assert_eq!(kernel.denials().len(), 8);
+    let last = kernel.denials().last().expect("denial entry");
+    assert_eq!(last.capability, Some(macsandbox_policy::Capability::Network));
+    assert!(last.reason.contains("accept"), "{}", last.reason);
+    assert!(last.reason.contains("denied"), "{}", last.reason);
+
+    // Re-enabling network returns to the allowed (ENOSYS) path.
+    kernel.set_policy(Policy::standard());
+    let (_, state) = call_bsd(&mut kernel, SYS_SOCKET, &[2, 1, 0]);
+    assert_err(&state, ENOSYS);
+    assert_eq!(kernel.unimplemented_syscalls().get("socket"), Some(&2));
+    assert_eq!(kernel.denials().len(), 8);
+
+    // Kernel::with_policy installs the policy up front.
+    let mut denied = Kernel::with_policy(Policy::deny_all());
+    assert!(!denied.policy.network);
+    let (_, state) = call_bsd(&mut denied, SYS_SOCKET, &[2, 1, 0]);
+    assert_err(&state, EPERM);
+    assert_eq!(denied.denials().len(), 1);
+}
+
+#[test]
+fn policy_shared_folders_are_read_only_through_syscalls() {
+    let tree = VfsTree::new();
+    tree.write("etc/hosts", b"guest-os");
+    let shares = ShareScratch::new();
+    let docs = shares.dir.join("docs");
+    std::fs::create_dir_all(&docs).expect("docs dir");
+    shares.write("docs/readme.txt", b"shared-data");
+    shares.write("outside.txt", b"host-secret");
+
+    let mut policy = Policy::standard();
+    policy
+        .add_shared_folder(&docs, "docs")
+        .expect("valid shared folder");
+    let mut kernel = Kernel::with_vfs_and_policy(Vfs::new(tree.root.clone()), policy);
+    assert_eq!(
+        kernel
+            .vfs
+            .as_ref()
+            .map(|vfs| vfs.shares().len())
+            .unwrap_or(0),
+        1
+    );
+
+    // Read from the share through open/read.
+    let path = put_cstr(&mut kernel, b"/Volumes/Shared/docs/readme.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 3);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+    let buf = map_scratch(&mut kernel, 0x4000);
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[3, buf, 64]);
+    assert_ok(&state, 11);
+    assert_eq!(read_bytes_guest(&kernel, buf, 11), b"shared-data");
+
+    // Writes to the share fail with EROFS.
+    let path = put_cstr(&mut kernel, b"/Volumes/Shared/docs/readme.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, vabi::O_WRONLY as u64, 0],
+    );
+    assert_err(&state, EROFS);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+
+    // Traversal out of the share does not reach the guest's /etc/hosts or the
+    // host file next to the share.
+    let path = put_cstr(&mut kernel, b"/Volumes/Shared/docs/../../etc/hosts");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, vabi::O_RDONLY as u64, 0],
+    );
+    assert_err(&state, ENOENT);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+    let path = put_cstr(&mut kernel, b"/Volumes/Shared/docs/../../../outside.txt");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, vabi::O_RDONLY as u64, 0],
+    );
+    assert_err(&state, ENOENT);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+
+    // The guest OS tree is still reachable separately.
+    let path = put_cstr(&mut kernel, b"/etc/hosts");
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[path, vabi::O_RDONLY as u64, 0],
+    );
+    assert_ok(&state, 4);
+    kernel.memory.unmap(path, 0x4000).unwrap();
+    let (_, state) = call_bsd(&mut kernel, SYS_READ, &[4, buf, 64]);
+    assert_ok(&state, 8);
+    assert_eq!(read_bytes_guest(&kernel, buf, 8), b"guest-os");
+
+    // set_policy after attach_vfs remounts shares (none here).
+    let mut kernel2 = Kernel::new();
+    kernel2.attach_vfs(Vfs::new(tree.root.clone()));
+    let mut policy2 = Policy::deny_all();
+    policy2
+        .add_shared_folder(&docs, "docs")
+        .expect("valid shared folder");
+    kernel2.set_policy(policy2);
+    assert_eq!(
+        kernel2
+            .vfs
+            .as_ref()
+            .map(|vfs| vfs.shares().len())
+            .unwrap_or(0),
+        1
+    );
+}

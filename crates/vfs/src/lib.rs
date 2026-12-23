@@ -47,8 +47,22 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use macsandbox_policy::Policy;
+
 use crate::abi::*;
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
+
+/// One host folder mounted read-only at `/Volumes/Shared/<name>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareMount {
+    /// Guest-visible directory name below `/Volumes/Shared/`.
+    pub name: String,
+    /// Canonical host directory backing the share.
+    pub host: PathBuf,
+    /// Configured read-only flag. The current VFS always mounts shares
+    /// read-only (writes fail with `EROFS`); this records the user's setting.
+    pub read_only: bool,
+}
 
 /// First descriptor number handed out by the VFS (0/1/2 are the console).
 pub const FIRST_FD: i32 = 3;
@@ -168,9 +182,10 @@ pub struct DirAttrEntry {
 
 fn resolved_guest(resolved: &Resolved) -> &str {
     match resolved {
-        Resolved::Host { guest, .. } | Resolved::Dev { guest, .. } | Resolved::DevDir { guest } => {
-            guest
-        }
+        Resolved::Host { guest, .. }
+        | Resolved::Dev { guest, .. }
+        | Resolved::DevDir { guest }
+        | Resolved::VirtualDir { guest } => guest,
     }
 }
 
@@ -254,6 +269,11 @@ enum Resolved {
         guest: String,
     },
     DevDir {
+        guest: String,
+    },
+    /// Synthetic directory such as `/Volumes` or `/Volumes/Shared` while
+    /// shared-folder mounts are configured.
+    VirtualDir {
         guest: String,
     },
 }
@@ -439,6 +459,8 @@ pub struct Vfs {
     /// Scratch directory created by [`Vfs::new`] and removed on drop.
     auto_tmp: Option<PathBuf>,
     lock_state: locks::LockState,
+    /// Read-only host folders exposed under `/Volumes/Shared/<name>`.
+    shares: Vec<ShareMount>,
 }
 
 impl Vfs {
@@ -540,6 +562,74 @@ impl Vfs {
             var_tmp_root,
             auto_tmp: None,
             lock_state: locks::LockState::new(),
+            shares: Vec::new(),
+        }
+    }
+
+    /// Replaces the configured shared-folder mounts from `policy`.
+    ///
+    /// Every folder is re-validated here; invalid, high-risk, duplicate or
+    /// overlapping entries are skipped (defense in depth - the launcher also
+    /// validates). Returns the number of mounted shares.
+    pub fn mount_policy_shares(&mut self, policy: &Policy) -> usize {
+        self.shares.clear();
+        for folder in &policy.shared_folders {
+            let Ok(valid) = folder.validated() else {
+                continue;
+            };
+            if self
+                .shares
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(&valid.name))
+            {
+                continue;
+            }
+            let overlaps = self.shares.iter().any(|s| {
+                valid.host_path.starts_with(&s.host) || s.host.starts_with(&valid.host_path)
+            });
+            if overlaps {
+                continue;
+            }
+            self.shares.push(ShareMount {
+                name: valid.name,
+                host: valid.host_path,
+                read_only: valid.read_only,
+            });
+        }
+        self.shares.len()
+    }
+
+    /// Currently mounted shared folders, in configuration order.
+    pub fn shares(&self) -> &[ShareMount] {
+        &self.shares
+    }
+
+    /// Length of the `[Volumes, Shared, <name>]` prefix when `comps` is inside
+    /// a mounted share root, or `None`.
+    fn share_root_len(&self, comps: &[String]) -> Option<usize> {
+        if comps.len() >= 3
+            && comps[0] == "Volumes"
+            && comps[1] == "Shared"
+            && self.shares.iter().any(|s| s.name == comps[2])
+        {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    /// Maps guest components to their host path, re-rooting shared-folder
+    /// guests at the share's host directory instead of the base tree.
+    fn host_path_for(&self, comps: &[String]) -> Option<PathBuf> {
+        if let Some(root_len) = self.share_root_len(comps) {
+            let share = self.shares.iter().find(|s| s.name == comps[2])?;
+            let mut p = share.host.clone();
+            for c in &comps[root_len..] {
+                p.push(c);
+            }
+            Some(p)
+        } else {
+            Some(self.host_path(comps))
         }
     }
 
@@ -843,7 +933,17 @@ impl Vfs {
             return Err(err(ENAMETOOLONG));
         }
         if target.starts_with('/') {
-            cur.clear();
+            // Absolute symlink targets are re-rooted: at the share root for
+            // symlinks inside a shared folder, otherwise at the guest root.
+            if let Some(root_len) = self.share_root_len(cur) {
+                cur.truncate(root_len);
+            } else {
+                cur.clear();
+            }
+        } else if let Some(root_len) = self.share_root_len(cur) {
+            if cur.len() > root_len {
+                cur.pop();
+            }
         } else {
             cur.pop();
         }
@@ -890,12 +990,49 @@ impl Vfs {
                 continue;
             }
             if comp == ".." {
-                // Clamp at the guest root; `..` can never escape the base.
+                // Clamp at the guest root and at a shared folder's root; `..`
+                // can never climb above either.
+                if let Some(root_len) = self.share_root_len(&cur)
+                    && cur.len() <= root_len
+                {
+                    continue;
+                }
                 cur.pop();
                 continue;
             }
             Self::validate_component(&comp)?;
             cur.push(comp);
+
+            // Synthetic /Volumes and /Volumes/Shared directories while shared
+            // folders are configured. `/Volumes/Shared/<name>` must name a
+            // mounted share; interior components fall through to the share's
+            // host folder below.
+            if !self.shares.is_empty() && cur.first().map(String::as_str) == Some("Volumes") {
+                match cur.len() {
+                    1 => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    2 if cur[1] == "Shared" => {
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    3 if cur[1] == "Shared" => {
+                        if !self.shares.iter().any(|s| s.name == cur[2]) {
+                            return Err(err(ENOENT));
+                        }
+                        if pending.is_empty() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
 
             // Synthetic /dev subtree takes precedence over the host tree.
             if cur.first().map(String::as_str) == Some("dev") {
@@ -919,7 +1056,7 @@ impl Vfs {
                 }
             }
 
-            let host = self.host_path(&cur);
+            let host = self.host_path_for(&cur).ok_or_else(|| err(ENOENT))?;
             let is_last = pending.is_empty();
             let meta = fs::symlink_metadata(&host).map_err(io_err)?;
             let ft = meta.file_type();
@@ -967,7 +1104,15 @@ impl Vfs {
             }
             return Err(err(ENOTDIR));
         }
-        let host = self.host_path(&cur);
+        if !self.shares.is_empty()
+            && cur.first().map(String::as_str) == Some("Volumes")
+            && (cur.len() == 1 || (cur.len() == 2 && cur[1] == "Shared"))
+        {
+            return Ok(Resolved::VirtualDir {
+                guest: guest_string(&cur),
+            });
+        }
+        let host = self.host_path_for(&cur).ok_or_else(|| err(ENOENT))?;
         let meta = fs::symlink_metadata(&host).map_err(io_err)?;
         let guest = guest_string(&cur);
         let kind = host_kind(&meta);
@@ -1000,7 +1145,9 @@ impl Vfs {
                 st_blksize: IO_BLOCK_SIZE as i32,
                 ..Default::default()
             },
-            Resolved::DevDir { guest } => synthetic_dir_stat(guest),
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
+                synthetic_dir_stat(guest)
+            }
         }
     }
 
@@ -1028,9 +1175,45 @@ impl Vfs {
                     dtype: DT_CHR,
                 });
             }
+        } else if !self.shares.is_empty() && guest == "/Volumes/Shared" {
+            for share in &self.shares {
+                let child_guest = join_guest(guest, &share.name);
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name: share.name.clone(),
+                    dtype: DT_DIR,
+                });
+            }
+            children.sort_by(|a, b| a.name.cmp(&b.name));
+        } else if !self.shares.is_empty() && guest == "/Volumes" {
+            // Any real entries in the base tree's /Volumes plus "Shared".
+            if let Ok(rd) = fs::read_dir(self.root.join("Volumes")) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name == "Shared" || name == "." || name == ".." {
+                        continue;
+                    }
+                    let dtype = fs::symlink_metadata(ent.path())
+                        .map(|meta| dtype_from_meta(&meta))
+                        .unwrap_or(DT_UNKNOWN);
+                    let child_guest = join_guest(guest, &name);
+                    children.push(DirEntryItem {
+                        ino: inode_of(&child_guest),
+                        name,
+                        dtype,
+                    });
+                }
+            }
+            children.push(DirEntryItem {
+                ino: inode_of("/Volumes/Shared"),
+                name: "Shared".to_string(),
+                dtype: DT_DIR,
+            });
+            children.sort_by(|a, b| a.name.cmp(&b.name));
         } else {
             let host = self
                 .host_for_overlay(guest)
+                .or_else(|| self.host_path_for(comps))
                 .unwrap_or_else(|| self.host_path(comps));
             let rd = fs::read_dir(&host).map_err(io_err)?;
             let mut names: Vec<String> = Vec::new();
@@ -1039,9 +1222,13 @@ impl Vfs {
                 names.push(ent.file_name().to_string_lossy().into_owned());
             }
             if guest == "/" {
-                // /dev is always the synthetic device directory.
+                // /dev and (with shares) /Volumes are synthetic mount points.
                 names.retain(|n| n != "dev");
                 names.push("dev".to_string());
+                if !self.shares.is_empty() {
+                    names.retain(|n| n != "Volumes");
+                    names.push("Volumes".to_string());
+                }
             }
             names.sort();
             names.dedup();
@@ -1050,9 +1237,9 @@ impl Vfs {
                     continue;
                 }
                 let child_guest = join_guest(guest, &name);
-                if child_guest == "/dev" {
+                if child_guest == "/dev" || (!self.shares.is_empty() && child_guest == "/Volumes") {
                     children.push(DirEntryItem {
-                        ino: inode_of("/dev"),
+                        ino: inode_of(&child_guest),
                         name,
                         dtype: DT_DIR,
                     });
@@ -1571,14 +1758,16 @@ impl Vfs {
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
             return Err(err(EEXIST));
         }
-        let is_dir = matches!(&resolved, Resolved::DevDir { .. })
-            || matches!(
-                &resolved,
-                Resolved::Host {
-                    kind: HostKind::Dir,
-                    ..
-                }
-            );
+        let is_dir = matches!(
+            &resolved,
+            Resolved::DevDir { .. } | Resolved::VirtualDir { .. }
+        ) || matches!(
+            &resolved,
+            Resolved::Host {
+                kind: HostKind::Dir,
+                ..
+            }
+        );
         let is_dev = matches!(&resolved, Resolved::Dev { .. });
 
         if write_intent {
@@ -1641,7 +1830,7 @@ impl Vfs {
                 HostKind::Symlink => return Err(err(ELOOP)),
             },
             Resolved::Dev { kind: dev, guest } => (Kind::Dev(dev), guest),
-            Resolved::DevDir { guest } => {
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
                 let comps = Self::split_guest(&guest);
                 let entries = self.list_dir_items(&comps, &guest)?;
                 (Kind::Dir(entries), guest)
@@ -2303,7 +2492,7 @@ impl Vfs {
                 kind: HostKind::Dir,
                 ..
             } => guest,
-            Resolved::DevDir { guest } => guest,
+            Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => guest,
             _ => return Err(err(ENOTDIR)),
         };
         self.cwd = guest;

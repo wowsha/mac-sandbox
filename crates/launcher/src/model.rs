@@ -8,6 +8,7 @@ use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
+use macsandbox_policy::Policy;
 use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
@@ -221,6 +222,10 @@ pub struct Settings {
     pub limits: Limits,
     pub consent: Option<ConsentRecord>,
     pub download_request: Option<DownloadRequest>,
+    /// Sandbox capability limits and read-only shared folders. Missing in
+    /// older configs, which load with the standard defaults.
+    #[serde(default)]
+    pub sandbox: Policy,
 }
 
 impl Settings {
@@ -235,6 +240,7 @@ impl Settings {
             limits: Limits::default(),
             consent: None,
             download_request: None,
+            sandbox: Policy::standard(),
         }
     }
 
@@ -250,6 +256,9 @@ impl Settings {
             self.setup_completed = false;
             self.setup_completed_at_unix = None;
         }
+        // Drop shared folders that are invalid or overlap the data root so a
+        // hand-edited config can never expose a protected host location.
+        self.sandbox.retain_valid(&[self.data_root.clone()]);
         self
     }
 }
@@ -466,15 +475,17 @@ pub enum WizardStep {
     Welcome,
     Storage,
     Caches,
+    Sandbox,
     Download,
     Finish,
 }
 
 impl WizardStep {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Welcome,
         Self::Storage,
         Self::Caches,
+        Self::Sandbox,
         Self::Download,
         Self::Finish,
     ];
@@ -488,6 +499,7 @@ impl WizardStep {
             Self::Welcome => "Welcome",
             Self::Storage => "Storage & disk",
             Self::Caches => "Caches & CPU",
+            Self::Sandbox => "Sandbox rules",
             Self::Download => "Download macOS",
             Self::Finish => "Finish",
         }
@@ -533,7 +545,39 @@ pub fn validate_step(
             errors.extend(validate_cache_limits(&settings.limits));
             errors
         }
+        WizardStep::Sandbox => validate_sandbox(&settings.sandbox, &settings.data_root)
+            .err()
+            .into_iter()
+            .collect(),
         WizardStep::Welcome | WizardStep::Download | WizardStep::Finish => Vec::new(),
+    }
+}
+
+/// Validates the sandbox policy for the launcher's current data root.
+pub fn validate_sandbox(policy: &Policy, data_root: &Path) -> Result<(), String> {
+    policy
+        .validate_with(&[data_root.to_path_buf()])
+        .map_err(|err| format!("Sandbox rules: {err}"))
+}
+
+/// Builds a validated shared-folder entry for the launcher's current data root.
+pub fn add_shared_folder(
+    policy: &mut Policy,
+    data_root: &Path,
+    host_path: &Path,
+    name: Option<&str>,
+) -> Result<String, String> {
+    let denied = [data_root.to_path_buf()];
+    match name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            policy
+                .add_shared_folder_with(host_path, name, &denied)
+                .map_err(|err| err.to_string())?;
+            Ok(name.to_string())
+        }
+        None => policy
+            .add_shared_folder_auto_with(host_path, &denied)
+            .map_err(|err| err.to_string()),
     }
 }
 
@@ -1000,6 +1044,7 @@ pub fn delete_sandbox(root: &Path, name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use macsandbox_policy::SharedFolder;
     use tempfile::TempDir;
 
     fn temp_root() -> (TempDir, PathBuf) {
@@ -1209,9 +1254,9 @@ mod tests {
 
     #[test]
     fn wizard_steps_navigate_in_order() {
-        assert_eq!(WizardStep::ALL.len(), 5);
+        assert_eq!(WizardStep::ALL.len(), 6);
         assert_eq!(WizardStep::Welcome.index(), 0);
-        assert_eq!(WizardStep::Finish.index(), 4);
+        assert_eq!(WizardStep::Finish.index(), 5);
         assert_eq!(WizardStep::Welcome.prev(), None);
         assert_eq!(WizardStep::Finish.next(), None);
         let mut step = WizardStep::Welcome;
@@ -1234,6 +1279,7 @@ mod tests {
 
         for step in [
             WizardStep::Welcome,
+            WizardStep::Sandbox,
             WizardStep::Download,
             WizardStep::Finish,
         ] {
@@ -1241,6 +1287,15 @@ mod tests {
         }
         assert!(validate_step(WizardStep::Storage, &settings, 8, free).is_empty());
         assert!(validate_step(WizardStep::Caches, &settings, 8, free).is_empty());
+
+        // Invalid sandbox rules block the Sandbox step.
+        settings.sandbox.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("relative"),
+            name: "bad".into(),
+            read_only: true,
+        });
+        assert!(!validate_step(WizardStep::Sandbox, &settings, 8, free).is_empty());
+        settings.sandbox.shared_folders.clear();
 
         // Bad path blocks Storage.
         settings.data_root = PathBuf::from("relative");
@@ -1618,5 +1673,49 @@ mod tests {
         assert_eq!(repaired.data_root, fallback);
         assert!(!repaired.setup_completed);
         assert!(repaired.setup_completed_at_unix.is_none());
+    }
+
+    #[test]
+    fn sandbox_rules_helper_validates_shared_folders_against_data_root() {
+        // A scratch host folder under the workspace target directory, outside
+        // the user profile's protected AppData/temp location.
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp");
+        fs::create_dir_all(&base).expect("create scratch base");
+        let base = fs::canonicalize(&base).unwrap_or(base);
+        let share = base.join(format!("launcher-share-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&share);
+        fs::create_dir_all(&share).expect("create share dir");
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let data_root = dir.path().join("storage");
+        let mut policy = Policy::standard();
+        assert!(validate_sandbox(&policy, &data_root).is_ok());
+
+        // Auto-derived name, optional explicit name, duplicate rejected.
+        let name = add_shared_folder(&mut policy, &data_root, &share, None).expect("add");
+        assert_eq!(name, format!("launcher-share-{}", std::process::id()));
+        assert!(validate_sandbox(&policy, &data_root).is_ok());
+        assert!(add_shared_folder(&mut policy, &data_root, &share, Some("other")).is_err());
+        assert!(add_shared_folder(&mut policy, &data_root, &share, Some("bad/name")).is_err());
+        assert_eq!(policy.shared_folders.len(), 1);
+
+        // A folder inside the macsandbox data root is refused.
+        let inside = data_root.join("system");
+        fs::create_dir_all(&inside).expect("create inside data root");
+        let err = add_shared_folder(&mut policy, &data_root, &inside, Some("internal"))
+            .expect_err("inside data root must be refused");
+        assert!(
+            err.contains("data folders") || err.contains("cannot be shared"),
+            "{err}"
+        );
+        assert!(validate_sandbox(&policy, &data_root).is_ok());
+        assert!(policy.remove_shared_folder(&name));
+        assert!(policy.shared_folders.is_empty());
+        assert!(!validate_sandbox(&policy, &data_root).is_err());
+        let _ = fs::remove_dir_all(&share);
     }
 }
