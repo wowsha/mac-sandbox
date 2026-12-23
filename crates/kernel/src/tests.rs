@@ -2690,9 +2690,12 @@ fn vfs_open_read_pread_lseek_stat_fcntl_dup_close() {
     assert_ok(&state, 0);
 
     // Advisory locking succeeds; F_GETLK reports F_UNLCK.
+    let mut lock_req = [0u8; 24];
+    lock_req[20..22].copy_from_slice(&1i16.to_le_bytes()); // l_type = F_RDLCK
+    write_guest(&mut kernel, statbuf, &lock_req);
     let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_SETLK as u64, statbuf]);
     assert_ok(&state, 0);
-    write_guest(&mut kernel, statbuf, &[0xFFu8; 32]);
+    write_guest(&mut kernel, statbuf, &lock_req);
     let (_, state) = call_bsd(&mut kernel, SYS_FCNTL, &[3, vabi::F_GETLK as u64, statbuf]);
     assert_ok(&state, 0);
     let lock = read_bytes_guest(&kernel, statbuf, 24);
@@ -3793,7 +3796,7 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let (_, state) = call_bsd(&mut kernel, SYS_UNLINK, &[file]);
     assert_err(&state, EROFS);
     let (_, state) = call_bsd(&mut kernel, SYS_RMDIR, &[file]);
-    assert_err(&state, EROFS);
+    assert_err(&state, ENOTDIR);
     let other = put_cstr(&mut kernel, b"/renamed");
     let (_, state) = call_bsd(&mut kernel, SYS_RENAME, &[file, other]);
     assert_err(&state, EROFS);
@@ -4745,7 +4748,7 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
         &[p_bin_new, (vabi::O_WRONLY | vabi::O_CREAT) as u64, 0o644],
     );
     assert_err(&state, EROFS);
-    let p_usr_x = put_cstr(&mut kernel, b"/usr/x");
+    let p_usr_x = put_cstr(&mut kernel, b"/bin/newdir");
     let (_, state) = call_bsd(&mut kernel, SYS_MKDIR, &[p_usr_x, 0o755]);
     assert_err(&state, EROFS);
     let p_tool = put_cstr(&mut kernel, b"/bin/tool");
@@ -4760,6 +4763,7 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     assert_ok(&state, 0);
 
     // Opt-out constructor keeps /tmp read-only as well.
+    tree.mkdir("tmp");
     let mut read_only = Kernel::with_vfs(Vfs::without_tmp(tree.root.clone()));
     let p_ro = put_cstr(&mut read_only, b"/tmp/ro.txt");
     let (_, state) = call_bsd(

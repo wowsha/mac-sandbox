@@ -19,6 +19,9 @@ use crate::{Kernel, SyscallOutcome};
 
 impl Kernel {
     pub(crate) fn dispatch_bsd(&mut self, number: u16, state: &mut GuestState) -> SyscallOutcome {
+        if let Some(outcome) = self.dispatch_fs_extra(number, state) {
+            return outcome;
+        }
         match number {
             // -- process lifetime / console + VFS I/O (fs.rs) --
             SYS_EXIT => {
@@ -147,11 +150,11 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_GETXATTR => {
-                self.sys_getxattr(state, false);
+                self.sys_getxattr_legacy(state, false);
                 SyscallOutcome::Continue
             }
             SYS_FGETXATTR => {
-                self.sys_getxattr(state, true);
+                self.sys_getxattr_legacy(state, true);
                 SyscallOutcome::Continue
             }
             SYS_SETXATTR | SYS_REMOVEXATTR => {

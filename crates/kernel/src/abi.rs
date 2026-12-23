@@ -209,6 +209,29 @@ pub const SYS_MKFIFOAT: u16 = 553;
 pub const SYS_MKNODAT: u16 = 554;
 pub const SYS_MAC_SYSCALL: u16 = 381;
 pub const SYS_PROC_INFO_EXTENDED_ID: u16 = 545;
+pub const SYS_GETFSSTAT: u16 = 18;
+pub const SYS_SYNC: u16 = 36;
+pub const SYS_REVOKE: u16 = 56;
+pub const SYS_FLOCK: u16 = 131;
+pub const SYS_STATFS: u16 = 157;
+pub const SYS_FSTATFS: u16 = 158;
+pub const SYS_GETFH: u16 = 161;
+pub const SYS_FDATASYNC: u16 = 187;
+pub const SYS_PATHCONF: u16 = 191;
+pub const SYS_FPATHCONF: u16 = 192;
+pub const SYS_UNDELETE: u16 = 205;
+pub const SYS_EXCHANGEDATA: u16 = 223;
+pub const SYS_SEARCHFS: u16 = 225;
+pub const SYS_COPYFILE: u16 = 227;
+pub const SYS_GETDIRENTRIESATTR: u16 = 222;
+pub const SYS_FHOPEN: u16 = 248;
+pub const SYS_SENDFILE: u16 = 337;
+pub const SYS_STATFS64: u16 = 345;
+pub const SYS_GETFSSTAT64: u16 = 347;
+pub const SYS_CLONEFILEAT: u16 = 462;
+pub const SYS_OPENBYID_NP: u16 = 479;
+pub const SYS_FCLONEFILEAT: u16 = 517;
+pub const SYS_FREADLINK: u16 = 551;
 
 // ---------------------------------------------------------------------------
 // Mach trap numbers (positive N; guest passes x16 = -N)
@@ -281,13 +304,16 @@ pub const ESRCH: u64 = 3;
 pub const EINTR: u64 = 4;
 pub const EIO: u64 = 5;
 pub const ENXIO: u64 = 6;
+pub const E2BIG: u64 = 7;
 pub const EBADF: u64 = 9;
 pub const ECHILD: u64 = 10;
+pub const EDEADLK: u64 = 11;
 pub const ENOMEM: u64 = 12;
 pub const EACCES: u64 = 13;
 pub const EFAULT: u64 = 14;
 pub const EBUSY: u64 = 16;
 pub const EEXIST: u64 = 17;
+pub const EXDEV: u64 = 18;
 pub const ENODEV: u64 = 19;
 pub const ENOTDIR: u64 = 20;
 pub const EISDIR: u64 = 21;
@@ -299,12 +325,13 @@ pub const EFBIG: u64 = 27;
 pub const ENOSPC: u64 = 28;
 pub const ESPIPE: u64 = 29;
 pub const EROFS: u64 = 30;
+pub const EMLINK: u64 = 31;
 pub const EPIPE: u64 = 32;
+pub const ENOTSOCK: u64 = 38;
 pub const ERANGE: u64 = 34;
 pub const EAGAIN: u64 = 35;
 pub const EINPROGRESS: u64 = 36;
 pub const EALREADY: u64 = 37;
-pub const ENOTSOCK: u64 = 38;
 pub const EMSGSIZE: u64 = 40;
 pub const EPROTOTYPE: u64 = 41;
 pub const ENOPROTOOPT: u64 = 42;
@@ -336,6 +363,7 @@ pub fn errno_name(errno: u64) -> &'static str {
         EINTR => "EINTR",
         EIO => "EIO",
         ENXIO => "ENXIO",
+        E2BIG => "E2BIG",
         EBADF => "EBADF",
         ECHILD => "ECHILD",
         EDEADLK => "EDEADLK",
@@ -356,13 +384,14 @@ pub fn errno_name(errno: u64) -> &'static str {
         ENOSPC => "ENOSPC",
         ESPIPE => "ESPIPE",
         EROFS => "EROFS",
+        EMLINK => "EMLINK",
         EPIPE => "EPIPE",
         EDOM => "EDOM",
+        ENOTSOCK => "ENOTSOCK",
         ERANGE => "ERANGE",
         EAGAIN => "EAGAIN",
         EINPROGRESS => "EINPROGRESS",
         EALREADY => "EALREADY",
-        ENOTSOCK => "ENOTSOCK",
         EMSGSIZE => "EMSGSIZE",
         EPROTOTYPE => "EPROTOTYPE",
         ENOPROTOOPT => "ENOPROTOOPT",
@@ -812,6 +841,7 @@ pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 17;
 pub const SIGABRT: u32 = 6;
 pub const SIGSEGV: u32 = 11;
+pub const SIGXFSZ: u32 = 25;
 
 pub const SIG_BLOCK: u64 = 1;
 pub const SIG_UNBLOCK: u64 = 2;
@@ -981,10 +1011,6 @@ pub const DEFAULT_USRSTACK: u64 = 0x0000_0001_6FE0_0000;
 // Synchronisation primitives (synchronisation / ulock / psynch ABI)
 // ---------------------------------------------------------------------------
 
-/// `EDEADLK` (bsd/sys/errno.h).
-pub const EDEADLK: u64 = 11;
-/// `EXDEV`.
-pub const EXDEV: u64 = 18;
 /// `EDOM` (ulock opcode mismatch).
 pub const EDOM: u64 = 33;
 /// `ESTALE` (workloop debounce mismatch).

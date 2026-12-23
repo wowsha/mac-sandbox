@@ -183,6 +183,7 @@ pub const O_APPEND: i32 = 0x0000_0008;
 pub const O_SHLOCK: i32 = 0x0000_0010;
 pub const O_EXLOCK: i32 = 0x0000_0020;
 pub const O_ASYNC: i32 = 0x0000_0040;
+pub const O_SYNC: i32 = 0x0000_0080;
 pub const O_NOFOLLOW: i32 = 0x0000_0100;
 pub const O_CREAT: i32 = 0x0000_0200;
 pub const O_TRUNC: i32 = 0x0000_0400;
@@ -191,11 +192,14 @@ pub const O_EVTONLY: i32 = 0x0000_8000;
 pub const O_NOCTTY: i32 = 0x0002_0000;
 pub const O_DIRECTORY: i32 = 0x0010_0000;
 pub const O_SYMLINK: i32 = 0x0020_0000;
+pub const O_DSYNC: i32 = 0x0040_0000;
 pub const O_CLOEXEC: i32 = 0x0100_0000;
 pub const O_CLOFORK: i32 = 0x0800_0000;
 pub const O_NOFOLLOW_ANY: i32 = 0x2000_0000;
 pub const O_EXEC: i32 = 0x4000_0000;
 pub const O_SEARCH: i32 = O_EXEC | O_DIRECTORY;
+pub const O_RESOLVE_BENEATH: i32 = 0x0000_1000;
+pub const O_UNIQUE: i32 = 0x0000_2000;
 
 // ---------------------------------------------------------------------------
 // fcntl(2) (bsd/sys/fcntl.h)
@@ -212,25 +216,84 @@ pub const F_GETLK: i32 = 7;
 pub const F_SETLK: i32 = 8;
 pub const F_SETLKW: i32 = 9;
 pub const F_SETLKWTIMEOUT: i32 = 10;
+pub const F_FLUSH_DATA: i32 = 40;
+pub const F_CHKCLEAN: i32 = 41;
 pub const F_PREALLOCATE: i32 = 42;
+pub const F_SETSIZE: i32 = 43;
 pub const F_RDADVISE: i32 = 44;
 pub const F_RDAHEAD: i32 = 45;
 pub const F_NOCACHE: i32 = 48;
 pub const F_LOG2PHYS: i32 = 49;
 pub const F_GETPATH: i32 = 50;
 pub const F_FULLFSYNC: i32 = 51;
+pub const F_PATHPKG_CHECK: i32 = 52;
+pub const F_FREEZE_FS: i32 = 53;
+pub const F_THAW_FS: i32 = 54;
+pub const F_GLOBAL_NOCACHE: i32 = 55;
+pub const F_ADDSIGS: i32 = 59;
+pub const F_ADDFILESIGS: i32 = 61;
+pub const F_NODIRECT: i32 = 62;
 pub const F_GETPROTECTIONCLASS: i32 = 63;
 pub const F_SETPROTECTIONCLASS: i32 = 64;
+pub const F_LOG2PHYS_EXT: i32 = 65;
 pub const F_GETLKPID: i32 = 66;
 pub const F_DUPFD_CLOEXEC: i32 = 67;
+pub const F_SETBACKINGSTORE: i32 = 70;
+pub const F_GETPATH_MTMINFO: i32 = 71;
+pub const F_GETCODEDIR: i32 = 72;
 pub const F_SETNOSIGPIPE: i32 = 73;
 pub const F_GETNOSIGPIPE: i32 = 74;
+pub const F_TRANSCODEKEY: i32 = 75;
+pub const F_SINGLE_WRITER: i32 = 76;
 pub const F_GETPROTECTIONLEVEL: i32 = 77;
+pub const F_FINDSIGS: i32 = 78;
+pub const F_GETDEFAULTPROTLEVEL: i32 = 79;
+pub const F_ADDFILESIGS_FOR_DYLD_SIM: i32 = 83;
+pub const F_BARRIERFSYNC: i32 = 85;
 pub const F_OFD_SETLK: i32 = 90;
 pub const F_OFD_SETLKW: i32 = 91;
 pub const F_OFD_GETLK: i32 = 92;
 pub const F_OFD_SETLKWTIMEOUT: i32 = 93;
+pub const F_ADDFILESIGS_RETURN: i32 = 97;
+pub const F_CHECK_LV: i32 = 98;
+pub const F_PUNCHHOLE: i32 = 99;
+pub const F_TRIM_ACTIVE_FILE: i32 = 100;
+pub const F_SPECULATIVE_READ: i32 = 101;
 pub const F_GETPATH_NOFIRMLINK: i32 = 102;
+pub const F_ADDFILESIGS_INFO: i32 = 103;
+pub const F_ADDFILESUPPL: i32 = 104;
+pub const F_GETSIGSINFO: i32 = 105;
+pub const F_SETLEASE: i32 = 106;
+pub const F_GETLEASE: i32 = 107;
+pub const F_TRANSFEREXTENTS: i32 = 110;
+pub const F_ATTRIBUTION_TAG: i32 = 111;
+pub const F_NOCACHE_EXT: i32 = 112;
+pub const F_ADDSIGS_MAIN_BINARY: i32 = 113;
+pub const F_OFD_GETLKPID: i32 = 94;
+
+/// `F_RDLCK`/`F_WRLCK`/`F_UNLCK` record-lock types.
+pub const F_RDLCK: i16 = 1;
+pub const F_UNLCK: i16 = 2;
+pub const F_WRLCK: i16 = 3;
+
+/// `F_PREALLOCATE` flags and position modes.
+pub const F_ALLOCATECONTIG: u32 = 0x2;
+pub const F_ALLOCATEALL: u32 = 0x4;
+pub const F_ALLOCATEPERSIST: u32 = 0x8;
+pub const F_PEOFPOSMODE: i32 = 3;
+pub const F_VOLPOSMODE: i32 = 4;
+
+/// `flock(2)` operations.
+pub const LOCK_SH: i32 = 0x01;
+pub const LOCK_EX: i32 = 0x02;
+pub const LOCK_NB: i32 = 0x04;
+pub const LOCK_UN: i32 = 0x08;
+
+/// `F_GETSIGSINFO` requests and `F_ATTRIBUTION_TAG` flags.
+pub const GETSIGSINFO_PLATFORM_BINARY: i32 = 1;
+pub const F_CREATE_TAG: u32 = 0x1;
+pub const F_DELETE_TAG: u32 = 0x2;
+pub const F_QUERY_TAG: u32 = 0x4;
 
 /// `FD_CLOEXEC`: the only per-descriptor flag bit used on Darwin.
 pub const FD_CLOEXEC: u32 = 1;
@@ -550,7 +613,7 @@ pub const GETDIRENTRIES64_EXTENDED_BUFSIZE: usize = 1024;
 pub const GETDIRENTRIES64_EOF: u32 = 1 << 0;
 
 // ---------------------------------------------------------------------------
-// Sockets (bsd/sys/socket.h) — local-domain subset only
+// Sockets (bsd/sys/socket.h) - local-domain subset only
 // ---------------------------------------------------------------------------
 
 pub const AF_UNIX: i32 = 1;
@@ -575,3 +638,134 @@ pub const SO_NOSIGPIPE: i32 = 0x1022;
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
+
+// ---------------------------------------------------------------------------
+// Extended attributes (bsd/sys/xattr.h)
+// ---------------------------------------------------------------------------
+
+pub const XATTR_NOFOLLOW: i32 = 0x0001;
+pub const XATTR_CREATE: i32 = 0x0002;
+pub const XATTR_REPLACE: i32 = 0x0004;
+pub const XATTR_NOSECURITY: i32 = 0x0008;
+pub const XATTR_NODEFAULT: i32 = 0x0010;
+pub const XATTR_SHOWCOMPRESSION: i32 = 0x0020;
+pub const XATTR_NOFOLLOW_ANY: i32 = 0x0040;
+pub const XATTR_RESOLVE_BENEATH: i32 = 0x0080;
+pub const XATTR_MAXNAMELEN: usize = 127;
+pub const XATTR_MAXSIZE: usize = i32::MAX as usize;
+
+// ---------------------------------------------------------------------------
+// renameatx_np / renamex_np flags (bsd/sys/stdio.h)
+// ---------------------------------------------------------------------------
+
+pub const RENAME_SECLUDE: u32 = 0x0000_0001;
+pub const RENAME_SWAP: u32 = 0x0000_0002;
+pub const RENAME_EXCL: u32 = 0x0000_0004;
+pub const RENAME_NOFOLLOW_ANY: u32 = 0x0000_0010;
+pub const RENAME_RESOLVE_BENEATH: u32 = 0x0000_0020;
+
+// ---------------------------------------------------------------------------
+// copyfile / clonefile ABI flags
+// ---------------------------------------------------------------------------
+
+pub const CPF_OVERWRITE: i32 = 0x0001;
+pub const CPF_IGNORE_MODE: i32 = 0x0002;
+pub const CPF_MASK: i32 = CPF_OVERWRITE | CPF_IGNORE_MODE;
+
+pub const CLONE_NOFOLLOW: u32 = 0x0001;
+pub const CLONE_NOOWNERCOPY: u32 = 0x0002;
+pub const CLONE_ACL: u32 = 0x0004;
+pub const CLONE_NOFOLLOW_ANY: u32 = 0x0008;
+pub const CLONE_RESOLVE_BENEATH: u32 = 0x0010;
+
+// ---------------------------------------------------------------------------
+// statfs / mount flags (bsd/sys/mount.h)
+// ---------------------------------------------------------------------------
+
+pub const MNT_RDONLY: u32 = 0x0000_0001;
+pub const MNT_SYNCHRONOUS: u32 = 0x0000_0002;
+pub const MNT_NOEXEC: u32 = 0x0000_0004;
+pub const MNT_NOSUID: u32 = 0x0000_0008;
+pub const MNT_NODEV: u32 = 0x0000_0010;
+pub const MNT_UNION: u32 = 0x0000_0020;
+pub const MNT_ASYNC: u32 = 0x0000_0040;
+pub const MNT_CPROTECT: u32 = 0x0000_0080;
+pub const MNT_EXPORTED: u32 = 0x0000_0100;
+pub const MNT_REMOVABLE: u32 = 0x0000_0200;
+pub const MNT_QUARANTINE: u32 = 0x0000_0400;
+pub const MNT_LOCAL: u32 = 0x0000_1000;
+pub const MNT_QUOTA: u32 = 0x0000_2000;
+pub const MNT_ROOTFS: u32 = 0x0000_4000;
+pub const MNT_DOVOLFS: u32 = 0x0000_8000;
+pub const MNT_DONTBROWSE: u32 = 0x0010_0000;
+pub const MNT_JOURNALED: u32 = 0x0080_0000;
+
+/// Flags reported for the synthetic read-only APFS root volume.
+pub const ROOT_MOUNT_FLAGS: u32 =
+    MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_ROOTFS | MNT_DOVOLFS;
+
+/// Flags reported for the synthetic devfs mount at `/dev`.
+pub const DEVFS_MOUNT_FLAGS: u32 = MNT_RDONLY | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS;
+
+pub const STATFS64_SIZE: usize = 2168;
+
+// ---------------------------------------------------------------------------
+// chflags(2) flags (bsd/sys/stat.h)
+// ---------------------------------------------------------------------------
+
+pub const UF_SETTABLE: u32 = 0x0000_ffff;
+pub const UF_NODUMP: u32 = 0x0000_0001;
+pub const UF_IMMUTABLE: u32 = 0x0000_0002;
+pub const UF_APPEND: u32 = 0x0000_0004;
+pub const UF_OPAQUE: u32 = 0x0000_0008;
+pub const UF_COMPRESSED: u32 = 0x0000_0020;
+pub const UF_TRACKED: u32 = 0x0000_0040;
+pub const UF_DATAVAULT: u32 = 0x0000_0080;
+pub const UF_HIDDEN: u32 = 0x0000_8000;
+pub const SF_SETTABLE: u32 = 0x3fff_0000;
+pub const SF_ARCHIVED: u32 = 0x0001_0000;
+pub const SF_IMMUTABLE: u32 = 0x0002_0000;
+pub const SF_APPEND: u32 = 0x0004_0000;
+pub const SF_RESTRICTED: u32 = 0x0008_0000;
+pub const SF_NOUNLINK: u32 = 0x0010_0000;
+pub const SF_FIRMLINK: u32 = 0x0080_0000;
+pub const SF_DATALESS: u32 = 0x4000_0000;
+/// Bits accepted as input to chflags/fchflags/setattrlist.
+pub const CHFLAGS_MASK: u32 =
+    UF_SETTABLE | SF_SETTABLE | SF_ARCHIVED | SF_IMMUTABLE | SF_APPEND | SF_RESTRICTED
+        | SF_NOUNLINK | SF_FIRMLINK | SF_DATALESS;
+
+// ---------------------------------------------------------------------------
+// pathconf(2) selectors (bsd/sys/unistd.h)
+// ---------------------------------------------------------------------------
+
+pub const PC_LINK_MAX: i32 = 1;
+pub const PC_MAX_CANON: i32 = 2;
+pub const PC_MAX_INPUT: i32 = 3;
+pub const PC_NAME_MAX: i32 = 4;
+pub const PC_PATH_MAX: i32 = 5;
+pub const PC_PIPE_BUF: i32 = 6;
+pub const PC_CHOWN_RESTRICTED: i32 = 7;
+pub const PC_NO_TRUNC: i32 = 8;
+pub const PC_VDISABLE: i32 = 9;
+pub const PC_NAME_CHARS_MAX: i32 = 10;
+pub const PC_CASE_SENSITIVE: i32 = 11;
+pub const PC_CASE_PRESERVING: i32 = 12;
+pub const PC_EXTENDED_SECURITY_NP: i32 = 13;
+pub const PC_AUTH_OPAQUE_NP: i32 = 14;
+pub const PC_2_SYMLINKS: i32 = 15;
+pub const PC_ALLOC_SIZE_MIN: i32 = 16;
+pub const PC_ASYNC_IO: i32 = 17;
+pub const PC_FILESIZEBITS: i32 = 18;
+pub const PC_PRIO_IO: i32 = 19;
+pub const PC_REC_INCR_XFER_SIZE: i32 = 20;
+pub const PC_REC_MAX_XFER_SIZE: i32 = 21;
+pub const PC_REC_MIN_XFER_SIZE: i32 = 22;
+pub const PC_REC_XFER_ALIGN: i32 = 23;
+pub const PC_SYMLINK_MAX: i32 = 24;
+pub const PC_SYNC_IO: i32 = 25;
+pub const PC_XATTR_SIZE_BITS: i32 = 26;
+pub const PC_MIN_HOLE_SIZE: i32 = 27;
+
+/// POSIX pipe buffer atomicity size on Darwin (PIPE_BUF).
+pub const DARWIN_PIPE_BUF: i64 = 512;

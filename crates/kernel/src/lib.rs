@@ -56,6 +56,8 @@ mod tests_ipc;
 mod tests_sysctlcs;
 #[cfg(test)]
 mod tests_threads;
+#[cfg(test)]
+mod tests_fsgaps;
 mod thread;
 mod thread_mig;
 mod thread_syscalls;

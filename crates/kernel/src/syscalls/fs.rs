@@ -1370,8 +1370,9 @@ impl Kernel {
         return_value(state, 0);
     }
 
-    /// `getxattr(234)` / `fgetxattr(235)`: no extended attributes exist.
-    pub(crate) fn sys_getxattr(&mut self, state: &mut GuestState, fd_variant: bool) {
+    /// `getxattr(234)` / `fgetxattr(235)`: legacy pre-fsgaps stub (kept for
+    /// the old dispatch arms; `xattr.rs` intercepts these syscalls).
+    pub(crate) fn sys_getxattr_legacy(&mut self, state: &mut GuestState, fd_variant: bool) {
         if fd_variant {
             let fd = state.x[0] as i32;
             if fd < 0 || (fd >= 3 && !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(fd))) {

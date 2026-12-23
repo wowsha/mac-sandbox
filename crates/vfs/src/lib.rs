@@ -25,12 +25,18 @@
 
 pub mod abi;
 pub mod ipc;
+pub mod locks;
+pub mod meta;
 mod poll;
+pub mod statfs;
+pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fsgaps;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -324,11 +330,11 @@ struct OpenFile {
     guest_path: String,
     /// Metadata snapshot returned by `fstat`.
     stat: Stat64,
-    /// `F_SETNOSIGPIPE` / `SO_NOSIGPIPE` state (per open file description).
-    nosigpipe: bool,
     /// True for descriptors opened for writing in the writable `/tmp`
     /// overlay; host-tree files stay read-only (`EROFS` on write).
     writable: bool,
+    /// Per-open-file-description fcntl state (shared across dup'd fds).
+    extra: locks::OfdState,
 }
 
 impl OpenFile {
@@ -432,6 +438,7 @@ pub struct Vfs {
     var_tmp_root: Option<PathBuf>,
     /// Scratch directory created by [`Vfs::new`] and removed on drop.
     auto_tmp: Option<PathBuf>,
+    lock_state: locks::LockState,
 }
 
 impl Vfs {
@@ -532,6 +539,7 @@ impl Vfs {
             tmp_root,
             var_tmp_root,
             auto_tmp: None,
+            lock_state: locks::LockState::new(),
         }
     }
 
@@ -1098,7 +1106,9 @@ impl Vfs {
         state.readers = 1;
         state.writers = 1;
         let state = Rc::new(RefCell::new(state));
-        let make = |writer: bool| {
+        let read_ofd = self.next_ofd_id();
+        let write_ofd = self.next_ofd_id();
+        let make = |writer: bool, ofd: u64| {
             let kind = Kind::Pipe {
                 state: Rc::clone(&state),
                 writer,
@@ -1111,21 +1121,21 @@ impl Vfs {
                 flags: if writer { O_WRONLY } else { O_RDONLY },
                 guest_path: "pipe".to_string(),
                 stat,
-                nosigpipe: false,
                 writable: false,
+                extra: locks::OfdState::new(ofd),
             }
         };
         self.fds.insert(
             rfd,
             FdEntry {
-                file: Rc::new(RefCell::new(make(false))),
+                file: Rc::new(RefCell::new(make(false, read_ofd))),
                 fd_flags: 0,
             },
         );
         self.fds.insert(
             wfd,
             FdEntry {
-                file: Rc::new(RefCell::new(make(true))),
+                file: Rc::new(RefCell::new(make(true, write_ofd))),
                 fd_flags: 0,
             },
         );
@@ -1151,14 +1161,15 @@ impl Vfs {
             return Err(err(EPROTOTYPE));
         }
         let fd = self.alloc_fd_from(FIRST_FD)?;
+        let ofd = self.next_ofd_id();
         let of = OpenFile {
             kind: Kind::Socket(SocketEndpoint::Unconnected { sock_type: kind }),
             offset: 0,
             flags: O_RDWR,
             guest_path: "socket".to_string(),
             stat: synthetic_socket_stat(kind.wire()),
-            nosigpipe: false,
             writable: false,
+            extra: locks::OfdState::new(ofd),
         };
         self.fds.insert(
             fd,
@@ -1194,7 +1205,10 @@ impl Vfs {
         let mut state = SocketPairState::new(kind);
         state.open = [1, 1];
         let state = Rc::new(RefCell::new(state));
+        let ofd0 = self.next_ofd_id();
+        let ofd1 = self.next_ofd_id();
         for (fd, index) in [(fd0, 0usize), (fd1, 1usize)] {
+            let ofd = if index == 0 { ofd0 } else { ofd1 };
             let of = OpenFile {
                 kind: Kind::Socket(SocketEndpoint::Pair {
                     state: Rc::clone(&state),
@@ -1204,8 +1218,8 @@ impl Vfs {
                 flags: O_RDWR,
                 guest_path: "socket".to_string(),
                 stat: synthetic_socket_stat(kind.wire()),
-                nosigpipe: false,
                 writable: false,
+                extra: locks::OfdState::new(ofd),
             };
             self.fds.insert(
                 fd,
@@ -1272,7 +1286,7 @@ impl Vfs {
             SO_NOSIGPIPE => {
                 let v = int_value()?;
                 let file = self.file_of(fd)?;
-                file.borrow_mut().nosigpipe = v != 0;
+                file.borrow_mut().extra.nosigpipe = v != 0;
                 Ok(())
             }
             SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE
@@ -1313,7 +1327,7 @@ impl Vfs {
             SO_ERROR => Ok(0),
             SO_NOSIGPIPE => {
                 let file = self.file_of(fd)?;
-                Ok(i32::from(file.borrow().nosigpipe))
+                Ok(i32::from(file.borrow().extra.nosigpipe))
             }
             SO_SNDBUF | SO_RCVBUF => Ok(ipc::SOCKET_CAPACITY as i32),
             SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE => Ok(0),
@@ -1377,14 +1391,15 @@ impl Vfs {
             st_blksize: IO_BLOCK_SIZE as i32,
             ..Default::default()
         };
+        let ofd = self.next_ofd_id();
         let of = OpenFile {
             kind: Kind::Shm { object },
             offset: 0,
             flags: status_flags,
             guest_path: format!("shm:{name}"),
             stat,
-            nosigpipe: false,
             writable: false,
+            extra: locks::OfdState::new(ofd),
         };
         self.fds.insert(
             fd,
@@ -1411,12 +1426,23 @@ impl Vfs {
     /// `ftruncate(fd, length)` for shared-memory objects (host files are on a
     /// read-only tree and report `EROFS`).
     pub fn ftruncate(&mut self, fd: i32, length: i64) -> Result<(), VfsError> {
+        if length < 0 {
+            return Err(err(EINVAL));
+        }
         let file = self.file_of(fd)?;
-        let of = file.borrow();
+        let mut of = file.borrow_mut();
         match &of.kind {
             Kind::Shm { object } => object.borrow_mut().truncate(length),
             Kind::Dir(_) => Err(err(EISDIR)),
-            Kind::File(_) => Err(err(EROFS)),
+            Kind::File(host) => {
+                if !of.writable {
+                    return Err(err(EROFS));
+                }
+                host.set_len(length as u64).map_err(io_err)?;
+                of.stat.st_size = length;
+                of.stat.st_blocks = (length + 511) / 512;
+                Ok(())
+            }
             _ => Err(err(EINVAL)),
         }
     }
@@ -1626,9 +1652,9 @@ impl Vfs {
             & (O_ACCMODE
                 | O_NONBLOCK
                 | O_APPEND
-                | O_SHLOCK
-                | O_EXLOCK
                 | O_ASYNC
+                | O_SYNC
+                | O_DSYNC
                 | O_EVTONLY
                 | O_DIRECTORY);
         let mut fd_flags = 0u32;
@@ -1639,6 +1665,9 @@ impl Vfs {
             fd_flags |= FD_CLOFORK;
         }
         let fd = self.alloc_fd_from(FIRST_FD)?;
+        let ofd_id = self.next_ofd_id();
+        let extra = locks::OfdState::new(ofd_id);
+        self.acquire_open_lock(stat.st_ino, ofd_id, flags)?;
         self.fds.insert(
             fd,
             FdEntry {
@@ -1648,8 +1677,8 @@ impl Vfs {
                     flags: status_flags,
                     guest_path,
                     stat,
-                    nosigpipe: false,
                     writable: is_overlay,
+                    extra,
                 })),
                 fd_flags,
             },
@@ -1658,9 +1687,12 @@ impl Vfs {
     }
 
     /// `close(fd)`: closes a VFS descriptor, freeing its slot (and the open
-    /// file description once its last descriptor is closed).
+    /// file description once its last descriptor is closed).  Closing any
+    /// descriptor for an inode releases the process's POSIX locks on it.
     pub fn close(&mut self, fd: i32) -> Result<(), VfsError> {
-        self.fds.remove(&fd).map(|_| ()).ok_or(err(EBADF))
+        let entry = self.fds.remove(&fd).ok_or(err(EBADF))?;
+        self.release_closed_fd(&entry);
+        Ok(())
     }
 
     /// `dup(fd)`: duplicates to the lowest free descriptor (>= 3); the new
@@ -1683,7 +1715,16 @@ impl Vfs {
         if from == to {
             return Ok(to);
         }
-        self.fds.insert(to, FdEntry { file, fd_flags: 0 });
+        let old = self.fds.insert(
+            to,
+            FdEntry {
+                file,
+                fd_flags: 0,
+            },
+        );
+        if let Some(old) = old {
+            self.release_closed_fd(&old);
+        }
         Ok(to)
     }
 
@@ -2306,9 +2347,10 @@ impl Vfs {
                 Ok(flags as i64)
             }
             F_SETFL => {
-                let set = (arg as i32) & (O_APPEND | O_NONBLOCK | O_ASYNC);
+                let set = (arg as i32) & (O_APPEND | O_NONBLOCK | O_ASYNC | O_SYNC | O_DSYNC);
                 let mut of = file.borrow_mut();
-                of.flags = (of.flags & !(O_APPEND | O_NONBLOCK | O_ASYNC)) | set;
+                of.flags = (of.flags & !(O_APPEND | O_NONBLOCK | O_ASYNC | O_SYNC | O_DSYNC))
+                    | set;
                 Ok(0)
             }
             F_DUPFD | F_DUPFD_CLOEXEC => {
@@ -2327,12 +2369,22 @@ impl Vfs {
             }
             F_SETLK | F_SETLKW | F_SETLKWTIMEOUT | F_OFD_SETLK | F_OFD_SETLKW
             | F_OFD_SETLKWTIMEOUT => Ok(0),
+            F_NOCACHE | F_NOCACHE_EXT | F_RDAHEAD | F_FULLFSYNC | F_BARRIERFSYNC
+            | F_FLUSH_DATA | F_CHKCLEAN | F_NODIRECT | F_SINGLE_WRITER => Ok(0),
             F_SETNOSIGPIPE => {
-                file.borrow_mut().nosigpipe = arg != 0;
+                file.borrow_mut().extra.nosigpipe = arg != 0;
                 Ok(0)
             }
-            F_GETNOSIGPIPE => Ok(i64::from(file.borrow().nosigpipe)),
-            F_NOCACHE | F_RDAHEAD | F_FULLFSYNC | F_SETPROTECTIONCLASS => Ok(0),
+            F_GETNOSIGPIPE => Ok(if file.borrow().extra.nosigpipe { 1 } else { 0 }),
+            F_GETOWN => Ok(file.borrow().extra.owner as i64),
+            F_SETOWN => {
+                file.borrow_mut().extra.owner = arg as i32;
+                Ok(0)
+            }
+            F_SETPROTECTIONCLASS => Ok(0),
+            F_GETDEFAULTPROTLEVEL | F_GETPROTECTIONLEVEL | F_GETPROTECTIONCLASS => {
+                Err(err(ENOTSUP))
+            }
             _ => Err(err(EINVAL)),
         }
     }
@@ -2372,7 +2424,7 @@ impl Vfs {
     }
 
     /// `mkdir`/`mkdirat` in the writable `/tmp` overlay (`EROFS` elsewhere).
-    pub fn mkdir(&mut self, dirfd: i32, path: &str) -> Result<(), VfsError> {
+    pub fn mkdir(&self, dirfd: i32, path: &str) -> Result<(), VfsError> {
         let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
             return Err(err(EROFS));
         };
@@ -2396,7 +2448,7 @@ impl Vfs {
     /// `unlink`/`unlinkat`/`rmdir` in the writable `/tmp` overlay. With
     /// `remove_dir`, removes an empty directory; otherwise removes a file
     /// (directories fail `EPERM` like Darwin's `unlink(2)`).
-    pub fn unlink(&mut self, dirfd: i32, path: &str, remove_dir: bool) -> Result<(), VfsError> {
+    pub fn unlink(&self, dirfd: i32, path: &str, remove_dir: bool) -> Result<(), VfsError> {
         let Some((parent, name)) = self.overlay_parent_and_name(dirfd, path)? else {
             return Err(err(EROFS));
         };
@@ -2424,7 +2476,7 @@ impl Vfs {
     /// writable `/tmp` overlay. Supports basic replacement and
     /// `RENAME_EXCL`; `RENAME_SWAP` and `RENAME_NOFOLLOW_ANY` are rejected.
     pub fn rename(
-        &mut self,
+        &self,
         olddirfd: i32,
         oldpath: &str,
         newdirfd: i32,

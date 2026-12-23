@@ -147,10 +147,6 @@ const R_OK: u32 = 4;
 const W_OK: u32 = 2;
 const X_OK: u32 = 1;
 
-const MNT_RDONLY: u32 = 0x0000_0001;
-const MNT_LOCAL: u32 = 0x0000_1000;
-const MNT_ROOTFS: u32 = 0x0000_4000;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct AttributeSet {
     common: u32,
@@ -717,7 +713,7 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_NAME;
     }
     if vol & ATTR_VOL_MOUNTFLAGS != 0 {
-        p.push4(MNT_RDONLY | MNT_LOCAL | MNT_ROOTFS);
+        p.push4(vabi::ROOT_MOUNT_FLAGS);
         actual.vol |= ATTR_VOL_MOUNTFLAGS;
     }
     if vol & ATTR_VOL_MOUNTEDDEVICE != 0 {
@@ -1101,7 +1097,8 @@ impl Kernel {
         let alist_addr = state.x[1];
         let buf = state.x[2];
         let buffer_size_raw = state.x[3];
-        let options = state.x[4];
+        // XNU's getattrlistbulk always enables extended common attributes.
+        let options = state.x[4] | FSOPT_ATTR_CMN_EXTENDED;
         let al = match self.read_guest_attrlist(alist_addr) {
             Ok(al) => al,
             Err(e) => {

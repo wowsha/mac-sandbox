@@ -27,16 +27,21 @@ pub mod attrlist;
 pub mod bsd;
 pub mod codesign;
 pub mod ext_abi;
+pub mod fcntl;
 pub mod fs;
+pub mod fsmeta;
+pub mod fsutil;
 pub mod ipc;
 pub mod mach;
 pub mod policy;
 pub mod proc;
 pub mod signal;
+pub mod statfs;
 pub mod sysctl;
 pub mod thread;
 pub mod time;
 pub mod vm;
+pub mod xattr;
 
 use macsandbox_arch::GuestState;
 

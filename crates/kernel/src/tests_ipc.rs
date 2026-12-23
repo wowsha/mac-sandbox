@@ -841,12 +841,12 @@ fn shm_open_ftruncate_mmap_and_unlink() {
     let (_, state) = call_bsd(&mut kernel, SYS_SHM_UNLINK, &[0x10]);
     assert_err(&state, EFAULT);
 
-    // ftruncate on a read-only host file -> EROFS (and on console -> EINVAL).
+    // ftruncate on an O_RDONLY descriptor -> EINVAL (and on console -> EINVAL).
     let path = put_cstr(&mut kernel, b"/small.txt");
     let (_, state) = call_bsd(&mut kernel, SYS_OPEN, &[path, vabi::O_RDONLY as u64, 0]);
     assert_ok(&state, 5);
     let (_, state) = call_bsd(&mut kernel, SYS_FTRUNCATE, &[5, 1]);
-    assert_err(&state, EROFS);
+    assert_err(&state, EINVAL);
     let (_, state) = call_bsd(&mut kernel, SYS_FTRUNCATE, &[0, 1]);
     assert_err(&state, EINVAL);
     let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[fd2]);
