@@ -1,16 +1,38 @@
 //! Guest address-space bookkeeping and host mappings.
 //!
-//! M1 maps guest virtual addresses one-to-one into the sandbox process, so a
-//! guest pointer is also a host pointer. Every guest access made by the kernel
-//! layer is validated against the recorded regions first.
+//! Guest virtual addresses are mapped one-to-one into the sandbox process, so
+//! a guest pointer is also a host pointer. Every access is gated by a
+//! sandbox-owned page table (4 KiB host-page granule) that records read,
+//! write and execute permissions only for pages allocated by [`GuestMemory`].
+//! Host memory that was not mapped through `GuestMemory` is never in the page
+//! table and is never touched by guest memory operations.
 
+use std::ffi::c_void;
 use std::fmt;
 
-/// A mapped range of guest memory.
+/// Permission bit: guest page may be read.
+pub const PAGE_READ: u8 = 1;
+/// Permission bit: guest page may be written.
+pub const PAGE_WRITE: u8 = 2;
+/// Permission bit: guest page may be fetched as code.
+pub const PAGE_EXEC: u8 = 4;
+
+/// Copy/access direction used by [`GuestMemory::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Region {
-    start: u64,
-    len: u64,
+pub enum Access {
+    Read,
+    Write,
+    Exec,
+}
+
+impl Access {
+    const fn bits(self) -> u8 {
+        match self {
+            Access::Read => PAGE_READ,
+            Access::Write => PAGE_WRITE,
+            Access::Exec => PAGE_EXEC,
+        }
+    }
 }
 
 /// Why a memory operation failed.
@@ -64,9 +86,48 @@ impl fmt::Display for MemoryError {
 
 impl std::error::Error for MemoryError {}
 
-/// Tracks mapped guest memory regions.
+/// One host-page-granular range of mapped guest pages with uniform
+/// permissions. Runs are sorted, non-overlapping, and never adjacent with the
+/// same permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRun {
+    start: u64,
+    end: u64,
+    perms: u8,
+}
+
+/// A host allocation owned by [`GuestMemory`].
+///
+/// Host allocations are tracked separately from guest page permissions so
+/// host release/protect operations are only ever applied to spans this object
+/// created. Windows `VirtualFree(MEM_RELEASE)` requires releasing the whole
+/// reservation, so partial guest unmaps keep the allocation until its last
+/// mapped page is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostAlloc {
+    start: u64,
+    len: u64,
+    /// Sealed allocations (the pre-mapped shared cache) cannot be unmapped
+    /// or shrunk by guest `munmap`/`vm_deallocate`; the shared cache is a
+    /// system mapping in real macOS, and dyld's old-dyld unmap loop walks a
+    /// header that overlaps it.
+    sealed: bool,
+}
+
+impl HostAlloc {
+    fn end(self) -> u64 {
+        self.start + self.len
+    }
+}
+
+/// Tracks mapped guest memory pages and their permissions.
 pub struct GuestMemory {
-    regions: Vec<Region>,
+    runs: Vec<PageRun>,
+    allocs: Vec<HostAlloc>,
+    /// Incremented whenever the guest page table changes (map/unmap/protect).
+    /// The runtime compares this after syscalls to invalidate translated code
+    /// when execute permissions or mappings change.
+    generation: u64,
 }
 
 impl Default for GuestMemory {
@@ -78,13 +139,21 @@ impl Default for GuestMemory {
 impl GuestMemory {
     pub fn new() -> Self {
         Self {
-            regions: Vec::new(),
+            runs: Vec::new(),
+            allocs: Vec::new(),
+            generation: 0,
         }
+    }
+
+    /// Monotonic counter bumped on every guest page-table change.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Maps `size` bytes at exactly `addr` and copies `data` into the start.
     ///
-    /// `writable` selects read-write or read-only host protection.
+    /// `writable` selects read-write or read-only host protection and guest
+    /// page permissions.
     pub fn map_fixed(
         &mut self,
         addr: u64,
@@ -98,35 +167,51 @@ impl GuestMemory {
                 size: data.len(),
             });
         };
-        if size == 0 || data.len() > size {
+        if size == 0 || data.len() > size || !is_page_aligned(addr) {
             return Err(MemoryError::InvalidRange {
                 addr,
                 size: data.len(),
             });
         }
-        if self.overlaps(addr, size as u64) {
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if self.overlaps_runs(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        let ptr = platform::map_fixed(addr, size)?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        let overlapping: Vec<HostAlloc> = self
+            .allocs
+            .iter()
+            .copied()
+            .filter(|a| a.start < end && a.end() > addr)
+            .collect();
+        if overlapping.is_empty() {
+            return self.map_fresh(addr, end, data, writable);
         }
-        if !writable {
-            let _ = platform::protect(addr, size, 1);
+        if overlapping.len() == 1 {
+            let alloc = overlapping[0];
+            if alloc.start <= addr && end <= alloc.end() {
+                // Reuse a hole inside an allocation we already own (created
+                // by a partial unmap). Never touches unowned host memory.
+                return self.map_into_alloc(alloc, addr, end, data, writable);
+            }
         }
-        self.regions.push(Region {
-            start: addr,
-            len: size as u64,
-        });
-        Ok(())
+        Err(MemoryError::FixedMappingUnavailable {
+            addr,
+            size,
+            detail: "range overlaps an existing guest allocation".to_string(),
+        })
     }
 
-    /// Maps `size` bytes at exactly `addr`, first unmapping any recorded
-    /// regions fully covered by the new range.
+    /// Maps `size` bytes at exactly `addr`, replacing any guest mapping fully
+    /// covered by the new range.
     ///
-    /// Used by `mmap(MAP_FIXED)` and `vm_allocate(VM_FLAGS_OVERWRITE)` to
-    /// replace an existing mapping. Partially overlapping regions are rejected
-    /// because `GuestMemory` only tracks whole-region unmaps.
+    /// Used by `mmap(MAP_FIXED)` and `vm_allocate(VM_FLAGS_OVERWRITE)`. A
+    /// replacement range inside one existing guest allocation reuses that
+    /// allocation (zeroing the subrange and applying the requested
+    /// permissions); a fresh range gets a new host allocation at `addr` via a
+    /// non-clobbering platform mapping. Ranges partially overlapping an
+    /// existing allocation are rejected.
     pub fn map_fixed_replace(
         &mut self,
         addr: u64,
@@ -140,7 +225,7 @@ impl GuestMemory {
                 size: data.len(),
             });
         };
-        if size == 0 || data.len() > size {
+        if size == 0 || data.len() > size || !is_page_aligned(addr) {
             return Err(MemoryError::InvalidRange {
                 addr,
                 size: data.len(),
@@ -149,53 +234,90 @@ impl GuestMemory {
         let Some(end) = addr.checked_add(size as u64) else {
             return Err(MemoryError::InvalidRange { addr, size });
         };
-        // Overwriting a strict subrange of an existing mapping (e.g. malloc
-        // replacing the interior of a guard-page reservation) can be done in
-        // place: zero the bytes and make the subrange writable again. Keeping
-        // the outer host allocation avoids unmap/remap at host granularity.
-        if self
-            .regions
-            .iter()
-            .any(|r| addr >= r.start && end <= r.start + r.len)
-        {
-            platform::protect(addr, size, 3).map_err(|_| MemoryError::ProtectFailed {
-                addr,
-                size,
-                detail: "failed to restore write access for overwritten subrange".to_string(),
-            })?;
-            let Some(dst) = self.read_bytes_mut(addr, size) else {
-                return Err(MemoryError::InvalidRange { addr, size });
-            };
-            dst.fill(0);
-            return Ok(());
-        }
-        for r in &self.regions {
-            let r_end = r.start + r.len;
-            if addr < r_end && r.start < end && !(addr <= r.start && r_end <= end) {
-                return Err(MemoryError::FixedMappingUnavailable {
-                    addr,
-                    size,
-                    detail: format!(
-                        "range partially overlaps existing mapping {:#x}+{:#x}",
-                        r.start, r.len
-                    ),
-                });
-            }
-        }
-        let covered: Vec<Region> = self
-            .regions
+        let overlapping: Vec<HostAlloc> = self
+            .allocs
             .iter()
             .copied()
-            .filter(|r| {
-                let r_end = r.start + r.len;
-                addr <= r.start && r_end <= end
-            })
+            .filter(|a| a.start < end && a.end() > addr)
             .collect();
-        for r in covered {
-            self.regions.retain(|x| *x != r);
-            platform::unmap(r.start, r.len as usize);
+        match overlapping.as_slice() {
+            [] => self.map_fresh(addr, end, data, writable),
+            [alloc] if alloc.start <= addr && end <= alloc.end() => {
+                self.map_into_alloc(*alloc, addr, end, data, writable)
+            }
+            _ => Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "range partially overlaps or spans existing guest allocations".to_string(),
+            }),
         }
-        self.map_fixed(addr, size, data, writable)
+    }
+
+    fn map_fresh(
+        &mut self,
+        addr: u64,
+        end: u64,
+        data: &[u8],
+        writable: bool,
+    ) -> Result<(), MemoryError> {
+        let size = (end - addr) as usize;
+        let ptr = platform::map_fixed(addr, size)?;
+        if !data.is_empty() {
+            // SAFETY: `platform::map_fixed` returned a fresh writable
+            // allocation covering [addr, end).
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            }
+        }
+        let final_perms = if writable {
+            PAGE_READ | PAGE_WRITE
+        } else {
+            PAGE_READ
+        };
+        if !writable && let Err(err) = platform::protect(addr, size, final_perms as u32) {
+            platform::unmap(addr, size);
+            return Err(err);
+        }
+        self.insert_alloc(HostAlloc {
+            start: addr,
+            len: end - addr,
+            sealed: false,
+        });
+        self.set_runs(addr, end, final_perms);
+        Ok(())
+    }
+
+    fn map_into_alloc(
+        &mut self,
+        alloc: HostAlloc,
+        addr: u64,
+        end: u64,
+        data: &[u8],
+        writable: bool,
+    ) -> Result<(), MemoryError> {
+        let size = (end - addr) as usize;
+        debug_assert!(alloc.start <= addr && end <= alloc.end());
+        // Make the range host-writable (committing reserved Windows pages if
+        // needed) before zeroing and copying data through our own allocation.
+        platform::protect(addr, size, (PAGE_READ | PAGE_WRITE) as u32)?;
+        // SAFETY: [addr, end) lies inside a host allocation owned by this
+        // GuestMemory and has just been made host-writable.
+        unsafe {
+            std::ptr::write_bytes(addr as *mut u8, 0, size);
+            if !data.is_empty() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), addr as *mut u8, data.len());
+            }
+        }
+        let final_perms = if writable {
+            PAGE_READ | PAGE_WRITE
+        } else {
+            PAGE_READ
+        };
+        if !writable {
+            platform::protect(addr, size, final_perms as u32)?;
+        }
+        self.set_runs(addr, end, final_perms);
+        Ok(())
     }
 
     /// Reserves `size` bytes at exactly `addr` without committing backing
@@ -209,17 +331,22 @@ impl GuestMemory {
         let Some(size) = page_align(size) else {
             return Err(MemoryError::InvalidRange { addr, size });
         };
-        if size == 0 {
+        if size == 0 || !is_page_aligned(addr) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        if self.overlaps(addr, size as u64) {
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if self.overlaps_allocs(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
         platform::reserve(addr, size)?;
-        self.regions.push(Region {
+        self.insert_alloc(HostAlloc {
             start: addr,
             len: size as u64,
+            sealed: false,
         });
+        self.set_runs(addr, end, 0);
         Ok(())
     }
 
@@ -234,96 +361,375 @@ impl GuestMemory {
         if size == 0 {
             return Err(MemoryError::InvalidRange { addr: hint, size });
         }
-        let (addr, _ptr) = platform::map_anon(size, hint, &self.regions)?;
-        self.regions.push(Region {
+        let (addr, _ptr) = platform::map_anon(size, hint, &self.allocs)?;
+        let Some(end) = addr.checked_add(size as u64) else {
+            platform::unmap(addr, size);
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        self.insert_alloc(HostAlloc {
             start: addr,
             len: size as u64,
+            sealed: false,
         });
+        self.set_runs(addr, end, PAGE_READ | PAGE_WRITE);
         Ok(addr)
     }
 
-    /// Removes a mapping whose recorded region starts at `addr`.
+    /// Removes mapped guest pages in `[addr, addr + size)`.
     ///
-    /// `size` may cover the whole region or exceed it, but partial unmaps of a
-    /// region are not supported yet (the host allocation is released whole).
+    /// `addr` and `size` must be host-page (4 KiB) aligned. Partial unmaps are
+    /// supported at page granularity; the backing host allocation is released
+    /// when its last mapped page is gone. Returns `InvalidRange` if the range
+    /// contains no mapped guest pages.
     pub fn unmap(&mut self, addr: u64, size: usize) -> Result<(), MemoryError> {
-        let Some(index) = self.regions.iter().position(|r| r.start == addr) else {
-            return Err(MemoryError::InvalidRange { addr, size });
-        };
-        if size == 0 || (size as u64) < self.regions[index].len {
+        if size == 0 || !is_page_aligned(addr) || !size.is_multiple_of(PAGE_SIZE) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        let region = self.regions.remove(index);
-        platform::unmap(region.start, region.len as usize);
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if self.overlaps_sealed(addr, end) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        if !self.overlaps_runs(addr, end) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        self.remove_runs(addr, end);
+
+        let mut index = 0;
+        while index < self.allocs.len() {
+            let alloc = self.allocs[index];
+            let used = self
+                .runs
+                .iter()
+                .any(|r| r.start < alloc.end() && r.end > alloc.start);
+            if !used {
+                self.allocs.remove(index);
+                platform::unmap(alloc.start, alloc.len as usize);
+            } else {
+                let inter_start = addr.max(alloc.start);
+                let inter_end = end.min(alloc.end());
+                if inter_start < inter_end {
+                    // Make the removed pages inaccessible at the host level as
+                    // well, but only inside an allocation we own.
+                    let len = (inter_end - inter_start) as usize;
+                    let _ = platform::protect(inter_start, len, 0);
+                }
+                index += 1;
+            }
+        }
         Ok(())
     }
 
-    /// Changes host protection for `[addr, addr + size)`.
+    /// Changes permissions for `[addr, addr + size)`.
     ///
-    /// The range must be page-aligned and lie inside one recorded region; it
-    /// may be a subrange of that region (for example making one `__DATA_CONST`
-    /// page read-only). `prot` uses Darwin VM_PROT bits: read=1, write=2,
-    /// execute=4.
+    /// The range must be page-aligned, lie completely inside currently mapped
+    /// guest pages, and never extends to unowned host memory. `prot` uses
+    /// Darwin VM_PROT bits: read=1, write=2, execute=4.
     pub fn protect(&mut self, addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
-        if size == 0 {
+        if size == 0
+            || !is_page_aligned(addr)
+            || !size.is_multiple_of(PAGE_SIZE)
+            || prot & !(PAGE_READ | PAGE_WRITE | PAGE_EXEC) as u32 != 0
+        {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        let end = addr
-            .checked_add(size as u64)
-            .ok_or(MemoryError::InvalidRange { addr, size })?;
-        let inside = self
-            .regions
-            .iter()
-            .any(|r| addr >= r.start && end <= r.start + r.len);
-        if !inside {
+        let Some(end) = addr.checked_add(size as u64) else {
             return Err(MemoryError::InvalidRange { addr, size });
-        }
-        platform::protect(addr, size, prot)
-    }
-
-    fn overlaps(&self, addr: u64, len: u64) -> bool {
-        let Some(end) = addr.checked_add(len) else {
-            return true;
         };
-        self.regions.iter().any(|r| {
-            let r_end = r.start + r.len;
-            addr < r_end && r.start < end
-        })
+        if !self.range_mapped(addr, end) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        platform::protect(addr, size, prot)?;
+        self.set_runs(addr, end, prot as u8);
+        Ok(())
     }
 
-    fn region_index(&self, addr: u64, len: usize) -> Option<usize> {
-        if len == 0 {
+    // -- page-table helpers ------------------------------------------------
+
+    fn insert_alloc(&mut self, alloc: HostAlloc) {
+        let index = self.allocs.partition_point(|a| a.start < alloc.start);
+        self.allocs.insert(index, alloc);
+    }
+
+    fn overlaps_runs(&self, start: u64, end: u64) -> bool {
+        self.runs.iter().any(|r| r.start < end && r.end > start)
+    }
+
+    fn overlaps_allocs(&self, start: u64, end: u64) -> bool {
+        self.allocs.iter().any(|a| a.start < end && a.end() > start)
+    }
+
+    fn overlaps_sealed(&self, start: u64, end: u64) -> bool {
+        self.allocs
+            .iter()
+            .any(|a| a.sealed && a.start < end && a.end() > start)
+    }
+
+    /// Marks an already-mapped range as sealed against guest unmap. Used for
+    /// the pre-mapped shared cache region.
+    pub fn seal_mapping(&mut self, addr: u64, size: usize) -> Result<(), MemoryError> {
+        if size == 0 || !is_page_aligned(addr) || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        let Some(end) = addr.checked_add(size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        let mut found = false;
+        for alloc in &mut self.allocs {
+            if alloc.start <= addr && end <= alloc.end() {
+                alloc.sealed = true;
+                found = true;
+                break;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(MemoryError::InvalidRange { addr, size })
+        }
+    }
+
+    fn run_index_containing(&self, page: u64) -> Option<usize> {
+        let index = self.runs.partition_point(|r| r.start <= page);
+        if index == 0 {
             return None;
         }
-        let end = addr.checked_add(len as u64)?;
-        self.regions
-            .iter()
-            .position(|r| addr >= r.start && end <= r.start + r.len)
+        let run = self.runs[index - 1];
+        if page < run.end {
+            Some(index - 1)
+        } else {
+            None
+        }
     }
 
-    /// Returns a read-only view of guest memory, or `None` if any byte is unmapped.
+    fn alloc_index_containing(&self, addr: u64) -> Option<usize> {
+        let index = self.allocs.partition_point(|a| a.start <= addr);
+        if index == 0 {
+            return None;
+        }
+        let alloc = self.allocs[index - 1];
+        if addr < alloc.end() {
+            Some(index - 1)
+        } else {
+            None
+        }
+    }
+
+    /// True when every page in `[start, end)` is present in the page table
+    /// (regardless of permission bits).
+    fn range_mapped(&self, start: u64, end: u64) -> bool {
+        let mut page = start;
+        while page < end {
+            let Some(index) = self.run_index_containing(page) else {
+                return false;
+            };
+            let run = self.runs[index];
+            if run.end >= end {
+                return true;
+            }
+            page = run.end;
+        }
+        true
+    }
+
+    fn set_runs(&mut self, start: u64, end: u64, perms: u8) {
+        let mut updated: Vec<PageRun> = Vec::with_capacity(self.runs.len() + 2);
+        for run in self.runs.drain(..) {
+            if run.end <= start || run.start >= end {
+                updated.push(run);
+                continue;
+            }
+            if run.start < start {
+                updated.push(PageRun {
+                    start: run.start,
+                    end: start,
+                    perms: run.perms,
+                });
+            }
+            if run.end > end {
+                updated.push(PageRun {
+                    start: end,
+                    end: run.end,
+                    perms: run.perms,
+                });
+            }
+        }
+        updated.push(PageRun { start, end, perms });
+        updated.sort_by_key(|r| r.start);
+        let mut coalesced: Vec<PageRun> = Vec::with_capacity(updated.len());
+        for run in updated {
+            if let Some(last) = coalesced.last_mut()
+                && last.end == run.start
+                && last.perms == run.perms
+            {
+                last.end = run.end;
+                continue;
+            }
+            coalesced.push(run);
+        }
+        self.runs = coalesced;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn remove_runs(&mut self, start: u64, end: u64) {
+        let mut updated: Vec<PageRun> = Vec::with_capacity(self.runs.len());
+        for run in self.runs.drain(..) {
+            if run.end <= start || run.start >= end {
+                updated.push(run);
+                continue;
+            }
+            if run.start < start {
+                updated.push(PageRun {
+                    start: run.start,
+                    end: start,
+                    perms: run.perms,
+                });
+            }
+            if run.end > end {
+                updated.push(PageRun {
+                    start: end,
+                    end: run.end,
+                    perms: run.perms,
+                });
+            }
+        }
+        self.runs = updated;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    // -- access validation -------------------------------------------------
+
+    /// Validates that every byte in `[addr, addr + len)` is mapped with all
+    /// permission bits in `bits` (a mask of `PAGE_READ`/`PAGE_WRITE`/
+    /// `PAGE_EXEC`). Empty ranges succeed; overflow and zero/unknown masks
+    /// fail closed.
+    pub fn validate_bits(&self, addr: u64, len: u64, bits: u8) -> bool {
+        if bits == 0 || bits & !(PAGE_READ | PAGE_WRITE | PAGE_EXEC) != 0 {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = addr.checked_add(len) else {
+            return false;
+        };
+        let last_page = (end - 1) & !(PAGE_SIZE as u64 - 1);
+        let mut page = addr & !(PAGE_SIZE as u64 - 1);
+        loop {
+            let Some(index) = self.run_index_containing(page) else {
+                return false;
+            };
+            let run = self.runs[index];
+            if run.perms & bits != bits {
+                return false;
+            }
+            if run.end > last_page {
+                return true;
+            }
+            page = run.end;
+            if page == 0 {
+                return true;
+            }
+        }
+    }
+
+    /// Validates an access of `Access` kind over `[addr, addr + len)`.
+    pub fn validate(&self, addr: u64, len: u64, access: Access) -> bool {
+        self.validate_bits(addr, len, access.bits())
+    }
+
+    /// True if `[addr, addr + len)` is mapped readable.
+    pub fn check_read(&self, addr: u64, len: u64) -> bool {
+        self.validate_bits(addr, len, PAGE_READ)
+    }
+
+    /// True if `[addr, addr + len)` is mapped writable.
+    pub fn check_write(&self, addr: u64, len: u64) -> bool {
+        self.validate_bits(addr, len, PAGE_WRITE)
+    }
+
+    /// True if `[addr, addr + len)` is mapped executable.
+    pub fn check_exec(&self, addr: u64, len: u64) -> bool {
+        self.validate_bits(addr, len, PAGE_EXEC)
+    }
+
+    /// Returns `(start, len)` of the page-table run containing `addr`.
+    pub fn region_containing(&self, addr: u64) -> Option<(u64, u64)> {
+        let index = self.run_index_containing(addr)?;
+        let run = self.runs[index];
+        Some((run.start, run.end - run.start))
+    }
+
+    /// Returns `(start, len)` of the contiguous readable run containing
+    /// `addr`, if any. Used for bounded C-string copyin.
+    pub fn readable_region_containing(&self, addr: u64) -> Option<(u64, u64)> {
+        let index = self.run_index_containing(addr)?;
+        let run = self.runs[index];
+        if run.perms & PAGE_READ == 0 {
+            return None;
+        }
+        Some((run.start, run.end - run.start))
+    }
+
+    /// Total bytes currently mapped (present in the page table).
+    pub fn total_mapped_bytes(&self) -> u64 {
+        self.runs.iter().map(|r| r.end - r.start).sum()
+    }
+
+    /// True if `[addr, addr + len)` is mapped readable.
+    pub fn is_mapped(&self, addr: u64, len: usize) -> bool {
+        self.check_read(addr, len as u64)
+    }
+
+    /// Returns a read-only view of guest memory, or `None` unless the whole
+    /// range is mapped readable.
     pub fn read_bytes(&self, addr: u64, len: usize) -> Option<&[u8]> {
-        let index = self.region_index(addr, len)?;
-        let _ = index;
-        // SAFETY: `region_index` proved the whole range lies in a live mapping.
+        if len == 0 {
+            return Some(&[]);
+        }
+        if !self.check_read(addr, len as u64) {
+            return None;
+        }
+        // SAFETY: the page table proved the whole range lies in live,
+        // readable guest mappings backed by owned host memory.
         Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len) })
     }
 
-    /// Returns a mutable view of guest memory, or `None` if any byte is unmapped.
+    /// Returns a mutable view of guest memory, or `None` unless the whole
+    /// range is mapped writable.
     pub fn read_bytes_mut(&mut self, addr: u64, len: usize) -> Option<&mut [u8]> {
-        let index = self.region_index(addr, len)?;
-        let _ = index;
-        // SAFETY: `region_index` proved the whole range lies in a live mapping.
+        if len == 0 {
+            return Some(unsafe {
+                std::slice::from_raw_parts_mut(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
+            });
+        }
+        if !self.check_write(addr, len as u64) {
+            return None;
+        }
+        // SAFETY: the page table proved the whole range lies in live,
+        // writable guest mappings backed by owned host memory.
         Some(unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) })
     }
 
-    /// Reads a little-endian instruction word from guest memory.
+    /// Reads a little-endian instruction word from executable guest memory.
+    pub fn read_code_u32(&self, addr: u64) -> Option<u32> {
+        if !self.check_exec(addr, 4) {
+            return None;
+        }
+        // SAFETY: executable guest pages are host-readable too, and the page
+        // table proved all four bytes are mapped executable.
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, 4) };
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// Reads a little-endian instruction word from readable guest memory.
     pub fn read_u32(&self, addr: u64) -> Option<u32> {
         let bytes = self.read_bytes(addr, 4)?;
         Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    /// Reads a little-endian 64-bit word from guest memory.
+    /// Reads a little-endian 64-bit word from readable guest memory.
     pub fn read_u64(&self, addr: u64) -> Option<u64> {
         let bytes = self.read_bytes(addr, 8)?;
         Some(u64::from_le_bytes([
@@ -331,7 +737,8 @@ impl GuestMemory {
         ]))
     }
 
-    /// Copies `data` into guest memory. Returns false if the range is unmapped.
+    /// Copies `data` into writable guest memory. Returns false if the range
+    /// is not fully mapped writable.
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) -> bool {
         if data.is_empty() {
             return true;
@@ -345,47 +752,64 @@ impl GuestMemory {
         }
     }
 
-    /// Writes a little-endian 32-bit word to guest memory.
+    /// Writes a little-endian 32-bit word to writable guest memory.
     pub fn write_u32(&mut self, addr: u64, value: u32) -> bool {
         self.write_bytes(addr, &value.to_le_bytes())
     }
 
-    /// Writes a little-endian 64-bit word to guest memory.
+    /// Writes a little-endian 64-bit word to writable guest memory.
     pub fn write_u64(&mut self, addr: u64, value: u64) -> bool {
         self.write_bytes(addr, &value.to_le_bytes())
     }
 
-    /// Returns `(start, len)` of the recorded region containing `addr`.
-    pub fn region_containing(&self, addr: u64) -> Option<(u64, u64)> {
-        self.regions
-            .iter()
-            .find(|r| addr >= r.start && addr < r.start + r.len)
-            .map(|r| (r.start, r.len))
-    }
-
-    /// Total bytes currently mapped in the guest address space.
-    pub fn total_mapped_bytes(&self) -> u64 {
-        self.regions.iter().map(|r| r.len).sum()
-    }
-
-    /// True if `[addr, addr + len)` is fully mapped.
-    pub fn is_mapped(&self, addr: u64, len: usize) -> bool {
-        self.region_index(addr, len).is_some()
+    /// True if `addr` lies inside an allocation owned by this `GuestMemory`.
+    pub fn owns_address(&self, addr: u64) -> bool {
+        self.alloc_index_containing(addr).is_some()
     }
 }
 
 impl Drop for GuestMemory {
     fn drop(&mut self) {
-        for region in self.regions.drain(..) {
-            platform::unmap(region.start, region.len as usize);
+        for alloc in self.allocs.drain(..) {
+            platform::unmap(alloc.start, alloc.len as usize);
         }
     }
 }
 
+/// C-ABI validator installed into the JIT (`crates/arch`). `context` must
+/// point at a live [`GuestMemory`]. `access` is a bitmask using
+/// [`PAGE_READ`]/[`PAGE_WRITE`]/[`PAGE_EXEC`]. Returns 1 if allowed, 0 on any
+/// fault, null context, or invalid mask.
+///
+/// # Safety
+/// `context` must be null or point to a live, initialized [`GuestMemory`] that
+/// stays alive for the duration of the call.
+pub unsafe extern "C" fn validate_guest_memory(
+    context: *mut c_void,
+    addr: u64,
+    size: u64,
+    access: u8,
+) -> u8 {
+    if context.is_null() {
+        return 0;
+    }
+    // SAFETY: the runtime installs a pointer to its live GuestMemory for the
+    // duration of one executor run; the page table is immutable during that
+    // run (memory permissions only change in syscalls between runs).
+    let memory = unsafe { &*(context as *const GuestMemory) };
+    u8::from(memory.validate_bits(addr, size, access))
+}
+
+/// Size of a host/guest page-table granule.
+const PAGE_SIZE: usize = 4096;
+
+fn is_page_aligned(addr: u64) -> bool {
+    addr & (PAGE_SIZE as u64 - 1) == 0
+}
+
 /// Rounds `n` up to a host page. Returns `None` on overflow.
 fn page_align(n: usize) -> Option<usize> {
-    const PAGE: usize = 4096;
-    n.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+    n.checked_add(PAGE_SIZE - 1).map(|v| v & !(PAGE_SIZE - 1))
 }
 
 #[cfg(windows)]
@@ -417,6 +841,23 @@ mod platform {
             old_protect: *mut u32,
         ) -> i32;
         fn VirtualFree(lp_address: *mut c_void, size: usize, free_type: u32) -> i32;
+    }
+
+    fn host_page_prot(prot: u32) -> u32 {
+        if prot & 7 == 0 {
+            return PAGE_NOACCESS;
+        }
+        // Host x86 has no execute-only or write-only pages, and the JIT shim
+        // reads guest code/data with memcpy after validation, so any granted
+        // guest permission needs host read access.
+        let write = prot & 2 != 0;
+        let exec = prot & 4 != 0;
+        match (write, exec) {
+            (true, true) => PAGE_EXECUTE_READWRITE,
+            (true, false) => PAGE_READWRITE,
+            (false, true) => PAGE_EXECUTE_READ,
+            (false, false) => PAGE_READONLY,
+        }
     }
 
     pub(super) fn map_fixed(addr: u64, size: usize) -> Result<*mut u8, MemoryError> {
@@ -453,7 +894,7 @@ mod platform {
     pub(super) fn map_anon(
         size: usize,
         hint: u64,
-        regions: &[Region],
+        allocs: &[HostAlloc],
     ) -> Result<(u64, *mut u8), MemoryError> {
         let attempt = |at: u64| -> *mut c_void {
             unsafe {
@@ -469,10 +910,9 @@ mod platform {
             let wanted = hint & !0xFFFF; // allocation granularity
             let wanted_end = wanted.checked_add(size as u64);
             let overlaps = match wanted_end {
-                Some(wanted_end) => regions.iter().any(|r| {
-                    let r_end = r.start.saturating_add(r.len);
-                    wanted < r_end && r.start < wanted_end
-                }),
+                Some(wanted_end) => allocs
+                    .iter()
+                    .any(|a| wanted < a.end() && a.start < wanted_end),
                 None => true,
             };
             if !overlaps {
@@ -499,10 +939,10 @@ mod platform {
                 });
             }
             let mut bumped = at;
-            for r in regions {
-                let r_end = r.start.saturating_add(r.len);
-                if at < r_end && r.start < end {
-                    let aligned = (r_end + 0xFFFF) & !0xFFFF;
+            for a in allocs {
+                let a_end = a.end();
+                if at < a_end && a.start < end {
+                    let aligned = (a_end + 0xFFFF) & !0xFFFF;
                     if aligned > bumped {
                         bumped = aligned;
                     }
@@ -544,41 +984,44 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
-        let page_prot = match (prot & 1 != 0, prot & 2 != 0, prot & 4 != 0) {
-            (false, _, _) => PAGE_NOACCESS,
-            (true, true, true) => PAGE_EXECUTE_READWRITE,
-            (true, false, true) => PAGE_EXECUTE_READ,
-            (true, true, false) => PAGE_READWRITE,
-            (true, false, false) => PAGE_READONLY,
-        };
+    fn virtual_protect(addr: u64, size: usize, page_prot: u32) -> bool {
         let mut old = 0u32;
-        let ok = unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) };
-        if ok != 0 {
+        unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) != 0 }
+    }
+
+    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
+        let page_prot = host_page_prot(prot);
+        if virtual_protect(addr, size, page_prot) {
             return Ok(());
         }
         // A page inside a reservation created with MEM_RESERVE only (for
         // example libsystem_malloc's PROT_NONE pointer-range arena) is not
-        // committed yet. Commit it on first access, then apply the requested
-        // protection. Leaving it PAGE_NOACCESS needs no commit.
-        if prot & 1 == 0 {
+        // committed yet. Leaving it inaccessible needs no commit.
+        if prot & 7 == 0 {
             return Ok(());
         }
+        // Try committing the whole range first (fast path for a fully
+        // reserved range), then fall back to page-by-page for mixed ranges.
         let p = unsafe { VirtualAlloc(addr as *mut c_void, size, MEM_COMMIT, PAGE_READWRITE) };
-        if p.is_null() {
-            return Err(MemoryError::ProtectFailed {
-                addr,
-                size,
-                detail: std::io::Error::last_os_error().to_string(),
-            });
+        if !p.is_null() && virtual_protect(addr, size, page_prot) {
+            return Ok(());
         }
-        let ok = unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) };
-        if ok == 0 {
-            return Err(MemoryError::ProtectFailed {
-                addr,
-                size,
-                detail: std::io::Error::last_os_error().to_string(),
-            });
+        let mut offset = 0usize;
+        while offset < size {
+            let page = addr.wrapping_add(offset as u64);
+            if !virtual_protect(page, PAGE_SIZE, page_prot) {
+                let p = unsafe {
+                    VirtualAlloc(page as *mut c_void, PAGE_SIZE, MEM_COMMIT, PAGE_READWRITE)
+                };
+                if p.is_null() || !virtual_protect(page, PAGE_SIZE, page_prot) {
+                    return Err(MemoryError::ProtectFailed {
+                        addr,
+                        size,
+                        detail: std::io::Error::last_os_error().to_string(),
+                    });
+                }
+            }
+            offset += PAGE_SIZE;
         }
         Ok(())
     }
@@ -594,7 +1037,6 @@ mod platform {
     const PROT_WRITE: i32 = 2;
     const PROT_EXEC: i32 = 4;
     const MAP_PRIVATE: i32 = 0x02;
-    const MAP_FIXED: i32 = 0x10;
     const MAP_ANONYMOUS: i32 = 0x20;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
@@ -612,18 +1054,21 @@ mod platform {
     }
 
     pub(super) fn map_fixed(addr: u64, size: usize) -> Result<*mut u8, MemoryError> {
+        // Deliberately no MAP_FIXED: a hint that lands on existing host memory
+        // makes mmap choose another address (which we immediately unmap and
+        // report as failure) instead of silently replacing host mappings.
         let p = unsafe {
             mmap(
                 addr as *mut c_void,
                 size,
                 PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
                 0,
             )
         };
         if p == MAP_FAILED || p as u64 != addr {
-            if p != MAP_FAILED {
+            if p != MAP_FAILED && p as u64 != addr {
                 unsafe {
                     munmap(p, size);
                 }
@@ -643,13 +1088,13 @@ mod platform {
                 addr as *mut c_void,
                 size,
                 PROT_NONE,
-                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                MAP_PRIVATE | MAP_ANONYMOUS,
                 -1,
                 0,
             )
         };
         if p == MAP_FAILED || p as u64 != addr {
-            if p != MAP_FAILED {
+            if p != MAP_FAILED && p as u64 != addr {
                 unsafe {
                     munmap(p, size);
                 }
@@ -666,7 +1111,7 @@ mod platform {
     pub(super) fn map_anon(
         size: usize,
         hint: u64,
-        _regions: &[Region],
+        _allocs: &[HostAlloc],
     ) -> Result<(u64, *mut u8), MemoryError> {
         // Guest arm64 binaries expect 16 KiB aligned allocations, while the
         // host page is 4 KiB. Over-map by one guest page, align the base up to
@@ -717,14 +1162,19 @@ mod platform {
 
     pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
         let mut p = PROT_NONE;
-        if prot & 1 != 0 {
+        if prot & 7 == 0 {
+            // Inaccessible.
+        } else {
+            // Host pages need read access whenever any guest permission is
+            // granted: the JIT reads validated code/data through memcpy and
+            // x86 has no write-only pages.
             p |= PROT_READ;
-        }
-        if prot & 2 != 0 {
-            p |= PROT_WRITE;
-        }
-        if prot & 4 != 0 {
-            p |= PROT_EXEC;
+            if prot & 2 != 0 {
+                p |= PROT_WRITE;
+            }
+            if prot & 4 != 0 {
+                p |= PROT_EXEC;
+            }
         }
         let rc = unsafe { mprotect(addr as *mut c_void, size, p) };
         if rc != 0 {
@@ -760,6 +1210,7 @@ mod tests {
         assert!(memory.read_bytes(addr + 0x2000, 1).is_none());
 
         memory.protect(addr, 0x2000, 1).expect("protect read-only");
+        assert!(memory.read_bytes_mut(addr + 0x100, 4).is_none());
         memory.unmap(addr, 0x2000).expect("unmap");
         assert!(!memory.is_mapped(addr, 1));
     }

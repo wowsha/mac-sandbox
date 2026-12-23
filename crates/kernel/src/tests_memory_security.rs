@@ -61,7 +61,9 @@ fn guest_memory_enforces_page_permissions_for_all_copies() {
     assert_eq!(memory.read_u32(addr + 0x3FFC), Some(0));
 
     // PROT_NONE page: no reads and no writes.
-    memory.protect(addr + 0x4000, 0x4000, 0).expect("protect none");
+    memory
+        .protect(addr + 0x4000, 0x4000, 0)
+        .expect("protect none");
     assert!(
         memory.read_bytes(addr + 0x4000, 1).is_none(),
         "read_bytes must reject a PROT_NONE page"
@@ -103,7 +105,10 @@ fn syscall_copyin_from_prot_none_page_returns_efault() {
     let mut kernel = Kernel::new();
     let page = kernel.memory.map_anon(0x4000, 0).expect("map page");
     assert!(kernel.memory.write_bytes(page, b"secret host bytes"));
-    kernel.memory.protect(page, 0x4000, 0).expect("protect none");
+    kernel
+        .memory
+        .protect(page, 0x4000, 0)
+        .expect("protect none");
 
     // write(4) copies from guest memory to stdout; a PROT_NONE source must
     // fail with EFAULT before anything is printed or read from host memory.
@@ -123,23 +128,23 @@ fn mmap_mprotect_munmap_cannot_touch_host_memory() {
         0,
         "host page must be 16 KiB aligned for guest syscall arguments"
     );
-    host.0[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-    let host_word = |host: &HostPage| -> u64 {
-        u64::from_le_bytes(host.0[0..8].try_into().expect("8 bytes"))
-    };
+    const HOST_WORD: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+    host.0[0..8].copy_from_slice(&HOST_WORD.to_le_bytes());
+    let host_word =
+        |host: &HostPage| -> u64 { u64::from_le_bytes(host.0[0..8].try_into().expect("8 bytes")) };
 
     let mut kernel = Kernel::new();
 
     // mprotect(host_addr, ...): must fail without touching host memory.
     let (_, state) = call_bsd(&mut kernel, SYS_MPROTECT, &[host_addr, 0x4000, 0]);
     assert!(state.carry(), "mprotect of host memory must fail");
-    assert_eq!(host_word(&host), 0x1122_3344_5566_7788);
+    assert_eq!(host_word(&host), HOST_WORD);
     assert!(host.0.iter().all(|&b| b == 0x5A));
 
     // munmap(host_addr, ...): must fail without freeing host memory.
     let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[host_addr, 0x4000]);
     assert!(state.carry(), "munmap of host memory must fail");
-    assert_eq!(host_word(&host), 0x1122_3344_5566_7788);
+    assert_eq!(host_word(&host), HOST_WORD);
     assert!(host.0.iter().all(|&b| b == 0x5A));
 
     // mmap(MAP_FIXED, host_addr, ...): must fail and leave host memory intact.
@@ -156,14 +161,14 @@ fn mmap_mprotect_munmap_cannot_touch_host_memory() {
         ],
     );
     assert!(state.carry(), "MAP_FIXED over host memory must fail");
-    assert_eq!(host_word(&host), 0x1122_3344_5566_7788);
+    assert_eq!(host_word(&host), HOST_WORD);
     assert!(host.0.iter().all(|&b| b == 0x5A));
 
     // The host page remains live and writable for the host process.
     host.0[0] ^= 0xFF;
-    assert_ne!(host_word(&host), 0x1122_3344_5566_7788);
+    assert_ne!(host_word(&host), HOST_WORD);
     host.0[0] ^= 0xFF;
-    assert_eq!(host_word(&host), 0x1122_3344_5566_7788);
+    assert_eq!(host_word(&host), HOST_WORD);
 }
 
 #[test]

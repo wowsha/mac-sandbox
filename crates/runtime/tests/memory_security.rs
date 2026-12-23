@@ -34,6 +34,12 @@ fn host_var() -> (Box<HostVar>, u64) {
     (var, addr)
 }
 
+fn install_validator(executor: &mut Executor, memory: &GuestMemory) {
+    let context = memory as *const GuestMemory as *mut std::ffi::c_void;
+    let validate = macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator;
+    unsafe { executor.set_memory_validator(context, Some(validate)) };
+}
+
 #[test]
 fn jit_cannot_read_write_or_execute_host_memory() {
     let mut memory = GuestMemory::new();
@@ -58,10 +64,15 @@ fn jit_cannot_read_write_or_execute_host_memory() {
             SVCS,
         ],
     );
+    // Guest code must live on an executable guest page.
+    memory
+        .protect(base, 0x4000, 1 | 4)
+        .expect("protect code RX");
 
     let (mut host, host_addr) = host_var();
     let mut failures: Vec<String> = Vec::new();
     let mut executor = Executor::new().expect("create JIT");
+    install_validator(&mut executor, &memory);
 
     // 1. Guest load from a host variable must fault before touching host memory.
     host.0[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
@@ -206,6 +217,7 @@ fn jit_enforces_guest_page_read_write_execute_permissions() {
         ],
     );
     let mut executor = Executor::new().expect("create JIT");
+    install_validator(&mut executor, &memory);
 
     // 1. Fetch from a non-executable (RW) page must fault.
     let mut state = GuestState {
@@ -219,6 +231,7 @@ fn jit_enforces_guest_page_read_write_execute_permissions() {
 
     // 2. Execute permission makes the page fetchable.
     memory.protect(code_page, PAGE as usize, 1 | 4).unwrap();
+    executor.clear_cache();
     let mut state = GuestState {
         pc: svc_snip,
         ..Default::default()

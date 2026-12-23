@@ -13,7 +13,8 @@
 //! atomics directly to guest memory (x86-64 `LOCK` operations for 1–8 bytes
 //! and `cmpxchg16b` for 16-byte `CASP`), so they are atomic with respect to
 //! plain guest stores, `LDXR`/`STXR` and other processes sharing the memory.
-//! All accesses are validated for range and natural alignment against
+//! All accesses are validated for permissions and FEAT_LSE2 placement (an
+//! unaligned access must stay within one 16-byte aligned block) against
 //! [`GuestMemory`] and fault instead of touching unmapped host memory.
 //!
 //! For PAuth, our model treats pointer signatures as opaque bits that are
@@ -53,7 +54,7 @@
 
 use macsandbox_arch::GuestState;
 use macsandbox_arch::state::{NZCV_C, NZCV_N, NZCV_V, NZCV_Z};
-use macsandbox_kernel::GuestMemory;
+use macsandbox_kernel::{GuestMemory, PAGE_READ, PAGE_WRITE};
 
 use crate::lse_atomics;
 
@@ -168,22 +169,59 @@ fn write_sized(
     Ok(())
 }
 
-/// Validates `[addr, addr + bytes)` against guest memory and requires `addr`
-/// to be `bytes`-aligned (host atomics, like the guest's LSE instructions,
-/// require natural alignment). Returns a raw pointer for the atomic helpers.
-fn checked_ptr(
+/// Validates an LSE memory access: permissions must include `required`
+/// (`READ` for LDAPR, `READ|WRITE` for CAS/RMW/CASP) and a naturally
+/// unaligned access must stay inside one 16-byte aligned block (FEAT_LSE2).
+fn check_lse_range(
+    memory: &GuestMemory,
+    addr: u64,
+    bytes: usize,
+    required: u8,
+) -> Result<(), EmulateOutcome> {
+    debug_assert!(bytes.is_power_of_two());
+    if addr & (bytes as u64 - 1) != 0 {
+        let block_start = addr & !15;
+        let block_end = block_start
+            .checked_add(16)
+            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+        let end = addr
+            .checked_add(bytes as u64)
+            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+        if end > block_end {
+            return Err(EmulateOutcome::MemoryFault(addr));
+        }
+    }
+    if !memory.validate_bits(addr, bytes as u64, required) {
+        return Err(EmulateOutcome::MemoryFault(addr));
+    }
+    Ok(())
+}
+
+/// Validates read+write guest memory and returns a raw pointer for the atomic
+/// helpers. Unaligned accesses must fit inside one 16-byte block.
+fn checked_ptr_rw(
     memory: &mut GuestMemory,
     addr: u64,
     bytes: usize,
 ) -> Result<*mut u8, EmulateOutcome> {
-    debug_assert!(bytes.is_power_of_two());
-    if addr & (bytes as u64 - 1) != 0 {
-        return Err(EmulateOutcome::MemoryFault(addr));
-    }
+    check_lse_range(memory, addr, bytes, PAGE_READ | PAGE_WRITE)?;
     let slice = memory
         .read_bytes_mut(addr, bytes)
         .ok_or(EmulateOutcome::MemoryFault(addr))?;
     Ok(slice.as_mut_ptr())
+}
+
+/// Validates readable guest memory and returns a raw pointer for LDAPR.
+fn checked_ptr_ro(
+    memory: &GuestMemory,
+    addr: u64,
+    bytes: usize,
+) -> Result<*const u8, EmulateOutcome> {
+    check_lse_range(memory, addr, bytes, PAGE_READ)?;
+    let slice = memory
+        .read_bytes(addr, bytes)
+        .ok_or(EmulateOutcome::MemoryFault(addr))?;
+    Ok(slice.as_ptr())
 }
 
 fn mask_for(size: u32) -> u64 {
@@ -282,7 +320,7 @@ fn emulate_inner(
         let mask = mask_for(size);
         let compare = state.reg(rs) & mask;
         let new_value = state.reg(t) & mask;
-        let ptr = checked_ptr(memory, addr, 1usize << size)?;
+        let ptr = checked_ptr_rw(memory, addr, 1usize << size)?;
         let old = unsafe { lse_atomics::cas(ptr, size, compare, new_value) };
         state.set_reg(rs, old);
         state.pc = state.pc.wrapping_add(4);
@@ -301,7 +339,6 @@ fn emulate_inner(
         if rs & 1 != 0 || t & 1 != 0 {
             return Err(EmulateOutcome::Unsupported);
         }
-        let width_bytes = if pair64 { 8u64 } else { 4u64 };
         let pair_bytes = if pair64 { 16usize } else { 8usize };
         let mask = mask_for(size);
         let addr = base_addr(state, rn);
@@ -314,10 +351,7 @@ fn emulate_inner(
         let cmp_hi = state.reg(rs + 1) & mask;
         let new_lo = state.reg(t) & mask;
         let new_hi = state.reg(t + 1) & mask;
-        let width = width_bytes as usize;
-        let second_addr = addr.wrapping_add(width_bytes);
-        let ptr = checked_ptr(memory, addr, width)?;
-        checked_ptr(memory, second_addr, width)?;
+        let ptr = checked_ptr_rw(memory, addr, pair_bytes)?;
         let (old_lo, old_hi) =
             unsafe { lse_atomics::casp(ptr, pair64, cmp_lo, cmp_hi, new_lo, new_hi) };
         state.set_reg(rs, old_lo);
@@ -340,8 +374,8 @@ fn emulate_inner(
             if (word & 0x3fff_fc00) != 0x38bf_c000 {
                 return Err(EmulateOutcome::Unsupported);
             }
-            let ptr = checked_ptr(memory, addr, 1usize << size)?;
-            let value = unsafe { lse_atomics::ldapr(ptr as *const u8, size) };
+            let ptr = checked_ptr_ro(memory, addr, 1usize << size)?;
+            let value = unsafe { lse_atomics::ldapr(ptr, size) };
             state.set_reg(t, value);
             state.pc = state.pc.wrapping_add(4);
             return Ok("LDAPR");
@@ -350,7 +384,7 @@ fn emulate_inner(
             return Err(EmulateOutcome::Unsupported);
         }
 
-        let ptr = checked_ptr(memory, addr, 1usize << size)?;
+        let ptr = checked_ptr_rw(memory, addr, 1usize << size)?;
         let old = unsafe { lse_atomics::rmw(ptr, size, opc, state.reg(rs)) };
         state.set_reg(t, old);
         state.pc = state.pc.wrapping_add(4);
@@ -1334,15 +1368,15 @@ mod tests {
     }
 
     #[test]
-    fn unaligned_lse_atomics_fault_like_hardware() {
+    fn lse_atomics_crossing_block_and_casp_alignment_fault() {
         let (mut memory, base) = test_memory();
         let addr = base + 0x100;
         // Seed a recognizable pattern so we can prove nothing was written.
         for i in 0..4u64 {
             write_sized(&mut memory, addr + i * 8, 3, 0x1111_2222_3333_4444).unwrap();
         }
-        // CAS X / H at a misaligned address: alignment fault, no store.
-        for (size, off) in [(3u32, 4u64), (1, 1)] {
+        // CAS X / H crossing a 16-byte block boundary: fault, no store.
+        for (size, off) in [(3u32, 12u64), (1, 15)] {
             let mut st = GuestState {
                 pc: PC,
                 ..Default::default()
@@ -1359,8 +1393,8 @@ mod tests {
             assert_eq!(st.pc, PC);
         }
 
-        // Atomic RMW H/X at misaligned addresses.
-        for (size, off) in [(1u32, 1u64), (3, 4)] {
+        // Atomic RMW H/X crossing a 16-byte block boundary.
+        for (size, off) in [(1u32, 15u64), (3, 12)] {
             let mut st = GuestState {
                 pc: PC,
                 ..Default::default()
@@ -1375,17 +1409,17 @@ mod tests {
             assert_eq!(st.pc, PC);
         }
 
-        // LDAPR X at a 4-byte-only aligned address.
+        // LDAPR X crossing a 16-byte block boundary.
         {
             let mut st = GuestState {
                 pc: PC,
                 ..Default::default()
             };
-            st.set_reg(5, addr + 4);
+            st.set_reg(5, addr + 12);
             let word = enc_ldapr(3, 5, 4);
             assert_eq!(
                 emulate(&mut st, &mut memory, word),
-                EmulateOutcome::MemoryFault(addr + 4)
+                EmulateOutcome::MemoryFault(addr + 12)
             );
         }
 
@@ -2391,7 +2425,9 @@ mod tests {
     fn lse2_unaligned_accesses_crossing_16_byte_block_fault() {
         let (mut memory, base) = test_memory();
         let block = base + 0x100;
-        let pattern: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(7).wrapping_add(3)).collect();
+        let pattern: Vec<u8> = (0..32u8)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect();
 
         for size in 1..=3u32 {
             let bytes = 1usize << size;

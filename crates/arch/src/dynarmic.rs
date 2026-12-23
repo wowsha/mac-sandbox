@@ -4,9 +4,15 @@
 //! writes. `Executor` wraps one Dynarmic `Jit` instance and synchronises
 //! `GuestState` in and out around every run. The C++ shim lives in `cpp/`.
 
+use std::ffi::c_void;
 use std::fmt;
 
 use crate::GuestState;
+
+/// Guest memory validator installed into the JIT: returns non-zero when the
+/// `size` bytes at `addr` are allowed for the `access` bitmask (1=read,
+/// 2=write, 4=execute). With no validator installed every access faults.
+pub type MemoryValidator = unsafe extern "C" fn(*mut c_void, u64, u64, u8) -> u8;
 
 #[repr(C)]
 struct DynShim {
@@ -17,6 +23,11 @@ unsafe extern "C" {
     fn dyn_shim_create() -> *mut DynShim;
     fn dyn_shim_destroy(shim: *mut DynShim);
     fn dyn_shim_set_clock_base(shim: *mut DynShim, ticks: u64);
+    fn dyn_shim_set_memory_validator(
+        shim: *mut DynShim,
+        context: *mut c_void,
+        validate: Option<MemoryValidator>,
+    );
 
     fn dyn_shim_get_gprs(shim: *const DynShim, out: *mut u64);
     fn dyn_shim_set_gprs(shim: *mut DynShim, input: *const u64);
@@ -52,6 +63,8 @@ unsafe extern "C" {
     fn dyn_shim_invalidate_cache_range(shim: *mut DynShim, start: u64, length: u64);
 
     fn dyn_shim_test_exclusive_store(
+        context: *mut c_void,
+        validate: Option<MemoryValidator>,
         vaddr: u64,
         size: u32,
         value_lo: u64,
@@ -63,10 +76,17 @@ unsafe extern "C" {
 
 /// Test hook for the shim's exclusive-store callbacks (the path guest
 /// `STXR`/`STXP` instructions take). Runs the callback for `size` bytes at the
-/// identity-mapped guest address `vaddr` and returns whether the store
-/// completed. Not part of the sandbox's run-time API.
+/// identity-mapped guest address `vaddr`, using the supplied memory validator,
+/// and returns whether the store completed. Not part of the sandbox's
+/// run-time API.
 #[doc(hidden)]
-pub fn test_exclusive_store(
+#[allow(clippy::too_many_arguments)]
+/// # Safety
+/// `context` must be valid for the validator callback invoked for the
+/// duration of this call.
+pub unsafe fn test_exclusive_store(
+    context: *mut c_void,
+    validate: Option<MemoryValidator>,
     vaddr: u64,
     size: u32,
     value_lo: u64,
@@ -75,7 +95,16 @@ pub fn test_exclusive_store(
     expected_hi: u64,
 ) -> bool {
     let result = unsafe {
-        dyn_shim_test_exclusive_store(vaddr, size, value_lo, value_hi, expected_lo, expected_hi)
+        dyn_shim_test_exclusive_store(
+            context,
+            validate,
+            vaddr,
+            size,
+            value_lo,
+            value_hi,
+            expected_lo,
+            expected_hi,
+        )
     };
     assert!(result >= 0, "test_exclusive_store: unsupported size {size}");
     result == 1
@@ -238,6 +267,26 @@ impl Executor {
 
     pub fn set_tpidrro_el0(&mut self, value: u64) {
         unsafe { dyn_shim_set_tpidrro_el0(self.shim, value) };
+    }
+
+    /// Installs (or clears, with `validate = None`) the guest memory validator
+    /// consulted before every JIT memory access. The JIT denies all accesses
+    /// while no validator is set.
+    ///
+    /// # Safety
+    /// `context` must remain valid (and the validator must be safe to call)
+    /// for the duration of every `run` call made with it installed.
+    pub unsafe fn set_memory_validator(
+        &mut self,
+        context: *mut c_void,
+        validate: Option<MemoryValidator>,
+    ) {
+        unsafe { dyn_shim_set_memory_validator(self.shim, context, validate) };
+    }
+
+    /// Removes the memory validator; subsequent guest memory accesses fault.
+    pub fn clear_memory_validator(&mut self) {
+        unsafe { dyn_shim_set_memory_validator(self.shim, std::ptr::null_mut(), None) };
     }
 
     /// Discards all translated code.

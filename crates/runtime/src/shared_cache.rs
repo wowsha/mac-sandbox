@@ -146,6 +146,10 @@ pub fn map_cache_layout(
     let size_usize = usize::try_from(size)
         .map_err(|_| SharedCacheMapError::InvalidLayout("shared region is too large".into()))?;
     memory.map_fixed(base, size_usize, &[], true)?;
+    // The shared cache is system-owned like on macOS: guest munmap cannot
+    // remove parts of it (dyld's old-dyld cleanup loop walks a header that
+    // overlaps the cache and tolerates those unmaps failing).
+    memory.seal_mapping(base, size_usize)?;
     if timing {
         eprintln!(
             "[cache] reserved {size:#x} bytes in {:.2?}",
@@ -233,6 +237,45 @@ pub fn map_cache_layout(
         dyld_entry,
         mapping_count,
     })
+}
+
+/// Applies each shared-cache mapping's initial VM protection from the cache
+/// mapping table to the guest page table.
+///
+/// Call this after all cache image/slide/bootstrap writes are finished; it
+/// makes `__TEXT` mappings read+execute, `__LINKEDIT`/const mappings
+/// read-only, `__DATA_DIRTY` mappings read-write, etc., so the JIT's R/W/X
+/// checks match the real shared cache layout.
+pub fn protect_cache_layout(
+    memory: &mut GuestMemory,
+    layout: &CacheLayout,
+) -> Result<(), SharedCacheMapError> {
+    for mapping in &layout.mappings {
+        if mapping.size == 0 {
+            continue;
+        }
+        let size = usize::try_from(mapping.size).map_err(|_| {
+            SharedCacheMapError::InvalidLayout(format!(
+                "mapping size {:#x} does not fit in host memory",
+                mapping.size
+            ))
+        })?;
+        if mapping.address % 0x1000 != 0 || size % 0x1000 != 0 {
+            return Err(SharedCacheMapError::InvalidLayout(format!(
+                "cache mapping at {:#x}+{:#x} is not page aligned",
+                mapping.address, mapping.size
+            )));
+        }
+        memory
+            .protect(mapping.address, size, mapping.init_prot & 7)
+            .map_err(|e| {
+                SharedCacheMapError::InvalidLayout(format!(
+                    "could not apply protection to cache mapping at {:#x}+{:#x}: {e}",
+                    mapping.address, mapping.size
+                ))
+            })?;
+    }
+    Ok(())
 }
 
 /// Fills the trailing cache dynamic-config page with a valid

@@ -217,8 +217,32 @@ impl Sandbox {
     }
 
     fn run_state(&mut self, mut state: GuestState) -> Result<i32, RunError> {
+        let mut last_generation = self.kernel.memory.generation();
         loop {
-            match self.executor.run(&mut state) {
+            // Guest mprotect/mmap/munmap syscalls can change execute
+            // permissions; drop translated blocks so stale NoExecute blocks
+            // from a previous permission state are not reused.
+            let generation = self.kernel.memory.generation();
+            if generation != last_generation {
+                self.executor.clear_cache();
+                last_generation = generation;
+            }
+            // The JIT may only touch pages present in the guest page table with
+            // the required R/W/X permission. The pointer stays valid for the
+            // duration of this run call; kernel syscalls mutate memory only
+            // between runs.
+            let memory_ptr = &self.kernel.memory as *const _ as *mut std::ffi::c_void;
+            // SAFETY: `kernel.memory` is live for the duration of this run
+            // call and is not mutated while the JIT executes.
+            unsafe {
+                self.executor.set_memory_validator(
+                    memory_ptr,
+                    Some(macsandbox_kernel::validate_guest_memory),
+                );
+            }
+            let halt = self.executor.run(&mut state);
+            self.executor.clear_memory_validator();
+            match halt {
                 Halt::Svc { .. } => {
                     let outcome = self.kernel.handle_syscall(&mut state);
                     // Probe/cthread traps can update the thread's TSD base; the
@@ -341,7 +365,7 @@ impl Sandbox {
                     return Err(RunError::GuestMemoryFault { pc, addr });
                 }
                 Halt::Fallback { pc } => {
-                    let Some(word) = self.kernel.memory.read_u32(pc) else {
+                    let Some(word) = self.kernel.memory.read_code_u32(pc) else {
                         return Err(RunError::UnsupportedInstruction { pc });
                     };
                     if std::env::var_os("MACSANDBOX_DEBUG_PAC").is_some()

@@ -12,12 +12,15 @@
 //! `_kernelrpc_mach_vm_protect_trap` (-14), `_kernelrpc_mach_vm_map_trap`
 //! (-15).
 //!
-//! Limitations while `GuestMemory` tracks whole regions only: `munmap` and
-//! `vm_deallocate` free a region as a whole; partial-region unmaps are not
-//! supported yet. `mprotect`/`vm_protect` do support subranges. Fixed
-//! mappings are subject to host allocation granularity (64 KiB on Windows,
-//! one page on Unix), which the 16 KiB-aligned guest may hit with
-//! `MAP_FIXED`/`VM_FLAGS_FIXED`; failures map to `ENOMEM`/`KERN_NO_SPACE`.
+//! Guest mappings are page-granular (4 KiB) in [`crate::GuestMemory`]:
+//! `munmap`/`vm_deallocate` remove mapped guest pages in the range (freeing
+//! the host allocation once its last mapped page is gone), and `mprotect` /
+//! `vm_protect` update permissions only on pages owned by `GuestMemory`.
+//! Operations on addresses that are not guest mappings fail without touching
+//! host memory. Fixed mappings are subject to host allocation granularity
+//! (64 KiB on Windows, one page on Unix), which the 16 KiB-aligned guest may
+//! hit with `MAP_FIXED`/`VM_FLAGS_FIXED`; failures map to
+//! `ENOMEM`/`KERN_NO_SPACE`.
 
 use macsandbox_arch::GuestState;
 use macsandbox_vfs::abi as vabi;
@@ -190,8 +193,8 @@ impl Kernel {
         return_value(state, mapped);
     }
 
-    /// `munmap(73)`: `(addr, len)`. The range must match a mapped region
-    /// start; the whole region is released.
+    /// `munmap(73)`: `(addr, len)`. Removes mapped guest pages in the
+    /// (guest-page aligned) range; partial unmaps are supported.
     pub(crate) fn sys_munmap(&mut self, state: &mut GuestState) {
         let addr = state.x[0];
         let len = state.x[1];
@@ -410,8 +413,8 @@ impl Kernel {
     }
 
     /// `_kernelrpc_mach_vm_deallocate_trap` (-12): `(target_task, address,
-    /// size)`. Releases a mapped region. Unknown address ranges and partial
-    /// ranges are tolerated with `KERN_SUCCESS` (whole-region unmaps only).
+    /// size)`. Releases mapped guest pages in the range (page-granular).
+    /// Unmapped ranges are tolerated with `KERN_SUCCESS` (idempotent).
     pub(crate) fn handle_mach_vm_deallocate(&mut self, state: &mut GuestState) {
         let task = state.x[0] as u32;
         let address = state.x[1];
@@ -429,21 +432,15 @@ impl Kernel {
             return_mach(state, KERN_INVALID_ARGUMENT);
             return;
         };
-        let start = address & !(GUEST_PAGE_SIZE - 1);
-        let Some((region_start, region_len)) = self.memory.region_containing(start) else {
-            // Deallocating an unmapped range is idempotent in Mach.
-            return_mach(state, KERN_SUCCESS);
+        let Ok(unmap_size) = usize::try_from(aligned_size) else {
+            return_mach(state, KERN_INVALID_ARGUMENT);
             return;
         };
-        if start == region_start && aligned_size >= region_len {
-            match self.memory.unmap(region_start, region_len as usize) {
-                Ok(()) => return_mach(state, KERN_SUCCESS),
-                Err(_) => return_mach(state, KERN_INVALID_ARGUMENT),
-            }
-        } else {
-            // Partial-region deallocation is not possible with whole-region
-            // host allocations yet; leave the mapping intact.
-            return_mach(state, KERN_SUCCESS);
+        let start = address & !(GUEST_PAGE_SIZE - 1);
+        match self.memory.unmap(start, unmap_size) {
+            Ok(()) => return_mach(state, KERN_SUCCESS),
+            // Deallocating an already-unmapped range is idempotent in Mach.
+            Err(_) => return_mach(state, KERN_SUCCESS),
         }
     }
 

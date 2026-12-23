@@ -24,7 +24,7 @@ use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
 use macsandbox_runtime::{
-    LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
+    LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap, protect_cache_layout,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -246,6 +246,10 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
     };
     if options.trace {
         eprintln!("[dyldboot] dyld_all_image_infos at {all_image_info:#x}");
+    }
+    if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
+        eprintln!("macsandbox-run: {e}");
+        return ExitCode::FAILURE;
     }
 
     let mut argv = vec![guest_path.clone()];

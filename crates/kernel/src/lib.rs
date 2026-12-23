@@ -84,7 +84,9 @@ pub use crate::abi::{
 pub use crate::bootstrap::BootstrapRegistry;
 pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
-pub use crate::memory::{GuestMemory, MemoryError};
+pub use crate::memory::{
+    Access, GuestMemory, MemoryError, PAGE_EXEC, PAGE_READ, PAGE_WRITE, validate_guest_memory,
+};
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
 pub use crate::signals::{
     ExceptionPort, ExceptionPorts, InterruptDecision, NeonState, SigAction, SigAltStack, SigInfo,
@@ -369,10 +371,11 @@ impl Kernel {
     /// All non-`__PAGEZERO` segments are covered by one contiguous mapping
     /// rounded out to Windows' 64 KiB allocation granularity (the image's
     /// 16 KiB-aligned segments cannot each be placed independently with
-    /// `VirtualAlloc`/`MapViewOfFileEx`). The whole mapping starts writable
-    /// so guest `mprotect` calls on any individual segment work; the guest
-    /// runs guest code through Dynarmic callbacks rather than by executing
-    /// host pages directly, so host page execute bits are not required.
+    /// `VirtualAlloc`/`MapViewOfFileEx`). The mapping starts writable while
+    /// segment bytes are copied in, then each segment gets its `initprot`
+    /// permissions in the guest page table. The guest runs code through
+    /// Dynarmic callbacks rather than by executing host pages directly, so
+    /// host page execute bits are only a convenience.
     pub fn map_image(&mut self, image: &MachO) -> Result<(), KernelError> {
         let mut low: Option<u64> = None;
         let mut high: Option<u64> = None;
@@ -408,6 +411,31 @@ impl Kernel {
             let data = image.segment_bytes(seg);
             if !data.is_empty() && !self.memory.write_bytes(seg.vmaddr, data) {
                 return Err(KernelError::ImageSegmentTooLarge(seg.name.clone()));
+            }
+        }
+        // Apply each segment's initial VM protection (R/W/X) to the guest page
+        // table. Later guest mprotect calls can change these pages normally.
+        const HOST_PAGE: u64 = 0x1000;
+        for seg in &image.segments {
+            if seg.vmsize == 0 || seg.name == "__PAGEZERO" {
+                continue;
+            }
+            let seg_end = seg
+                .vmaddr
+                .checked_add(seg.vmsize)
+                .ok_or_else(|| KernelError::ImageSegmentTooLarge(seg.name.clone()))?;
+            let protect_start = (seg.vmaddr & !(HOST_PAGE - 1)).max(base);
+            let protect_end = seg_end
+                .checked_add(HOST_PAGE - 1)
+                .map(|v| v & !(HOST_PAGE - 1))
+                .ok_or_else(|| KernelError::ImageSegmentTooLarge(seg.name.clone()))?
+                .min(end);
+            if protect_start < protect_end {
+                let len = usize::try_from(protect_end - protect_start)
+                    .map_err(|_| KernelError::ImageSegmentTooLarge(seg.name.clone()))?;
+                self.memory
+                    .protect(protect_start, len, seg.initprot & 7)
+                    .map_err(KernelError::Memory)?;
             }
         }
         Ok(())

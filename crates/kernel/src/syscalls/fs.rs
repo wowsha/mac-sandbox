@@ -90,7 +90,7 @@ impl Kernel {
         let mut cur = addr;
         let mut bytes: Vec<u8> = Vec::new();
         loop {
-            let Some((start, len)) = self.memory.region_containing(cur) else {
+            let Some((start, len)) = self.memory.readable_region_containing(cur) else {
                 return Err(EFAULT);
             };
             let region_end = start.saturating_add(len);

@@ -1,8 +1,9 @@
 // C ABI shim over the Eden Dynarmic A64 JIT (0BSD).
 //
 // Guest virtual addresses are host addresses: the sandbox maps guest memory
-// one-to-one into its own address space, so the memory callbacks can read and
-// write through the guest address directly.
+// one-to-one into its own address space. Every memory callback first asks the
+// Rust-installed validator whether the access is allowed by the sandbox-owned
+// guest page table; with no validator installed every access faults.
 
 #include "dynarmic_shim.h"
 
@@ -162,11 +163,16 @@ public:
     std::uint64_t last_fault_addr = 0;
     std::uint64_t last_fault_pc = 0;
 
-    // Guest mappings in this sandbox all live at or above 4 GiB (main image
-    // at 0x1_0000_0000, stack below 6 GiB, shared cache at 6 GiB, commpage at
-    // 64 GiB). Treat lower accesses as guest faults instead of letting the
-    // host access-violate while dereferencing guest addresses directly.
-    static constexpr std::uint64_t MIN_GUEST_ADDR = 0x100000000ULL;
+    // Guest memory permission gate. Default deny until the sandbox installs
+    // a validator backed by its page table.
+    void *validator_context = nullptr;
+    DynMemoryValidator validator = nullptr;
+
+    bool CheckMemory(VAddr vaddr, std::uint64_t size, std::uint8_t access) {
+        if (validator == nullptr) return false;
+        if (vaddr > ~static_cast<std::uint64_t>(0) - size) return false;
+        return validator(validator_context, static_cast<std::uint64_t>(vaddr), size, access) != 0;
+    }
 
     void RecordFault(VAddr vaddr) {
         fault_pending = true;
@@ -180,7 +186,7 @@ public:
     // --- memory -----------------------------------------------------------
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_EXEC)) {
             RecordFault(vaddr);
             return std::nullopt;
         }
@@ -190,7 +196,7 @@ public:
     }
 
     std::uint8_t MemoryRead8(VAddr vaddr) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_READ)) {
             RecordFault(vaddr);
             return 0;
         }
@@ -200,7 +206,7 @@ public:
     }
 
     std::uint16_t MemoryRead16(VAddr vaddr) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 2, DYN_MEM_ACCESS_READ)) {
             RecordFault(vaddr);
             return 0;
         }
@@ -210,7 +216,7 @@ public:
     }
 
     std::uint32_t MemoryRead32(VAddr vaddr) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_READ)) {
             RecordFault(vaddr);
             return 0;
         }
@@ -220,7 +226,7 @@ public:
     }
 
     std::uint64_t MemoryRead64(VAddr vaddr) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 8, DYN_MEM_ACCESS_READ)) {
             RecordFault(vaddr);
             return 0;
         }
@@ -231,7 +237,7 @@ public:
 
     Vector MemoryRead128(VAddr vaddr) override {
         Vector value{};
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 16, DYN_MEM_ACCESS_READ)) {
             RecordFault(vaddr);
             return value;
         }
@@ -240,7 +246,7 @@ public:
     }
 
     void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return;
         }
@@ -248,7 +254,7 @@ public:
     }
 
     void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 2, DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return;
         }
@@ -256,7 +262,7 @@ public:
     }
 
     void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return;
         }
@@ -264,7 +270,7 @@ public:
     }
 
     void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 8, DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return;
         }
@@ -272,7 +278,7 @@ public:
     }
 
     void MemoryWrite128(VAddr vaddr, Vector value) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 16, DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return;
         }
@@ -281,12 +287,13 @@ public:
 
     // Exclusive stores: host atomic compare-exchange. They return true when
     // the store completed and false when the reservation was lost (the word
-    // no longer held `expected`). Unaligned reservations fault like the
-    // alignment fault real exclusive instructions raise.
+    // no longer held `expected`). Exclusive stores need read+write permission
+    // (compare-exchange reads and writes); unaligned reservations fault like
+    // the alignment fault real exclusive instructions raise.
 
     bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value,
                                std::uint8_t expected) override {
-        if (vaddr < MIN_GUEST_ADDR) {
+        if (!CheckMemory(vaddr, 1, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return false;
         }
@@ -295,7 +302,8 @@ public:
 
     bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value,
                                 std::uint16_t expected) override {
-        if (vaddr < MIN_GUEST_ADDR || (vaddr & 1) != 0) {
+        if ((vaddr & 1) != 0 ||
+            !CheckMemory(vaddr, 2, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return false;
         }
@@ -304,7 +312,8 @@ public:
 
     bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value,
                                 std::uint32_t expected) override {
-        if (vaddr < MIN_GUEST_ADDR || (vaddr & 3) != 0) {
+        if ((vaddr & 3) != 0 ||
+            !CheckMemory(vaddr, 4, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return false;
         }
@@ -313,7 +322,8 @@ public:
 
     bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value,
                                 std::uint64_t expected) override {
-        if (vaddr < MIN_GUEST_ADDR || (vaddr & 7) != 0) {
+        if ((vaddr & 7) != 0 ||
+            !CheckMemory(vaddr, 8, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return false;
         }
@@ -322,7 +332,8 @@ public:
 
     bool MemoryWriteExclusive128(VAddr vaddr, Vector value,
                                  Vector expected) override {
-        if (vaddr < MIN_GUEST_ADDR || (vaddr & 15) != 0) {
+        if ((vaddr & 15) != 0 ||
+            !CheckMemory(vaddr, 16, DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE)) {
             RecordFault(vaddr);
             return false;
         }
@@ -348,6 +359,13 @@ public:
     }
 
     void ExceptionRaised(VAddr pc, Dynarmic::A64::Exception exception) override {
+        if (exception == Dynarmic::A64::Exception::NoExecuteFault) {
+            // Either the validator denied instruction fetch during translation
+            // (fault_pending is already set) or a cached block for a page that
+            // is no longer executable ran. Report both as a guest memory fault.
+            RecordFault(pc);
+            return;
+        }
         last_exc_pc = pc;
         last_exc_kind = static_cast<std::int32_t>(exception);
         exc_pending = true;
@@ -425,6 +443,13 @@ void dyn_shim_set_clock_base(DynShim *shim, std::uint64_t ticks) {
     if (shim) {
         shim->callbacks.SetClockBase(ticks);
     }
+}
+
+void dyn_shim_set_memory_validator(DynShim *shim, void *context,
+                                   DynMemoryValidator validator) {
+    if (!shim) return;
+    shim->callbacks.validator_context = validator ? context : nullptr;
+    shim->callbacks.validator = validator;
 }
 
 void dyn_shim_get_gprs(const DynShim *shim, std::uint64_t out[31]) {
@@ -575,11 +600,15 @@ void dyn_shim_invalidate_cache_range(DynShim *shim, std::uint64_t start,
 
 // Test hook: runs the exclusive-store callback paths (the same code STXR/STXP
 // reaches) against identity-mapped guest memory at `vaddr`. Returns 1 if the
-// store completed, 0 if the reservation was lost, -1 for an invalid size.
-int dyn_shim_test_exclusive_store(std::uint64_t vaddr, std::uint32_t size,
+// store completed, 0 if the reservation was lost or the validator denied the
+// access, -1 for an invalid size.
+int dyn_shim_test_exclusive_store(void *context, DynMemoryValidator validator,
+                                  std::uint64_t vaddr, std::uint32_t size,
                                   std::uint64_t value_lo, std::uint64_t value_hi,
                                   std::uint64_t expected_lo, std::uint64_t expected_hi) {
     ShimCallbacks callbacks;
+    callbacks.validator_context = validator ? context : nullptr;
+    callbacks.validator = validator;
     switch (size) {
     case 1:
         return callbacks.MemoryWriteExclusive8(vaddr, static_cast<std::uint8_t>(value_lo),

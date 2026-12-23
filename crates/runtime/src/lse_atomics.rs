@@ -30,10 +30,12 @@
 //!
 //! Atomic instructions require naturally aligned addresses: 1/2/4/8-byte
 //! accesses aligned to their size, 8-byte `CASP` W pairs aligned to 8 bytes
-//! and 16-byte `CASP` X pairs aligned to 16 bytes. `pac.rs` validates both the
-//! range and the alignment against guest memory before calling (an unaligned
-//! LSE access is an alignment fault on the emulated hardware), so these
-//! functions must only be called with that guarantee.
+//! and 16-byte `CASP` X pairs aligned to 16 bytes. With FEAT_LSE2 (Apple
+//! Silicon), naturally unaligned 1/2/4/8-byte LSE accesses are also allowed
+//! as long as they stay inside one 16-byte aligned block: they are emulated
+//! with atomic 16-byte `cmpxchg16b` operations on that block (CAS/RMW) and a
+//! single wide load (LDAPR, read-only-safe). `pac.rs` validates permissions
+//! and faults accesses that cross a 16-byte block boundary.
 
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
@@ -137,13 +139,221 @@ macro_rules! atomic_rmw {
     }};
 }
 
+#[inline]
+fn part_mask(bytes: usize) -> u64 {
+    if bytes >= 8 {
+        u64::MAX
+    } else {
+        (1u64 << (bytes * 8)) - 1
+    }
+}
+
+#[inline]
+fn load_part(block: u128, offset: usize, bytes: usize) -> u64 {
+    ((block >> (offset * 8)) as u64) & part_mask(bytes)
+}
+
+#[inline]
+fn store_part(block: u128, offset: usize, bytes: usize, value: u64) -> u128 {
+    let mask = part_mask(bytes) as u128;
+    let shift = offset * 8;
+    let cleared = block & !(mask << shift);
+    cleared | ((u128::from(value) & mask) << shift)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+static BLOCK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Atomically snapshots the 16-byte block at `block` (which must be 16-byte
+/// aligned and writable; used by the CAS/RMW paths).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn block_load(block: *mut u8) -> u128 {
+    // If the old value is 0, compare=0/new=0 writes back the same value;
+    // otherwise it only returns the old value.
+    unsafe {
+        std::arch::x86_64::cmpxchg16b(
+            block.cast::<u128>(),
+            0,
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn block_load(block: *mut u8) -> u128 {
+    let _guard = match BLOCK_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut bytes = [0u8; 16];
+    unsafe {
+        std::ptr::copy_nonoverlapping(block, bytes.as_mut_ptr(), 16);
+    }
+    u128::from_le_bytes(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn block_cas(block: *mut u8, expected: u128, new: u128) -> bool {
+    unsafe {
+        std::arch::x86_64::cmpxchg16b(
+            block.cast::<u128>(),
+            expected,
+            new,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) == expected
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn block_cas(block: *mut u8, expected: u128, new: u128) -> bool {
+    let _guard = match BLOCK_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let mut bytes = [0u8; 16];
+    unsafe {
+        std::ptr::copy_nonoverlapping(block, bytes.as_mut_ptr(), 16);
+    }
+    if u128::from_le_bytes(bytes) != expected {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(new.to_le_bytes().as_ptr(), block, 16);
+    }
+    true
+}
+
+/// Single wide load for unaligned LDAPR; works on host read-only pages.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn unaligned_load(addr: *const u8, size: u32) -> u64 {
+    let addr = addr as usize;
+    let value = match size {
+        0 => {
+            let v: u32;
+            unsafe {
+                std::arch::asm!(
+                    "movzx {0:e}, byte ptr [{1}]",
+                    out(reg) v,
+                    in(reg) addr,
+                    options(readonly, nostack, preserves_flags)
+                );
+            }
+            u64::from(v)
+        }
+        1 => {
+            let v: u32;
+            unsafe {
+                std::arch::asm!(
+                    "movzx {0:e}, word ptr [{1}]",
+                    out(reg) v,
+                    in(reg) addr,
+                    options(readonly, nostack, preserves_flags)
+                );
+            }
+            u64::from(v)
+        }
+        2 => {
+            let v: u32;
+            unsafe {
+                std::arch::asm!(
+                    "mov {0:e}, dword ptr [{1}]",
+                    out(reg) v,
+                    in(reg) addr,
+                    options(readonly, nostack, preserves_flags)
+                );
+            }
+            u64::from(v)
+        }
+        _ => {
+            let v: u64;
+            unsafe {
+                std::arch::asm!(
+                    "mov {0}, qword ptr [{1}]",
+                    out(reg) v,
+                    in(reg) addr,
+                    options(readonly, nostack, preserves_flags)
+                );
+            }
+            v
+        }
+    };
+    std::sync::atomic::compiler_fence(Ordering::Acquire);
+    value
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+unsafe fn unaligned_load(addr: *const u8, size: u32) -> u64 {
+    let bytes = 1usize << size;
+    let raw = addr as usize;
+    let block = (raw & !15) as *mut u8;
+    let offset = raw - (raw & !15);
+    unsafe { load_part(block_load(block), offset, bytes) & mask_for(size) }
+}
+
+unsafe fn cas_unaligned(addr: *mut u8, size: u32, compare: u64, new: u64) -> u64 {
+    let bytes = 1usize << size;
+    let mask = mask_for(size);
+    let compare = compare & mask;
+    let new = new & mask;
+    let raw = addr as usize;
+    let block_addr = raw & !15;
+    let offset = raw - block_addr;
+    debug_assert!(offset + bytes <= 16);
+    let block_ptr = block_addr as *mut u8;
+    loop {
+        let block = unsafe { block_load(block_ptr) };
+        let old = load_part(block, offset, bytes) & mask;
+        if old != compare {
+            return old;
+        }
+        let next = store_part(block, offset, bytes, new);
+        if unsafe { block_cas(block_ptr, block, next) } {
+            return old;
+        }
+    }
+}
+
+unsafe fn rmw_unaligned(addr: *mut u8, size: u32, opc: u32, operand: u64) -> u64 {
+    let bytes = 1usize << size;
+    let mask = mask_for(size);
+    let operand = operand & mask;
+    let raw = addr as usize;
+    let block_addr = raw & !15;
+    let offset = raw - block_addr;
+    debug_assert!(offset + bytes <= 16);
+    let block_ptr = block_addr as *mut u8;
+    loop {
+        let block = unsafe { block_load(block_ptr) };
+        let old = load_part(block, offset, bytes) & mask;
+        let next_value = rmw_result(old, opc, operand, size) & mask;
+        let next = store_part(block, offset, bytes, next_value);
+        if unsafe { block_cas(block_ptr, block, next) } {
+            return old;
+        }
+    }
+}
+
 /// Compare-and-swap: if `*addr == compare` store `new`, returning the old
 /// value. B/H/W/X (`size` 0..=3).
 ///
 /// # Safety
-/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
-/// be valid, writable guest memory for the duration of the call.
+/// `addr .. addr + (1 << size)` must be valid, writable guest memory for the
+/// duration of the call. Unaligned addresses must stay inside one 16-byte
+/// aligned block (validated by `pac.rs`).
 pub(crate) unsafe fn cas(addr: *mut u8, size: u32, compare: u64, new: u64) -> u64 {
+    let bytes = 1usize << size;
+    if (addr as usize) & (bytes - 1) != 0 {
+        return unsafe { cas_unaligned(addr, size, compare, new) };
+    }
     let mask = mask_for(size);
     let compare = compare & mask;
     let new = new & mask;
@@ -244,9 +454,14 @@ pub(crate) unsafe fn casp(
 /// memory value. B/H/W/X (`size` 0..=3).
 ///
 /// # Safety
-/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
-/// be valid, writable guest memory for the duration of the call.
+/// `addr .. addr + (1 << size)` must be valid, writable guest memory for the
+/// duration of the call. Unaligned addresses must stay inside one 16-byte
+/// aligned block (validated by `pac.rs`).
 pub(crate) unsafe fn rmw(addr: *mut u8, size: u32, opc: u32, operand: u64) -> u64 {
+    let bytes = 1usize << size;
+    if (addr as usize) & (bytes - 1) != 0 {
+        return unsafe { rmw_unaligned(addr, size, opc, operand) };
+    }
     let operand = operand & mask_for(size);
     match size {
         0 => atomic_rmw!(AtomicU8, u8, addr, size, opc, operand),
@@ -259,9 +474,14 @@ pub(crate) unsafe fn rmw(addr: *mut u8, size: u32, opc: u32, operand: u64) -> u6
 /// Ordered load (LDAPR/LDAPRB/LDAPRH).
 ///
 /// # Safety
-/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
-/// be valid, readable guest memory for the duration of the call.
+/// `addr .. addr + (1 << size)` must be valid, readable guest memory for the
+/// duration of the call. Unaligned addresses must stay inside one 16-byte
+/// aligned block (validated by `pac.rs`).
 pub(crate) unsafe fn ldapr(addr: *const u8, size: u32) -> u64 {
+    let bytes = 1usize << size;
+    if (addr as usize) & (bytes - 1) != 0 {
+        return unsafe { unaligned_load(addr, size) & mask_for(size) };
+    }
     unsafe {
         match size {
             0 => u64::from((&*addr.cast::<AtomicU8>()).load(Ordering::Acquire)),
@@ -865,10 +1085,10 @@ mod tests {
         let mut memory = GuestMemory::new();
         let base = 0x3_0000_0000u64;
         memory
-            .map_fixed(base, 0x4000, &[], true)
+            .map_fixed(base, 0x8000, &[], true)
             .expect("map identity guest memory");
         let data_addr = base + 0x100;
-        let code_addr = base + 0x1000;
+        let code_addr = base + 0x5000;
         let code = [
             0xC85F_7C01u32, // ldxr x1, [x0]
             0x9100_0421,    // add x1, x1, #1
@@ -881,6 +1101,10 @@ mod tests {
         for (i, word) in code.iter().enumerate() {
             assert!(memory.write_u32(code_addr + 4 * i as u64, *word));
         }
+        // Code lives on its own executable page; data stays read-write.
+        memory
+            .protect(base + 0x4000, 0x4000, 1 | 4)
+            .expect("protect code RX");
         let data = memory.read_bytes_mut(data_addr, 8).unwrap().as_mut_ptr() as usize;
         let per_thread = iters(4);
 
@@ -889,6 +1113,12 @@ mod tests {
         // the guest loop itself runs on its own thread concurrently with the
         // LSE threads.
         let mut executor = Executor::new().expect("create JIT");
+        let memory_ctx = &memory as *const GuestMemory as usize;
+        let validate =
+            Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator);
+        unsafe {
+            executor.set_memory_validator(memory_ctx as *mut std::ffi::c_void, validate);
+        }
         let exec_handle = thread::spawn(move || {
             let mut state = GuestState {
                 pc: code_addr,
@@ -962,11 +1192,14 @@ mod tests {
             let old: Vec<u8> = (0..len).map(|i| 0x10 + i as u8).collect();
             let new: Vec<u8> = old.iter().map(|b| b.wrapping_add(1)).collect();
             assert!(memory.write_bytes(base, &old));
+            let ctx = &memory as *const GuestMemory as *mut std::ffi::c_void;
+            let validate =
+                Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator);
             let (olo, ohi) = pack(&old);
             let (nlo, nhi) = pack(&new);
             let (wlo, whi) = (olo ^ 1, ohi);
             assert!(
-                !test_exclusive_store(base, size, nlo, nhi, wlo, whi),
+                !unsafe { test_exclusive_store(ctx, validate, base, size, nlo, nhi, wlo, whi) },
                 "size={size}: mismatched exclusive store must report failure"
             );
             assert_eq!(
@@ -975,7 +1208,7 @@ mod tests {
                 "size={size}: mismatched exclusive store must not modify memory"
             );
             assert!(
-                test_exclusive_store(base, size, nlo, nhi, olo, ohi),
+                unsafe { test_exclusive_store(ctx, validate, base, size, nlo, nhi, olo, ohi) },
                 "size={size}: matching exclusive store must succeed"
             );
             assert_eq!(
@@ -1005,16 +1238,22 @@ mod tests {
         ptr[..8].copy_from_slice(&(TOTAL / 2).to_le_bytes());
         ptr[8..16].copy_from_slice(&(TOTAL - TOTAL / 2).to_le_bytes());
         let addr = base as usize;
+        let memory_ctx = &memory as *const GuestMemory as usize;
         let per_thread = iters(4);
         let handles = spawn_all(4, move |t| {
             let p = addr as *mut u8;
+            let ctx = memory_ctx as *mut std::ffi::c_void;
+            let validate =
+                Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator);
             for k in 0..per_thread {
                 if t < 2 {
                     // LDXP/STXP-style increment of the low word via the
                     // exclusive-store callback.
                     loop {
                         let (lo, hi) = unsafe { casp(p, true, u64::MAX, u64::MAX, 0, 0) };
-                        if test_exclusive_store(base, 16, lo + 1, hi, lo, hi) {
+                        if unsafe {
+                            test_exclusive_store(ctx, validate, base, 16, lo + 1, hi, lo, hi)
+                        } {
                             break;
                         }
                         std::thread::yield_now();
