@@ -163,8 +163,15 @@ impl Vfs {
             kind: HostKind::Dir,
             ..
         } => guest.clone(),
-        Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => guest.clone(),
-        Resolved::Host { .. } | Resolved::Dev { .. } | Resolved::Socket { .. } => {
+        Resolved::DevDir { guest }
+        | Resolved::DevFdDir { guest }
+        | Resolved::VirtualDir { guest } => guest.clone(),
+        Resolved::Host { .. }
+        | Resolved::Dev { .. }
+        | Resolved::DevFd { .. }
+        | Resolved::DevSymlink { .. }
+        | Resolved::VirtualFile { .. }
+        | Resolved::Socket { .. } => {
             return Err(err(ENOTDIR));
         }
     };

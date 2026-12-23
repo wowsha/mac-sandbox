@@ -253,9 +253,6 @@ pub struct Kernel {
     pub(crate) io_main_port: Option<u32>,
     /// Last `host_set_atm_diagnostic_flag` (id 225) value.
     pub(crate) atm_diagnostic_flag: u32,
-    /// Synthetic `iopolicysys` policy table keyed by
-    /// `(scope_tid_or_zero, iotype, scope)`.
-    pub(crate) io_policies: BTreeMap<(u32, i32, i32), i32>,
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
     /// semaphores, eventlinks, timers, kqueues).
     pub(crate) sync: sync::SyncState,
@@ -349,7 +346,6 @@ impl Kernel {
             pending_block: None,
             io_main_port: None,
             atm_diagnostic_flag: 0,
-            io_policies: BTreeMap::new(),
             sync: sync::SyncState::new(),
             vfs: None,
             stdio_redirect: [None; 3],

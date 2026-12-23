@@ -232,9 +232,6 @@ impl Kernel {
             }
             MACH_PFZ_EXIT => self.handle_pfz_exit(state),
 
-            // -- exclaves control trap: not supported in this sandbox --
-            MACH_EXCLAVES_CTL_TRAP => return_mach(state, KERN_NOT_SUPPORTED),
-
             // -- time --
             MACH_TIMEBASE_INFO => self.handle_mach_timebase_info(state),
             MACH_WAIT_UNTIL => self.handle_mach_wait_until(state),
