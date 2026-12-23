@@ -27,24 +27,31 @@ download the IPSW from Apple with your consent).
 - Dyld shared cache support: pre-mapped unslid cache, commpage, synthetic
   `KernelArgs`/`apple[]` startup frame, `executable_file=` identity.
 - Our own kernel layer: Mach ports/rights/messages/vouchers, BSD file and
-  process syscalls, `getattrlist`/`getattrlistbulk`, `fsgetpath`, `proc_info`
-  basics, pipes, read-only system-tree VFS with guest-only path resolution.
+  process syscalls, `getattrlist`/`getattrlistbulk`, `fsgetpath`, `proc_info`,
+  sysctl/identity/code-signing surface, extended fcntl/locks/statfs/xattr
+  validation, pipes/AF_UNIX socketpairs/shm/select/poll/file-backed mmap,
+  threads/workqueue + ulock/psynch/semaphores/kqueue/kevent/timer and signal
+  state machines, IOKit registry + MIG services, and sandbox policy primitives.
+- VFS: read-only OS tree with writable scratch `/tmp` and `/private/var/tmp`
+  overlays, synthetic `/dev`, optional read-only `/Volumes/Shared/<name>`.
 - AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host `LOCK`
-  operations + `cmpxchg16b`) and pointer authentication instructions.
-- Launcher GUI (setup wizard, storage/cache/CPU settings), Apple catalog
-  acquisition (IPSW download/verification) and DMG/APFS extraction tools.
-- Verified commands with an extracted macOS 27.3 arm64 system image:
-  `/bin/ls -l /`, `/bin/date`, and `zsh -f -c 'echo hi'` all exit 0.
+  operations + `cmpxchg16b`), pointer authentication, ordered loads/stores and
+  other optional instructions; 24 MHz counter/timebase reporting.
+- Launcher GUI (setup wizard, storage/cache/CPU settings, **Sandbox rules**
+  tab with capability toggles and shared folders), Apple catalog acquisition
+  (IPSW download/verification) and DMG/APFS extraction tools.
 
-Threads/workqueue, kqueue/ulock/psynch, signals, `fork`/`exec`/`posix_spawn`,
-networking, IOKit, and sandbox policy settings are actively being built and are
-not yet part of `main`.
+The kernel-side thread, workqueue, kqueue/ulock/psynch and signal primitives
+are implemented and tested, but the runtime still executes **one guest thread
+in one guest process**: it does not yet schedule guest threads/workers, wire the
+signal-delivery loop, or implement `fork`/`exec`/`posix_spawn`. See
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Requirements
 
 - **Host:** Windows 10/11 x86-64 for now (Linux x86-64 is planned); a CPU with
   `CMPXCHG16B` (any modern x86-64 CPU).
-- **Rust:** stable toolchain (developed with Rust 1.98-era stable).
+- **Rust:** stable toolchain (developed/tested with Rust 1.100.1; MSRV 1.98).
 - **C++ build tools:** Visual Studio 2022 with the x64 C++ toolset, plus CMake
   and Ninja (Ninja ships inside Visual Studio).
 - **Dynarmic build dependencies:** the Eden Dynarmic fork (0BSD) is vendored at
@@ -149,9 +156,12 @@ cargo run --release -p macsandbox-launcher
 or run `target\release\macsandbox-launcher.exe`.
 
 - The first-run **wizard** walks through storage location, disk/cache budgets,
-  CPU limits for guest threads/caches, and the macOS download.
-- The main window has tabs for **Sandboxes**, **Storage & caches**, **Download**
-  and **About**.
+  CPU limits for guest threads/caches, **Sandbox rules** (network/Wi-Fi,
+  clipboard, host file import, audio, USB, camera, notifications, GPU, shared
+  folders) and the macOS download.
+- The main window has tabs for **Sandboxes**, **Storage & caches**, **Download**,
+  **Sandbox rules** and **About**. Shared folders are exposed read-only to the
+  guest under `/Volumes/Shared/<name>` and validated before being accepted.
 - Settings are saved to `%APPDATA%\macsandbox\config.toml` (Linux/other hosts:
   `~/.config/macsandbox/config.toml`).
 - The default data folder is under `%LOCALAPPDATA%\macsandbox\storage` and can
@@ -177,10 +187,14 @@ Notes:
 
 - `<os-root>` and `<dyld-dir>` are host directories. `<main>` is the host path
   to the Mach-O to run; the guest path is derived relative to `--userland`.
+- `--config <config.toml>` loads the launcher's `[sandbox]` rules (capability
+  toggles and shared folders); `--network on|off` overrides the network rule
+  for this run. When network is disabled, socket syscalls fail with `EPERM`.
 - `--trace` prints syscalls and Mach traps the guest makes, which is useful
   when a binary exits early or looks stuck.
-- Guest paths are resolved inside `<os-root>` only; `..` traversal is clamped
-  at the guest root and writes to the system tree return `EROFS`.
+- Guest paths are resolved inside `<os-root>` (plus scratch `/tmp` and
+  shared-folder mounts) only; `..` traversal is clamped at the guest root and
+  writes to the system tree return `EROFS`.
 
 ## How it works
 
@@ -189,10 +203,12 @@ Notes:
 | `crates/arch` | `GuestState`/`Executor` wrapping the Eden Dynarmic A64 JIT via a C ABI shim (`cpp/`); host-atomic exclusive-store callbacks |
 | `crates/runtime` | maps images and the dyld shared cache, sets up the commpage/startup stack, runs the JIT loop, emulates fallback instructions (LSE atomics, PAC/BTI) |
 | `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing |
-| `crates/kernel` | our Darwin-compatible kernel layer: Mach ports/messages/vouchers, BSD syscalls, process/thread state, timers, memory |
-| `crates/vfs` | sandboxed guest filesystem built over host directories (read-only OS tree, synthetic `/dev`) |
-| `crates/cli` | `macsandbox-run` CLI |
-| `crates/launcher` | egui launcher/settings wizard |
+| `crates/kernel` | our Darwin-compatible kernel layer: Mach ports/messages/vouchers, BSD syscalls, process/thread/workqueue/sync/signal state, IOKit wiring, boot policy gates, timers, memory |
+| `crates/vfs` | sandboxed guest filesystem built over host directories (read-only OS tree, writable scratch `/tmp`, synthetic `/dev`, shared folders) |
+| `crates/iokit` | registry, MIG service dispatch, plist parser and platform-identity profiles |
+| `crates/policy` | sandbox capability rules, shared-folder validation, denial log |
+| `crates/cli` | `macsandbox-run` CLI (`--config`, `--network`, `--trace`, ...) |
+| `crates/launcher` | egui launcher, settings wizard and Sandbox rules tab |
 | `crates/acquisition` | Apple catalog client + resumable IPSW downloader/verifier |
 | `crates/unpack` | UDIF/APFS inspector and extractor |
 | `crates/fixture` | builds a tiny arm64 Mach-O hello fixture for tests |
@@ -208,15 +224,18 @@ limitations. Highlights:
 
 - Windows x86-64 host only; no Linux/macOS host support yet.
 - Single guest process and a single guest execution context: `fork`, `exec`,
-  `posix_spawn`, `wait4`, real guest threads, and asynchronous signal delivery
-  are not wired up in `main` yet.
-- No network stack (`socket` beyond basic stubs), no IOKit registry, no GPU /
-  Metal sidecar (`reims-vGPU` is planned as a separate LGPL process), no
-  WindowServer/launchd boot.
-- Bootstrap/XPC service lookups time out, so some libdispatch-dependent tools
-  stall or exit early.
-- Filesystem is mostly read-only in `main` (no writable `/tmp` overlay yet);
-  many advanced `fcntl`/xattr/statfs calls return `ENOTSUP`/`EROFS`.
+  `posix_spawn`, `wait4`, real guest thread scheduling, workqueue workers and
+  asynchronous signal delivery are not wired into the runtime yet.
+- Bootstrap/XPC service lookups time out, so libdispatch-dependent tools can
+  stall or exit early; there is no launchd/WindowServer boot yet.
+- Networking is not implemented (sockets beyond basic AF_UNIX socketpairs;
+  sandbox policy gate is in place), and IOKit is a registry/MIG stub with no
+  real device drivers or GPU/Metal sidecar.
+- Filesystem mutations outside the writable `/tmp` + `/private/var/tmp`
+  scratch overlays return `EROFS`; there is no persistent `/private/var`/Data
+  volume yet. Many advanced fcntl/xattr/statfs calls are validated stubs.
+- Guest memory isolation is still being hardened/audited (see security warning
+  above): full page-table R/W/X enforcement is not yet complete.
 - CPU feature reporting now matches what the JIT/runtime fallback executes
   (LSE, PAuth, AES/SHA/CRC32/DotProd/FlagM/LRCPC2/... report 1; unimplemented
   extensions report 0), and the guest clock uses Apple Silicon's 24 MHz
