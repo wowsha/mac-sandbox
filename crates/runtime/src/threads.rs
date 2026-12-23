@@ -400,17 +400,19 @@ impl RuntimeShared {
             if stop.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
                 return false;
             }
-            let (terminated, suspended) = {
-                let kernel = self.lock_kernel();
+            let (terminated, suspended, stopped) = {
+                let mut kernel = self.lock_kernel();
+                kernel.poll_process_host();
+                let stopped = kernel.signals.stopped;
                 match kernel.threads.record(tid) {
-                    Some(record) => (record.terminated, record.suspend_count > 0),
-                    None => (true, false),
+                    Some(record) => (record.terminated, record.suspend_count > 0, stopped),
+                    None => (true, false, stopped),
                 }
             };
             if terminated {
                 return false;
             }
-            if !suspended {
+            if !suspended && !stopped {
                 return true;
             }
             thread::sleep(Duration::from_millis(1));

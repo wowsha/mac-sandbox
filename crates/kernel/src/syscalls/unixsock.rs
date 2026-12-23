@@ -226,10 +226,10 @@ fn gather_iovs(kernel: &Kernel, iovs: &[(u64, usize)]) -> Result<Vec<u8>, u64> {
     Ok(out)
 }
 
-fn check_control_message(kernel: &Kernel, ptr: u64, len: u32) -> Result<(), u64> {
+fn parse_control_fds(kernel: &Kernel, ptr: u64, len: u32) -> Result<Vec<i32>, u64> {
     let len = len as usize;
     if len == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if ptr == 0 {
         return Err(EFAULT);
@@ -238,6 +238,7 @@ fn check_control_message(kernel: &Kernel, ptr: u64, len: u32) -> Result<(), u64>
     if len < 12 {
         return Err(EINVAL);
     }
+    let mut fds = Vec::new();
     let mut off = 0usize;
     while off + 12 <= len {
         let cmsg_len =
@@ -259,7 +260,13 @@ fn check_control_message(kernel: &Kernel, ptr: u64, len: u32) -> Result<(), u64>
             return Err(EINVAL);
         }
         if cmsg_level == SOL_SOCKET && cmsg_type == SCM_RIGHTS {
-            return Err(EOPNOTSUPP);
+            let payload = &bytes[off + 12..off + cmsg_len];
+            if payload.len() % 4 != 0 {
+                return Err(EINVAL);
+            }
+            for chunk in payload.as_chunks::<4>().0 {
+                fds.push(i32::from_le_bytes(*chunk));
+            }
         }
         let step = (cmsg_len + 3) & !3;
         if step == 0 {
@@ -267,7 +274,7 @@ fn check_control_message(kernel: &Kernel, ptr: u64, len: u32) -> Result<(), u64>
         }
         off = off.saturating_add(step);
     }
-    Ok(())
+    Ok(fds)
 }
 
 impl Kernel {
@@ -502,7 +509,7 @@ impl Kernel {
         let result: Result<usize, u64> = (|| {
             check_socket_fd(self, fd)?;
             let msg = read_msghdr(self, msg_ptr)?;
-            check_control_message(self, msg.control, msg.controllen)?;
+            let ctrl_fds = parse_control_fds(self, msg.control, msg.controllen)?;
             let iovs = read_iovs(self, msg.iov, msg.iovlen)?;
             let data = gather_iovs(self, &iovs)?;
             let dest = if msg.name != 0 && msg.namelen != 0 {
@@ -513,7 +520,7 @@ impl Kernel {
             self.vfs
                 .as_mut()
                 .ok_or(EBADF)?
-                .send(fd, &data, flags, dest.as_deref())
+                .send_with_fds(fd, &data, flags, dest.as_deref(), &ctrl_fds)
                 .map_err(err)
         })();
         match result {
@@ -545,11 +552,12 @@ impl Kernel {
                 return Err(ENOMEM);
             }
             let mut tmp = vec![0u8; total];
-            let (n, source) = self
+            let want_fds = msg.control != 0 && msg.controllen > 0;
+            let (n, source, fds) = self
                 .vfs
                 .as_mut()
                 .ok_or(EBADF)?
-                .recv(fd, &mut tmp, flags | msg.flags)
+                .recv_with_fds(fd, &mut tmp, flags | msg.flags, want_fds)
                 .map_err(err)?;
             let mut remaining = n;
             let mut out_off = 0usize;
@@ -572,11 +580,49 @@ impl Kernel {
             if msg.name != 0 {
                 namelen = write_sockaddr_value(self, msg.name, msg.namelen, source.as_deref())?;
             }
-            if msg.control != 0
-                && msg.controllen > 0
-                && !self.memory.write_u32(msg_ptr + 40, 0)
+            if msg.control != 0 && msg.controllen > 0 {
+                if fds.is_empty() {
+                    if !self.memory.write_u32(msg_ptr + 40, 0) {
+                        return Err(EFAULT);
+                    }
+                } else {
+                    let cmsg_len = 12 + 4 * fds.len();
+                    let needed = (cmsg_len + 3) & !3;
+                    if msg.control == 0 || (msg.controllen as usize) < needed {
+                        if let Some(vfs) = self.vfs.as_mut() {
+                            for fd in &fds {
+                                let _ = vfs.close(*fd);
+                            }
+                        }
+                        let _ = self.memory.write_u32(msg_ptr + 44, (msg.flags as u32) | (MSG_CTRUNC as u32));
+                        let _ = self.memory.write_u32(msg_ptr + 40, 0);
+                    } else {
+                        let mut ctrl = vec![0u8; needed];
+                        ctrl[0..4].copy_from_slice(&(cmsg_len as u32).to_le_bytes());
+                        ctrl[4..8].copy_from_slice(&(SOL_SOCKET as u32).to_le_bytes());
+                        ctrl[8..12].copy_from_slice(&(SCM_RIGHTS as u32).to_le_bytes());
+                        for (i, fd) in fds.iter().enumerate() {
+                            ctrl[12 + i * 4..16 + i * 4].copy_from_slice(&fd.to_le_bytes());
+                        }
+                        if !self.memory.write_bytes(msg.control, &ctrl) {
+                            if let Some(vfs) = self.vfs.as_mut() {
+                                for fd in &fds {
+                                    let _ = vfs.close(*fd);
+                                }
+                            }
+                            return Err(EFAULT);
+                        }
+                        if !self.memory.write_u32(msg_ptr + 40, needed as u32) {
+                            return Err(EFAULT);
+                        }
+                    }
+                }
+            } else if !fds.is_empty()
+                && let Some(vfs) = self.vfs.as_mut()
             {
-                return Err(EFAULT);
+                for fd in &fds {
+                    let _ = vfs.close(*fd);
+                }
             }
             if msg.name != 0 && !self.memory.write_u32(msg_ptr + 8, namelen) {
                 return Err(EFAULT);

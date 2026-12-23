@@ -399,10 +399,10 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         .data_dir
         .clone()
         .or_else(|| config_data_root.clone());
-    if let Some(data_dir) = data_dir {
+    if let Some(data_dir) = &data_dir {
         sandbox
             .kernel
-            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir));
+            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir.clone()));
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
@@ -424,9 +424,13 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
             worker_args: std::env::args_os().skip(1).collect(),
             trace: options.trace,
         };
-        sandbox
-            .kernel
-            .set_process_host(Box::new(RuntimeProcessHost::new(host_config)));
+        let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
+        if let Some(client) = host.broker_client()
+            && let Some(vfs) = sandbox.kernel.vfs.as_mut()
+        {
+            vfs.attach_broker(client);
+        }
+        sandbox.kernel.set_process_host(Box::new(host));
     }
     // Attach the host Windows console as the guest controlling tty only when
     // stdin and stdout are both real consoles. Redirected/piped runs keep the
@@ -658,30 +662,55 @@ fn run_worker(
         }
     };
     let path = launch.child.exec_path.clone();
-    let macho = match load_guest_macho(&userland, &path) {
-        Ok(macho) => macho,
-        Err(errno) => {
-            eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
-            session.send_error(errno);
-            return ExitCode::FAILURE;
+    let macho = if launch.fork.is_some() {
+        None
+    } else {
+        match load_guest_macho(&userland, &path) {
+            Ok(macho) => Some(macho),
+            Err(errno) => {
+                eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
+                session.send_error(errno);
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let mut sandbox = match Sandbox::from_macho(&macho) {
-        Ok(sandbox) => sandbox,
-        Err(RunError::HostAddressCollision) => {
-            session.send_retry();
-            return ExitCode::FAILURE;
+    let mut sandbox = if let Some(macho) = &macho {
+        match Sandbox::from_macho(macho) {
+            Ok(sandbox) => sandbox,
+            Err(RunError::HostAddressCollision) => {
+                session.send_retry();
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[worker {pid}] map guest image {path}: {e}");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
         }
-        Err(e) => {
-            eprintln!("[worker {pid}] map guest image {path}: {e}");
-            session.send_error(EIO);
-            return ExitCode::FAILURE;
+    } else {
+        match Sandbox::new_blank() {
+            Ok(sandbox) => sandbox,
+            Err(RunError::HostAddressCollision) => {
+                session.send_retry();
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[worker {pid}] create fork sandbox: {e}");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
         }
     };
     sandbox.trace = options.trace;
     sandbox.kernel.trace = options.trace;
     sandbox.kernel.set_policy(policy.clone());
     sandbox.kernel.configure_from_record(launch.child.clone());
+    if let Some(fork) = &launch.fork {
+        sandbox.kernel.thread.cthread_self = fork.cthread_self;
+        if let Some(main) = sandbox.kernel.threads.record_mut(1) {
+            main.cthread_self = fork.cthread_self;
+        }
+    }
 
     let data_root = launch
         .data_root
@@ -696,9 +725,24 @@ fn run_worker(
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
+    if let Some(endpoint) = &launch.broker {
+        match macsandbox_vfs::broker::BrokerClient::connect(endpoint) {
+            Ok(client) => {
+                if let Some(vfs) = sandbox.kernel.vfs.as_mut() {
+                    vfs.attach_broker(client);
+                }
+            }
+            Err(_) => {
+                eprintln!("[worker {pid}] broker connect failed");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(vfs) = sandbox.kernel.vfs.as_mut() {
         let _ = vfs.chdir(&launch.child.cwd);
         vfs.import_fd_table(&launch.fds);
+        vfs.import_broker_fds(&launch.shared_fds);
     }
     for (slot, backing) in launch.stdio_redirects.iter().enumerate() {
         if let Some(backing) = backing {
@@ -710,9 +754,11 @@ fn run_worker(
         session.send_error(errno);
         return ExitCode::FAILURE;
     }
-    sandbox
-        .kernel
-        .finish_spawn_fd_table(&launch.file_actions, launch.child.fds.cloexec_default);
+    if launch.fork.is_none() {
+        sandbox
+            .kernel
+            .finish_spawn_fd_table(&launch.file_actions, launch.child.fds.cloexec_default);
+    }
 
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
@@ -743,7 +789,17 @@ fn run_worker(
         }
         return ExitCode::FAILURE;
     }
-    if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
+    if let Some(fork) = &launch.fork {
+        if let Err(e) = sandbox.kernel.memory.import_fork_snapshot(&fork.memory) {
+            if sandbox.kernel.memory.host_collision() {
+                session.send_retry();
+            } else {
+                eprintln!("[worker {pid}] restore fork memory: {e}");
+                session.send_error(EIO);
+            }
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
         if sandbox.kernel.memory.host_collision() {
             session.send_retry();
         } else {
@@ -759,9 +815,9 @@ fn run_worker(
             worker_args: std::env::args_os().skip(1).collect(),
             trace: options.trace,
         };
-        sandbox.kernel.set_process_host(Box::new(
-            RuntimeProcessHost::new_worker(host_config, session.stream(), pid),
-        ));
+        let mut host = RuntimeProcessHost::new_worker(host_config, session.stream(), pid);
+        host.set_broker_endpoint(launch.broker.clone());
+        sandbox.kernel.set_process_host(Box::new(host));
     }
     if session.send_ready().is_err() {
         return ExitCode::FAILURE;
@@ -781,21 +837,45 @@ fn run_worker(
         }
     }
 
-    let mut argv = launch.child.argv.clone();
-    if argv.is_empty() {
-        argv.push(path.clone());
-    }
-    let mut spec = LaunchSpec::new(path.clone(), argv, launch.child.env.clone(), macho.preferred_load_address())
-        .with_ptrauth_disabled(!macho.is_arm64e());
-    spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+    let mut fork_state = launch
+        .fork
+        .as_ref()
+        .map(|fork| (fork.state.clone(), fork.cthread_self));
+    let mut spec = if let Some(m) = &macho {
+        let mut argv = launch.child.argv.clone();
+        if argv.is_empty() {
+            argv.push(path.clone());
+        }
+        let mut spec = LaunchSpec::new(
+            path.clone(),
+            argv,
+            launch.child.env.clone(),
+            m.preferred_load_address(),
+        )
+        .with_ptrauth_disabled(!m.is_arm64e());
+        spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+        Some(spec)
+    } else {
+        None
+    };
     let mut entry = mapped.dyld_entry;
     let worker_code = loop {
-        match sandbox.start_dyld_in_cache_outcome(
-            entry,
-            &spec,
-            mapped.dyld_mach_header,
-            mapped.base,
-        ) {
+        let outcome = if let Some((state, cthread_self)) = fork_state.take() {
+            sandbox.run_fork_state_outcome(state, cthread_self)
+        } else {
+            let Some(current_spec) = spec.as_ref() else {
+                eprintln!("[worker {pid}] missing launch spec");
+                session.send_event(pid, ChildEvent::Exited(1));
+                break 1;
+            };
+            sandbox.start_dyld_in_cache_outcome(
+                entry,
+                current_spec,
+                mapped.dyld_mach_header,
+                mapped.base,
+            )
+        };
+        match outcome {
             Ok(RunOutcome::Exited(code)) => {
                 let exit = sandbox
                     .kernel
@@ -810,7 +890,7 @@ fn run_worker(
                 }
                 match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, &userland) {
                     Ok(new_spec) => {
-                        spec = new_spec;
+                        spec = Some(new_spec);
                         entry = mapped.dyld_entry;
                     }
                     Err(e) => {

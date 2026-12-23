@@ -94,6 +94,35 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    /// Creates a blank sandbox without mapping an executable image (used by
+    /// fork child workers, which restore the parent's address-space snapshot
+    /// instead of loading a fresh image).
+    pub fn new_blank() -> Result<Self, RunError> {
+        let kernel = Kernel::new();
+        let monitor = Arc::new(SharedMonitor::new(threads::MAX_GUEST_THREADS)?);
+        let mut executor =
+            Executor::new_shared(Arc::clone(&monitor), 0, threads::MAIN_CODE_CACHE_SIZE)?;
+        executor.set_timebase_ticks(kernel.elapsed_timebase_ticks());
+        Ok(Self {
+            kernel,
+            executor,
+            monitor,
+            trace: false,
+            commpage: CommPageMapping::Unavailable,
+        })
+    }
+
+    /// Runs a forked child from a saved post-`fork` CPU state (x0 = 0) with
+    /// the calling thread's TSD base restored in `TPIDRRO_EL0`.
+    pub fn run_fork_state_outcome(
+        &mut self,
+        state: GuestState,
+        cthread_self: u64,
+    ) -> Result<RunOutcome, RunError> {
+        self.executor.set_tpidrro_el0(cthread_self);
+        self.run_state_outcome(state)
+    }
+
     /// Maps the guest commpage (signature, capabilities, timebase mode, dyld
     /// flags, PFZ text stubs) into `kernel.memory` if it is not present yet.
     ///

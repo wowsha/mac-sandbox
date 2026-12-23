@@ -57,6 +57,38 @@ fn sample_launch() -> WorkerLaunchWire {
             guest_path: "/etc/hosts".into(),
             writable: false,
         }],
+        shared_fds: vec![macsandbox_vfs::BrokerFdSnapshot {
+            fd: 5,
+            fd_flags: 1,
+            flags: 2,
+            offset: 7,
+            token: 11,
+        }],
+        broker: Some(macsandbox_vfs::broker::BrokerEndpoint {
+            addr: "127.0.0.1:12345".into(),
+            token: "tok".into(),
+        }),
+        fork: Some(macsandbox_runtime::ForkLaunchWire {
+            state: macsandbox_arch::GuestState {
+                pc: 0x1234,
+                sp: 0x8000,
+                ..Default::default()
+            },
+            cthread_self: 0x99,
+            memory: macsandbox_kernel::ForkMemorySnapshot {
+                allocs: vec![macsandbox_kernel::ForkMemoryAlloc {
+                    start: 0x1000,
+                    len: 0x1000,
+                    sealed: false,
+                }],
+                runs: vec![macsandbox_kernel::ForkMemoryRun {
+                    start: 0x1000,
+                    end: 0x2000,
+                    perms: 3,
+                    data: Some(vec![1, 2, 3, 4]),
+                }],
+            },
+        }),
         stdio_redirects: [None, Some(9), None],
         data_root: Some(r"C:\sandbox\data".into()),
         suspended: true,
@@ -88,6 +120,12 @@ fn launch_descriptor_wire_round_trip() {
     );
     assert_eq!(decoded.file_actions, launch.file_actions);
     assert_eq!(decoded.fds, launch.fds);
+    assert_eq!(decoded.shared_fds, launch.shared_fds);
+    assert_eq!(decoded.broker, launch.broker);
+    let fork = decoded.fork.expect("fork launch");
+    assert_eq!(fork.state.pc, 0x1234);
+    assert_eq!(fork.cthread_self, 0x99);
+    assert_eq!(fork.memory, launch.fork.as_ref().unwrap().memory);
     assert_eq!(decoded.stdio_redirects, launch.stdio_redirects);
     assert_eq!(decoded.data_root, launch.data_root);
     assert!(decoded.suspended);
@@ -106,6 +144,8 @@ fn fork_without_image_returns_enosys_from_runtime_host() {
         threads: ThreadTable::new(1001),
         file_actions: Vec::new(),
         exec: None,
+        fork_state: None,
+        fork_cthread_self: 0,
         notes: Default::default(),
     };
     let mut host = RuntimeProcessHost::new(ProcessHostConfig {

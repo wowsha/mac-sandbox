@@ -115,8 +115,8 @@ impl Vfs {
             crate::Kind::File(_) | crate::Kind::Virtual(_) => FdKind::File,
             crate::Kind::Dir(_) => FdKind::Dir,
             crate::Kind::Dev(_) | crate::Kind::Stdio(_) | crate::Kind::Socket(_) => FdKind::Dev,
-            crate::Kind::Pipe { .. } => FdKind::Pipe,
-            crate::Kind::Shm { .. } => FdKind::File,
+            crate::Kind::Pipe { .. } | crate::Kind::BrokerPipe { .. } => FdKind::Pipe,
+            crate::Kind::Shm { .. } | crate::Kind::BrokerShm { .. } => FdKind::File,
         })
     }
 

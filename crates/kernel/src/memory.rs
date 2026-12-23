@@ -307,6 +307,33 @@ impl Drop for PageTableShared {
     }
 }
 
+/// One host allocation recorded in a fork snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ForkMemoryAlloc {
+    pub start: u64,
+    pub len: u64,
+    pub sealed: bool,
+}
+
+/// One mapped run in a fork snapshot. `data` is `None` for uncommitted
+/// (`perms == 0`) pages and for read-only sealed shared-cache pages that the
+/// child reconstructs from the cache files; otherwise it holds the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkMemoryRun {
+    pub start: u64,
+    pub end: u64,
+    pub perms: u8,
+    pub data: Option<Vec<u8>>,
+}
+
+/// Serializable guest address-space snapshot used to start a forked child
+/// worker at the same memory image as its parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkMemorySnapshot {
+    pub allocs: Vec<ForkMemoryAlloc>,
+    pub runs: Vec<ForkMemoryRun>,
+}
+
 /// Tracks mapped guest memory pages and their permissions.
 pub struct GuestMemory {
     runs: Vec<PageRun>,
@@ -374,6 +401,121 @@ impl GuestMemory {
     /// not modified. Callers can retry in a fresh process layout.
     pub fn host_collision(&self) -> bool {
         self.host_collision
+    }
+
+    /// Captures the guest address space for fork. Non-sealed allocations carry
+    /// their mapped bytes; the sealed shared-cache region only carries its
+    /// writable runs (read-only cache pages are rebuilt from the cache files
+    /// by the child worker).
+    pub fn export_fork_snapshot(&self) -> ForkMemorySnapshot {
+        let allocs = self
+            .allocs
+            .iter()
+            .map(|a| ForkMemoryAlloc {
+                start: a.start,
+                len: a.len,
+                sealed: a.sealed,
+            })
+            .collect();
+        let mut runs = Vec::with_capacity(self.runs.len());
+        for run in &self.runs {
+            let len = (run.end - run.start) as usize;
+            let in_sealed = self
+                .allocs
+                .iter()
+                .any(|a| a.sealed && a.start <= run.start && run.end <= a.end());
+            let data = if run.perms == 0 || (in_sealed && run.perms & PAGE_WRITE == 0) {
+                None
+            } else {
+                // SAFETY: the run is inside a live host allocation owned by
+                // this GuestMemory and has nonzero permissions; Windows/Linux
+                // maps readable pages for any nonzero protection.
+                let slice = unsafe { std::slice::from_raw_parts(run.start as *const u8, len) };
+                Some(slice.to_vec())
+            };
+            runs.push(ForkMemoryRun {
+                start: run.start,
+                end: run.end,
+                perms: run.perms,
+                data,
+            });
+        }
+        ForkMemorySnapshot { allocs, runs }
+    }
+
+    /// Restores a snapshot produced by [`Self::export_fork_snapshot`] into a
+    /// fresh `GuestMemory` that already has any sealed shared-cache mapping
+    /// mapped at the same address (or has no sealed mappings if the parent had
+    /// none). Replaces all non-sealed mappings.
+    pub fn import_fork_snapshot(
+        &mut self,
+        snapshot: &ForkMemorySnapshot,
+    ) -> Result<(), MemoryError> {
+        // Validate sealed allocations match the mappings this worker created.
+        for alloc in &snapshot.allocs {
+            if !alloc.sealed {
+                continue;
+            }
+            let present = self.allocs.iter().any(|a| {
+                a.sealed && a.start == alloc.start && a.len == alloc.len
+            });
+            if !present {
+                return Err(MemoryError::InvalidRange {
+                    addr: alloc.start,
+                    size: alloc.len as usize,
+                });
+            }
+        }
+        self.reset_preserving_sealed();
+        // Rebuild sealed runs from the snapshot (permissions and writable data).
+        for alloc in snapshot.allocs.iter().filter(|a| a.sealed) {
+            for run in snapshot.runs.iter().filter(|r| {
+                r.start >= alloc.start && r.end <= alloc.start + alloc.len && r.end > r.start
+            }) {
+                let len = (run.end - run.start) as usize;
+                if run.perms != 0 {
+                    platform::protect(run.start, len, run.perms as u32)?;
+                }
+                if let Some(data) = &run.data {
+                    // SAFETY: sealed allocation is owned by this GuestMemory
+                    // and protected writable for a snapshot run that carries
+                    // data.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            data.as_ptr(),
+                            run.start as *mut u8,
+                            data.len().min(len),
+                        );
+                    }
+                }
+                self.set_runs(run.start, run.end, run.perms);
+            }
+        }
+        // Recreate every non-sealed allocation and its mapped runs.
+        for alloc in snapshot.allocs.iter().filter(|a| !a.sealed) {
+            if alloc.len == 0 {
+                continue;
+            }
+            self.map_fixed_reserved(alloc.start, alloc.len as usize)?;
+            for run in snapshot.runs.iter() {
+                let start = run.start.max(alloc.start);
+                let end = run.end.min(alloc.start + alloc.len);
+                if start >= end || run.perms == 0 {
+                    continue;
+                }
+                let len = (end - start) as usize;
+                let offset = (start - run.start) as usize;
+                let empty: &[u8] = &[];
+                let data = match &run.data {
+                    Some(d) if offset + len <= d.len() => &d[offset..offset + len],
+                    _ => empty,
+                };
+                let writable = run.perms & PAGE_WRITE != 0;
+                self.map_fixed_replace(start, len, data, writable)?;
+                self.protect(start, len, run.perms as u32)?;
+            }
+        }
+        Ok(())
     }
 
     /// Maps `size` bytes at exactly `addr` and copies `data` into the start.

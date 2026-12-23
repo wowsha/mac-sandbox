@@ -805,7 +805,16 @@ impl Vfs {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, path)?;
-        let resolved = self.resolve(&base, path, false, false)?;
+        let resolved = match self.resolve(&base, path, false, false) {
+            Ok(r) => r,
+            Err(e) if e.errno() == ENOENT && !remove_dir => {
+                if self.unlink_broker_socket(path) {
+                    return Ok(());
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if let Resolved::Socket { guest } = resolved {
             if remove_dir {
                 return Err(err(ENOTDIR));
@@ -1199,9 +1208,9 @@ impl Vfs {
             crate::Kind::Dev(_) | crate::Kind::Stdio(_) | crate::Kind::Virtual(_) => {
                 Err(err(EROFS))
             }
-            crate::Kind::Pipe { .. } => Err(err(EINVAL)),
+            crate::Kind::Pipe { .. } | crate::Kind::BrokerPipe { .. } => Err(err(EINVAL)),
             crate::Kind::Socket(_) => Err(err(EINVAL)),
-            crate::Kind::Shm { .. } => Err(err(EROFS)),
+            crate::Kind::Shm { .. } | crate::Kind::BrokerShm { .. } => Err(err(EROFS)),
         }
     }
 
