@@ -1489,6 +1489,9 @@ impl Kernel {
         self.gid = 0;
         self.egid = 0;
         self.svgid = 0;
+        if let Some(vfs) = &mut self.vfs {
+            let _ = vfs.chdir("/");
+        }
         self.threads.update_task_pid(1);
         self.exec_path = path.clone();
         self.process_name = basename_of(&path);

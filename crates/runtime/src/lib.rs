@@ -15,6 +15,9 @@ mod pac;
 pub mod shared_cache;
 pub mod startup;
 
+#[cfg(test)]
+mod tests_pid1;
+
 pub use commpage::*;
 pub use shared_cache::*;
 pub use startup::*;

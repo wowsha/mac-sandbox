@@ -70,6 +70,8 @@ mod tests_fsgaps;
 mod tests_launchdprobe;
 #[cfg(test)]
 mod tests_datafs;
+#[cfg(test)]
+mod tests_pid1;
 mod thread;
 pub mod timebase;
 mod thread_mig;
@@ -338,6 +340,22 @@ impl Kernel {
             .unwrap_or("guest")
             .to_string();
         self.exec_path = path;
+        self.sync_current_process();
+    }
+
+    /// Updates the current process's real/effective/saved uid and/or gid
+    /// (each class only when `Some`) and refreshes its process-table record.
+    pub fn set_process_credentials(&mut self, uid: Option<u32>, gid: Option<u32>) {
+        if let Some(uid) = uid {
+            self.uid = uid;
+            self.euid = uid;
+            self.svuid = uid;
+        }
+        if let Some(gid) = gid {
+            self.gid = gid;
+            self.egid = gid;
+            self.svgid = gid;
+        }
         self.sync_current_process();
     }
 

@@ -13,12 +13,15 @@
 
 use std::fmt;
 
+pub mod codesign;
 pub mod dyld_cache;
 pub mod exports;
 pub mod fat;
 pub mod fixups;
 pub mod symtab;
 mod util;
+#[cfg(test)]
+mod tests_pid1;
 
 pub use exports::{Export, ExportKind};
 pub use fat::{
@@ -776,6 +779,26 @@ impl MachO {
     /// Looks up an exported symbol by name.
     pub fn export(&self, name: &str) -> Option<&Export> {
         self.exports.iter().find(|export| export.name == name)
+    }
+
+    /// Derived 20-byte code-directory hash for `apple[]` `executable_cdhash=`.
+    ///
+    /// Uses the primary (or first valid alternate) CodeDirectory from the
+    /// embedded signature when present and parseable, otherwise a
+    /// deterministic SHA-256 truncation of the selected Mach-O image bytes.
+    pub fn executable_cdhash(&self) -> [u8; codesign::CDHASH_LEN] {
+        self.code_signature
+            .and_then(|payload| {
+                let signature = self.linkedit_bytes(&payload);
+                codesign::cdhash_from_code_signature(signature)
+            })
+            .unwrap_or_else(|| codesign::fallback_cdhash(&self.data))
+    }
+
+    /// Derived 20-byte boot-session hash for `apple[]`
+    /// `executable_boothash=`, deterministic for a given main image.
+    pub fn executable_boothash(&self) -> [u8; codesign::BOOTHASH_LEN] {
+        codesign::boothash_from_cdhash(&self.executable_cdhash())
     }
 }
 

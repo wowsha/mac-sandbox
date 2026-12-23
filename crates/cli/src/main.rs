@@ -32,7 +32,7 @@ use macsandbox_runtime::{
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] <path-to-main> [args...]";
 
 /// Environment marker used while retrying in a fresh host address-space layout.
 const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
@@ -91,6 +91,65 @@ fn relaunch_for_layout(args: &[OsString]) -> ExitCode {
     }
 }
 
+/// CLI-provided process identity overrides (`--pid/--ppid/--uid/--gid`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct IdentityOptions {
+    pid: Option<i32>,
+    ppid: Option<i32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    /// `--init` convenience: default to pid 1 / ppid 0 / uid 0 / gid 0.
+    init: bool,
+}
+
+/// Effective synthetic process identity selected for the guest launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ResolvedIdentity {
+    pid: i32,
+    ppid: i32,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    /// True when the launch should install the full PID 1 root init process
+    /// via `Kernel::configure_init_process`.
+    init_process: bool,
+}
+
+impl IdentityOptions {
+    /// Resolves defaults: without `--init` this stays pid 1000 / ppid 1 with
+    /// the kernel's default uid 501 / gid 20 credentials; with `--init` the
+    /// defaults are pid 1 / ppid 0 / uid 0 / gid 0. Explicit flags override
+    /// either set of defaults.
+    fn resolve(&self) -> Result<ResolvedIdentity, String> {
+        let (default_pid, default_ppid) = if self.init { (1, 0) } else { (1000, 1) };
+        let pid = self.pid.unwrap_or(default_pid);
+        let ppid = self.ppid.unwrap_or(default_ppid);
+        let uid = if self.init {
+            Some(self.uid.unwrap_or(0))
+        } else {
+            self.uid
+        };
+        let gid = if self.init {
+            Some(self.gid.unwrap_or(0))
+        } else {
+            self.gid
+        };
+        if pid <= 0 {
+            return Err(format!("--pid must be positive (got {pid})"));
+        }
+        if ppid < 0 {
+            return Err(format!("--ppid must be zero or positive (got {ppid})"));
+        }
+        let init_process = pid == 1 && ppid == 0 && uid == Some(0) && gid == Some(0);
+        Ok(ResolvedIdentity {
+            pid,
+            ppid,
+            uid,
+            gid,
+            init_process,
+        })
+    }
+}
+
 struct Options {
     trace: bool,
     userland: Option<PathBuf>,
@@ -99,65 +158,113 @@ struct Options {
     config: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     network: Option<bool>,
+    identity: ResolvedIdentity,
     positional: Vec<String>,
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options {
-        trace: false,
-        userland: None,
-        cache_dir: None,
-        arch: "arm64e".to_string(),
-        config: None,
-        data_dir: None,
-        network: None,
-        positional: Vec::new(),
-    };
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Options, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut trace = false;
+    let mut userland = None;
+    let mut cache_dir = None;
+    let mut arch = "arm64e".to_string();
+    let mut config = None;
+    let mut data_dir = None;
+    let mut network = None;
+    let mut identity = IdentityOptions::default();
+    let mut positional = Vec::new();
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--trace" => options.trace = true,
+            "--trace" => trace = true,
             "--userland" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--userland requires a directory".to_string())?;
-                options.userland = Some(PathBuf::from(value));
+                userland = Some(PathBuf::from(value));
             }
             "--cache-dir" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--cache-dir requires a directory".to_string())?;
-                options.cache_dir = Some(PathBuf::from(value));
+                cache_dir = Some(PathBuf::from(value));
             }
             "--arch" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--arch requires an architecture name".to_string())?;
-                options.arch = value;
+                arch = value;
             }
             "--config" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--config requires a config.toml path".to_string())?;
-                options.config = Some(PathBuf::from(value));
+                config = Some(PathBuf::from(value));
             }
             "--data-dir" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--data-dir requires a directory".to_string())?;
-                options.data_dir = Some(PathBuf::from(value));
+                data_dir = Some(PathBuf::from(value));
             }
             "--network" => {
                 let value = args
                     .next()
                     .ok_or_else(|| "--network requires on or off".to_string())?;
-                options.network = Some(match value.as_str() {
+                network = Some(match value.as_str() {
                     "on" | "true" | "1" => true,
                     "off" | "false" | "0" => false,
                     other => {
                         return Err(format!("--network must be on or off (got {other:?})"));
                     }
                 });
+            }
+            "--init" => identity.init = true,
+            "--pid" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--pid requires a positive integer".to_string())?;
+                identity.pid = Some(
+                    value
+                        .parse::<i32>()
+                        .map_err(|_| format!("--pid requires an integer (got {value:?})"))?,
+                );
+            }
+            "--ppid" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--ppid requires a non-negative integer".to_string())?;
+                identity.ppid = Some(
+                    value
+                        .parse::<i32>()
+                        .map_err(|_| format!("--ppid requires an integer (got {value:?})"))?,
+                );
+            }
+            "--uid" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--uid requires a non-negative integer".to_string())?;
+                identity.uid = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("--uid requires an integer (got {value:?})"))?,
+                );
+            }
+            "--gid" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--gid requires a non-negative integer".to_string())?;
+                identity.gid = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| format!("--gid requires an integer (got {value:?})"))?,
+                );
             }
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -166,10 +273,20 @@ fn parse_args() -> Result<Options, String> {
             _ if arg.starts_with("--") => {
                 return Err(format!("unknown option: {arg}"));
             }
-            _ => options.positional.push(arg),
+            _ => positional.push(arg),
         }
     }
-    Ok(options)
+    Ok(Options {
+        trace,
+        userland,
+        cache_dir,
+        arch,
+        config,
+        data_dir,
+        network,
+        identity: identity.resolve()?,
+        positional,
+    })
 }
 
 /// Builds the sandbox policy from `--config` (the launcher's `[sandbox]`
@@ -186,7 +303,7 @@ fn resolve_policy(options: &Options) -> Result<(Policy, Option<PathBuf>), String
             .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
         policy = loaded;
         if let Some(root) = data_root {
-            let dropped = policy.retain_valid(&[root.clone()]);
+            let dropped = policy.retain_valid(std::slice::from_ref(&root));
             if options.trace {
                 for message in dropped {
                     eprintln!("[policy] {message}");
@@ -289,7 +406,16 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     }
 
     let guest_path = guest_path_for(userland, &main_host_path);
-    sandbox.kernel.set_process(1000, 1, guest_path.clone());
+    if options.identity.init_process {
+        sandbox.kernel.configure_init_process(guest_path.clone());
+    } else {
+        sandbox
+            .kernel
+            .set_process(options.identity.pid, options.identity.ppid, guest_path.clone());
+        sandbox
+            .kernel
+            .set_process_credentials(options.identity.uid, options.identity.gid);
+    }
 
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
@@ -351,7 +477,8 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     argv.extend(options.positional.iter().skip(1).cloned());
     let header_addr = macho.preferred_load_address();
     let mut spec = LaunchSpec::new(guest_path.clone(), argv, Vec::new(), header_addr)
-        .with_ptrauth_disabled(!macho.is_arm64e());
+        .with_ptrauth_disabled(!macho.is_arm64e())
+        .with_macho_hashes(&macho);
     spec.executable_file = Some((ROOT_DEV as u64, inode_of(&guest_path)));
 
     let result = sandbox.start_dyld_in_cache(
@@ -487,3 +614,6 @@ fn main() -> ExitCode {
     }
     result
 }
+
+#[cfg(test)]
+mod tests_pid1;

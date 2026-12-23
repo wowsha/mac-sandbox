@@ -30,6 +30,7 @@
 use std::fmt;
 
 use macsandbox_kernel::{GuestMemory, MemoryError};
+use macsandbox_loader::MachO;
 
 use crate::commpage::{self, COMMPAGE_TEXT_ADDR};
 
@@ -597,6 +598,13 @@ pub struct LaunchSpec {
     pub executable_file: Option<(u64, u64)>,
     /// `dyld_file=` ids, or `None` to omit the entry.
     pub dyld_file: Option<(u64, u64)>,
+    /// Code directory hash for `executable_cdhash=<40 hex>`; `None` derives a
+    /// deterministic fallback from `executable_path` in
+    /// [`LaunchSpec::startup_spec`].
+    pub executable_cdhash: Option<[u8; 20]>,
+    /// Boot-session hash for `executable_boothash=<40 hex>`; `None` derives it
+    /// from the cdhash in [`LaunchSpec::startup_spec`].
+    pub executable_boothash: Option<[u8; 20]>,
 }
 
 impl LaunchSpec {
@@ -623,6 +631,8 @@ impl LaunchSpec {
             malloc_nano_zone: false,
             executable_file: Some(DEFAULT_EXECUTABLE_FILE),
             dyld_file: None,
+            executable_cdhash: None,
+            executable_boothash: None,
         }
     }
 
@@ -664,6 +674,27 @@ impl LaunchSpec {
         self
     }
 
+    /// Sets the `executable_cdhash=` and `executable_boothash=` 20-byte
+    /// values directly (each emitted as 40 lowercase hex characters).
+    pub fn with_executable_hashes(
+        mut self,
+        cdhash: [u8; 20],
+        boothash: [u8; 20],
+    ) -> Self {
+        self.executable_cdhash = Some(cdhash);
+        self.executable_boothash = Some(boothash);
+        self
+    }
+
+    /// Derives and sets `executable_cdhash=` and `executable_boothash=` from
+    /// the main Mach-O image (see [`MachO::executable_cdhash`] /
+    /// [`MachO::executable_boothash`]).
+    pub fn with_macho_hashes(mut self, macho: &MachO) -> Self {
+        self.executable_cdhash = Some(macho.executable_cdhash());
+        self.executable_boothash = Some(macho.executable_boothash());
+        self
+    }
+
     /// The `main_stack=` tuple for this layout:
     /// `[user_stack, user_stack_size, alloc_base, alloc_size]`.
     pub fn main_stack_tuple(&self) -> [u64; 4] {
@@ -681,6 +712,12 @@ impl LaunchSpec {
     /// Builds the [`StartupSpec`] (complete with generated `apple[]`) that
     /// [`build_initial_stack`] consumes for this launch.
     pub fn startup_spec(&self) -> StartupSpec {
+        let cdhash = self.executable_cdhash.unwrap_or_else(|| {
+            macsandbox_loader::codesign::fallback_cdhash(self.executable_path.as_bytes())
+        });
+        let boothash = self
+            .executable_boothash
+            .unwrap_or_else(|| macsandbox_loader::codesign::boothash_from_cdhash(&cdhash));
         let apple_params = AppleParams {
             executable_path: self.executable_path.clone(),
             main_stack: self.main_stack_tuple(),
@@ -691,8 +728,8 @@ impl LaunchSpec {
             pfz: Some(COMMPAGE_TEXT_ADDR),
             executable_file: self.executable_file,
             dyld_file: self.dyld_file,
-            executable_cdhash: None,
-            executable_boothash: None,
+            executable_cdhash: Some(cdhash),
+            executable_boothash: Some(boothash),
             entropy_seed: self.entropy_seed,
         };
         StartupSpec {
