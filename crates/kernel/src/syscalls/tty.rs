@@ -249,12 +249,10 @@ impl Kernel {
                 }
             }
             _ => {
-                if self.tty.is_none() {
-                    // Without an attached console, let the VFS resolve
-                    // /dev/stdin|stdout|stderr through its /dev/fd aliases
-                    // (redirected slots and the synthetic console).
-                    return None;
-                }
+                // Without an attached console, let the VFS resolve
+                // /dev/stdin|stdout|stderr through its /dev/fd aliases
+                // (redirected slots and the synthetic console).
+                self.tty.as_ref()?;
             }
         }
         // Access mode must be valid (O_RDONLY/O_WRONLY/O_RDWR).
