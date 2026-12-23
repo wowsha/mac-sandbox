@@ -582,6 +582,14 @@ void dyn_shim_request_halt(DynShim *shim) {
     }
 }
 
+void dyn_shim_clear_halt(DynShim *shim) {
+    if (!shim) return;
+    shim->callbacks.halt_requested.store(false, std::memory_order_release);
+    if (shim->jit) {
+        shim->jit->ClearHalt(HaltReason::UserDefined1);
+    }
+}
+
 void dyn_shim_set_clock_base(DynShim *shim, std::uint64_t ticks) {
     if (shim) {
         shim->callbacks.SetClockBase(ticks);

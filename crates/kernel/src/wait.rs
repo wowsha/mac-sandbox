@@ -63,6 +63,7 @@ pub enum WaitKind {
     Poll,
     Net,
     TtyRead { fd: i32 },
+    FdRead { fd: i32 },
     MachWaitUntil,
     WorkqPark,
 }
@@ -181,6 +182,11 @@ pub(crate) enum WaitContext {
     Poll(PollWaitKind),
     Net(crate::net::NetWaitCtx),
     TtyRead {
+        fd: i32,
+        buf: u64,
+        len: usize,
+    },
+    FdRead {
         fd: i32,
         buf: u64,
         len: usize,
@@ -672,6 +678,7 @@ impl Kernel {
             WaitContext::Poll(p) => self.poll_wait_ready(p, now).is_some(),
             WaitContext::Net(ctx) => self.net_wait_ready(ctx),
             WaitContext::TtyRead { fd, .. } => self.tty_read_ready(*fd),
+            WaitContext::FdRead { fd, .. } => self.fd_read_ready(*fd),
             WaitContext::MachWaitUntil => info.deadline_ns.is_some_and(|d| now >= d),
             WaitContext::SignalSuspend { .. } | WaitContext::SignalWait { .. } => false,
             WaitContext::WorkqPark { worker_id } => self
@@ -833,6 +840,9 @@ impl Kernel {
             }
             WaitContext::TtyRead { fd, buf, len } => {
                 self.resume_tty_read(*fd, *buf, *len, wake, state);
+            }
+            WaitContext::FdRead { fd, buf, len } => {
+                self.resume_fd_read(*fd, *buf, *len, wake, state);
             }
             WaitContext::MachWaitUntil => {
                 crate::syscalls::return_mach(state, KERN_SUCCESS);

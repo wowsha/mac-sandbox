@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn dyn_shim_destroy(shim: *mut DynShim);
     fn dyn_shim_clear_exclusive_state(shim: *mut DynShim);
     fn dyn_shim_request_halt(shim: *mut DynShim);
+    fn dyn_shim_clear_halt(shim: *mut DynShim);
     fn dyn_shim_set_clock_base(shim: *mut DynShim, ticks: u64);
     fn dyn_shim_set_memory_validator(
         shim: *mut DynShim,
@@ -225,6 +226,12 @@ impl ExecutorControl {
     /// Requests that a running `Executor::run` return [`Halt::Stop`].
     pub fn request_halt(self) {
         unsafe { dyn_shim_request_halt(self.shim as *mut DynShim) };
+    }
+
+    /// Clears a previously requested halt before reusing the executor for a
+    /// new image after `execve`.
+    pub fn clear_halt(&mut self) {
+        unsafe { dyn_shim_clear_halt(self.shim as *mut DynShim) };
     }
 
     /// Discards all translated code in the JIT instance. Safe to call while
@@ -449,6 +456,12 @@ impl Executor {
     /// Discards all translated code.
     pub fn clear_cache(&mut self) {
         unsafe { dyn_shim_clear_cache(self.shim) };
+    }
+
+    /// Clears a previously requested asynchronous halt before reusing the
+    /// executor for a new image after `execve`.
+    pub fn clear_halt(&mut self) {
+        unsafe { dyn_shim_clear_halt(self.shim) };
     }
 
     /// Discards translated code covering `[start, start + length)`.

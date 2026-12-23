@@ -94,6 +94,34 @@ fn fork_memory_snapshot_round_trips_mappings_and_bytes() {
 }
 
 #[test]
+fn fork_memory_snapshot_preserves_small_sealed_readonly_runtime_data() {
+    let base = 0x2_0200_0000u64;
+    let mut parent = GuestMemory::new();
+    parent.map_fixed(base, 0x4000, &[], true).expect("map parent");
+    parent.seal_mapping(base, 0x4000).expect("seal parent");
+    assert!(parent.write_bytes(base + 0x100, b"tpro-state"));
+    parent
+        .protect(base, 0x4000, PAGE_READ as u32)
+        .expect("protect ro");
+
+    let snap = parent.export_fork_snapshot();
+    drop(parent);
+    let mut child = GuestMemory::new();
+    child
+        .map_fixed(base, 0x4000, &[], true)
+        .expect("map child sealed region");
+    child.seal_mapping(base, 0x4000).expect("seal child");
+    child.import_fork_snapshot(&snap).expect("import snapshot");
+
+    assert_eq!(
+        child.read_bytes(base + 0x100, 10).expect("mapped bytes"),
+        b"tpro-state"
+    );
+    assert!(!child.check_write(base, 8));
+    assert!(child.check_read(base, 8));
+}
+
+#[test]
 fn registered_port_stash_gids_round_trip_to_child_kernel() {
     let mut parent = Kernel::new();
     parent.ports.set_node_id(5);

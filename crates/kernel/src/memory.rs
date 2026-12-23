@@ -13,6 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// Permission bit: guest page may be read.
+/// Small sealed non-executable data runs (e.g. dyld's `__TPRO_CONST`
+/// per-process state) are captured in fork snapshots instead of relying on
+/// pristine cache-file contents.
+const SEALED_RO_RUNTIME_MAX: usize = 1024 * 1024;
+
 pub const PAGE_READ: u8 = 1;
 /// Permission bit: guest page may be written.
 pub const PAGE_WRITE: u8 = 2;
@@ -424,7 +429,17 @@ impl GuestMemory {
                 .allocs
                 .iter()
                 .any(|a| a.sealed && a.start <= run.start && run.end <= a.end());
-            let data = if run.perms == 0 || (in_sealed && run.perms & PAGE_WRITE == 0) {
+            // Sealed read-only cache pages are normally rebuilt from the
+            // cache files by the child worker. Small non-executable sealed
+            // data runs are the exception: dyld populates per-process state
+            // such as `__TPRO_CONST` there after mapping the cache and then
+            // protects it read-only, so the file contents are stale/zero.
+            let preserve_small_sealed_ro = in_sealed
+                && run.perms & (PAGE_WRITE | PAGE_EXEC) == 0
+                && len <= SEALED_RO_RUNTIME_MAX;
+            let data = if run.perms == 0
+                || (in_sealed && run.perms & PAGE_WRITE == 0 && !preserve_small_sealed_ro)
+            {
                 None
             } else {
                 // SAFETY: the run is inside a live host allocation owned by
@@ -473,10 +488,10 @@ impl GuestMemory {
                 r.start >= alloc.start && r.end <= alloc.start + alloc.len && r.end > r.start
             }) {
                 let len = (run.end - run.start) as usize;
-                if run.perms != 0 {
-                    platform::protect(run.start, len, run.perms as u32)?;
-                }
                 if let Some(data) = &run.data {
+                    if run.perms != 0 && run.perms & PAGE_WRITE == 0 {
+                        platform::protect(run.start, len, (PAGE_READ | PAGE_WRITE) as u32)?;
+                    }
                     // SAFETY: sealed allocation is owned by this GuestMemory
                     // and protected writable for a snapshot run that carries
                     // data.
@@ -487,6 +502,9 @@ impl GuestMemory {
                             data.len().min(len),
                         );
                     }
+                }
+                if run.perms != 0 {
+                    platform::protect(run.start, len, run.perms as u32)?;
                 }
                 self.set_runs(run.start, run.end, run.perms);
             }

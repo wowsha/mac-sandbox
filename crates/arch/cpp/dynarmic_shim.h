@@ -36,6 +36,7 @@ void dyn_shim_clear_exclusive_state(DynShim *shim);
 /* Asynchronously requests that dyn_shim_run return DYN_HALT_STOP. Safe to
    call from any thread while the shim is running or idle. */
 void dyn_shim_request_halt(DynShim *shim);
+void dyn_shim_clear_halt(DynShim *shim);
 /* Sets the value returned by CNTPCT_EL0 at this instant; it advances at 24 MHz. */
 void dyn_shim_set_clock_base(DynShim *shim, uint64_t ticks);
 

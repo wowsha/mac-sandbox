@@ -324,6 +324,7 @@ impl Sandbox {
     /// (process record, VFS, credentials, descriptors, host hook) stays
     /// intact; the caller remaps the shared cache and new image.
     pub fn reset_for_exec(&mut self) {
+        self.executor.clear_halt();
         self.executor.clear_memory_validator();
         self.executor.clear_exclusive_state();
         self.kernel.memory = macsandbox_kernel::GuestMemory::new();

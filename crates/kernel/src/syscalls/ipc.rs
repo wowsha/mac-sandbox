@@ -128,7 +128,7 @@ impl Kernel {
 
     /// Readiness of a console, tty or VFS descriptor. Returns `None` when the
     /// descriptor does not exist (closed / out of range).
-    fn fd_poll(&mut self, fd: i32) -> Option<FdPoll> {
+    pub(crate) fn fd_poll(&mut self, fd: i32) -> Option<FdPoll> {
         if fd < 0 {
             return None;
         }
@@ -151,6 +151,22 @@ impl Kernel {
         }
         let vfs = self.vfs.as_ref()?;
         vfs.poll_fd(fd).ok()
+    }
+
+    /// True when a blocking read on `fd` can make progress without waiting.
+    pub(crate) fn fd_read_ready(&mut self, fd: i32) -> bool {
+        match self.fd_poll(fd) {
+            Some(p) => p.readable || p.hup || p.err,
+            None => true,
+        }
+    }
+
+    /// True when `fd` has O_NONBLOCK set in its open file description.
+    pub(crate) fn fd_is_nonblock(&self, fd: i32) -> bool {
+        self.vfs.as_ref().is_some_and(|vfs| {
+            vfs.fd_status_flags(fd)
+                .is_ok_and(|flags| flags & macsandbox_vfs::abi::O_NONBLOCK != 0)
+        })
     }
 
     fn vfs_socket_fd(&self, fd: i32) -> Result<(), u64> {

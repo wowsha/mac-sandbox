@@ -583,6 +583,49 @@ impl Kernel {
         };
         match vfs.read(fd, dst) {
             Ok(n) => return_value(state, n as u64),
+            Err(e) => {
+                let errno = errno_from_vfs(e);
+                if errno == EAGAIN
+                    && self.blocking_enabled
+                    && !self.fd_is_nonblock(fd)
+                    && self.request_block(
+                        crate::wait::WaitKind::FdRead { fd },
+                        None,
+                        crate::wait::WaitContext::FdRead { fd, buf, len },
+                    )
+                {
+                    return_value(state, 0);
+                    return;
+                }
+                return_error(state, errno);
+            }
+        }
+    }
+
+    /// Resumes a blocking pipe/broker-fd read once the descriptor is ready.
+    pub(crate) fn resume_fd_read(
+        &mut self,
+        fd: i32,
+        buf: u64,
+        len: usize,
+        wake: crate::wait::WaitWake,
+        state: &mut GuestState,
+    ) {
+        use crate::wait::WaitWake;
+        if matches!(wake, WaitWake::Interrupted | WaitWake::Terminated) {
+            return_error(state, EINTR);
+            return;
+        }
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EBADF);
+            return;
+        };
+        let Some(dst) = self.memory.read_bytes_mut(buf, len) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        match vfs.read(fd, dst) {
+            Ok(n) => return_value(state, n as u64),
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
