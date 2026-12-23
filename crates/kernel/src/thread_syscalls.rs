@@ -45,10 +45,17 @@ impl Kernel {
     /// guest scheduler; returns false if the thread does not exist or has
     /// terminated.
     pub fn switch_current_thread(&mut self, tid: u64) -> bool {
+        let old_tid = self.threads.current_tid();
+        if old_tid != tid {
+            self.stash_current_thread_signal_state();
+        }
         if !self.threads.set_current_tid(tid) {
             return false;
         }
         self.sync_legacy_thread_identity();
+        if old_tid != tid {
+            self.load_thread_signal_state(tid);
+        }
         true
     }
 

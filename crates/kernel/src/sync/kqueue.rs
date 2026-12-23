@@ -40,6 +40,7 @@ use macsandbox_arch::GuestState;
 use crate::Kernel;
 use crate::abi::*;
 use crate::ports::PortKind;
+use crate::wait::{KeventWaitCtx, KqueueKey, WaitContext, WaitKind, WaitWake};
 
 pub const KEVENT_SIZE: usize = 32;
 pub const KEVENT64_SIZE: usize = 48;
@@ -226,6 +227,13 @@ impl Knote {
             _ => None,
         }
     }
+
+    pub(crate) fn timer_deadline_for_wait(&self) -> Option<u64> {
+        match &self.state {
+            FilterState::Timer(t) => Some(t.deadline),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -406,7 +414,7 @@ struct ChangeCtx {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeventSyscall {
+pub(crate) enum KeventSyscall {
     Legacy,
     Kevent64,
     Qos,
@@ -736,6 +744,7 @@ impl Kernel {
             err(state, EFAULT);
             return;
         }
+        let mut timeout_ns: Option<u64> = None;
         if timeout_ptr != 0 && flags & KEVENT_FLAG_IMMEDIATE == 0 {
             let Some(bytes) = self.memory.read_bytes(timeout_ptr, 16) else {
                 err(state, EFAULT);
@@ -747,17 +756,20 @@ impl Kernel {
                 err(state, EINVAL);
                 return;
             }
+            timeout_ns = Some(
+                (sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64),
+            );
         }
-        let kq = if flags & KEVENT_FLAG_WORKQ != 0 {
+        let (kq, key) = if flags & KEVENT_FLAG_WORKQ != 0 {
             // libdispatch's default workqueue kevent: `kevent_qos(-1, ...)`
             // with KEVENT_FLAG_WORKQ operates on the shared per-process
-            // workqueue kqueue. The single-threaded sandbox has no kernel
-            // worker threads, so the queue exists solely to hold knotes and
-            // satisfy workqueue setup.
-            self.sync.kqueues.workq_kqueue()
+            // workqueue kqueue.
+            (self.sync.kqueues.workq_kqueue(), KqueueKey::Workq)
         } else if let Some(id) = workloop_id {
             match self.get_or_create_workloop(id, flags) {
-                Ok(kq) => kq,
+                Ok(kq) => (kq, KqueueKey::Workloop(id)),
                 Err(e) => {
                     err(state, e);
                     return;
@@ -770,7 +782,7 @@ impl Kernel {
                     if flags & KEVENT_FLAG_WORKLOOP != 0 && !kq.borrow().is_workloop() {
                         // Workloop flag is only meaningful for workloops.
                     }
-                    kq
+                    (kq, KqueueKey::Fd(fd))
                 }
                 None => return,
             }
@@ -875,66 +887,42 @@ impl Kernel {
 
         // Scan ready events unless only change errors were requested.
         if flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
-            let mut kq = kq.borrow_mut();
-            // Best-effort workloop watchdog: re-arm the thread request if a
-            // workloop has pending work but no owner and no active request.
-            if kq.workloop.is_some() {
-                self.workloop_watchdog_inner(&mut kq, now);
+            let capacity = nevents.saturating_sub(outputs.len());
+            let ready = self.scan_ready_events(&kq, syscall, capacity, now, &mut area);
+            outputs.extend(ready);
+        }
+
+        // Real blocking wait when enabled and no events/receipts were ready.
+        if self.blocking_enabled
+            && outputs.is_empty()
+            && nevents > 0
+            && flags & KEVENT_FLAG_IMMEDIATE == 0
+        {
+            if timeout_ns == Some(0) {
+                super::super::syscalls::return_value(state, 0);
+                return;
             }
-            let mut idx = 0usize;
-            while idx < kq.knotes.len() && outputs.len() < nevents {
-                if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
-                    idx += 1;
-                    continue;
-                }
-                let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
-                match res {
-                    EvalResult::Inactive => {
-                        idx += 1;
-                    }
-                    EvalResult::Remove => {
-                        kq.knotes.remove(idx);
-                    }
-                    EvalResult::Active(out) => {
-                        let kn = &kq.knotes[idx];
-                        let mut out_flags = out.flags;
-                        let mut persistent = kn.flags & PERSISTENT_FLAGS;
-                        // EV_VANISHED is an output indication, not retained.
-                        persistent &= !EV_VANISHED;
-                        out_flags |= persistent;
-                        let mut ext = kn.ext;
-                        if kn.filter == EVFILT_TIMER {
-                            ext[0] = 0;
-                        }
-                        outputs.push(KeventQos {
-                            ident: kn.ident,
-                            filter: kn.filter,
-                            flags: out_flags,
-                            qos: kn.qos,
-                            udata: kn.udata,
-                            fflags: out.fflags,
-                            xflags: 0,
-                            data: out.data,
-                            ext,
-                        });
-                        let mut remove = remove_after;
-                        let dispatch = kn.flags & EV_DISPATCH != 0;
-                        let oneshot = kn.flags & EV_ONESHOT != 0;
-                        let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
-                        if dispatch {
-                            kq.knotes[idx].enabled = false;
-                        }
-                        if oneshot && !dispatch2 {
-                            remove = true;
-                        }
-                        if remove {
-                            kq.knotes.remove(idx);
-                        } else {
-                            // EV_DISPATCH2 oneshot stays disabled until owner EV_DELETE.
-                            idx += 1;
-                        }
-                    }
-                }
+            if super::deliverable_signal(&self.signals).is_some() {
+                err(state, EINTR);
+                return;
+            }
+            let deadline_ns = timeout_ns.map(|ns| now.saturating_add(ns));
+            let wait_ctx = KeventWaitCtx {
+                syscall,
+                key,
+                flags,
+                event,
+                nevents,
+                data_out,
+                data_available,
+            };
+            if self.request_block(
+                WaitKind::Kevent { key },
+                deadline_ns,
+                WaitContext::Kevent(wait_ctx),
+            ) {
+                super::super::syscalls::return_value(state, 0);
+                return;
             }
         }
 
@@ -950,6 +938,193 @@ impl Kernel {
             Ok(()) => super::super::syscalls::return_value(state, outputs.len() as u64),
             Err(e) => err(state, e),
         }
+    }
+
+    /// Scans enabled knotes and consumes up to `capacity` ready events.
+    fn scan_ready_events(
+        &mut self,
+        kq: &Rc<RefCell<Kqueue>>,
+        syscall: KeventSyscall,
+        capacity: usize,
+        now: u64,
+        area: &mut DataArea,
+    ) -> Vec<KeventQos> {
+        let mut outputs = Vec::new();
+        if capacity == 0 {
+            return outputs;
+        }
+        let _ = syscall;
+        let mut kq = kq.borrow_mut();
+        // Best-effort workloop watchdog: re-arm the thread request if a
+        // workloop has pending work but no owner and no active request.
+        if kq.workloop.is_some() {
+            self.workloop_watchdog_inner(&mut kq, now);
+        }
+        let mut idx = 0usize;
+        while idx < kq.knotes.len() && outputs.len() < capacity {
+            if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
+                idx += 1;
+                continue;
+            }
+            let (res, remove_after) = self.eval_knote(&mut kq, idx, now, area);
+            match res {
+                EvalResult::Inactive => {
+                    idx += 1;
+                }
+                EvalResult::Remove => {
+                    kq.knotes.remove(idx);
+                }
+                EvalResult::Active(out) => {
+                    let kn = &kq.knotes[idx];
+                    let mut out_flags = out.flags;
+                    let mut persistent = kn.flags & PERSISTENT_FLAGS;
+                    // EV_VANISHED is an output indication, not retained.
+                    persistent &= !EV_VANISHED;
+                    out_flags |= persistent;
+                    let mut ext = kn.ext;
+                    if kn.filter == EVFILT_TIMER {
+                        ext[0] = 0;
+                    }
+                    outputs.push(KeventQos {
+                        ident: kn.ident,
+                        filter: kn.filter,
+                        qos: kn.qos,
+                        flags: out_flags,
+                        udata: kn.udata,
+                        fflags: out.fflags,
+                        xflags: 0,
+                        data: out.data,
+                        ext,
+                    });
+                    let mut remove = remove_after;
+                    let dispatch = kn.flags & EV_DISPATCH != 0;
+                    let oneshot = kn.flags & EV_ONESHOT != 0;
+                    let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
+                    if dispatch {
+                        kq.knotes[idx].enabled = false;
+                    }
+                    if oneshot && !dispatch2 {
+                        remove = true;
+                    }
+                    if remove {
+                        kq.knotes.remove(idx);
+                    } else {
+                        // EV_DISPATCH2 oneshot stays disabled until owner EV_DELETE.
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        outputs
+    }
+
+    /// Looks up a kqueue by scheduler-safe key.
+    fn get_kqueue_by_key(&self, key: KqueueKey) -> Option<Rc<RefCell<Kqueue>>> {
+        match key {
+            KqueueKey::Fd(fd) => self.sync.kqueues.fds.get(&fd).cloned(),
+            KqueueKey::Workloop(id) => self.sync.kqueues.workloops.get(&id).cloned(),
+            KqueueKey::Workq => self.sync.kqueues.workq.clone(),
+        }
+    }
+
+    /// Non-destructive readiness probe used by the wait model.
+    pub(crate) fn kqueue_peek_ready(&self, key: KqueueKey, now: u64) -> bool {
+        let Some(kq) = self.get_kqueue_by_key(key) else {
+            // A deleted kqueue wakes its waiter so resume can report EBADF.
+            return true;
+        };
+        let kq = kq.borrow();
+        kq.knotes
+            .iter()
+            .any(|kn| self.knote_ready_for_wait(kn, now))
+    }
+
+    fn knote_ready_for_wait(&self, kn: &Knote, now: u64) -> bool {
+        if !kn.enabled && !knote_forced_deliver(kn) {
+            return false;
+        }
+        match &kn.state {
+            FilterState::Fd => {
+                let Ok(fd) = i32::try_from(kn.ident) else {
+                    return true;
+                };
+                if fd < 3 {
+                    return matches!(
+                        (fd, kn.filter),
+                        (0, EVFILT_READ) | (1, EVFILT_WRITE) | (2, EVFILT_WRITE)
+                    );
+                }
+                let Some(poll) = self.vfs.as_ref().and_then(|v| v.fd_poll(fd).ok()) else {
+                    return false;
+                };
+                match kn.filter {
+                    EVFILT_READ => {
+                        poll.kind == macsandbox_vfs::FdPollKind::Dir || poll.readable
+                    }
+                    EVFILT_WRITE => poll.writable,
+                    _ => false,
+                }
+            }
+            FilterState::MachPort => self.ports.queued_messages_for(kn.ident as u32) > 0,
+            FilterState::Workloop(s) => {
+                knote_forced_deliver(kn)
+                    || (s.command == NOTE_WL_THREAD_REQUEST && kn.pending)
+                    || (kn.filter == EVFILT_WORKLOOP
+                        && matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
+                        && s.woken)
+            }
+            _ => knote_pending_work(kn, now) || knote_forced_deliver(kn),
+        }
+    }
+
+    /// Resume a blocking `kevent` syscall.
+    pub(crate) fn resume_kevent_wait(
+        &mut self,
+        ctx: &KeventWaitCtx,
+        wake: WaitWake,
+        state: &mut GuestState,
+    ) {
+        if matches!(wake, WaitWake::Interrupted | WaitWake::Terminated) {
+            super::super::syscalls::return_error(state, EINTR);
+            return;
+        }
+        if wake == WaitWake::Timeout {
+            super::super::syscalls::return_value(state, 0);
+            return;
+        }
+        let Some(kq) = self.get_kqueue_by_key(ctx.key) else {
+            super::super::syscalls::return_error(state, EBADF);
+            return;
+        };
+        let now = self.absolute_time_ns();
+        let mut area = match DataArea::from_guest(self, ctx.data_out, ctx.data_available) {
+            Ok(a) => a,
+            Err(e) => {
+                super::super::syscalls::return_error(state, e);
+                return;
+            }
+        };
+        let outputs = if ctx.flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
+            self.scan_ready_events(&kq, ctx.syscall, ctx.nevents, now, &mut area)
+        } else {
+            Vec::new()
+        };
+        if area.used && ctx.data_out != 0 && ctx.data_available != 0 {
+            let remaining = area.remaining as u64;
+            if !self.memory.write_u64(ctx.data_available, remaining) {
+                super::super::syscalls::return_error(state, EFAULT);
+                return;
+            }
+        }
+        match self.write_event_outputs(state, ctx.syscall, ctx.event, &outputs, &mut area) {
+            Ok(()) => super::super::syscalls::return_value(state, outputs.len() as u64),
+            Err(e) => super::super::syscalls::return_error(state, e),
+        }
+    }
+
+    /// All kqueues (used by next-wakeup calculation in the wait model).
+    pub(crate) fn all_kqueues_for_waits(&self) -> Vec<Rc<RefCell<Kqueue>>> {
+        self.all_kqueues()
     }
 
     fn write_event_outputs(

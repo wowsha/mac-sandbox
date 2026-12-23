@@ -25,6 +25,7 @@ use macsandbox_arch::GuestState;
 
 use crate::Kernel;
 use crate::abi::*;
+use crate::wait::{WaitContext, WaitKind};
 
 /// Encodes a signal count and a `kern_return_t` error in one 64-bit return
 /// value.
@@ -158,6 +159,13 @@ impl Kernel {
                 deadline,
             });
             entry.total_waits = entry.total_waits.saturating_add(1);
+        }
+        if self.request_block(
+            WaitKind::Eventlink { port, wait_count },
+            deadline,
+            WaitContext::Eventlink { port, wait_count },
+        ) {
+            return encode_eventlink(count, KERN_SUCCESS);
         }
         encode_eventlink(count, KERN_OPERATION_TIMED_OUT)
     }

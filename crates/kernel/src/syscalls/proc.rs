@@ -16,6 +16,57 @@ use crate::abi::*;
 use crate::limits::{RLIMIT_NLIMITS, Rlimit};
 
 impl Kernel {
+    /// `iopolicysys(322)`: `(int cmd, struct _iopol_param_t *arg)` where the
+    /// 12-byte argument is `{ int iop_scope; int iop_iotype; int iop_policy; }`.
+    /// `IOPOL_CMD_GET` (1) copies the current policy back out; `IOPOL_CMD_SET`
+    /// (2) stores it. Thread-scoped policies are keyed by the current tid.
+    pub(crate) fn sys_iopolicysys(&mut self, state: &mut GuestState) {
+        const IOPOL_CMD_GET: i32 = 1;
+        const IOPOL_CMD_SET: i32 = 2;
+        let cmd = state.x[0] as i32;
+        let arg_ptr = state.x[1];
+        if cmd != IOPOL_CMD_GET && cmd != IOPOL_CMD_SET {
+            return_error(state, EINVAL);
+            return;
+        }
+        let Some(bytes) = self.memory.read_bytes(arg_ptr, 12) else {
+            return_error(state, EFAULT);
+            return;
+        };
+        let scope = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let iotype = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let policy = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if !(0..=2).contains(&scope) {
+            return_error(state, EINVAL);
+            return;
+        }
+        let scope_key = if scope == 1 {
+            self.threads.current_tid() as u32
+        } else {
+            0
+        };
+        let key = (scope_key, iotype, scope);
+        if cmd == IOPOL_CMD_SET {
+            if iotype == 0 && !(0..=5).contains(&policy) {
+                return_error(state, EINVAL);
+                return;
+            }
+            self.io_policies.insert(key, policy);
+            return_value(state, 0);
+            return;
+        }
+        let policy = self.io_policies.get(&key).copied().unwrap_or(0);
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&scope.to_le_bytes());
+        out[4..8].copy_from_slice(&iotype.to_le_bytes());
+        out[8..12].copy_from_slice(&policy.to_le_bytes());
+        if !self.memory.write_bytes(arg_ptr, &out) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, 0);
+    }
+
     // -----------------------------------------------------------------------
     // Credentials
     // -----------------------------------------------------------------------

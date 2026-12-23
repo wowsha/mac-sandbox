@@ -47,6 +47,7 @@ pub mod process;
 mod rng;
 pub mod signals;
 pub mod sync;
+pub mod wait;
 pub mod syscalls;
 #[cfg(test)]
 mod signal_tests;
@@ -72,6 +73,8 @@ mod tests_threads;
 mod tests_fsgaps;
 #[cfg(test)]
 mod tests_launchdprobe;
+#[cfg(test)]
+mod tests_waits;
 #[cfg(test)]
 mod tests_datafs;
 #[cfg(test)]
@@ -112,6 +115,7 @@ pub use crate::signals::{
 };
 pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
+pub use crate::wait::{KqueueKey, WaitInfo, WaitKind, WaitWake};
 pub use crate::threads::{
     ArmThreadState64, PthreadRegistrationInfo, ThreadOrigin, ThreadRecord, ThreadRunState,
     ThreadTable,
@@ -133,12 +137,20 @@ pub enum SyscallOutcome {
     /// shell convention `128 + signal` (134 for `abort_with_payload`, 139 for
     /// `os_fault_with_payload`).
     Exit(i32),
+    /// The syscall cannot complete yet and has recorded a kernel-side wait
+    /// for the current thread. The runtime scheduler should park this thread
+    /// and later call [`Kernel::resume_blocked_thread`] after
+    /// [`Kernel::poll_waits_now`]/[`Kernel::poll_waits_at`] marks it ready.
+    Blocked(WaitInfo),
 }
 
 /// Monotonic clock plus the host wall clock captured at kernel creation.
 struct ClockState {
     start: Instant,
     wall_base: Duration,
+    /// Virtual clock advance in nanoseconds used by tests/schedulers that
+    /// drive time explicitly (`Kernel::advance_time_ns` / `poll_waits_at`).
+    offset_ns: u64,
 }
 
 impl ClockState {
@@ -149,7 +161,14 @@ impl ClockState {
         Self {
             start: Instant::now(),
             wall_base,
+            offset_ns: 0,
         }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.start
+            .elapsed()
+            .saturating_add(Duration::from_nanos(self.offset_ns))
     }
 }
 
@@ -215,6 +234,22 @@ pub struct Kernel {
     pending_exec: Option<ExecRequest>,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
+    /// Blocking wait table for the runtime scheduler (empty unless
+    /// blocking waits are enabled and a syscall blocked).
+    pub(crate) waits: wait::WaitTable,
+    /// True once the runtime asks for real blocking semantics instead of
+    /// the historical non-blocking synthetic statuses.
+    pub(crate) blocking_enabled: bool,
+    /// Set by a handler that recorded a blocking wait; consumed by the
+    /// public syscall dispatcher to return [`SyscallOutcome::Blocked`].
+    pub(crate) pending_block: Option<wait::WaitInfo>,
+    /// Cached synthetic IOMain send right (`host_get_io_main`, id 205).
+    pub(crate) io_main_port: Option<u32>,
+    /// Last `host_set_atm_diagnostic_flag` (id 225) value.
+    pub(crate) atm_diagnostic_flag: u32,
+    /// Synthetic `iopolicysys` policy table keyed by
+    /// `(scope_tid_or_zero, iotype, scope)`.
+    pub(crate) io_policies: BTreeMap<(u32, i32, i32), i32>,
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
     /// semaphores, eventlinks, timers, kqueues).
     pub(crate) sync: sync::SyncState,
@@ -302,6 +337,12 @@ impl Kernel {
             process_host: None,
             pending_exec: None,
             limits: limits::default_limits(),
+            waits: wait::WaitTable::new(),
+            blocking_enabled: false,
+            pending_block: None,
+            io_main_port: None,
+            atm_diagnostic_flag: 0,
+            io_policies: BTreeMap::new(),
             sync: sync::SyncState::new(),
             vfs: None,
             stdio_redirect: [None; 3],
@@ -510,7 +551,14 @@ impl Kernel {
     /// Raw timebase ticks elapsed since kernel creation (equivalent to
     /// `CNTPCT_EL0`/`CNTVCT_EL0` before the synthetic boot offset).
     pub fn elapsed_timebase_ticks(&self) -> u64 {
-        timebase::duration_to_ticks(self.clock.start.elapsed())
+        timebase::duration_to_ticks(self.clock.elapsed())
+    }
+
+    /// Advances the kernel's virtual monotonic clock by `delta_ns`
+    /// nanoseconds. Intended for a scheduler/test harness that advances time
+    /// explicitly; the real clock keeps running and the offset is additive.
+    pub fn advance_time_ns(&mut self, delta_ns: u64) {
+        self.clock.offset_ns = self.clock.offset_ns.saturating_add(delta_ns);
     }
 
     /// `mach_absolute_time`: monotonic 24 MHz timebase ticks (synthetic 1 s
@@ -529,7 +577,16 @@ impl Kernel {
     /// [`timebase::ticks_to_ns`], truncated toward zero). Prefer
     /// [`Self::absolute_time_ticks`] for Mach-facing values.
     pub fn absolute_time_ns(&self) -> u64 {
-        timebase::ticks_to_ns(self.absolute_time_ticks())
+        // With no virtual offset this is exactly ticks_to_ns(ticks). With a
+        // virtual clock advance, keep the nanosecond value exact (so a
+        // deadline of `now + 1` can be distinguished from `now`) while the
+        // tick view advances by the rounded tick equivalent.
+        if self.clock.offset_ns == 0 {
+            return timebase::ticks_to_ns(self.absolute_time_ticks());
+        }
+        let host_ticks = timebase::TIME_BASE_OFFSET_TICKS
+            .saturating_add(timebase::duration_to_ticks(self.clock.start.elapsed()));
+        timebase::ticks_to_ns(host_ticks).saturating_add(self.clock.offset_ns)
     }
 
     /// `mach_continuous_time` in nanoseconds: identical to
@@ -538,16 +595,17 @@ impl Kernel {
         self.absolute_time_ns()
     }
 
-    /// Monotonic time elapsed since the kernel was created.
+    /// Monotonic time elapsed since the kernel was created (including any
+    /// virtual clock advance).
     pub fn elapsed_since_start(&self) -> Duration {
-        self.clock.start.elapsed()
+        self.clock.elapsed()
     }
 
     /// Host wall-clock time as a duration since the Unix epoch.
     pub fn wall_time(&self) -> Duration {
         self.clock
             .wall_base
-            .saturating_add(self.clock.start.elapsed())
+            .saturating_add(self.clock.elapsed())
     }
 
     /// Synthetic boot time as a duration since the Unix epoch.
@@ -564,7 +622,7 @@ impl Kernel {
     /// One consistent snapshot for `gettimeofday`: `(unix_secs, unix_usecs,
     /// mach_absolute_time ticks)`.
     pub(crate) fn clock_snapshot(&self) -> (u64, u32, u64) {
-        let elapsed = self.clock.start.elapsed();
+        let elapsed = self.clock.elapsed();
         let mach_ticks =
             timebase::TIME_BASE_OFFSET_TICKS.saturating_add(timebase::duration_to_ticks(elapsed));
         let wall = self.clock.wall_base.saturating_add(elapsed);

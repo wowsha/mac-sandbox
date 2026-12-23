@@ -23,6 +23,9 @@ use macsandbox_vfs::ipc::FdPoll;
 use super::{return_error, return_value, return_value2};
 use crate::abi::*;
 use crate::limits::RLIMIT_NOFILE;
+use crate::wait::{
+    PollWaitCtx, PollWaitKind, SelectWaitCtx, WaitContext, WaitKind, WaitWake,
+};
 use crate::{GuestMemory, Kernel};
 
 /// Upper bound on how long `select`/`poll` ever sleeps before reporting a
@@ -561,8 +564,37 @@ impl Kernel {
                     return;
                 }
             };
-        if count == 0 && timeout.is_some() {
-            sleep_brief(timeout);
+        if count == 0 {
+            let timeout_zero = timeout.is_some_and(|d| d.is_zero());
+            if self.blocking_enabled && !timeout_zero {
+                if crate::sync::deliverable_signal(&self.signals).is_some() {
+                    return_error(state, EINTR);
+                    return;
+                }
+                let now = self.absolute_time_ns();
+                let deadline_ns = timeout.map(|d| {
+                    now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64)
+                });
+                let ctx = SelectWaitCtx {
+                    nfds,
+                    in_ptr,
+                    out_ptr,
+                    ex_ptr,
+                    reads,
+                    writes,
+                    excepts,
+                };
+                if self.request_block(
+                    WaitKind::Poll,
+                    deadline_ns,
+                    WaitContext::Poll(PollWaitKind::Select(ctx)),
+                ) {
+                    return_value(state, 0);
+                    return;
+                }
+            } else if timeout.is_some() {
+                sleep_brief(timeout);
+            }
         }
         if let Err(e) = write_fd_set(&mut self.memory, in_ptr, &read_out)
             .and_then(|()| write_fd_set(&mut self.memory, out_ptr, &write_out))
@@ -615,10 +647,60 @@ impl Kernel {
                 }
             }
         };
+        let original_bytes = bytes.clone();
+        let count = self.poll_scan_bytes(nfds, &mut bytes);
+        if count == 0 {
+            let timeout = if timeout_ms < 0 {
+                None
+            } else if timeout_ms == 0 {
+                Some(Duration::ZERO)
+            } else {
+                Some(Duration::from_millis(timeout_ms as u64))
+            };
+            let timeout_zero = timeout.is_some_and(|d| d.is_zero());
+            if self.blocking_enabled && !timeout_zero {
+                if crate::sync::deliverable_signal(&self.signals).is_some() {
+                    return_error(state, EINTR);
+                    return;
+                }
+                let now = self.absolute_time_ns();
+                let deadline_ns = timeout.map(|d| {
+                    now.saturating_add(d.as_nanos().min(u64::MAX as u128) as u64)
+                });
+                let ctx = PollWaitCtx {
+                    fds_ptr,
+                    nfds,
+                    bytes: original_bytes,
+                };
+                if self.request_block(
+                    WaitKind::Poll,
+                    deadline_ns,
+                    WaitContext::Poll(PollWaitKind::Poll(ctx)),
+                ) {
+                    return_value(state, 0);
+                    return;
+                }
+            } else if timeout_ms > 0 {
+                sleep_brief(Some(Duration::from_millis(timeout_ms as u64)));
+            }
+        }
+        if nfds > 0 && !self.memory.write_bytes(fds_ptr, &bytes) {
+            return_error(state, EFAULT);
+            return;
+        }
+        return_value(state, count as u64);
+    }
+
+    /// Evaluates `struct pollfd[nfds]` in place (writes `revents`) without
+    /// touching guest memory; returns the ready count.
+    fn poll_scan_bytes(&self, nfds: usize, bytes: &mut [u8]) -> usize {
         let mut count = 0usize;
         for i in 0..nfds {
             let off = i * 8;
-            let fd = le_i32(&bytes, off);
+            if off + 8 > bytes.len() {
+                break;
+            }
+            let fd = le_i32(bytes, off);
             let events = i16::from_le_bytes([bytes[off + 4], bytes[off + 5]]);
             let mut revents: i16 = 0;
             if fd >= 0 {
@@ -650,13 +732,76 @@ impl Kernel {
             }
             bytes[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
         }
-        if count == 0 && timeout_ms > 0 {
-            sleep_brief(Some(Duration::from_millis(timeout_ms as u64)));
+        count
+    }
+
+    /// Non-destructive readiness probe for a blocked poll/select.
+    pub(crate) fn poll_wait_ready(&self, kind: &PollWaitKind, _now: u64) -> Option<()> {
+        match kind {
+            PollWaitKind::Select(ctx) => match self.select_scan(
+                ctx.nfds,
+                &ctx.reads,
+                &ctx.writes,
+                &ctx.excepts,
+            ) {
+                Ok((_, _, _, count)) if count > 0 => Some(()),
+                Err(_) => Some(()),
+                _ => None,
+            },
+            PollWaitKind::Poll(ctx) => {
+                let mut bytes = ctx.bytes.clone();
+                if self.poll_scan_bytes(ctx.nfds, &mut bytes) > 0 {
+                    Some(())
+                } else {
+                    None
+                }
+            }
         }
-        if nfds > 0 && !self.memory.write_bytes(fds_ptr, &bytes) {
-            return_error(state, EFAULT);
+    }
+
+    /// Resumes a blocking `select`/`pselect`/`poll` syscall.
+    pub(crate) fn resume_poll_wait(
+        &mut self,
+        kind: &PollWaitKind,
+        wake: WaitWake,
+        state: &mut GuestState,
+    ) {
+        if matches!(wake, WaitWake::Interrupted | WaitWake::Terminated) {
+            return_error(state, EINTR);
             return;
         }
-        return_value(state, count as u64);
+        match kind {
+            PollWaitKind::Select(ctx) => {
+                let (read_out, write_out, except_out, count) = match self.select_scan(
+                    ctx.nfds,
+                    &ctx.reads,
+                    &ctx.writes,
+                    &ctx.excepts,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return_error(state, e);
+                        return;
+                    }
+                };
+                if let Err(e) = write_fd_set(&mut self.memory, ctx.in_ptr, &read_out)
+                    .and_then(|()| write_fd_set(&mut self.memory, ctx.out_ptr, &write_out))
+                    .and_then(|()| write_fd_set(&mut self.memory, ctx.ex_ptr, &except_out))
+                {
+                    return_error(state, e);
+                    return;
+                }
+                return_value(state, count as u64);
+            }
+            PollWaitKind::Poll(ctx) => {
+                let mut bytes = ctx.bytes.clone();
+                let count = self.poll_scan_bytes(ctx.nfds, &mut bytes);
+                if ctx.nfds > 0 && !self.memory.write_bytes(ctx.fds_ptr, &bytes) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, count as u64);
+            }
+        }
     }
 }

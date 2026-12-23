@@ -439,6 +439,25 @@ impl PortTable {
         self.kind(name).is_some_and(PortKind::is_kernel_service)
     }
 
+    /// Stores an opaque context word on the object behind `name` (used for
+    /// clock-service ids and similar per-port metadata).
+    pub fn set_object_context(&mut self, name: u32, context: u64) -> bool {
+        let Some(entry) = self.entries.get(&name) else {
+            return false;
+        };
+        let Some(object) = self.objects.get_mut(&entry.object) else {
+            return false;
+        };
+        object.context = context;
+        true
+    }
+
+    /// Reads the context word stored on the object behind `name`.
+    pub fn object_context(&self, name: u32) -> Option<u64> {
+        let entry = self.entries.get(&name)?;
+        self.objects.get(&entry.object).map(|object| object.context)
+    }
+
     /// True if this name is a pinned self port.
     pub fn is_well_known(&self, name: u32) -> bool {
         is_well_known(name)

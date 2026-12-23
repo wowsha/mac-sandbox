@@ -1706,6 +1706,7 @@ impl Kernel {
                 record.terminate(status_arg);
             }
         }
+        self.wake_all_waits(crate::wait::WaitWake::Terminated);
         let children: Vec<i32> = self
             .processes
             .get(pid)
@@ -1747,7 +1748,11 @@ impl Kernel {
     /// parent and wakes kqueue `EVFILT_PROC` watchers on exit. Returns
     /// `NoSuchProcess` when `pid` is not in the table.
     pub fn report_child_status(&mut self, pid: i32, event: ChildEvent) -> Result<(), ProcessError> {
-        self.apply_child_event(pid, event, false)
+        let result = self.apply_child_event(pid, event, false);
+        if result.is_ok() {
+            self.poll_waits_now();
+        }
+        result
     }
 
     pub(crate) fn apply_child_event(

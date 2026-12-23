@@ -22,6 +22,7 @@ use macsandbox_arch::GuestState;
 use super::{TrapKind, return_error, return_mach, return_value, write_bytes};
 use crate::abi::*;
 use crate::timebase;
+use crate::wait::{WaitContext, WaitKind};
 use crate::{Kernel, SyscallOutcome};
 
 /// Upper bound for a single `mach_wait_until` sleep while the kernel is still
@@ -126,6 +127,18 @@ impl Kernel {
         if deadline > now {
             let remaining = deadline - now;
             let remaining_ns = timebase::ticks_to_ns(remaining);
+            if self.blocking_enabled {
+                let now_ns = self.absolute_time_ns();
+                let deadline_ns = now_ns.saturating_add(remaining_ns);
+                if self.request_block(
+                    WaitKind::MachWaitUntil,
+                    Some(deadline_ns),
+                    WaitContext::MachWaitUntil,
+                ) {
+                    return_mach(state, KERN_SUCCESS);
+                    return;
+                }
+            }
             let sleep_ns = remaining_ns.min(MAX_MACH_WAIT.as_nanos() as u64);
             std::thread::sleep(Duration::from_nanos(sleep_ns));
         }

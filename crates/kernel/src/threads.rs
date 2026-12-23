@@ -25,6 +25,8 @@ use macsandbox_arch::GuestState;
 
 use crate::abi::*;
 use crate::ports::THREAD_SELF_PORT;
+use crate::signals::SigInfo;
+use crate::wait::WaitInfo;
 
 /// Main thread tag (`THREAD_TAG_MAINTHREAD` in XNU's thread.h).
 pub const THREAD_TAG_MAINTHREAD: u16 = 0x01;
@@ -260,6 +262,15 @@ pub struct ThreadRecord {
     pub max_priority: i32,
     /// Nice value (workqueue workers reset inherited niceness on start).
     pub nice: i32,
+    /// Blocking wait currently owning this thread, if any.
+    pub blocked_on: Option<WaitInfo>,
+    /// Thread-directed pending signals (non-current threads; the current
+    /// thread mirrors them in `Kernel::signals`).
+    pub pending_signals: u32,
+    /// Payloads for `pending_signals`, keyed by signal number.
+    pub pending_infos: BTreeMap<u32, SigInfo>,
+    /// Per-thread signal mask mirrored while the thread is not current.
+    pub signal_mask: u32,
 }
 
 impl ThreadRecord {
@@ -305,6 +316,10 @@ impl ThreadRecord {
             cur_priority: 31,
             max_priority: 63,
             nice: 0,
+            blocked_on: None,
+            pending_signals: 0,
+            pending_infos: BTreeMap::new(),
+            signal_mask: 0,
         }
     }
 

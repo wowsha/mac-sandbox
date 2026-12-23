@@ -55,6 +55,7 @@ use super::{WaitStatus, check_wait_gates};
 use crate::Kernel;
 use crate::abi::*;
 use crate::ports::THREAD_SELF_PORT;
+use crate::wait::{WaitContext, WaitKind};
 
 const PSYNCH_ALIGN: u64 = 4;
 
@@ -303,6 +304,13 @@ impl Kernel {
             woken: false,
         });
         mutex.total_waits = mutex.total_waits.saturating_add(1);
+        if self.request_block(
+            WaitKind::PsynchMutex { addr },
+            None,
+            WaitContext::PsynchMutex { addr },
+        ) {
+            return;
+        }
         super::super::syscalls::return_error(state, EAGAIN);
     }
 
@@ -479,6 +487,13 @@ impl Kernel {
             woken: false,
         });
         cvst.total_waits = cvst.total_waits.saturating_add(1);
+        if self.request_block(
+            WaitKind::PsynchCv { cv },
+            deadline,
+            WaitContext::PsynchCv { cv, mutex },
+        ) {
+            return;
+        }
         super::super::syscalls::return_error(state, EAGAIN);
     }
 
@@ -625,6 +640,13 @@ impl Kernel {
                         kind,
                         woken: false,
                     });
+                    if self.request_block(
+                        WaitKind::PsynchRw { addr },
+                        None,
+                        WaitContext::PsynchRw { addr, kind },
+                    ) {
+                        return;
+                    }
                     super::super::syscalls::return_error(state, EAGAIN);
                 }
                 return;
@@ -638,6 +660,13 @@ impl Kernel {
                     .waiters
                     .remove(i);
                 super::super::syscalls::return_error(state, EINTR);
+                return;
+            }
+            if self.request_block(
+                WaitKind::PsynchRw { addr },
+                None,
+                WaitContext::PsynchRw { addr, kind },
+            ) {
                 return;
             }
             super::super::syscalls::return_error(state, EAGAIN);
@@ -657,6 +686,13 @@ impl Kernel {
             kind,
             woken: false,
         });
+        if self.request_block(
+            WaitKind::PsynchRw { addr },
+            None,
+            WaitContext::PsynchRw { addr, kind },
+        ) {
+            return;
+        }
         super::super::syscalls::return_error(state, EAGAIN);
     }
 

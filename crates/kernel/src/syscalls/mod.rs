@@ -291,6 +291,7 @@ impl Kernel {
     /// next. Never panics: invalid or unimplemented calls return the Darwin
     /// error convention and are counted in [`Kernel::unimplemented_syscalls`].
     pub fn handle_syscall(&mut self, state: &mut GuestState) -> SyscallOutcome {
+        self.pending_block = None;
         // XNU only uses the low 32 bits of x16 to classify the trap.
         let raw = state.x[16] as u32;
 
@@ -311,6 +312,7 @@ impl Kernel {
                 self.trace_entry(TrapKind::Mach, name, -(trap as i64), state);
             }
             let outcome = self.dispatch_mach(trap, state);
+            let outcome = self.finish_syscall_outcome(outcome);
             if self.trace {
                 let result = match &outcome {
                     SyscallOutcome::Exit(code) => format!("exit({code})"),
@@ -321,6 +323,9 @@ impl Kernel {
                         } else {
                             format!("{kr:#x}")
                         }
+                    }
+                    SyscallOutcome::Blocked(info) => {
+                        format!("blocked(tid={} kind={:?})", info.tid, info.kind)
                     }
                 };
                 eprintln!("[syscall] mach {name}(-{trap}) -> {result}");
@@ -367,6 +372,7 @@ impl Kernel {
         } else {
             self.dispatch_bsd(number, state)
         };
+        let outcome = self.finish_syscall_outcome(outcome);
 
         if self.trace {
             let result = match &outcome {
@@ -379,8 +385,23 @@ impl Kernel {
                         format!("{:#x}", state.x[0])
                     }
                 }
+                SyscallOutcome::Blocked(info) => {
+                    format!("blocked(tid={} kind={:?})", info.tid, info.kind)
+                }
             };
             eprintln!("[syscall] bsd {name}({number}) -> {result}");
+        }
+        outcome
+    }
+
+    /// Converts a handler's pending blocking request into
+    /// [`SyscallOutcome::Blocked`] and advances the wait/timer scan so events
+    /// produced by this call wake other blocked threads immediately.
+    fn finish_syscall_outcome(&mut self, outcome: SyscallOutcome) -> SyscallOutcome {
+        let now = self.absolute_time_ns();
+        self.scan_waits_at(now);
+        if let Some(info) = self.pending_block.take() {
+            return SyscallOutcome::Blocked(info);
         }
         outcome
     }

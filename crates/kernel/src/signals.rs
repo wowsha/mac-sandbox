@@ -673,6 +673,9 @@ pub struct SignalState {
     pub process_pending: u32,
     /// `siginfo` payload for each pending signal.
     pub pending_info: [SigInfo; NSIG],
+    /// `siginfo` payload for process-directed pending bits (retained across
+    /// thread switches so another thread can deliver them).
+    pub process_pending_info: [SigInfo; NSIG],
     /// Alternate signal stack (`sigaltstack` 53).
     pub altstack: SigAltStack,
     /// True when the current handler is running on the alternate stack
@@ -711,6 +714,7 @@ impl Default for SignalState {
             pending: 0,
             process_pending: 0,
             pending_info: [SigInfo::default(); NSIG],
+            process_pending_info: [SigInfo::default(); NSIG],
             altstack: SigAltStack::default(),
             on_altstack: false,
             sigsuspend_old_mask: None,
@@ -875,6 +879,7 @@ impl SignalState {
         self.pending_info[sig as usize] = info;
         if target == SignalTarget::Process {
             self.process_pending |= bit;
+            self.process_pending_info[sig as usize] = info;
         }
         true
     }
@@ -886,13 +891,20 @@ impl SignalState {
             return None;
         }
         let bit = sigmask(sig);
-        if (self.pending | self.process_pending) & bit == 0 {
+        let was_process = self.process_pending & bit != 0;
+        let was_thread = self.pending & bit != 0;
+        if !was_process && !was_thread {
             return None;
         }
         self.pending &= !bit;
         self.process_pending &= !bit;
-        let info = self.pending_info[sig as usize];
+        let info = if was_process && !was_thread {
+            self.process_pending_info[sig as usize]
+        } else {
+            self.pending_info[sig as usize]
+        };
         self.pending_info[sig as usize] = SigInfo::default();
+        self.process_pending_info[sig as usize] = SigInfo::default();
         Some(info)
     }
 
@@ -903,6 +915,7 @@ impl SignalState {
             self.pending &= bit;
             self.process_pending &= bit;
             self.pending_info[sig as usize] = SigInfo::default();
+            self.process_pending_info[sig as usize] = SigInfo::default();
         }
     }
 

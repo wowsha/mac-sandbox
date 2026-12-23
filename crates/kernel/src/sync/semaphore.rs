@@ -26,6 +26,7 @@ use macsandbox_arch::GuestState;
 use crate::Kernel;
 use crate::abi::*;
 use crate::ports::PortKind;
+use crate::wait::{WaitContext, WaitKind};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemaWaiter {
@@ -231,6 +232,13 @@ impl Kernel {
                 woken: false,
             });
             state.total_waits = state.total_waits.saturating_add(1);
+        }
+        if self.request_block(
+            WaitKind::Semaphore { name },
+            effective_deadline,
+            WaitContext::Semaphore { name },
+        ) {
+            return KERN_SUCCESS;
         }
         KERN_OPERATION_TIMED_OUT
     }

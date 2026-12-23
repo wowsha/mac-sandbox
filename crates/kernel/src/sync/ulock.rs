@@ -35,6 +35,7 @@ use super::{WaitStatus, check_wait_gates};
 use crate::Kernel;
 use crate::abi::*;
 use crate::ports::THREAD_SELF_PORT;
+use crate::wait::{WaitContext, WaitKind};
 
 /// Per-thread waiter record on one ulock address.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +83,16 @@ impl UlockTable {
     #[allow(dead_code)]
     pub fn get(&self, addr: u64) -> Option<&Ulock> {
         self.entries.get(&addr)
+    }
+
+    /// Mutable access to the state for `addr` (wait resume).
+    pub(crate) fn get_mut(&mut self, addr: u64) -> Option<&mut Ulock> {
+        self.entries.get_mut(&addr)
+    }
+
+    /// Mutable iterator over all ulock entries (wait cancellation cleanup).
+    pub(crate) fn entries_mut(&mut self) -> impl Iterator<Item = &mut Ulock> {
+        self.entries.values_mut()
     }
 
     /// Removes an entry once it has no waiters left.
@@ -267,7 +278,18 @@ impl Kernel {
             let waiter_deadline = self.sync.ulocks.entries[&addr].waiters[idx].deadline;
             match check_wait_gates(now, waiter_deadline.or(deadline), &self.signals) {
                 WaitStatus::WouldBlock => {
-                    // Still blocked in the non-blocking model.
+                    if self.request_block(
+                        WaitKind::Ulock { addr },
+                        waiter_deadline.or(deadline),
+                        WaitContext::Ulock {
+                            addr,
+                            expected: value,
+                            opcode,
+                            flags,
+                        },
+                    ) {
+                        return;
+                    }
                     finish_err(state, EAGAIN);
                     return;
                 }
@@ -354,6 +376,18 @@ impl Kernel {
                 woken: false,
             });
             entry.total_waits = entry.total_waits.saturating_add(1);
+        }
+        if self.request_block(
+            WaitKind::Ulock { addr },
+            deadline,
+            WaitContext::Ulock {
+                addr,
+                expected: value,
+                opcode,
+                flags,
+            },
+        ) {
+            return;
         }
         finish_err(state, EAGAIN);
     }

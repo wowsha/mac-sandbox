@@ -50,7 +50,7 @@ impl TimerTable {
 
 impl Kernel {
     /// Creates the 48-byte `mk_timer_expire_msg_t` message.
-    fn mk_timer_message(name: u32) -> Vec<u8> {
+    pub(crate) fn mk_timer_message_for(name: u32) -> Vec<u8> {
         let mut msg = vec![0u8; 48];
         msg[0..4].copy_from_slice(&0x13u32.to_le_bytes()); // COPY_SEND bits
         msg[4..8].copy_from_slice(&48u32.to_le_bytes());
@@ -64,31 +64,11 @@ impl Kernel {
         self.mk_timer_poll_at(now);
     }
 
-    /// Fires all armed timers due at `now` (absolute Mach nanoseconds).
+    /// Fires all armed timers due at `now` (absolute Mach nanoseconds) and
+    /// wakes any port receiver waiting on a timer expiry message.
     pub fn mk_timer_poll_at(&mut self, now: u64) {
-        let due: Vec<u32> = self
-            .sync
-            .timers
-            .entries
-            .iter_mut()
-            .filter_map(|(&name, timer)| {
-                if timer.armed && timer.deadline <= now {
-                    timer.armed = false;
-                    timer.total_fires = timer.total_fires.saturating_add(1);
-                    Some(name)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for name in due {
-            if self.ports.kind(name) == Some(PortKind::Timer) {
-                let msg = Self::mk_timer_message(name);
-                let _ = self
-                    .ports
-                    .enqueue_message(name, MACH_MSG_TYPE_COPY_SEND, msg, 0, 0, true);
-            }
-        }
+        self.fire_mk_timers_at(now);
+        self.scan_waits_at(now);
     }
 
     /// `mk_timer_create_trap` (-91): no arguments; returns a timer port name.

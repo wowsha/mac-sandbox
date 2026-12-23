@@ -42,9 +42,9 @@ use crate::abi::{
     EAGAIN, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, EPIPE, ESRCH, NSIG, SIG_CANTMASK,
     SIGALTSTACK_MIN_SIZE, SS_DISABLE, sigmask,
 };
-use crate::ports::PortKind;
 use crate::process::ProcessState;
 use crate::signals::frame;
+use crate::wait::{WaitContext, WaitKind};
 use crate::signals::{
     DefaultAction, NeonState, SIGKILL, SIGPIPE, SIGSTOP, SIGXFSZ, SigAction, SigInfo, SignalCred,
     SignalDeliveryInfo, SignalOutcome, UC_RESET_ALT_STACK, UC_SET_ALT_STACK, default_action,
@@ -223,13 +223,14 @@ impl Kernel {
         let port = state.x[0] as u32;
         let sig = state.x[1] as i32;
 
-        if port == 0
-            || !self.ports.is_valid(port)
-            || !matches!(self.ports.kind(port), Some(PortKind::Thread))
-        {
+        if port == 0 || !self.ports.is_valid(port) {
             return_error(state, ESRCH);
             return;
         }
+        let Some(target_tid) = self.thread_id_for_port(port) else {
+            return_error(state, ESRCH);
+            return;
+        };
         if (sig as u32) >= NSIG as u32 {
             return_error(state, EINVAL);
             return;
@@ -240,8 +241,27 @@ impl Kernel {
         }
         if sig != 0 {
             let sig = sig as u32;
-            self.signals
-                .post_thread(sig, SigInfo::user(sig, self.pid, self.uid));
+            let current_tid = self.threads.current_tid();
+            if target_tid == current_tid || target_tid == self.thread.thread_id {
+                self.signals
+                    .post_thread(sig, SigInfo::user(sig, self.pid, self.uid));
+            } else if self.threads.record(target_tid).is_some() {
+                // Thread-directed signal to a non-current guest thread:
+                // queue it on the thread record and let the wait scan wake it.
+                let action = self.signals.action(sig);
+                let ignored = sig != crate::signals::SIGCONT
+                    && (action.handler == crate::abi::SIG_IGN
+                        || (action.handler == crate::abi::SIG_DFL
+                            && crate::signals::default_action(sig)
+                                == crate::signals::DefaultAction::Ignore));
+                if !ignored {
+                    let info = SigInfo::user(sig, self.pid, self.uid);
+                    if let Some(rec) = self.threads.record_mut(target_tid) {
+                        rec.pending_signals |= sigmask(sig);
+                        rec.pending_infos.insert(sig, info);
+                    }
+                }
+            }
             self.kqueue_notify_signal(sig);
         }
         return_value(state, 0);
@@ -377,10 +397,21 @@ impl Kernel {
         self.signals.mask = new_mask;
         if self.signals.next_deliverable().is_some() {
             self.signals.sigsuspend_old_mask = Some(old);
-        } else {
-            self.signals.mask = old;
-            self.signals.sigsuspend_old_mask = None;
+            return_error(state, EINTR);
+            return;
         }
+        if self.blocking_enabled
+            && self.request_block(
+                WaitKind::SignalSuspend,
+                None,
+                WaitContext::SignalSuspend { old_mask: old },
+            )
+        {
+            return_error(state, EINTR);
+            return;
+        }
+        self.signals.mask = old;
+        self.signals.sigsuspend_old_mask = None;
         return_error(state, EINTR);
     }
 
@@ -411,6 +442,19 @@ impl Kernel {
         }
         let pending = self.signals.effective_pending() & wait_set;
         if pending == 0 {
+            if self.blocking_enabled
+                && self.request_block(
+                    WaitKind::SignalWait { set: wait_set },
+                    None,
+                    WaitContext::SignalWait {
+                        set: wait_set,
+                        sig_ptr,
+                    },
+                )
+            {
+                return_error(state, EAGAIN);
+                return;
+            }
             return_error(state, EAGAIN);
             return;
         }
@@ -481,12 +525,22 @@ impl Kernel {
 
     /// Posts a process-directed signal (`kill`/`raise`/kernel events).
     pub fn post_signal_process(&mut self, sig: u32, info: SigInfo) -> bool {
-        self.signals.post_process(sig, info)
+        let posted = self.signals.post_process(sig, info);
+        self.scan_waits_now();
+        posted
     }
 
     /// Posts a thread-directed signal (`__pthread_kill`).
     pub fn post_signal_thread(&mut self, sig: u32, info: SigInfo) -> bool {
-        self.signals.post_thread(sig, info)
+        let posted = self.signals.post_thread(sig, info);
+        self.scan_waits_now();
+        posted
+    }
+
+    fn scan_waits_now(&mut self) {
+        if !self.waits.is_empty() {
+            self.poll_waits_now();
+        }
     }
 
     /// Posts `SIGCHLD` for a child state change (hook for future
@@ -494,7 +548,9 @@ impl Kernel {
     /// `CLD_STOPPED`/`CLD_CONTINUED`, and default-ignored `SIGCHLD` is
     /// discarded.
     pub fn note_child_status(&mut self, child_pid: i32, uid: u32, code: i32, status: i32) -> bool {
-        self.signals.post_child_status(child_pid, uid, code, status)
+        let posted = self.signals.post_child_status(child_pid, uid, code, status);
+        self.scan_waits_now();
+        posted
     }
 
     /// Posts `SIGXFSZ` (hook for future `RLIMIT_FSIZE` enforcement on
@@ -513,6 +569,148 @@ impl Kernel {
                 .post_process(SIGPIPE, SigInfo::user(SIGPIPE, self.pid, self.uid));
         }
         errno
+    }
+
+    // -- per-thread signal state / scheduler resume hook --------------------
+
+    /// Mirrors the current thread's signal mask/pending payload into its
+    /// [`crate::threads::ThreadRecord`] before switching away.
+    pub(crate) fn stash_current_thread_signal_state(&mut self) {
+        let tid = self.threads.current_tid();
+        let mask = self.signals.mask;
+        let thread_only = self.signals.pending & !self.signals.process_pending;
+        let mut infos = Vec::new();
+        for sig in 1..NSIG as u32 {
+            if thread_only & sigmask(sig) != 0 {
+                infos.push((sig, self.signals.pending_info[sig as usize]));
+            }
+        }
+        if let Some(rec) = self.threads.record_mut(tid) {
+            rec.signal_mask = mask;
+            rec.pending_signals = thread_only;
+            rec.pending_infos.clear();
+            for (sig, info) in infos {
+                rec.pending_infos.insert(sig, info);
+            }
+        }
+    }
+
+    /// Loads `tid`'s saved signal mask and thread-directed pending bits into
+    /// `self.signals` after switching to it.
+    pub(crate) fn load_thread_signal_state(&mut self, tid: u64) {
+        let Some(rec) = self.threads.record(tid).cloned() else {
+            return;
+        };
+        self.signals.mask = rec.signal_mask;
+        self.signals.pending = rec.pending_signals;
+        for sig in 1..NSIG as u32 {
+            let bit = sigmask(sig);
+            if rec.pending_signals & bit != 0 {
+                self.signals.pending_info[sig as usize] = rec
+                    .pending_infos
+                    .get(&sig)
+                    .copied()
+                    .unwrap_or_else(|| SigInfo::for_signal(sig));
+            } else if self.signals.process_pending & bit != 0 {
+                self.signals.pending_info[sig as usize] =
+                    self.signals.process_pending_info[sig as usize];
+            } else {
+                self.signals.pending_info[sig as usize] = SigInfo::default();
+            }
+        }
+    }
+
+    /// Scheduler hook: delivers any pending signal to `tid`'s `GuestState`
+    /// and persists the resulting registers/signal state in the thread
+    /// record. Call just before resuming `tid` in the JIT. Returns the same
+    /// [`SignalOutcome`] as [`Kernel::deliver_pending_signal`].
+    pub fn prepare_thread_resume(
+        &mut self,
+        tid: u64,
+        state: &mut GuestState,
+    ) -> SignalOutcome {
+        if !self.threads.record(tid).is_some_and(|r| r.is_active()) {
+            return SignalOutcome::None;
+        }
+        if self.threads.current_tid() != tid && !self.switch_current_thread(tid) {
+            return SignalOutcome::None;
+        }
+        let outcome = self.deliver_pending_signal(state);
+        match outcome {
+            SignalOutcome::Handler(_) => {
+                if let Some(rec) = self.threads.record_mut(tid) {
+                    rec.run_state = crate::threads::ThreadRunState::Running;
+                }
+            }
+            SignalOutcome::Stop { signal } => {
+                self.mark_process_signal_stop(signal);
+            }
+            SignalOutcome::Continue { .. } => {
+                self.mark_process_signal_continue();
+            }
+            SignalOutcome::Terminate { .. } => {
+                self.wake_all_waits(crate::wait::WaitWake::Terminated);
+            }
+            SignalOutcome::None => {}
+        }
+        self.stash_current_thread_signal_state();
+        let cpu = crate::threads::ArmThreadState64::from_guest_state(state);
+        if let Some(rec) = self.threads.record_mut(tid) {
+            rec.cpu_state = cpu;
+            if matches!(outcome, SignalOutcome::Terminate { .. }) {
+                rec.terminated = true;
+                rec.run_state = crate::threads::ThreadRunState::Halted;
+            }
+        }
+        outcome
+    }
+
+    /// Delivers pending signals to a thread by id (alias for
+    /// [`Self::prepare_thread_resume`] with the scheduler-facing name).
+    pub fn deliver_pending_signal_to_thread(
+        &mut self,
+        tid: u64,
+        state: &mut GuestState,
+    ) -> SignalOutcome {
+        self.prepare_thread_resume(tid, state)
+    }
+
+    fn mark_process_signal_stop(&mut self, signal: u32) {
+        self.sync_current_process();
+        let pid = self.pid;
+        if let Some(rec) = self.processes.get_mut(pid) {
+            rec.state = ProcessState::Stopped;
+            rec.stop_signal = Some(signal);
+            rec.stop_reported = false;
+        }
+        for rec in self.threads.records_mut() {
+            if rec.task_pid == pid && rec.is_active() {
+                rec.run_state = crate::threads::ThreadRunState::Stopped;
+            }
+        }
+    }
+
+    fn mark_process_signal_continue(&mut self) {
+        self.sync_current_process();
+        let pid = self.pid;
+        if let Some(rec) = self.processes.get_mut(pid) {
+            rec.state = ProcessState::Runnable;
+            rec.stop_signal = None;
+            rec.stop_reported = false;
+            rec.continued = true;
+        }
+        for rec in self.threads.records_mut() {
+            if rec.task_pid == pid
+                && rec.is_active()
+                && rec.run_state == crate::threads::ThreadRunState::Stopped
+            {
+                rec.run_state = if rec.blocked_on.is_some() {
+                    crate::threads::ThreadRunState::Waiting
+                } else {
+                    crate::threads::ThreadRunState::Running
+                };
+            }
+        }
     }
 
     // -- delivery hook ------------------------------------------------------

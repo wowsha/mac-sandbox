@@ -359,6 +359,11 @@ impl Sandbox {
                     match outcome {
                         SyscallOutcome::Continue => {}
                         SyscallOutcome::Exit(code) => return Ok(RunOutcome::Exited(code)),
+                        // Blocking waits are disabled (set_blocking_waits(false))
+                        // in this single-threaded runtime; a scheduler that
+                        // enables them must park the thread and call
+                        // Kernel::resume_blocked_thread.
+                        SyscallOutcome::Blocked(_) => {}
                     }
                 }
                 Halt::Exception { pc, kind } => {

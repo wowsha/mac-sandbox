@@ -568,6 +568,10 @@ impl Kernel {
                 self.sys_proc_info(state);
                 SyscallOutcome::Continue
             }
+            SYS_IOPOLICYSYS => {
+                self.sys_iopolicysys(state);
+                SyscallOutcome::Continue
+            }
             SYS_PROC_INFO_EXTENDED_ID => {
                 self.sys_proc_info_extended_id(state);
                 SyscallOutcome::Continue

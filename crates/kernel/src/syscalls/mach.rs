@@ -23,6 +23,7 @@ use macsandbox_iokit::{IOKIT_MIG_FIRST, IOKIT_MIG_LAST};
 use super::{TrapKind, mach_trap_name, return_mach, write_u32, write_u64};
 use crate::abi::*;
 use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT};
+use crate::wait::{MachMsgWaitCtx, WaitContext, WaitKind, WaitWake};
 use crate::{Kernel, SyscallOutcome};
 
 /// Largest message accepted by the synthetic IPC layer (16 MiB).
@@ -112,8 +113,18 @@ fn mig_error_to_u64(kr: i32) -> u64 {
 fn is_kobject_id(id: i32) -> bool {
     matches!(
         id,
-        200 | 206
+        200 | 205
+            | 206
             | 222
+            | 225
+            | 408
+            | 412
+            | 413
+            | 1000
+            | 1001
+            | 1002
+            | 1200
+            | 1201
             | 3403
             | 3405
             | 3409
@@ -121,7 +132,6 @@ fn is_kobject_id(id: i32) -> bool {
             | 3413
             | 3418
             | 3613
-            | 412
             | 4811
             | 4822
             | 8000
@@ -220,6 +230,9 @@ impl Kernel {
                 self.handle_mach_yield(state);
             }
             MACH_PFZ_EXIT => self.handle_pfz_exit(state),
+
+            // -- exclaves control trap: not supported in this sandbox --
+            MACH_EXCLAVES_CTL_TRAP => return_mach(state, KERN_NOT_SUPPORTED),
 
             // -- time --
             MACH_TIMEBASE_INFO => self.handle_mach_timebase_info(state),
@@ -813,11 +826,13 @@ impl Kernel {
                 call.options,
                 call.timeout,
                 pending_signal,
+                true,
             );
         }
         KERN_SUCCESS
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn receive_message(
         &mut self,
         rcv_name: u32,
@@ -826,6 +841,7 @@ impl Kernel {
         options: u64,
         timeout: u32,
         pending_signal: bool,
+        allow_block: bool,
     ) -> u64 {
         if rcv_name == MACH_PORT_NULL || !self.ports.is_valid(rcv_name) {
             return MACH_RCV_INVALID_NAME;
@@ -845,14 +861,37 @@ impl Kernel {
             if self.ports.receive_dead(rcv_name) {
                 return MACH_RCV_PORT_DIED;
             }
-            // Nothing can enqueue a message while this single-threaded guest
-            // handles the trap, so waiting would only deadlock. Report the
-            // same status XNU produces when a wait ends via timeout or an
-            // unmasked pending signal. A zero timeout expires immediately,
-            // before signals are checked (matching ipc_mqueue_receive).
+            // A zero timeout expires immediately, before signals are checked
+            // (matching ipc_mqueue_receive).
             if options & MACH_RCV_TIMEOUT != 0 && timeout == 0 {
                 return MACH_RCV_TIMED_OUT;
             }
+            if options & MACH_RCV_INTERRUPT != 0 && pending_signal {
+                return MACH_RCV_INTERRUPTED;
+            }
+            if allow_block && self.blocking_enabled {
+                let deadline_ns = if options & MACH_RCV_TIMEOUT != 0 {
+                    let delta = u64::from(timeout).saturating_mul(1_000_000);
+                    Some(self.wait_deadline_after_ns(delta))
+                } else {
+                    None
+                };
+                let ctx = MachMsgWaitCtx {
+                    rcv_name,
+                    rcv_ptr,
+                    rcv_size,
+                    options,
+                    abortable: options & MACH_RCV_INTERRUPT != 0,
+                };
+                if self.request_block(
+                    WaitKind::MachMsg { rcv_name },
+                    deadline_ns,
+                    WaitContext::MachMsg(ctx),
+                ) {
+                    return MACH_RCV_IN_PROGRESS;
+                }
+            }
+            // Historical non-blocking statuses.
             if options & MACH_RCV_INTERRUPT != 0 && pending_signal {
                 return MACH_RCV_INTERRUPTED;
             }
@@ -948,6 +987,32 @@ impl Kernel {
         MACH_MSG_SUCCESS
     }
 
+    /// Resumes a blocking Mach receive after its wait became ready.
+    pub(crate) fn resume_mach_msg_wait(
+        &mut self,
+        ctx: &MachMsgWaitCtx,
+        wake: WaitWake,
+        state: &mut GuestState,
+    ) {
+        let kr = match wake {
+            WaitWake::Timeout => MACH_RCV_TIMED_OUT,
+            WaitWake::Interrupted | WaitWake::Terminated => MACH_RCV_INTERRUPTED,
+            WaitWake::Woken => {
+                let pending_signal = self.signals.pending & !self.signals.mask != 0;
+                self.receive_message(
+                    ctx.rcv_name,
+                    ctx.rcv_ptr,
+                    ctx.rcv_size,
+                    ctx.options,
+                    0,
+                    pending_signal,
+                    false,
+                )
+            }
+        };
+        return_mach(state, kr);
+    }
+
     /// Dispatches a kobject MIG request to the synthetic kernel services.
     /// Returns `None` when the id is not one of the known routines so the
     /// caller can queue/report it (the legacy stub path used to do this).
@@ -973,7 +1038,27 @@ impl Kernel {
         let known = {
             match msg_id {
                 200 => self.complete_host_info(data, send_size, rcv_size),
+                205 => self.complete_host_get_io_main(data, send_size, rcv_size),
                 206 => self.complete_host_get_clock_service(data, send_size, rcv_size),
+                225 => self.complete_host_set_atm_diagnostic_flag(data, send_size, rcv_size),
+                408 => self.complete_host_get_clock_control(data, send_size, rcv_size),
+                1000 => self.complete_clock_get_time(remote, data, send_size, rcv_size),
+                1001 => self.complete_clock_get_attributes(remote, data, send_size, rcv_size),
+                1002 => self.complete_clock_error(
+                    data,
+                    send_size,
+                    rcv_size,
+                    1002,
+                    KERN_NOT_SUPPORTED,
+                ),
+                1200 => self.complete_clock_set_time(remote, data, send_size, rcv_size),
+                1201 => self.complete_clock_error(
+                    data,
+                    send_size,
+                    rcv_size,
+                    1201,
+                    KERN_NOT_SUPPORTED,
+                ),
                 3403 => {
                     // mach_ports_register(task, ports, count): launchd uses
                     // this to register its inheritance port set. Children are
@@ -992,6 +1077,7 @@ impl Kernel {
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
+                413 => self.complete_host_set_special_port(data, send_size, rcv_size),
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
                 4822 => {
@@ -1044,7 +1130,322 @@ impl Kernel {
                 }
             }
         };
-        Some(if known { KERN_SUCCESS } else { KERN_FAILURE })
+        if known {
+            return Some(KERN_SUCCESS);
+        }
+        // A known routine whose request did not have the expected shape must
+        // still receive a clean MIG error reply rather than crashing or
+        // leaving the client blocked.
+        if data != 0 && rcv_size >= 36 && self.memory.is_mapped(data, 36) {
+            let ndr = self
+                .memory
+                .read_bytes(data + 24, 8)
+                .map(|b| {
+                    let mut out = [0u8; 8];
+                    out.copy_from_slice(b);
+                    out
+                })
+                .unwrap_or([0, 0, 0, 0, 1, 0, 0, 0]);
+            let mut reply = [0u8; 36];
+            reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+            reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+            reply[20..24].copy_from_slice(&(msg_id.wrapping_add(100)).to_le_bytes());
+            reply[24..32].copy_from_slice(&ndr);
+            reply[32..36].copy_from_slice(&MIG_BAD_ARGUMENTS.to_le_bytes());
+            let _ = self.memory.write_bytes(data, &reply);
+            return Some(MACH_MSG_SUCCESS);
+        }
+        Some(if data == 0 { KERN_FAILURE } else { MACH_SEND_INVALID_MEMORY })
+    }
+
+    // -- host / clock kobject MIG services -----------------------------------
+
+    fn mig_simple_reply(
+        &mut self,
+        data: u64,
+        rcv_size: u32,
+        request_id: i32,
+        retcode: u64,
+    ) -> bool {
+        if data == 0 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let ndr = self
+            .memory
+            .read_bytes(data + 24, 8)
+            .map(|b| {
+                let mut out = [0u8; 8];
+                out.copy_from_slice(b);
+                out
+            })
+            .unwrap_or([0, 0, 0, 0, 1, 0, 0, 0]);
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(request_id.wrapping_add(100)).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        reply[32..36].copy_from_slice(&(retcode as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    fn mig_port_reply(
+        &mut self,
+        data: u64,
+        rcv_size: u32,
+        request_id: i32,
+        port: u32,
+    ) -> bool {
+        if data == 0 || rcv_size < 40 || !self.memory.is_mapped(data, 40) {
+            return false;
+        }
+        let mut reply = [0u8; 40];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(request_id.wrapping_add(100)).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+        reply[28..32].copy_from_slice(&port.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Id 205: `host_get_io_main(host, out io_main)`.
+    fn complete_host_get_io_main(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 32 || rcv_size < 40 {
+            return false;
+        }
+        let port = match self.io_main_port {
+            Some(port) => port,
+            None => {
+                let port = self.ports.allocate_send_right(PortKind::Generic);
+                self.io_main_port = Some(port);
+                port
+            }
+        };
+        self.mig_port_reply(data, rcv_size, 205, port)
+    }
+
+    /// Id 225: `host_set_atm_diagnostic_flag(host, flag)`.
+    fn complete_host_set_atm_diagnostic_flag(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 36 || rcv_size < 36 {
+            return false;
+        }
+        let Some(bytes) = self.memory.read_bytes(data + 32, 4) else {
+            return false;
+        };
+        self.atm_diagnostic_flag = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.mig_simple_reply(data, rcv_size, 225, KERN_SUCCESS)
+    }
+
+    /// Id 413: `host_set_special_port(host_priv, which, port)` — complex
+    /// request (port descriptor, NDR, which) and simple success reply.
+    fn complete_host_set_special_port(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 52 || rcv_size < 36 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 52) else {
+            return false;
+        };
+        let port_name = u32::from_le_bytes([req[28], req[29], req[30], req[31]]);
+        let which = i32::from_le_bytes([req[48], req[49], req[50], req[51]]);
+        if port_name != MACH_PORT_NULL && !self.ports.is_valid(port_name) {
+            return false;
+        }
+        if port_name == MACH_PORT_NULL {
+            self.special_ports.remove(&(which as u32));
+        } else {
+            self.special_ports.insert(which as u32, port_name);
+        }
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[40..48]);
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(413 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        // RetCode already zero (KERN_SUCCESS).
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Id 408: `host_get_clock_control(host_priv, clock_id, out ctrl)`.
+    fn complete_host_get_clock_control(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 36 || rcv_size < 40 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data + 32, 4) else {
+            return false;
+        };
+        let clock_id = i32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+        if !(0..=1).contains(&clock_id) {
+            return self.mig_simple_reply(data, rcv_size, 408, KERN_INVALID_ARGUMENT);
+        }
+        let port = self.ports.allocate_send_right(PortKind::Clock);
+        self.ports.set_object_context(port, clock_id as u64);
+        self.mig_port_reply(data, rcv_size, 408, port)
+    }
+
+    fn clock_service_id(&self, remote: u32) -> Option<u64> {
+        if self.ports.kind(remote) == Some(PortKind::Clock) {
+            self.ports.object_context(remote).or(Some(0))
+        } else {
+            None
+        }
+    }
+
+    /// Id 1000: `clock_get_time(clock_serv, out mach_timespec_t)`.
+    fn complete_clock_get_time(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 32 || rcv_size < 44 {
+            return false;
+        }
+        let Some(clock_id) = self.clock_service_id(remote) else {
+            return self.mig_simple_reply(data, rcv_size, 1000, KERN_INVALID_ARGUMENT);
+        };
+        let ndr = self
+            .memory
+            .read_bytes(data + 24, 8)
+            .map(|b| {
+                let mut out = [0u8; 8];
+                out.copy_from_slice(b);
+                out
+            })
+            .unwrap_or([0, 0, 0, 0, 1, 0, 0, 0]);
+        let total_ns = match clock_id {
+            0 => self.absolute_time_ns(),
+            1 => self.wall_time().as_nanos().min(u64::MAX as u128) as u64,
+            _ => {
+                return self.mig_simple_reply(data, rcv_size, 1000, KERN_INVALID_ARGUMENT);
+            }
+        };
+        let sec = (total_ns / 1_000_000_000) as u32;
+        let nsec = (total_ns % 1_000_000_000) as i32;
+        let mut reply = [0u8; 44];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&44u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(1000 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        // RetCode at 32..36 is KERN_SUCCESS.
+        reply[36..40].copy_from_slice(&sec.to_le_bytes());
+        reply[40..44].copy_from_slice(&nsec.to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Id 1001: `clock_get_attributes(clock_serv, flavor, out attr, count)`.
+    fn complete_clock_get_attributes(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 44 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data + 32, 8) else {
+            return false;
+        };
+        let flavor = i32::from_le_bytes([req[0], req[1], req[2], req[3]]);
+        let count = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        let Some(clock_id) = self.clock_service_id(remote) else {
+            return self.mig_simple_reply(data, rcv_size, 1001, KERN_INVALID_ARGUMENT);
+        };
+        let ndr = self
+            .memory
+            .read_bytes(data + 24, 8)
+            .map(|b| {
+                let mut out = [0u8; 8];
+                out.copy_from_slice(b);
+                out
+            })
+            .unwrap_or([0, 0, 0, 0, 1, 0, 0, 0]);
+        let mut reply = [0u8; 44];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&44u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(1001 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        let (retcode, out_count, attr) = if count != 1 {
+            (KERN_FAILURE, 1u32, 0i32)
+        } else {
+            match flavor {
+                1 => (KERN_SUCCESS, 1, 10_000_000i32), // NSEC_PER_SEC / 100
+                3..=5 => {
+                    if clock_id == 0 {
+                        (KERN_SUCCESS, 1, 10_000_000i32)
+                    } else {
+                        (KERN_SUCCESS, 1, 0i32)
+                    }
+                }
+                _ => (KERN_INVALID_VALUE, 1, 0i32),
+            }
+        };
+        reply[32..36].copy_from_slice(&(retcode as u32).to_le_bytes());
+        reply[36..40].copy_from_slice(&out_count.to_le_bytes());
+        reply[40..44].copy_from_slice(&attr.to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Id 1200: `clock_set_time(clock_ctrl, new_time)`.
+    fn complete_clock_set_time(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 36 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data + 32, 8) else {
+            return false;
+        };
+        let nsec = i32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+        if self.clock_service_id(remote).is_none() {
+            return self.mig_simple_reply(data, rcv_size, 1200, KERN_INVALID_ARGUMENT);
+        }
+        if !(0..1_000_000_000).contains(&nsec) {
+            return self.mig_simple_reply(data, rcv_size, 1200, KERN_INVALID_VALUE);
+        }
+        // The sandbox keeps its monotonic base fixed; acknowledging the set
+        // avoids caller retry loops while preserving monotonic time.
+        self.mig_simple_reply(data, rcv_size, 1200, KERN_SUCCESS)
+    }
+
+    fn complete_clock_error(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+        request_id: i32,
+        kr: u64,
+    ) -> bool {
+        if send_size < 32 {
+            return false;
+        }
+        self.mig_simple_reply(data, rcv_size, request_id, kr)
     }
 
     // -- synthetic MIG replies ----------------------------------------------
@@ -1162,17 +1563,17 @@ impl Kernel {
         if data == 0 || send_size < 36 || rcv_size < 40 {
             return false;
         }
+        let clock_id = self
+            .memory
+            .read_bytes(data + 32, 4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .unwrap_or(0);
+        if !(0..=1).contains(&clock_id) {
+            return self.mig_simple_reply(data, rcv_size, 206, KERN_INVALID_ARGUMENT);
+        }
         let port_name = self.ports.allocate_send_right(PortKind::Clock);
-        let mut reply = [0u8; 40];
-        reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
-        reply[4..8].copy_from_slice(&40u32.to_le_bytes());
-        reply[20..24].copy_from_slice(&(206 + 100i32).to_le_bytes());
-        reply[24..28].copy_from_slice(&1u32.to_le_bytes()); // descriptor count
-        // mach_msg_port_descriptor_t at offset 28:
-        // name, pad1, then pad2:16 | disposition:8 (MOVE_SEND=17) | type:8 (PORT=0).
-        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
-        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
-        self.memory.write_bytes(data, &reply)
+        self.ports.set_object_context(port_name, clock_id as u64);
+        self.mig_port_reply(data, rcv_size, 206, port_name)
     }
 
     /// Synthesizes the complex `host_get_special_port` reply (host_priv
