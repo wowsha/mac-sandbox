@@ -57,33 +57,6 @@ impl Kernel {
         Ok((first, second))
     }
 
-    fn path_meta_check(
-        &mut self,
-        state: &mut GuestState,
-        dirfd: i32,
-        path_addr: u64,
-        follow: bool,
-        no_follow_any: bool,
-    ) {
-        let path = match self.read_guest_path(path_addr) {
-            Ok(p) => p,
-            Err(e) => {
-                return_error(state, e);
-                return;
-            }
-        };
-        let res = match self.vfs.as_ref() {
-            Some(vfs) => vfs
-                .path_object(dirfd, &path, follow, no_follow_any)
-                .map(|_| ()),
-            None => Err(VfsError::new(ENOENT)),
-        };
-        match res {
-            Ok(()) => return_error(state, EROFS),
-            Err(e) => return_error(state, vfs_err(e)),
-        }
-    }
-
     fn check_owner_change(&self, uid: u32, gid: u32) -> Result<(), u64> {
         let no_uid = uid == u32::MAX;
         let no_gid = gid == u32::MAX;
@@ -629,7 +602,7 @@ impl Kernel {
         state: &mut GuestState,
         dirfd: i32,
         path_addr: u64,
-        _mode: u64,
+        mode: u64,
         flags: i32,
         follow: bool,
     ) {
@@ -643,13 +616,38 @@ impl Kernel {
             return;
         }
         let no_follow_any = flags & AT_SYMLINK_NOFOLLOW_ANY_I != 0;
-        self.path_meta_check(state, dirfd, path_addr, follow, no_follow_any);
+        let path = match self.read_guest_path(path_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.chmod(dirfd, &path, mode as u16, follow, no_follow_any),
+            None => Err(VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
+        }
     }
 
     fn sys_fchmod(&mut self, state: &mut GuestState) {
         let fd = state.x[0] as i32;
+        let mode = state.x[1] as u16;
         match self.fd_meta_check(fd, true) {
-            Ok(_) => return_error(state, EROFS),
+            Ok(None) => return_error(state, EROFS),
+            Ok(Some(_)) => {
+                let result = match self.vfs.as_ref() {
+                    Some(vfs) => vfs.fchmod(fd, mode),
+                    None => Err(VfsError::new(EBADF)),
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, vfs_err(e)),
+                }
+            }
             Err(e) => return_error(state, e),
         }
     }
@@ -716,23 +714,41 @@ impl Kernel {
             return_error(state, e);
             return;
         }
-        return_error(state, EROFS);
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.chown(dirfd, &path, uid, gid, follow, no_follow_any),
+            None => Err(VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
+        }
     }
 
     fn sys_fchown(&mut self, state: &mut GuestState) {
         let fd = state.x[0] as i32;
         let uid = state.x[1] as u32;
         let gid = state.x[2] as u32;
-        match self.fd_meta_check(fd, true) {
-            Ok(_) => {}
+        let kind = match self.fd_meta_check(fd, true) {
+            Ok(k) => k,
             Err(e) => {
                 return_error(state, e);
                 return;
             }
+        };
+        if let Err(e) = self.check_owner_change(uid, gid) {
+            return_error(state, e);
+            return;
         }
-        match self.check_owner_change(uid, gid) {
-            Ok(()) => return_error(state, EROFS),
-            Err(e) => return_error(state, e),
+        let result = match (kind, self.vfs.as_ref()) {
+            (Some(_), Some(vfs)) => vfs.fchown(fd, uid, gid),
+            _ => {
+                return_error(state, EROFS);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
         }
     }
 
@@ -753,24 +769,60 @@ impl Kernel {
             match exists {
                 Err(e) => return_error(state, vfs_err(e)),
                 Ok(()) if flags & !vabi::CHFLAGS_MASK != 0 => return_error(state, EINVAL),
-                Ok(()) => return_error(state, EROFS),
+                Ok(()) => {
+                    let result = match self.vfs.as_ref() {
+                        Some(vfs) => vfs.chflags(AT_FDCWD, &path, flags),
+                        None => Err(VfsError::new(ENOENT)),
+                    };
+                    match result {
+                        Ok(()) => return_value(state, 0),
+                        Err(e) => return_error(state, vfs_err(e)),
+                    }
+                }
             }
         } else {
             let fd = state.x[0] as i32;
             let flags = state.x[1] as u32;
-            match self.fd_meta_check(fd, true) {
-                Ok(_) => {}
+            let kind = match self.fd_meta_check(fd, true) {
+                Ok(k) => k,
                 Err(e) => {
                     return_error(state, e);
                     return;
                 }
-            }
+            };
             if flags & !vabi::CHFLAGS_MASK != 0 {
                 return_error(state, EINVAL);
                 return;
             }
-            return_error(state, EROFS);
+            let result = match (kind, self.vfs.as_ref()) {
+                (Some(_), Some(vfs)) => vfs.fchflags(fd, flags),
+                _ => {
+                    return_error(state, EROFS);
+                    return;
+                }
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, vfs_err(e)),
+            }
         }
+    }
+
+    fn parse_timeval_pair(bytes: &[u8]) -> Option<((i64, i64), (i64, i64))> {
+        if bytes.len() < 32 {
+            return None;
+        }
+        let sec = |off: usize| {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[off..off + 8]);
+            i64::from_le_bytes(b)
+        };
+        let usec = |off: usize| {
+            i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as i64
+        };
+        let at = (sec(0), usec(8).saturating_mul(1000));
+        let mt = (sec(16), usec(24).saturating_mul(1000));
+        Some((at, mt))
     }
 
     fn sys_utimes(&mut self, state: &mut GuestState, number: u16) {
@@ -791,25 +843,69 @@ impl Kernel {
                 return_error(state, vfs_err(e));
                 return;
             }
-            if state.x[1] != 0
-                && let Err(e) = read_bytes(self, state.x[1], 32)
-            {
-                return_error(state, e);
-                return;
+            let times = if state.x[1] != 0 {
+                match read_bytes(self, state.x[1], 32) {
+                    Ok(bytes) => match Self::parse_timeval_pair(&bytes) {
+                        Some(t) => Some(t),
+                        None => {
+                            return_error(state, EINVAL);
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        return_error(state, e);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.utimes(AT_FDCWD, &path, times, true, false),
+                None => Err(VfsError::new(ENOENT)),
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, vfs_err(e)),
             }
-            return_error(state, EROFS);
             return;
         }
         let fd = state.x[0] as i32;
-        if state.x[1] != 0
-            && let Err(e) = read_bytes(self, state.x[1], 32)
-        {
-            return_error(state, e);
-            return;
-        }
-        match self.fd_meta_check(fd, true) {
-            Ok(_) => return_error(state, EROFS),
-            Err(e) => return_error(state, e),
+        let times = if state.x[1] != 0 {
+            let bytes = match read_bytes(self, state.x[1], 32) {
+                Ok(b) => b,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            };
+            match Self::parse_timeval_pair(&bytes) {
+                Some(t) => Some(t),
+                None => {
+                    return_error(state, EINVAL);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let kind = match self.fd_meta_check(fd, true) {
+            Ok(k) => k,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        let result = match (kind, self.vfs.as_ref()) {
+            (Some(_), Some(vfs)) => vfs.futimes(fd, times),
+            _ => {
+                return_error(state, EROFS);
+                return;
+            }
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, vfs_err(e)),
         }
     }
 

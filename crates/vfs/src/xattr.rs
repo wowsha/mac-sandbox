@@ -14,6 +14,38 @@ fn err(errno: u64) -> VfsError {
 }
 
 impl Vfs {
+    fn xattr_overlay_path(
+        &self,
+        path: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<Option<String>, VfsError> {
+        if path.is_empty() {
+            return Err(err(ENOENT));
+        }
+        let base = Self::split_guest(&self.cwd);
+        let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
+        match resolved {
+            crate::Resolved::Dev { .. } => Err(err(EPERM)),
+            crate::Resolved::Host {
+                guest,
+                overlay: true,
+                ..
+            } => Ok(Some(guest)),
+            _ => Ok(None),
+        }
+    }
+
+    fn xattr_overlay_fd(&self, fd: i32) -> Result<Option<String>, VfsError> {
+        self.xattr_check_fd(fd)?;
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        match &of.kind {
+            Kind::File(_) | Kind::Dir(_) if of.writable => Ok(Some(of.guest_path.clone())),
+            _ => Ok(None),
+        }
+    }
+
     /// Resolves a path for an xattr syscall and rejects unsupported vnode
     /// types.  `follow_final` is false for `XATTR_NOFOLLOW`.
     pub fn xattr_check_path(
@@ -44,25 +76,28 @@ impl Vfs {
         }
     }
 
-    /// Names of extended attributes on `fd`'s object (always empty on the
-    /// read-only tree).  Validates the target kind first.
+    /// Names of extended attributes on `fd`'s object.
     pub fn listxattr_fd(&self, fd: i32) -> Result<Vec<String>, VfsError> {
-        self.xattr_check_fd(fd)?;
-        Ok(Vec::new())
+        match self.xattr_overlay_fd(fd)? {
+            Some(guest) => self.overlay_xattr_list(&guest),
+            None => Ok(Vec::new()),
+        }
     }
 
-    /// Names of extended attributes on `path` (always empty).
+    /// Names of extended attributes on `path`.
     pub fn listxattr_path(
         &self,
         path: &str,
         follow_final: bool,
         no_follow_any: bool,
     ) -> Result<Vec<String>, VfsError> {
-        self.xattr_check_path(path, follow_final, no_follow_any)?;
-        Ok(Vec::new())
+        match self.xattr_overlay_path(path, follow_final, no_follow_any)? {
+            Some(guest) => self.overlay_xattr_list(&guest),
+            None => Ok(Vec::new()),
+        }
     }
 
-    /// Looks up one xattr on `path` (always `ENOATTR` on success targets).
+    /// Looks up one xattr on `path`.
     pub fn getxattr_path(
         &self,
         path: &str,
@@ -70,20 +105,98 @@ impl Vfs {
         follow_final: bool,
         no_follow_any: bool,
     ) -> Result<Vec<u8>, VfsError> {
-        self.xattr_check_path(path, follow_final, no_follow_any)?;
+        let target = self.xattr_overlay_path(path, follow_final, no_follow_any)?;
         if !valid_xattr_name(name) {
             return Err(err(EINVAL));
         }
-        Err(err(ENOATTR))
+        match target {
+            Some(guest) => self
+                .overlay_xattr_get(&guest, name)?
+                .ok_or_else(|| err(ENOATTR)),
+            None => Err(err(ENOATTR)),
+        }
     }
 
-    /// Looks up one xattr on `fd` (always `ENOATTR` on success targets).
+    /// Looks up one xattr on `fd`.
     pub fn getxattr_fd(&self, fd: i32, name: &str) -> Result<Vec<u8>, VfsError> {
-        self.xattr_check_fd(fd)?;
+        let target = self.xattr_overlay_fd(fd)?;
         if !valid_xattr_name(name) {
             return Err(err(EINVAL));
         }
-        Err(err(ENOATTR))
+        match target {
+            Some(guest) => self
+                .overlay_xattr_get(&guest, name)?
+                .ok_or_else(|| err(ENOATTR)),
+            None => Err(err(ENOATTR)),
+        }
+    }
+
+    /// Sets one xattr on `path` (writable Data overlay only).
+    pub fn setxattr_path(
+        &self,
+        path: &str,
+        name: &str,
+        value: &[u8],
+        options: i32,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<(), VfsError> {
+        let target = self.xattr_overlay_path(path, follow_final, no_follow_any)?;
+        if !valid_xattr_name(name) {
+            return Err(err(EINVAL));
+        }
+        let Some(guest) = target else {
+            return Err(err(EROFS));
+        };
+        self.overlay_xattr_set(&guest, name, value, options)
+    }
+
+    /// Sets one xattr on `fd` (writable Data overlay only).
+    pub fn setxattr_fd(
+        &self,
+        fd: i32,
+        name: &str,
+        value: &[u8],
+        options: i32,
+    ) -> Result<(), VfsError> {
+        let target = self.xattr_overlay_fd(fd)?;
+        if !valid_xattr_name(name) {
+            return Err(err(EINVAL));
+        }
+        let Some(guest) = target else {
+            return Err(err(EROFS));
+        };
+        self.overlay_xattr_set(&guest, name, value, options)
+    }
+
+    /// Removes one xattr on `path`.
+    pub fn removexattr_path(
+        &self,
+        path: &str,
+        name: &str,
+        follow_final: bool,
+        no_follow_any: bool,
+    ) -> Result<(), VfsError> {
+        let target = self.xattr_overlay_path(path, follow_final, no_follow_any)?;
+        if !valid_xattr_name(name) {
+            return Err(err(EINVAL));
+        }
+        let Some(guest) = target else {
+            return Err(err(EROFS));
+        };
+        self.overlay_xattr_remove(&guest, name)
+    }
+
+    /// Removes one xattr on `fd`.
+    pub fn removexattr_fd(&self, fd: i32, name: &str) -> Result<(), VfsError> {
+        let target = self.xattr_overlay_fd(fd)?;
+        if !valid_xattr_name(name) {
+            return Err(err(EINVAL));
+        }
+        let Some(guest) = target else {
+            return Err(err(EROFS));
+        };
+        self.overlay_xattr_remove(&guest, name)
     }
 }
 

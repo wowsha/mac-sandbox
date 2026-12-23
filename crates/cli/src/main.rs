@@ -4,7 +4,8 @@
 //!   macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>
 //!   macsandbox-run --userland <os-root> --cache-dir <dyld-dir>
 //!                  [--arch arm64e] [--trace] [--network on|off]
-//!                  [--config <config.toml>] <path-to-main> [args...]
+//!                  [--config <config.toml>] [--data-dir <dir>]
+//!                  <path-to-main> [args...]
 //!
 //! `--config` loads the `[sandbox]` rules (and `data_root`) from a launcher
 //! config.toml; `--network on|off` overrides the network rule. Without them
@@ -31,7 +32,7 @@ use macsandbox_runtime::{
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] <path-to-main> [args...]";
 
 /// Environment marker used while retrying in a fresh host address-space layout.
 const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
@@ -96,6 +97,7 @@ struct Options {
     cache_dir: Option<PathBuf>,
     arch: String,
     config: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     network: Option<bool>,
     positional: Vec<String>,
 }
@@ -107,6 +109,7 @@ fn parse_args() -> Result<Options, String> {
         cache_dir: None,
         arch: "arm64e".to_string(),
         config: None,
+        data_dir: None,
         network: None,
         positional: Vec::new(),
     };
@@ -138,6 +141,12 @@ fn parse_args() -> Result<Options, String> {
                     .ok_or_else(|| "--config requires a config.toml path".to_string())?;
                 options.config = Some(PathBuf::from(value));
             }
+            "--data-dir" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--data-dir requires a directory".to_string())?;
+                options.data_dir = Some(PathBuf::from(value));
+            }
             "--network" => {
                 let value = args
                     .next()
@@ -164,32 +173,32 @@ fn parse_args() -> Result<Options, String> {
 }
 
 /// Builds the sandbox policy from `--config` (the launcher's `[sandbox]`
-/// section) and the `--network` override. Shared folders in a loaded config
-/// are re-validated and dropped if invalid or overlapping `data_root`.
-fn resolve_policy(options: &Options) -> Result<Policy, String> {
-    let mut policy = match &options.config {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
-            let (loaded, data_root) = Policy::from_app_config_toml(&text)
-                .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
-            let mut policy = loaded;
-            if let Some(root) = data_root {
-                let dropped = policy.retain_valid(&[root]);
-                if options.trace {
-                    for message in dropped {
-                        eprintln!("[policy] {message}");
-                    }
+/// section) and the `--network` override, and returns the configured
+/// `data_root` (if any) for `--data-dir` fallback. Shared folders in a loaded
+/// config are re-validated and dropped if invalid or overlapping `data_root`.
+fn resolve_policy(options: &Options) -> Result<(Policy, Option<PathBuf>), String> {
+    let mut policy = Policy::standard();
+    let mut config_data_root = None;
+    if let Some(path) = &options.config {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        let (loaded, data_root) = Policy::from_app_config_toml(&text)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        policy = loaded;
+        if let Some(root) = data_root {
+            let dropped = policy.retain_valid(&[root.clone()]);
+            if options.trace {
+                for message in dropped {
+                    eprintln!("[policy] {message}");
                 }
             }
-            policy
+            config_data_root = Some(root);
         }
-        None => Policy::standard(),
-    };
+    }
     if let Some(network) = options.network {
         policy.network = network;
     }
-    Ok(policy)
+    Ok((policy, config_data_root))
 }
 
 /// Derives the guest path (`/bin/ls`) of a host executable path relative to
@@ -217,7 +226,7 @@ fn guest_path_for(userland: &Path, host_path: &Path) -> String {
     format!("/{name}")
 }
 
-fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
+fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<PathBuf>) -> ExitCode {
     let (Some(userland), Some(cache_dir)) = (&options.userland, &options.cache_dir) else {
         eprintln!("macsandbox-run: --userland and --cache-dir must be given together");
         eprintln!("{USAGE}");
@@ -267,7 +276,17 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
     sandbox.trace = options.trace;
     sandbox.kernel.trace = options.trace;
     sandbox.kernel.set_policy(policy.clone());
-    sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
+    let data_dir = options
+        .data_dir
+        .clone()
+        .or_else(|| config_data_root.clone());
+    if let Some(data_dir) = data_dir {
+        sandbox
+            .kernel
+            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir));
+    } else {
+        sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
+    }
 
     let guest_path = guest_path_for(userland, &main_host_path);
     sandbox.kernel.set_process(1000, 1, guest_path.clone());
@@ -451,15 +470,15 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
-    let policy = match resolve_policy(&options) {
-        Ok(policy) => policy,
+    let (policy, config_data_root) = match resolve_policy(&options) {
+        Ok(result) => result,
         Err(message) => {
             eprintln!("macsandbox-run: {message}");
             return ExitCode::from(2);
         }
     };
     let result = if options.userland.is_some() || options.cache_dir.is_some() {
-        run_userland(&options, &policy)
+        run_userland(&options, &policy, config_data_root)
     } else {
         run_image(&options, &policy)
     };

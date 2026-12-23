@@ -198,15 +198,25 @@ impl Vfs {
 
     fn host_dir_is_empty(&self, guest: &str) -> Result<bool, VfsError> {
         let comps = Self::split_guest(guest);
-        let host = self
-            .host_for_overlay(guest)
-            .unwrap_or_else(|| self.host_path(&comps));
-        let mut rd = std::fs::read_dir(host).map_err(crate::io_err)?;
-        Ok(rd.next().is_none())
+        for (host, _) in self.host_candidates_for(&comps) {
+            match std::fs::read_dir(host) {
+                Ok(mut rd) => {
+                    if rd.next().is_some() {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(crate::io_err(e)),
+            }
+        }
+        Ok(true)
     }
 
     fn is_mount_root(guest: &str) -> bool {
-        guest == "/" || guest == "/dev"
+        matches!(
+            guest,
+            "/" | "/dev" | "/private/var" | "/private/etc" | "/private/tmp"
+        )
     }
 
     /// Validates `rename`/`renameat`/`renameatx_np`.  On the read-only
@@ -253,6 +263,7 @@ impl Vfs {
         let from_base = self.base_from_dirfd(fromfd, from)?;
         let src = self.resolve(&from_base, from, false, no_follow_any)?;
         let src_kind = Self::kind_of_resolved(&src);
+        let src_overlay = matches!(src, Resolved::Host { overlay: true, .. });
         let src_guest = crate::resolved_guest(&src).to_string();
 
         let to_base = self.base_from_dirfd(tofd, to)?;
@@ -278,6 +289,7 @@ impl Vfs {
                 return Err(err(EEXIST));
             }
             let dst_kind = Self::kind_of_resolved(dst);
+            let dst_overlay = matches!(dst, Resolved::Host { overlay: true, .. });
             let dst_guest = crate::resolved_guest(dst).to_string();
             // Cross-mount rename.
             if Self::mount_id(&src_guest) != Self::mount_id(&dst_guest) {
@@ -306,9 +318,7 @@ impl Vfs {
             if dst_kind == ObjKind::DevDir {
                 return Err(err(ENOTEMPTY));
             }
-            if self.host_for_overlay(&src_guest).is_some()
-                || self.host_for_overlay(&dst_guest).is_some()
-            {
+            if src_overlay && dst_overlay {
                 return self.rename(fromfd, from, tofd, to, flags as i32);
             }
             return Err(err(EROFS));
@@ -330,10 +340,8 @@ impl Vfs {
         if src_kind.is_dir() && dst_guest.starts_with(&format!("{src_guest}/")) {
             return Err(err(EINVAL));
         }
-        let _ = lk.existing;
-        if self.host_for_overlay(&src_guest).is_some()
-            || self.host_for_overlay(&dst_guest).is_some()
-        {
+        let dst_is_data = self.data_target_for_base(&to_base, to)?.is_some();
+        if src_overlay && dst_is_data {
             return self.rename(fromfd, from, tofd, to, flags as i32);
         }
         Err(err(EROFS))
@@ -355,6 +363,7 @@ impl Vfs {
         let old_base = self.base_from_dirfd(oldfd, old)?;
         let src = self.resolve(&old_base, old, follow_source, no_follow_any)?;
         let src_kind = Self::kind_of_resolved(&src);
+        let src_overlay = matches!(src, Resolved::Host { overlay: true, .. });
         let src_guest = crate::resolved_guest(&src).to_string();
         if src_kind.is_dir() {
             return Err(err(EPERM));
@@ -368,10 +377,15 @@ impl Vfs {
         if Self::mount_id(&src_guest) != dst_mount {
             return Err(err(EXDEV));
         }
+        let dst_is_data = self.data_target_for_base(&new_base, new)?.is_some();
+        if src_overlay && dst_is_data {
+            return self.link(oldfd, old, newfd, new, follow_source, no_follow_any);
+        }
         Err(err(EROFS))
     }
 
-    /// Validates `symlink`/`symlinkat` and reports `EROFS`.
+    /// Validates `symlink`/`symlinkat` and creates it in the writable Data
+    /// overlay when the link path is there; `EROFS` otherwise.
     pub fn meta_symlink(&self, target: &str, dirfd: i32, linkpath: &str) -> Result<(), VfsError> {
         if target.is_empty() || target.len() >= MAXPATHLEN {
             return Err(err(ENOENT));
@@ -380,6 +394,9 @@ impl Vfs {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, linkpath)?;
+        if self.data_target_for_base(&base, linkpath)?.is_some() {
+            return self.symlink(target, dirfd, linkpath);
+        }
         let lk = self.lookup_create(&base, linkpath, false)?;
         if lk.existing.is_some() {
             return Err(err(EEXIST));
@@ -393,12 +410,12 @@ impl Vfs {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, path)?;
+        if self.data_target_for_base(&base, path)?.is_some() {
+            return self.mkdir(dirfd, path);
+        }
         let lk = self.lookup_create(&base, path, false)?;
         if lk.existing.is_some() {
             return Err(err(EEXIST));
-        }
-        if self.overlay_target(&base, path).is_some() {
-            return self.mkdir(dirfd, path);
         }
         Err(err(EROFS))
     }
@@ -438,12 +455,7 @@ impl Vfs {
     }
 
     /// Validates `unlink`/`unlinkat` (not `AT_REMOVEDIR`).
-    pub fn meta_unlink(
-        &self,
-        dirfd: i32,
-        path: &str,
-        no_follow_any: bool,
-    ) -> Result<(), VfsError> {
+    pub fn meta_unlink(&self, dirfd: i32, path: &str, no_follow_any: bool) -> Result<(), VfsError> {
         if path.is_empty() {
             return Err(err(ENOENT));
         }
@@ -454,6 +466,7 @@ impl Vfs {
         let base = self.base_from_dirfd(dirfd, path)?;
         let target = self.resolve(&base, path, false, no_follow_any)?;
         let kind = Self::kind_of_resolved(&target);
+        let target_overlay = matches!(target, Resolved::Host { overlay: true, .. });
         let guest = crate::resolved_guest(&target).to_string();
         if Self::is_mount_root(&guest) {
             return Err(err(EBUSY));
@@ -467,7 +480,7 @@ impl Vfs {
         if path.len() > 1 && path.ends_with('/') {
             return Err(err(ENOTDIR));
         }
-        if self.host_for_overlay(&guest).is_some() {
+        if target_overlay {
             return self.unlink(dirfd, path, false);
         }
         Err(err(EROFS))
@@ -485,6 +498,7 @@ impl Vfs {
         let base = self.base_from_dirfd(dirfd, path)?;
         let target = self.resolve(&base, path, false, false)?;
         let kind = Self::kind_of_resolved(&target);
+        let target_overlay = matches!(target, Resolved::Host { overlay: true, .. });
         let guest = crate::resolved_guest(&target).to_string();
         if Self::is_mount_root(&guest) {
             return Err(err(EBUSY));
@@ -498,14 +512,14 @@ impl Vfs {
         if !self.host_dir_is_empty(&guest)? {
             return Err(err(ENOTEMPTY));
         }
-        if self.host_for_overlay(&guest).is_some() {
+        if target_overlay {
             return self.unlink(dirfd, path, true);
         }
         Err(err(EROFS))
     }
 
-    /// Validates `truncate(path, length)`; non-dir existing objects on the
-    /// read-only tree return `EROFS`.
+    /// Validates `truncate(path, length)`; non-dir existing overlay objects
+    /// are truncated and read-only tree objects return `EROFS`.
     pub fn meta_truncate_path(&self, path: &str, length: i64) -> Result<(), VfsError> {
         if length < 0 {
             return Err(err(EINVAL));
@@ -518,7 +532,13 @@ impl Vfs {
         match Self::kind_of_resolved(&target) {
             ObjKind::Dir | ObjKind::DevDir => Err(err(EISDIR)),
             ObjKind::Dev => Err(err(EINVAL)),
-            _ => Err(err(EROFS)),
+            _ => {
+                if matches!(target, Resolved::Host { overlay: true, .. }) {
+                    self.truncate_path(path, length)
+                } else {
+                    Err(err(EROFS))
+                }
+            }
         }
     }
 }

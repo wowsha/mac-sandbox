@@ -1021,7 +1021,7 @@ fn synthetic_devices() {
     let de = vfs.getdirentries64(devdir, &mut buf).unwrap();
     let entries = parse_dirents(&buf[..de.bytes]);
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec![".", "..", "null", "random", "urandom", "zero"]);
+    assert_eq!(names, vec![".", "..", "console", "full", "null", "random", "tty", "urandom", "zero"]);
     for e in &entries {
         if e.name != "." && e.name != ".." {
             assert_eq!(e.dtype, DT_CHR);

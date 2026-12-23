@@ -9,6 +9,7 @@
 use macsandbox_arch::GuestState;
 use macsandbox_vfs::abi as vabi;
 
+use super::fsutil::{read_bytes, write_bytes};
 use super::{return_error, return_value};
 use crate::Kernel;
 use crate::abi::*;
@@ -143,6 +144,55 @@ impl Kernel {
         Ok(())
     }
 
+    fn deliver_xattr_value(&mut self, state: &mut GuestState, value: &[u8]) {
+        let value_addr = state.x[2];
+        let size = state.x[3];
+        let len = value.len() as u64;
+        if size == 0 || value_addr == 0 {
+            return_value(state, len);
+            return;
+        }
+        if size < len {
+            return_error(state, ERANGE);
+            return;
+        }
+        match write_bytes(self, value_addr, value) {
+            Ok(()) => return_value(state, len),
+            Err(e) => return_error(state, e),
+        }
+    }
+
+    fn deliver_xattr_list(&mut self, state: &mut GuestState, names: &[String]) {
+        let buf_addr = state.x[1];
+        let size = state.x[2];
+        let mut data = Vec::new();
+        for name in names {
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+        let total = data.len() as u64;
+        if total == 0 {
+            return_value(state, 0);
+            return;
+        }
+        if size == 0 {
+            return_value(state, total);
+            return;
+        }
+        if size < total {
+            return_error(state, ERANGE);
+            return;
+        }
+        if buf_addr == 0 {
+            return_error(state, EFAULT);
+            return;
+        }
+        match write_bytes(self, buf_addr, &data) {
+            Ok(()) => return_value(state, total),
+            Err(e) => return_error(state, e),
+        }
+    }
+
     /// `getxattr(234)` / `fgetxattr(235)`.
     pub(crate) fn sys_getxattr(&mut self, state: &mut GuestState, fd_variant: bool) {
         let (options, position) = (state.x[5] as i32, state.x[4] as u32);
@@ -173,7 +223,14 @@ impl Kernel {
                 return_error(state, e);
                 return;
             }
-            return_error(state, ENOATTR);
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.getxattr_fd(fd, &name),
+                None => Err(macsandbox_vfs::VfsError::new(ENOENT)),
+            };
+            match result {
+                Ok(value) => self.deliver_xattr_value(state, &value),
+                Err(e) => return_error(state, e.errno()),
+            }
             return;
         }
         if let Err(e) = self.validate_path_xattr_options(options, PATH_GET_OPTIONS) {
@@ -208,9 +265,14 @@ impl Kernel {
             return_error(state, e);
             return;
         }
-        let _ = state.x[2];
-        let _ = state.x[3];
-        return_error(state, ENOATTR);
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.getxattr_path(&path, &name, follow, nofollow_any),
+            None => Err(macsandbox_vfs::VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(value) => self.deliver_xattr_value(state, &value),
+            Err(e) => return_error(state, e.errno()),
+        }
     }
 
     /// `listxattr(240)` / `flistxattr(241)`.
@@ -226,7 +288,14 @@ impl Kernel {
                 return_error(state, e);
                 return;
             }
-            return_value(state, 0);
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.listxattr_fd(fd),
+                None => Err(macsandbox_vfs::VfsError::new(EBADF)),
+            };
+            match result {
+                Ok(names) => self.deliver_xattr_list(state, &names),
+                Err(e) => return_error(state, e.errno()),
+            }
             return;
         }
         if let Err(e) = self.validate_path_xattr_options(options, PATH_GET_OPTIONS) {
@@ -242,9 +311,17 @@ impl Kernel {
         };
         let follow = options & vabi::XATTR_NOFOLLOW == 0;
         let nofollow_any = options & vabi::XATTR_NOFOLLOW_ANY != 0;
-        match self.xattr_path_target(&path, follow, nofollow_any) {
-            Ok(()) => return_value(state, 0),
-            Err(e) => return_error(state, e),
+        if let Err(e) = self.xattr_path_target(&path, follow, nofollow_any) {
+            return_error(state, e);
+            return;
+        }
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.listxattr_path(&path, follow, nofollow_any),
+            None => Err(macsandbox_vfs::VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(names) => self.deliver_xattr_list(state, &names),
+            Err(e) => return_error(state, e.errno()),
         }
     }
 
@@ -288,7 +365,25 @@ impl Kernel {
                 return_error(state, e);
                 return;
             }
-            return_error(state, EROFS);
+            let data = if size_raw == 0 {
+                Vec::new()
+            } else {
+                match read_bytes(self, value, size_raw as usize) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        return_error(state, e);
+                        return;
+                    }
+                }
+            };
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.setxattr_fd(fd, &name, &data, options),
+                None => Err(macsandbox_vfs::VfsError::new(EBADF)),
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e.errno()),
+            }
             return;
         }
         if let Err(e) = self.validate_path_xattr_options(options, PATH_SET_OPTIONS) {
@@ -331,7 +426,25 @@ impl Kernel {
             return_error(state, e);
             return;
         }
-        return_error(state, EROFS);
+        let data = if size_raw == 0 {
+            Vec::new()
+        } else {
+            match read_bytes(self, value, size_raw as usize) {
+                Ok(b) => b,
+                Err(e) => {
+                    return_error(state, e);
+                    return;
+                }
+            }
+        };
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.setxattr_path(&path, &name, &data, options, follow, nofollow_any),
+            None => Err(macsandbox_vfs::VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
     }
 
     /// `removexattr(238)` / `fremovexattr(239)`.
@@ -363,7 +476,14 @@ impl Kernel {
                 return_error(state, e);
                 return;
             }
-            return_error(state, EROFS);
+            let result = match self.vfs.as_ref() {
+                Some(vfs) => vfs.removexattr_fd(fd, &name),
+                None => Err(macsandbox_vfs::VfsError::new(EBADF)),
+            };
+            match result {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e.errno()),
+            }
             return;
         }
         if let Err(e) = self.validate_path_xattr_options(options, PATH_REMOVE_OPTIONS) {
@@ -398,6 +518,13 @@ impl Kernel {
             return_error(state, e);
             return;
         }
-        return_error(state, EROFS);
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.removexattr_path(&path, &name, follow, nofollow_any),
+            None => Err(macsandbox_vfs::VfsError::new(ENOENT)),
+        };
+        match result {
+            Ok(()) => return_value(state, 0),
+            Err(e) => return_error(state, e.errno()),
+        }
     }
 }

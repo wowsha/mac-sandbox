@@ -4624,7 +4624,7 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     assert_eq!(st.st_mode & vabi::S_IFMT, vabi::S_IFREG);
     assert_eq!(st.st_size, 9);
     assert_eq!(st.st_dev, macsandbox_vfs::ROOT_DEV);
-    assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/tmp/new.txt"));
+    assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/private/tmp/new.txt"));
 
     // /private/tmp is the same overlay file.
     let p_private = put_cstr(&mut kernel, b"/private/tmp/new.txt");
@@ -4656,12 +4656,12 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     let mut fsid_bytes = [0u8; 8];
     fsid_bytes[0..4].copy_from_slice(&macsandbox_vfs::ROOT_DEV.to_le_bytes());
     write_guest(&mut kernel, fsid_buf, &fsid_bytes);
-    let objid = macsandbox_vfs::inode_of("/tmp/moved.txt");
+    let objid = macsandbox_vfs::inode_of("/private/tmp/moved.txt");
     let (_, state) = call_bsd(&mut kernel, SYS_FSGETPATH, &[buf, 128, fsid_buf, objid]);
-    assert_ok(&state, "/tmp/moved.txt".len() as u64 + 1);
+    assert_ok(&state, "/private/tmp/moved.txt".len() as u64 + 1);
     assert_eq!(
-        read_bytes_guest(&kernel, buf, "/tmp/moved.txt".len() + 1),
-        b"/tmp/moved.txt\0"
+        read_bytes_guest(&kernel, buf, "/private/tmp/moved.txt".len() + 1),
+        b"/private/tmp/moved.txt\0"
     );
 
     // mkdir, create inside it, fstat updates after write, lseek/read,
@@ -4709,7 +4709,7 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     let entries = parse_dirents_simple(&read_bytes_guest(&kernel, dirbuf, bytes));
     let names: Vec<&str> = entries.iter().map(|e| e.3.as_str()).collect();
     assert_eq!(names, vec![".", "..", "a.txt"]);
-    assert_eq!(entries[2].0, macsandbox_vfs::inode_of("/tmp/sub/a.txt"));
+    assert_eq!(entries[2].0, macsandbox_vfs::inode_of("/private/tmp/sub/a.txt"));
     let (_, state) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
     assert_ok(&state, 0);
 

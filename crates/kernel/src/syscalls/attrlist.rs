@@ -303,6 +303,7 @@ struct ObjInfo<'a> {
     guest_path: &'a str,
     parent_path: &'a str,
     stat: vabi::Stat64,
+    overlay: bool,
 }
 
 impl ObjInfo<'_> {
@@ -340,8 +341,7 @@ impl ObjInfo<'_> {
         if mode & 0o111 != 0 {
             perms |= X_OK;
         }
-        if self.vtype() == VCHR && mode & 0o222 != 0 {
-            // Synthetic devices accept writes; host-backed objects are read-only.
+        if (self.vtype() == VCHR || self.overlay) && mode & 0o222 != 0 {
             perms |= W_OK;
         }
         perms
@@ -638,14 +638,7 @@ fn pack_volume(
     report_full: bool,
     pack_invalid: bool,
 ) {
-    pack_common(
-        p,
-        al.common,
-        obj,
-        actual,
-        report_full,
-        pack_invalid,
-    );
+    pack_common(p, al.common, obj, actual, report_full, pack_invalid);
     let vol = al.vol;
     const BLOCK_SIZE: u64 = 4096;
     const BLOCKS: u64 = 16_000_000;
@@ -839,11 +832,7 @@ fn validate_attrlist(al: &AttrList, options: u64) -> Result<(), u64> {
     Ok(())
 }
 
-fn pack_object(
-    al: &AttrList,
-    options: u64,
-    obj: &ObjInfo<'_>,
-) -> Result<Vec<u8>, u64> {
+fn pack_object(al: &AttrList, options: u64, obj: &ObjInfo<'_>) -> Result<Vec<u8>, u64> {
     validate_attrlist(al, options)?;
     let return_valid = al.common & ATTR_CMN_RETURNED_ATTRS != 0;
     let pack_invalid = options & FSOPT_PACK_INVAL_ATTRS != 0;
@@ -853,14 +842,7 @@ fn pack_object(
     let mut packer = Packer::new(header_len);
     let mut actual = AttributeSet::default();
     if al.vol != 0 {
-        pack_volume(
-            &mut packer,
-            al,
-            obj,
-            &mut actual,
-            report_full,
-            pack_invalid,
-        );
+        pack_volume(&mut packer, al, obj, &mut actual, report_full, pack_invalid);
     } else {
         pack_common(
             &mut packer,
@@ -936,12 +918,7 @@ impl Kernel {
         return_value(state, 0);
     }
 
-    fn attrlist_path(
-        &mut self,
-        state: &mut GuestState,
-        dirfd: i32,
-        args: [u64; 5],
-    ) {
+    fn attrlist_path(&mut self, state: &mut GuestState, dirfd: i32, args: [u64; 5]) {
         let [path_addr, alist_addr, buf, buffer_size_raw, options] = args;
         let al = match self.read_guest_attrlist(alist_addr) {
             Ok(al) => al,
@@ -992,11 +969,16 @@ impl Kernel {
             return;
         }
         let (parent_path, name) = split_parent_name(&path_stat.guest_path);
+        let overlay = self
+            .vfs
+            .as_ref()
+            .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
+            overlay,
         };
         let out = match pack_object(&al, options, &obj) {
             Ok(out) => out,
@@ -1010,13 +992,8 @@ impl Kernel {
 
     /// `getattrlist(220)`.
     pub(crate) fn sys_getattrlist(&mut self, state: &mut GuestState) {
-        let (path, alist, buf, size, options) = (
-            state.x[0],
-            state.x[1],
-            state.x[2],
-            state.x[3],
-            state.x[4],
-        );
+        let (path, alist, buf, size, options) =
+            (state.x[0], state.x[1], state.x[2], state.x[3], state.x[4]);
         let args = [path, alist, buf, size, options];
         self.attrlist_path(state, -2, args);
     }
@@ -1075,11 +1052,16 @@ impl Kernel {
             return;
         }
         let (parent_path, name) = split_parent_name(&path_stat.guest_path);
+        let overlay = self
+            .vfs
+            .as_ref()
+            .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
+            overlay,
         };
         let out = match pack_object(&al, options, &obj) {
             Ok(out) => out,
@@ -1150,11 +1132,16 @@ impl Kernel {
             if remaining <= MIN_BULK_BUF_REQUIRED {
                 break;
             }
+            let overlay = self
+                .vfs
+                .as_ref()
+                .is_some_and(|vfs| vfs.guest_path_writable(&entry.guest_path));
             let obj = ObjInfo {
                 name: &entry.name,
                 guest_path: &entry.guest_path,
                 parent_path: &entry.parent_path,
                 stat: entry.stat,
+                overlay,
             };
             let mut record = match pack_object(&al, pack_options, &obj) {
                 Ok(record) => record,
@@ -1175,7 +1162,10 @@ impl Kernel {
                 entlen
             };
             record[0..4].copy_from_slice(&(final_len as u32).to_le_bytes());
-            if !self.memory.write_bytes(buf + used as u64, &record[..final_len]) {
+            if !self
+                .memory
+                .write_bytes(buf + used as u64, &record[..final_len])
+            {
                 if count == 0 {
                     return_error(state, EFAULT);
                     return;

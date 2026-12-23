@@ -68,6 +68,8 @@ mod tests_threads;
 mod tests_fsgaps;
 #[cfg(test)]
 mod tests_launchdprobe;
+#[cfg(test)]
+mod tests_datafs;
 mod thread;
 pub mod timebase;
 mod thread_mig;
