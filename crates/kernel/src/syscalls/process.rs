@@ -165,15 +165,24 @@ impl Kernel {
             self.unimplemented_bsd(number, state);
             return;
         }
-        match self.spawn_fork_like(kind) {
+        match self.spawn_fork_like(kind, state) {
             Ok(pid) => return_value(state, pid as u64),
             Err(errno) => return_error(state, errno),
         }
     }
 
-    fn spawn_fork_like(&mut self, kind: SpawnKind) -> Result<i32, u64> {
+    fn spawn_fork_like(&mut self, kind: SpawnKind, state: &GuestState) -> Result<i32, u64> {
         self.sync_current_process();
         let parent = self.current_process_snapshot();
+        let mut child_state = state.clone();
+        child_state.x[0] = 0;
+        child_state.x[1] = 0;
+        child_state.set_carry(false);
+        let fork_cthread_self = self
+            .threads
+            .record(self.threads.current_tid())
+            .map(|rec| rec.cthread_self)
+            .unwrap_or(self.thread.cthread_self);
         let Some(child_pid) = self.processes.allocate_pid() else {
             return Err(EAGAIN);
         };
@@ -194,6 +203,8 @@ impl Kernel {
             threads,
             file_actions: Vec::new(),
             exec: None,
+            fork_state: Some(child_state),
+            fork_cthread_self,
             notes: ForkNotes::default(),
         };
         self.run_spawn_request(request, child_pid)
@@ -509,6 +520,8 @@ impl Kernel {
             threads,
             file_actions,
             exec: Some(exec),
+            fork_state: None,
+            fork_cthread_self: 0,
             notes,
         };
         self.run_spawn_request(request, child_pid)
@@ -1580,8 +1593,8 @@ impl Kernel {
                 return;
             }
             let pids: Vec<i32> = self
-                .processes
-                .records()
+                .process_snapshots_sorted()
+                .into_iter()
                 .filter(|r| match list_type {
                     PROC_ALL_PIDS => true,
                     PROC_PGRP_ONLY => r.pgid == typeinfo,
@@ -1647,7 +1660,7 @@ impl Kernel {
         }
 
         if callnum == PROC_INFO_CALL_PIDORIGINATORINFO {
-            if pid != 0 && !self.processes.contains(pid) {
+            if pid != 0 && self.snapshot_for_pid(pid).is_none() {
                 return_error(state, EINVAL);
                 return;
             }
@@ -1677,7 +1690,7 @@ impl Kernel {
             let rec = if target_pid == self.pid {
                 self.current_process_snapshot()
             } else {
-                self.processes.get(target_pid).cloned().expect("checked")
+                self.snapshot_for_pid(target_pid).expect("checked")
             };
             let uuid = self.synthetic_uuid_for(rec.pid, &rec.exec_path);
             let responsible = self.identity.responsible_for(self.pid);
@@ -1707,21 +1720,20 @@ impl Kernel {
         }
 
         let target_pid = if pid == 0 { self.pid } else { pid };
-        if !self.processes.contains(target_pid) {
+        let is_current = target_pid == self.pid;
+        let Some(rec) = (if is_current {
+            Some(self.current_process_snapshot())
+        } else {
+            self.snapshot_for_pid(target_pid)
+        }) else {
             return_error(state, ESRCH);
             return;
-        }
+        };
         if buffersize_raw < 0 {
             return_error(state, EINVAL);
             return;
         }
         let buffersize = buffersize_raw as u32 as usize;
-        let is_current = target_pid == self.pid;
-        let rec = if is_current {
-            self.current_process_snapshot()
-        } else {
-            self.processes.get(target_pid).cloned().expect("checked")
-        };
         if flags & PIF_COMPARE_IDVERSION != 0 && ext_id != rec.audit.pidversion as u64 {
             return_error(state, ESRCH);
             return;

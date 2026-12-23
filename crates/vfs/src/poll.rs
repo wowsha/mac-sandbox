@@ -185,6 +185,45 @@ impl Vfs {
                     })
                 }
             }
+            Kind::BrokerPipe {
+                client,
+                handle,
+                writer,
+                capacity: _capacity,
+            } => {
+                let p = client.poll(*handle)?;
+                if *writer {
+                    Ok(FdPoll {
+                        kind: FdPollKind::PipeWrite,
+                        readable: false,
+                        writable: p.writable,
+                        write_bytes: p.write_bytes as i64,
+                        write_eof: p.write_eof,
+                        ..base
+                    })
+                } else {
+                    Ok(FdPoll {
+                        kind: FdPollKind::PipeRead,
+                        readable: p.readable,
+                        writable: false,
+                        read_bytes: p.read_bytes as i64,
+                        read_eof: p.read_eof,
+                        ..base
+                    })
+                }
+            }
+            Kind::BrokerShm { client, handle, .. } => {
+                let size = client.shm_size(*handle)? as i64;
+                let remaining = (size - of.offset).max(0);
+                Ok(FdPoll {
+                    kind: FdPollKind::File,
+                    read_bytes: if can_read { remaining } else { 0 },
+                    write_bytes: if can_write { 1 } else { 0 },
+                    read_eof: can_read && remaining == 0,
+                    size,
+                    ..base
+                })
+            }
             Kind::Shm { object } => {
                 let size = object.borrow().data.len() as i64;
                 let remaining = (size - of.offset).max(0);
@@ -240,6 +279,29 @@ impl Vfs {
                         out.writable = can_write && p.writable;
                         out.read_eof = can_read && p.read_eof;
                         out.write_eof = can_write && p.write_eof;
+                    }
+                    SocketEndpoint::BrokerStream {
+                        client,
+                        handle,
+                        ..
+                    }
+                    | SocketEndpoint::BrokerDatagram {
+                        client,
+                        handle,
+                        ..
+                    }
+                    | SocketEndpoint::BrokerListener {
+                        client,
+                        handle,
+                        ..
+                    } => {
+                        let p = client.poll(*handle)?;
+                        out.read_bytes = if can_read { p.read_bytes as i64 } else { 0 };
+                        out.write_bytes = if can_write { p.write_bytes as i64 } else { 0 };
+                        out.read_eof = can_read && p.read_eof;
+                        out.write_eof = can_write && p.write_eof;
+                        out.readable = can_read && p.readable;
+                        out.writable = can_write && p.writable;
                     }
                     SocketEndpoint::Datagram { state, .. } => {
                         let st = state.borrow();

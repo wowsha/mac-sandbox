@@ -63,6 +63,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use macsandbox_arch::GuestState;
+
 use crate::abi::*;
 use crate::limits::{RLIMIT_NLIMITS, Rlimit, default_limits};
 use crate::ports::TASK_SELF_PORT;
@@ -1301,6 +1303,11 @@ pub struct SpawnRequest {
     /// Image to load for `PosixSpawn`; `None` for fork/vfork (the child
     /// continues the parent image).
     pub exec: Option<ExecRequest>,
+    /// Post-fork guest CPU state with the child's fork return value (x0 = 0)
+    /// for `Fork`/`VFork`; `None` for `PosixSpawn`.
+    pub fork_state: Option<GuestState>,
+    /// Calling thread's TSD base (`TPIDRRO_EL0`) at fork time.
+    pub fork_cthread_self: u64,
     pub notes: ForkNotes,
 }
 
@@ -1357,6 +1364,13 @@ pub trait ProcessHost {
     /// syscall boundaries (and [`Kernel::poll_process_host`] is public so a
     /// supervisor can pump it explicitly). Default: no-op.
     fn poll(&mut self, _kernel: &mut Kernel) {}
+
+    /// Process records published by other workers through the supervisor
+    /// broker, used to merge cross-process visibility into `proc_info` /
+    /// `sysctl kern.proc.*` queries. Default: none.
+    fn published_processes(&self) -> Vec<ProcessRecord> {
+        Vec::new()
+    }
 }
 
 /// Signal summary used for `kill`-style reporting: `SigInfo::user`.
@@ -1397,6 +1411,8 @@ impl Kernel {
 
     /// All process records with the current pid's record overlaid from the
     /// live legacy fields, ordered by pid. Read-only (no table mutation).
+    /// Merges process records published by other workers through the
+    /// supervisor broker; local records win on pid conflicts.
     pub fn process_snapshots_sorted(&self) -> Vec<ProcessRecord> {
         let stale_mirror = self.processes.mirror_pid;
         let mut map: std::collections::BTreeMap<i32, ProcessRecord> = self
@@ -1406,7 +1422,25 @@ impl Kernel {
             .map(|r| (r.pid, r.clone()))
             .collect();
         map.insert(self.pid, self.current_process_snapshot());
+        if let Some(host) = &self.process_host {
+            for rec in host.published_processes() {
+                map.entry(rec.pid).or_insert(rec);
+            }
+        }
         map.into_values().collect()
+    }
+
+    /// Looks up a process record by pid, checking the local process table
+    /// first and then records published by other workers via the supervisor.
+    pub fn snapshot_for_pid(&mut self, pid: i32) -> Option<ProcessRecord> {
+        self.sync_current_process();
+        if let Some(rec) = self.processes.get(pid) {
+            return Some(rec.clone());
+        }
+        if let Some(host) = &self.process_host {
+            return host.published_processes().into_iter().find(|r| r.pid == pid);
+        }
+        None
     }
 
     /// Synchronizes the table record for `self.pid` from the legacy kernel

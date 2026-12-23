@@ -401,10 +401,10 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         .data_dir
         .clone()
         .or_else(|| config_data_root.clone());
-    if let Some(data_dir) = data_dir {
+    if let Some(data_dir) = &data_dir {
         sandbox
             .kernel
-            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir));
+            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir.clone()));
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
@@ -483,49 +483,44 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         return ExitCode::FAILURE;
     }
 
-    // Start the supervisor Mach broker only after all fixed guest mappings
-    // are in place, so its host threads cannot collide with them.
-    let _keep_broker = match MachBroker::start() {
-        Ok(broker) => {
-            let broker = Arc::new(broker);
-            let node_id = sandbox.kernel.pid.max(1) as u32;
-            if let Ok(client) =
-                MachBridgeClient::connect(&broker.endpoint(), node_id, sandbox.kernel.pid)
-            {
-                sandbox.kernel.set_mach_bridge(Box::new(client));
-            } else {
-                eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
-            }
-            if let Ok(worker_exe) = std::env::current_exe() {
-                let host_config = ProcessHostConfig {
-                    worker_exe,
-                    worker_args: std::env::args_os().skip(1).collect(),
-                    trace: options.trace,
-                };
-                let host = RuntimeProcessHost::new(host_config)
-                    .with_mach_broker(broker.endpoint())
-                    .with_local_broker(Arc::clone(&broker));
-                sandbox.kernel.set_process_host(Box::new(host));
-            }
-            Some(broker)
+    // Start (or join) the supervisor Mach broker only after all fixed guest
+    // mappings are in place, so its host threads cannot collide with them.
+    // Top-level invocations sharing a Data root (launchd + separate launchctl)
+    // join the same broker through a discovery file.
+    let (keep_mach_broker, mach_endpoint, mach_endpoint_guard) =
+        start_or_join_mach_broker(data_dir.as_deref());
+    let _keep_mach_broker = keep_mach_broker;
+    let _keep_mach_endpoint_guard = mach_endpoint_guard;
+    if let Some(endpoint) = &mach_endpoint {
+        let node_id = sandbox.kernel.pid.max(1) as u32;
+        if let Ok(client) = MachBridgeClient::connect(endpoint, node_id, sandbox.kernel.pid) {
+            sandbox.kernel.set_mach_bridge(Box::new(client));
+        } else {
+            eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
         }
-        Err(_) => {
-            eprintln!(
-                "macsandbox-run: warning: could not start Mach broker; continuing local-only"
-            );
-            if let Ok(worker_exe) = std::env::current_exe() {
-                let host_config = ProcessHostConfig {
-                    worker_exe,
-                    worker_args: std::env::args_os().skip(1).collect(),
-                    trace: options.trace,
-                };
-                sandbox
-                    .kernel
-                    .set_process_host(Box::new(RuntimeProcessHost::new(host_config)));
+    } else {
+        eprintln!("macsandbox-run: warning: could not start Mach broker; continuing local-only");
+    }
+    if let Ok(worker_exe) = std::env::current_exe() {
+        let host_config = ProcessHostConfig {
+            worker_exe,
+            worker_args: std::env::args_os().skip(1).collect(),
+            trace: options.trace,
+        };
+        let mut host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
+        if let Some(endpoint) = &mach_endpoint {
+            host = host.with_mach_broker(endpoint.clone());
+            if let Some(local) = &_keep_mach_broker {
+                host = host.with_local_broker(Arc::clone(local));
             }
-            None
         }
-    };
+        if let Some(client) = host.broker_client()
+            && let Some(vfs) = sandbox.kernel.vfs.as_mut()
+        {
+            vfs.attach_broker(client);
+        }
+        sandbox.kernel.set_process_host(Box::new(host));
+    }
 
     let mut argv = vec![guest_path.clone()];
     argv.extend(options.positional.iter().skip(1).cloned());
@@ -694,30 +689,55 @@ fn run_worker(
         }
     };
     let path = launch.child.exec_path.clone();
-    let macho = match load_guest_macho(&userland, &path) {
-        Ok(macho) => macho,
-        Err(errno) => {
-            eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
-            session.send_error(errno);
-            return ExitCode::FAILURE;
+    let macho = if launch.fork.is_some() {
+        None
+    } else {
+        match load_guest_macho(&userland, &path) {
+            Ok(macho) => Some(macho),
+            Err(errno) => {
+                eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
+                session.send_error(errno);
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let mut sandbox = match Sandbox::from_macho(&macho) {
-        Ok(sandbox) => sandbox,
-        Err(RunError::HostAddressCollision) => {
-            session.send_retry();
-            return ExitCode::FAILURE;
+    let mut sandbox = if let Some(macho) = &macho {
+        match Sandbox::from_macho(macho) {
+            Ok(sandbox) => sandbox,
+            Err(RunError::HostAddressCollision) => {
+                session.send_retry();
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[worker {pid}] map guest image {path}: {e}");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
         }
-        Err(e) => {
-            eprintln!("[worker {pid}] map guest image {path}: {e}");
-            session.send_error(EIO);
-            return ExitCode::FAILURE;
+    } else {
+        match Sandbox::new_blank() {
+            Ok(sandbox) => sandbox,
+            Err(RunError::HostAddressCollision) => {
+                session.send_retry();
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("[worker {pid}] create fork sandbox: {e}");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
         }
     };
     sandbox.trace = options.trace;
     sandbox.kernel.trace = options.trace;
     sandbox.kernel.set_policy(policy.clone());
     sandbox.kernel.configure_from_record(launch.child.clone());
+    if let Some(fork) = &launch.fork {
+        sandbox.kernel.thread.cthread_self = fork.cthread_self;
+        if let Some(main) = sandbox.kernel.threads.record_mut(1) {
+            main.cthread_self = fork.cthread_self;
+        }
+    }
     let broker_endpoint = MachBrokerEndpoint::from_env();
 
     let data_root = launch
@@ -733,9 +753,24 @@ fn run_worker(
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
+    if let Some(endpoint) = &launch.broker {
+        match macsandbox_vfs::broker::BrokerClient::connect(endpoint) {
+            Ok(client) => {
+                if let Some(vfs) = sandbox.kernel.vfs.as_mut() {
+                    vfs.attach_broker(client);
+                }
+            }
+            Err(_) => {
+                eprintln!("[worker {pid}] broker connect failed");
+                session.send_error(EIO);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(vfs) = sandbox.kernel.vfs.as_mut() {
         let _ = vfs.chdir(&launch.child.cwd);
         vfs.import_fd_table(&launch.fds);
+        vfs.import_broker_fds(&launch.shared_fds);
     }
     for (slot, backing) in launch.stdio_redirects.iter().enumerate() {
         if let Some(backing) = backing {
@@ -747,9 +782,11 @@ fn run_worker(
         session.send_error(errno);
         return ExitCode::FAILURE;
     }
-    sandbox
-        .kernel
-        .finish_spawn_fd_table(&launch.file_actions, launch.child.fds.cloexec_default);
+    if launch.fork.is_none() {
+        sandbox
+            .kernel
+            .finish_spawn_fd_table(&launch.file_actions, launch.child.fds.cloexec_default);
+    }
 
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
@@ -780,7 +817,17 @@ fn run_worker(
         }
         return ExitCode::FAILURE;
     }
-    if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
+    if let Some(fork) = &launch.fork {
+        if let Err(e) = sandbox.kernel.memory.import_fork_snapshot(&fork.memory) {
+            if sandbox.kernel.memory.host_collision() {
+                session.send_retry();
+            } else {
+                eprintln!("[worker {pid}] restore fork memory: {e}");
+                session.send_error(EIO);
+            }
+            return ExitCode::FAILURE;
+        }
+    } else if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
         if sandbox.kernel.memory.host_collision() {
             session.send_retry();
         } else {
@@ -800,6 +847,9 @@ fn run_worker(
                         .kernel
                         .inherit_task_bootstrap_gid(launch.bootstrap_gid);
                 }
+                sandbox
+                    .kernel
+                    .inherit_registered_port_gids(launch.registered_port_gids);
             }
             Err(_) => {
                 eprintln!("[worker {pid}] warning: Mach broker connect failed");
@@ -813,7 +863,8 @@ fn run_worker(
             worker_args: std::env::args_os().skip(1).collect(),
             trace: options.trace,
         };
-        let host = RuntimeProcessHost::new_worker(host_config, session.stream(), pid);
+        let mut host = RuntimeProcessHost::new_worker(host_config, session.stream(), pid);
+        host.set_broker_endpoint(launch.broker.clone());
         let host = match &broker_endpoint {
             Some(endpoint) => host.with_mach_broker(endpoint.clone()),
             None => host,
@@ -838,21 +889,45 @@ fn run_worker(
         }
     }
 
-    let mut argv = launch.child.argv.clone();
-    if argv.is_empty() {
-        argv.push(path.clone());
-    }
-    let mut spec = LaunchSpec::new(path.clone(), argv, launch.child.env.clone(), macho.preferred_load_address())
-        .with_ptrauth_disabled(!macho.is_arm64e());
-    spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+    let mut fork_state = launch
+        .fork
+        .as_ref()
+        .map(|fork| (fork.state.clone(), fork.cthread_self));
+    let mut spec = if let Some(m) = &macho {
+        let mut argv = launch.child.argv.clone();
+        if argv.is_empty() {
+            argv.push(path.clone());
+        }
+        let mut spec = LaunchSpec::new(
+            path.clone(),
+            argv,
+            launch.child.env.clone(),
+            m.preferred_load_address(),
+        )
+        .with_ptrauth_disabled(!m.is_arm64e());
+        spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+        Some(spec)
+    } else {
+        None
+    };
     let mut entry = mapped.dyld_entry;
     let worker_code = loop {
-        match sandbox.start_dyld_in_cache_outcome(
-            entry,
-            &spec,
-            mapped.dyld_mach_header,
-            mapped.base,
-        ) {
+        let outcome = if let Some((state, cthread_self)) = fork_state.take() {
+            sandbox.run_fork_state_outcome(state, cthread_self)
+        } else {
+            let Some(current_spec) = spec.as_ref() else {
+                eprintln!("[worker {pid}] missing launch spec");
+                session.send_event(pid, ChildEvent::Exited(1));
+                break 1;
+            };
+            sandbox.start_dyld_in_cache_outcome(
+                entry,
+                current_spec,
+                mapped.dyld_mach_header,
+                mapped.base,
+            )
+        };
+        match outcome {
             Ok(RunOutcome::Exited(code)) => {
                 let exit = sandbox
                     .kernel
@@ -867,7 +942,7 @@ fn run_worker(
                 }
                 match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, &userland) {
                     Ok(new_spec) => {
-                        spec = new_spec;
+                        spec = Some(new_spec);
                         entry = mapped.dyld_entry;
                     }
                     Err(e) => {
@@ -889,6 +964,64 @@ fn run_worker(
         }
     };
     ExitCode::from((worker_code & 0xFF) as u8)
+}
+
+struct BrokerEndpointFileGuard(PathBuf);
+
+impl Drop for BrokerEndpointFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn read_mach_endpoint(path: &Path) -> Option<MachBrokerEndpoint> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let addr = lines.next()?.trim().to_string();
+    let token = lines.next()?.trim().to_string();
+    if addr.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some(MachBrokerEndpoint { addr, token })
+}
+
+/// Starts a loopback Mach broker or joins the live broker recorded under the
+/// shared Data root (so a separate `launchctl` process reaches launchd's
+/// bootstrap services and port gids).
+fn start_or_join_mach_broker(
+    data_root: Option<&Path>,
+) -> (
+    Option<Arc<MachBroker>>,
+    Option<MachBrokerEndpoint>,
+    Option<BrokerEndpointFileGuard>,
+) {
+    let file = data_root.map(|root| {
+        let _ = std::fs::create_dir_all(root);
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        root.join(".macsandbox-mach-broker")
+    });
+    if let Some(path) = &file
+        && let Some(endpoint) = read_mach_endpoint(path)
+        && std::net::TcpStream::connect(&endpoint.addr).is_ok()
+    {
+        return (None, Some(endpoint), None);
+    }
+    match MachBroker::start() {
+        Ok(broker) => {
+            let endpoint = broker.endpoint();
+            let guard = file.and_then(|path| {
+                let _ = std::fs::remove_file(&path);
+                let text = format!("{}\n{}\n", endpoint.addr, endpoint.token);
+                if std::fs::write(&path, text).is_ok() {
+                    Some(BrokerEndpointFileGuard(path))
+                } else {
+                    None
+                }
+            });
+            (Some(Arc::new(broker)), Some(endpoint), guard)
+        }
+        Err(_) => (None, None, None),
+    }
 }
 
 fn main() -> ExitCode {

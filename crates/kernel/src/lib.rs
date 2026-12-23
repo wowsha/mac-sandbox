@@ -80,6 +80,8 @@ mod tests_thread_runtime;
 #[cfg(test)]
 mod tests_threads;
 #[cfg(test)]
+mod tests_ipcbridge;
+#[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]
 mod tests_launchdpolish;
@@ -122,8 +124,9 @@ pub use crate::bootstrap::BootstrapRegistry;
 pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{
-    Access, GuestMemory, MemoryError, PAGE_EXEC, PAGE_READ, PAGE_WRITE,
-    release_guest_memory_guarded, validate_guest_memory, validate_guest_memory_guarded,
+    Access, ForkMemoryAlloc, ForkMemoryRun, ForkMemorySnapshot, GuestMemory, MemoryError,
+    PAGE_EXEC, PAGE_READ, PAGE_WRITE, release_guest_memory_guarded, validate_guest_memory,
+    validate_guest_memory_guarded,
 };
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
 pub use crate::process::{

@@ -33,6 +33,7 @@
 
 pub mod abi;
 mod data;
+pub mod broker;
 pub mod ipc;
 pub mod locks;
 pub mod meta;
@@ -56,6 +57,8 @@ mod tests_fsgaps;
 mod tests_launchdpolish;
 #[cfg(test)]
 mod tests_process_host;
+#[cfg(test)]
+mod tests_broker;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -69,6 +72,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use macsandbox_policy::Policy;
 
 use crate::abi::*;
+use crate::broker::{BrokerClient, ClaimedHandle, ClaimedKind};
 use crate::data::{DATA_PREFIXES, SIDECAR_MARKER};
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
 use crate::socket::{DgramState, SocketNode};
@@ -427,7 +431,7 @@ struct DirEntryItem {
 }
 
 #[derive(Clone)]
-enum SocketEndpoint {
+pub(crate) enum SocketEndpoint {
     Pair {
         state: Rc<RefCell<SocketPairState>>,
         index: usize,
@@ -444,6 +448,29 @@ enum SocketEndpoint {
     },
     /// Kernel network-stack (`AF_INET`/`AF_INET6`) socket endpoint.
     Net(Rc<RefCell<dyn NetSocketOps>>),
+    /// Broker-backed bound listener (or bound-until-listen) socket.
+    BrokerListener {
+        client: BrokerClient,
+        handle: u64,
+        sock_type: SocketType,
+        path: String,
+        listening: bool,
+    },
+    /// Broker-backed connected stream/seqpacket/datagram-socketpair endpoint.
+    BrokerStream {
+        client: BrokerClient,
+        handle: u64,
+        sock_type: SocketType,
+        local: Option<String>,
+        peer: Option<String>,
+    },
+    /// Broker-backed datagram socket (bound or anonymous).
+    BrokerDatagram {
+        client: BrokerClient,
+        handle: u64,
+        local: Option<String>,
+        peer: Option<String>,
+    },
 }
 
 enum Kind {
@@ -459,9 +486,19 @@ enum Kind {
         state: Rc<RefCell<PipeState>>,
         writer: bool,
     },
+    BrokerPipe {
+        client: BrokerClient,
+        handle: u64,
+        writer: bool,
+        capacity: usize,
+    },
     Socket(SocketEndpoint),
     Shm {
         object: Rc<RefCell<ShmObject>>,
+    },
+    BrokerShm {
+        client: BrokerClient,
+        handle: u64,
     },
 }
 
@@ -483,8 +520,10 @@ enum ReadSource {
     Stdio(i32),
     Virtual(&'static [u8]),
     Pipe(Rc<RefCell<PipeState>>, bool),
+    BrokerPipe(BrokerClient, u64, bool),
     Socket(SocketEndpoint),
     Shm(Rc<RefCell<ShmObject>>),
+    BrokerShm(BrokerClient, u64),
 }
 
 enum WriteSource {
@@ -494,8 +533,10 @@ enum WriteSource {
     Stdio(i32),
     Virtual,
     Pipe(Rc<RefCell<PipeState>>, bool),
+    BrokerPipe(BrokerClient, u64, bool),
     Socket(SocketEndpoint),
     Shm(Rc<RefCell<ShmObject>>),
+    BrokerShm(BrokerClient, u64),
 }
 
 /// An open file description: offset, status flags, and object identity are
@@ -528,9 +569,9 @@ impl OpenFile {
             Kind::Dev(_) => ReadTarget::Dev,
             Kind::Stdio(_) => ReadTarget::Stdio,
             Kind::Virtual(_) => ReadTarget::File,
-            Kind::Pipe { .. } => ReadTarget::Pipe,
+            Kind::Pipe { .. } | Kind::BrokerPipe { .. } => ReadTarget::Pipe,
             Kind::Socket(_) => ReadTarget::Socket,
-            Kind::Shm { .. } => ReadTarget::Shm,
+            Kind::Shm { .. } | Kind::BrokerShm { .. } => ReadTarget::Shm,
         }
     }
 
@@ -542,8 +583,17 @@ impl OpenFile {
             Kind::Stdio(slot) => ReadSource::Stdio(*slot),
             Kind::Virtual(data) => ReadSource::Virtual(data),
             Kind::Pipe { state, writer } => ReadSource::Pipe(Rc::clone(state), *writer),
+            Kind::BrokerPipe {
+                client,
+                handle,
+                writer,
+                ..
+            } => ReadSource::BrokerPipe(client.clone(), *handle, *writer),
             Kind::Socket(endpoint) => ReadSource::Socket(endpoint.clone()),
             Kind::Shm { object } => ReadSource::Shm(Rc::clone(object)),
+            Kind::BrokerShm { client, handle, .. } => {
+                ReadSource::BrokerShm(client.clone(), *handle)
+            }
         }
     }
 
@@ -555,8 +605,17 @@ impl OpenFile {
             Kind::Stdio(slot) => WriteSource::Stdio(*slot),
             Kind::Virtual(_) => WriteSource::Virtual,
             Kind::Pipe { state, writer } => WriteSource::Pipe(Rc::clone(state), *writer),
+            Kind::BrokerPipe {
+                client,
+                handle,
+                writer,
+                ..
+            } => WriteSource::BrokerPipe(client.clone(), *handle, *writer),
             Kind::Socket(endpoint) => WriteSource::Socket(endpoint.clone()),
             Kind::Shm { object } => WriteSource::Shm(Rc::clone(object)),
+            Kind::BrokerShm { client, handle, .. } => {
+                WriteSource::BrokerShm(client.clone(), *handle)
+            }
         }
     }
 
@@ -565,6 +624,34 @@ impl OpenFile {
             self.kind,
             Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) | Kind::Stdio(_) | Kind::Virtual(_)
         )
+    }
+
+    /// Broker handle backing a pipe/socket/shm descriptor, if any.
+    pub(crate) fn broker_handle(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::BrokerPipe { handle, .. } | Kind::BrokerShm { handle, .. } => Some(*handle),
+            Kind::Socket(
+                SocketEndpoint::BrokerListener { handle, .. }
+                | SocketEndpoint::BrokerStream { handle, .. }
+                | SocketEndpoint::BrokerDatagram { handle, .. },
+            ) => Some(*handle),
+            _ => None,
+        }
+    }
+
+    /// Broker client + handle backing a pipe/socket/shm descriptor, if any.
+    pub(crate) fn broker_endpoint(&self) -> Option<(BrokerClient, u64)> {
+        match &self.kind {
+            Kind::BrokerPipe { client, handle, .. } | Kind::BrokerShm { client, handle, .. } => {
+                Some((client.clone(), *handle))
+            }
+            Kind::Socket(
+                SocketEndpoint::BrokerListener { client, handle, .. }
+                | SocketEndpoint::BrokerStream { client, handle, .. }
+                | SocketEndpoint::BrokerDatagram { client, handle, .. },
+            ) => Some((client.clone(), *handle)),
+            _ => None,
+        }
     }
 }
 
@@ -580,6 +667,8 @@ impl Drop for OpenFile {
                     }
                 }
             }
+            Kind::BrokerPipe { client, handle, .. } => client.close_handle(*handle),
+            Kind::BrokerShm { client, handle, .. } => client.close_handle(*handle),
             Kind::Socket(SocketEndpoint::Pair { state, index }) => {
                 if let Ok(mut pair) = state.try_borrow_mut() {
                     let slot = *index & 1;
@@ -605,6 +694,11 @@ impl Drop for OpenFile {
                     ops.close();
                 }
             }
+            Kind::Socket(SocketEndpoint::BrokerListener { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerStream { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerDatagram { client, handle, .. }) => {
+                client.close_handle(*handle);
+            }
             _ => {}
         }
     }
@@ -619,7 +713,8 @@ struct FdEntry {
 
 /// Cross-process snapshot of one vnode-backed descriptor (regular file,
 /// directory, or synthetic `/dev` device). Pipes, sockets and POSIX shared
-/// memory objects hold in-process `Rc` state and are not exported.
+/// memory objects are exported separately through the broker when one is
+/// attached (`export_broker_fds`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdSnapshot {
     pub fd: i32,
@@ -629,6 +724,18 @@ pub struct FdSnapshot {
     pub offset: i64,
     pub guest_path: String,
     pub writable: bool,
+}
+
+/// Cross-process snapshot of one broker-backed descriptor (pipe, socket,
+/// socket pair, listener, or POSIX shared-memory object). `token` is an
+/// unowned broker handle claimed by the child worker's session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrokerFdSnapshot {
+    pub fd: i32,
+    pub fd_flags: u32,
+    pub flags: i32,
+    pub offset: i64,
+    pub token: u64,
 }
 
 /// Host-backed read-only virtual file system with a per-process descriptor
@@ -650,6 +757,9 @@ pub struct Vfs {
     /// Local socket filesystem namespace (`bind(AF_UNIX)`), keyed by the
     /// canonical guest path.
     pub(crate) socket_nodes: RefCell<BTreeMap<String, Rc<RefCell<SocketNode>>>>,
+    /// Optional cross-process broker client. When present pipes, sockets and
+    /// POSIX shared-memory operations route through the supervisor broker.
+    broker: Option<BrokerClient>,
     /// Host directory backing the writable Data volume overlay
     /// (`<data>/private/...`); `None` for a strictly read-only mount.
     data_root: Option<PathBuf>,
@@ -749,6 +859,18 @@ impl Vfs {
         self.data_root.as_deref()
     }
 
+    /// Attaches a cross-process broker client. All subsequently created
+    /// pipes, sockets, socket pairs and POSIX shm objects (and this VFS's
+    /// bind/connect namespace operations) route through the broker.
+    pub fn attach_broker(&mut self, client: BrokerClient) {
+        self.broker = Some(client);
+    }
+
+    /// The attached broker client, if any.
+    pub fn broker(&self) -> Option<BrokerClient> {
+        self.broker.clone()
+    }
+
     /// Host directory backing guest `/private/tmp` (if a data root is set).
     pub fn tmp_root(&self) -> Option<PathBuf> {
         self.data_root.as_ref().map(|d| d.join("private/tmp"))
@@ -771,6 +893,7 @@ impl Vfs {
             shm_objects: BTreeMap::new(),
             next_shm_ino: 0x5348_4d00_0000_0000,
             socket_nodes: RefCell::new(BTreeMap::new()),
+            broker: None,
             data_root,
             auto_data: None,
             lock_state: locks::LockState::new(),
@@ -910,10 +1033,27 @@ impl Vfs {
                 .unwrap_or(0),
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => state.borrow().bytes,
             Kind::Socket(SocketEndpoint::Net(ops)) => ops.borrow().fionread(),
+            Kind::Socket(SocketEndpoint::BrokerStream { client, handle, .. }) => {
+                client.poll(*handle)?.read_bytes as usize
+            }
+            Kind::Socket(SocketEndpoint::BrokerDatagram { client, handle, .. }) => {
+                client.poll(*handle)?.read_bytes as usize
+            }
+            Kind::Socket(SocketEndpoint::BrokerListener { client, handle, .. }) => {
+                client.poll(*handle)?.read_bytes as usize
+            }
             Kind::Shm { object } => {
                 let len = object.borrow().data.len();
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
                 len.saturating_sub(off)
+            }
+            Kind::BrokerShm { client, handle, .. } => {
+                let len = client.shm_size(*handle)?;
+                let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
+                len.saturating_sub(off)
+            }
+            Kind::BrokerPipe { client, handle, .. } => {
+                client.poll(*handle)?.read_bytes as usize
             }
             Kind::Virtual(data) => {
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
@@ -937,6 +1077,12 @@ impl Vfs {
         match &of.kind {
             Kind::File(host_file) => read_file_at(host_file, out, offset).map_err(io_err),
             Kind::Shm { object } => Ok(object.borrow().read_at(offset, out)),
+            Kind::BrokerShm { client, handle, .. } => {
+                let data = client.shm_read(*handle, offset, out.len())?;
+                let n = data.len();
+                out[..n].copy_from_slice(&data);
+                Ok(n)
+            }
             Kind::Dev(DevKind::Zero | DevKind::Null) => {
                 out.fill(0);
                 Ok(out.len())
@@ -951,7 +1097,9 @@ impl Vfs {
                 out[..n].copy_from_slice(&data[start..start + n]);
                 Ok(n)
             }
-            Kind::Dir(_) | Kind::Pipe { .. } | Kind::Socket(_) => Err(err(ENODEV)),
+            Kind::Dir(_) | Kind::Pipe { .. } | Kind::BrokerPipe { .. } | Kind::Socket(_) => {
+                Err(err(ENODEV))
+            }
         }
     }
 
@@ -1660,12 +1808,49 @@ impl Vfs {
     /// read and one write descriptor.
     pub fn pipe(&mut self) -> Result<(i32, i32), VfsError> {
         let (rfd, wfd) = self.alloc_two_fds()?;
+        let read_ofd = self.next_ofd_id();
+        let write_ofd = self.next_ofd_id();
+        if let Some(client) = self.broker.clone() {
+            let (rh, wh, capacity) = client.pipe_create()?;
+            let make = |writer: bool, handle: u64, ofd: u64| {
+                let kind = Kind::BrokerPipe {
+                    client: client.clone(),
+                    handle,
+                    writer,
+                    capacity,
+                };
+                let mut stat = synthetic_fifo_stat();
+                stat.st_blksize = capacity as i32;
+                OpenFile {
+                    kind,
+                    offset: 0,
+                    flags: if writer { O_WRONLY } else { O_RDONLY },
+                    guest_path: "pipe".to_string(),
+                    stat,
+                    writable: false,
+                    extra: locks::OfdState::new(ofd),
+                }
+            };
+            self.fds.insert(
+                rfd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(make(false, rh, read_ofd))),
+                    fd_flags: 0,
+                },
+            );
+            self.fds.insert(
+                wfd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(make(true, wh, write_ofd))),
+                    fd_flags: 0,
+                },
+            );
+            return Ok((rfd, wfd));
+        }
         let mut state = PipeState::new();
         state.readers = 1;
         state.writers = 1;
         let state = Rc::new(RefCell::new(state));
-        let read_ofd = self.next_ofd_id();
-        let write_ofd = self.next_ofd_id();
         let make = |writer: bool, ofd: u64| {
             let kind = Kind::Pipe {
                 state: Rc::clone(&state),
@@ -1721,10 +1906,22 @@ impl Vfs {
         let fd = self.alloc_fd_from(FIRST_FD)?;
         let ofd = self.next_ofd_id();
         let endpoint = match kind {
-            SocketType::Datagram => SocketEndpoint::Datagram {
-                state: Rc::new(RefCell::new(DgramState::new())),
-                node: None,
-            },
+            SocketType::Datagram => {
+                if let Some(client) = self.broker.clone() {
+                    let handle = client.dgram_create()?;
+                    SocketEndpoint::BrokerDatagram {
+                        client,
+                        handle,
+                        local: None,
+                        peer: None,
+                    }
+                } else {
+                    SocketEndpoint::Datagram {
+                        state: Rc::new(RefCell::new(DgramState::new())),
+                        node: None,
+                    }
+                }
+            }
             _ => SocketEndpoint::Unconnected {
                 sock_type: kind,
                 local: None,
@@ -1819,11 +2016,39 @@ impl Vfs {
             return Err(err(EPROTOTYPE));
         }
         let (fd0, fd1) = self.alloc_two_fds()?;
+        let ofd0 = self.next_ofd_id();
+        let ofd1 = self.next_ofd_id();
+        if let Some(client) = self.broker.clone() {
+            let (h0, h1) = client.socketpair(kind.wire())?;
+            for (fd, handle, ofd) in [(fd0, h0, ofd0), (fd1, h1, ofd1)] {
+                let of = OpenFile {
+                    kind: Kind::Socket(SocketEndpoint::BrokerStream {
+                        client: client.clone(),
+                        handle,
+                        sock_type: kind,
+                        local: None,
+                        peer: None,
+                    }),
+                    offset: 0,
+                    flags: O_RDWR,
+                    guest_path: "socket".to_string(),
+                    stat: synthetic_socket_stat(kind.wire()),
+                    writable: false,
+                    extra: locks::OfdState::new(ofd),
+                };
+                self.fds.insert(
+                    fd,
+                    FdEntry {
+                        file: Rc::new(RefCell::new(of)),
+                        fd_flags: 0,
+                    },
+                );
+            }
+            return Ok((fd0, fd1));
+        }
         let mut state = SocketPairState::new(kind);
         state.open = [1, 1];
         let state = Rc::new(RefCell::new(state));
-        let ofd0 = self.next_ofd_id();
-        let ofd1 = self.next_ofd_id();
         for (fd, index) in [(fd0, 0usize), (fd1, 1usize)] {
             let ofd = if index == 0 { ofd0 } else { ofd1 };
             let of = OpenFile {
@@ -1860,6 +2085,9 @@ impl Vfs {
             Kind::Socket(SocketEndpoint::Net(ops)) => {
                 SocketType::from_wire(ops.borrow().socket_type())
             }
+            Kind::Socket(SocketEndpoint::BrokerListener { sock_type, .. }) => Some(*sock_type),
+            Kind::Socket(SocketEndpoint::BrokerStream { sock_type, .. }) => Some(*sock_type),
+            Kind::Socket(SocketEndpoint::BrokerDatagram { .. }) => Some(SocketType::Datagram),
             _ => None,
         })
     }
@@ -1867,25 +2095,25 @@ impl Vfs {
     /// `shutdown(fd, how)` on a local socket.
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), VfsError> {
         let file = self.file_of(fd)?;
-        let of = file.borrow();
-        if !(0..=2).contains(&how) {
-            return match &of.kind {
-                Kind::Socket(_) => Err(err(EINVAL)),
-                _ => Err(err(ENOTSOCK)),
-            };
-        }
-        match &of.kind {
-            Kind::Socket(SocketEndpoint::Pair { state, index }) => {
-                state.borrow_mut().shutdown(*index, how)
+        let endpoint = {
+            let of = file.borrow();
+            if !(0..=2).contains(&how) {
+                return match &of.kind {
+                    Kind::Socket(_) => Err(err(EINVAL)),
+                    _ => Err(err(ENOTSOCK)),
+                };
             }
-            Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
-                if !(0..=2).contains(&how) {
-                    Err(err(EINVAL))
-                } else {
-                    Err(err(ENOTCONN))
-                }
+            match &of.kind {
+                Kind::Socket(endpoint) => endpoint.clone(),
+                _ => return Err(err(ENOTSOCK)),
             }
-            Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
+        };
+        match endpoint {
+            SocketEndpoint::Pair { state, index } => {
+                state.borrow_mut().shutdown(index, how)
+            }
+            SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+            SocketEndpoint::Datagram { state, .. } => {
                 let mut st = state.borrow_mut();
                 if st.peer.is_none() && st.local.is_none() {
                     return Err(err(ENOTCONN));
@@ -1899,8 +2127,30 @@ impl Vfs {
                 }
                 Ok(())
             }
-            Kind::Socket(SocketEndpoint::Net(ops)) => ops.borrow_mut().shutdown(how),
-            _ => Err(err(ENOTSOCK)),
+            SocketEndpoint::Net(ops) => ops.borrow_mut().shutdown(how),
+            SocketEndpoint::BrokerListener { .. } => Err(err(ENOTCONN)),
+            SocketEndpoint::BrokerStream { client, handle, .. } => {
+                client.shutdown(handle, how)
+            }
+            SocketEndpoint::BrokerDatagram {
+                client,
+                handle,
+                local,
+                peer,
+            } => {
+                if local.is_none() && peer.is_none() {
+                    return Err(err(ENOTCONN));
+                }
+                client.shutdown(handle, how)?;
+                if how == SHUT_WR || how == SHUT_RDWR {
+                    let mut of = file.borrow_mut();
+                    if let Kind::Socket(SocketEndpoint::BrokerDatagram { peer, .. }) = &mut of.kind
+                    {
+                        *peer = None;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2120,6 +2370,39 @@ impl Vfs {
     /// `O_ACCMODE`, `O_CREAT`, `O_EXCL` and `O_TRUNC` follow POSIX; the new
     /// descriptor always has `FD_CLOEXEC` set.
     pub fn shm_open(&mut self, name: &str, oflag: i32, mode: i32) -> Result<i32, VfsError> {
+        if let Some(client) = self.broker.clone() {
+            let (handle, mode, ino, size) = client.shm_open(name, oflag, mode)?;
+            let status_flags = oflag & (O_ACCMODE | O_NONBLOCK | O_APPEND | O_ASYNC);
+            let fd = self.alloc_fd_from(FIRST_FD)?;
+            let stat = Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: S_IFREG | mode,
+                st_nlink: 1,
+                st_ino: ino,
+                st_size: size as i64,
+                st_blksize: IO_BLOCK_SIZE as i32,
+                st_blocks: (size as i64 + 511) / 512,
+                ..Default::default()
+            };
+            let ofd = self.next_ofd_id();
+            let of = OpenFile {
+                kind: Kind::BrokerShm { client, handle },
+                offset: 0,
+                flags: status_flags,
+                guest_path: format!("shm:{name}"),
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            };
+            self.fds.insert(
+                fd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(of)),
+                    fd_flags: FD_CLOEXEC,
+                },
+            );
+            return Ok(fd);
+        }
         if name.is_empty() {
             return Err(err(EINVAL));
         }
@@ -2192,6 +2475,9 @@ impl Vfs {
     /// `shm_unlink(name)`: removes a shared-memory name; open descriptors keep
     /// the object alive until closed.
     pub fn shm_unlink(&mut self, name: &str) -> Result<(), VfsError> {
+        if let Some(client) = self.broker.clone() {
+            return client.shm_unlink(name);
+        }
         if name.is_empty() || name.len() > ipc::SHM_NAME_MAX {
             return Err(err(EINVAL));
         }
@@ -2211,6 +2497,12 @@ impl Vfs {
         let mut of = file.borrow_mut();
         match &of.kind {
             Kind::Shm { object } => object.borrow_mut().truncate(length),
+            Kind::BrokerShm { client, handle, .. } => {
+                let size = client.shm_truncate(*handle, length)?;
+                of.stat.st_size = size as i64;
+                of.stat.st_blocks = (size as i64 + 511) / 512;
+                Ok(())
+            }
             Kind::Dir(_) => Err(err(EISDIR)),
             Kind::File(host) => {
                 if !of.writable {
@@ -2300,6 +2592,27 @@ impl Vfs {
                     writable: p.writable,
                     hup: p.hup,
                     err: p.err,
+                }
+            }
+            Kind::Socket(SocketEndpoint::BrokerStream { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerDatagram { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerListener { client, handle, .. })
+            | Kind::BrokerPipe { client, handle, .. } => {
+                let p = client.poll(*handle)?;
+                FdPoll {
+                    readable: p.readable,
+                    writable: p.writable,
+                    hup: p.hup,
+                    err: p.err,
+                }
+            }
+            Kind::BrokerShm { client, handle, .. } => {
+                let _ = client.poll(*handle)?;
+                FdPoll {
+                    readable: true,
+                    writable: true,
+                    hup: false,
+                    err: false,
                 }
             }
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
@@ -2736,6 +3049,119 @@ impl Vfs {
         restored
     }
 
+    /// Exports every broker-backed descriptor (`>= 3`) for a spawned worker:
+    /// asks the broker for an unowned transfer token for each handle.
+    /// Returns empty when no broker is attached.
+    pub fn export_broker_fds(&self) -> Vec<BrokerFdSnapshot> {
+        let mut out = Vec::new();
+        for (&fd, entry) in &self.fds {
+            if fd < FIRST_FD {
+                continue;
+            }
+            let Ok(of) = entry.file.try_borrow() else {
+                continue;
+            };
+            let Some((client, handle)) = of.broker_endpoint() else {
+                continue;
+            };
+            let Ok(token) = client.export_handle(handle) else {
+                continue;
+            };
+            out.push(BrokerFdSnapshot {
+                fd,
+                fd_flags: entry.fd_flags,
+                flags: of.flags,
+                offset: of.offset,
+                token,
+            });
+        }
+        out
+    }
+
+    /// Imports broker-backed descriptors exported by
+    /// [`Self::export_broker_fds`] into this (fresh) VFS. Requires an attached
+    /// broker client. Returns the number of descriptors restored.
+    pub fn import_broker_fds(&mut self, snapshots: &[BrokerFdSnapshot]) -> usize {
+        let Some(broker) = self.broker.clone() else {
+            return 0;
+        };
+        let mut restored = 0usize;
+        for snap in snapshots {
+            if snap.fd < FIRST_FD || snap.fd >= MAX_OPEN_FDS {
+                continue;
+            }
+            let Ok(claimed) = broker.claim_handle(snap.token) else {
+                continue;
+            };
+            let ofd = self.next_ofd_id();
+            let of = build_claimed_openfile(&broker, claimed, snap.flags, snap.offset, ofd);
+            if let Some(old) = self.fds.insert(
+                snap.fd,
+                FdEntry {
+                    file: Rc::new(RefCell::new(of)),
+                    fd_flags: snap.fd_flags,
+                },
+            ) {
+                self.release_closed_fd(&old);
+            }
+            restored += 1;
+        }
+        restored
+    }
+
+    /// Broker handle id of an open descriptor, when it is broker-backed.
+    pub fn broker_handle_of(&self, fd: i32) -> Option<u64> {
+        let file = self.fds.get(&fd)?.file.try_borrow().ok()?;
+        file.broker_handle()
+    }
+
+    fn broker_handles_for_fds(&self, fds: &[i32]) -> Result<Vec<u64>, VfsError> {
+        let mut out = Vec::with_capacity(fds.len());
+        for &fd in fds {
+            let file = self.file_of(fd)?;
+            let of = file.borrow();
+            match of.broker_handle() {
+                Some(handle) => out.push(handle),
+                None => return Err(err(EOPNOTSUPP)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn insert_claimed_fd(
+        &mut self,
+        broker: &BrokerClient,
+        claimed: ClaimedHandle,
+    ) -> Result<i32, VfsError> {
+        let flags = match &claimed.kind {
+            ClaimedKind::Pipe { writer, .. } => {
+                if *writer {
+                    O_WRONLY
+                } else {
+                    O_RDONLY
+                }
+            }
+            _ => O_RDWR,
+        };
+        let fd = match self.alloc_fd_from(FIRST_FD) {
+            Ok(fd) => fd,
+            Err(e) => {
+                broker.close_handle(claimed.handle);
+                return Err(e);
+            }
+        };
+        let ofd = self.next_ofd_id();
+        let of = build_claimed_openfile(broker, claimed, flags, 0, ofd);
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(of)),
+                fd_flags: 0,
+            },
+        );
+        Ok(fd)
+    }
+
     /// Closes every descriptor `>= 3` carrying `FD_CLOEXEC` whose number is
     /// not in `keep` (used by a supervisor cloning a table for `posix_spawn`).
     pub fn close_cloexec_except(&mut self, keep: &BTreeSet<i32>) -> Vec<i32> {
@@ -2875,6 +3301,16 @@ impl Vfs {
                 }
                 Ok(n)
             }
+            ReadSource::BrokerShm(client, handle) => {
+                let off = u64::try_from(offset).unwrap_or(0);
+                let data = client.shm_read(handle, off, buf.len())?;
+                let n = data.len();
+                buf[..n].copy_from_slice(&data);
+                if advance {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                Ok(n)
+            }
             ReadSource::Pipe(state, writer) => {
                 if !advance {
                     return Err(err(ESPIPE));
@@ -2883,6 +3319,21 @@ impl Vfs {
                     return Err(err(EBADF));
                 }
                 state.borrow_mut().read(buf)
+            }
+            ReadSource::BrokerPipe(client, handle, writer) => {
+                if !advance {
+                    return Err(err(ESPIPE));
+                }
+                if writer {
+                    return Err(err(EBADF));
+                }
+                if buf.is_empty() {
+                    return Ok(0);
+                }
+                let data = client.pipe_read(handle, buf.len())?;
+                let n = data.len();
+                buf[..n].copy_from_slice(&data);
+                Ok(n)
             }
             ReadSource::Socket(endpoint) => {
                 if !advance {
@@ -2913,6 +3364,19 @@ impl Vfs {
                         st.bytes = st.bytes.saturating_sub(msg_len);
                         Ok(n)
                     }
+                    SocketEndpoint::BrokerStream { client, handle, .. } => {
+                        let (data, _, _) = client.stream_recv(handle, buf.len(), 0, false)?;
+                        let n = data.len();
+                        buf[..n].copy_from_slice(&data);
+                        Ok(n)
+                    }
+                    SocketEndpoint::BrokerDatagram { client, handle, .. } => {
+                        let (data, _, _) = client.dgram_recv(handle, buf.len(), 0, false)?;
+                        let n = data.len();
+                        buf[..n].copy_from_slice(&data);
+                        Ok(n)
+                    }
+                    SocketEndpoint::BrokerListener { .. } => Err(err(ENOTCONN)),
                 }
             }
         }
@@ -3022,16 +3486,41 @@ impl Vfs {
                 of.offset = of.offset.saturating_add(n as i64);
                 Ok(n)
             }
+            WriteSource::BrokerShm(client, handle) => {
+                if of.offset < 0 {
+                    return Err(err(EINVAL));
+                }
+                let append = of.flags & O_APPEND != 0;
+                let (n, size) = client.shm_write(handle, of.offset as u64, data, append)?;
+                if append {
+                    of.offset = size as i64;
+                } else {
+                    of.offset = of.offset.saturating_add(n as i64);
+                }
+                of.stat.st_size = size as i64;
+                of.stat.st_blocks = of.stat.st_size.saturating_add(511) / 512;
+                Ok(n)
+            }
             WriteSource::Pipe(state, writer) => {
                 if !writer {
                     return Err(err(EBADF));
                 }
                 state.borrow_mut().write(data)
             }
+            WriteSource::BrokerPipe(client, handle, writer) => {
+                if !writer {
+                    return Err(err(EBADF));
+                }
+                client.pipe_write(handle, data)
+            }
             WriteSource::Socket(endpoint) => match endpoint {
                 SocketEndpoint::Pair { state, index } => state.borrow_mut().write(index, data),
-                SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                SocketEndpoint::Unconnected { .. }
+                | SocketEndpoint::BrokerListener { .. } => Err(err(ENOTCONN)),
                 SocketEndpoint::Net(ops) => ops.borrow_mut().write(data),
+                SocketEndpoint::BrokerStream { client, handle, .. } => {
+                    client.stream_send(handle, data, &[])
+                }
                 SocketEndpoint::Datagram { state, .. } => {
                     if state.borrow().shutdown_wr {
                         return Err(err(EPIPE));
@@ -3041,6 +3530,17 @@ impl Vfs {
                         return Err(err(EDESTADDRREQ));
                     };
                     self.send_dgram_state(&state, &dest, data)
+                }
+                SocketEndpoint::BrokerDatagram {
+                    client,
+                    handle,
+                    peer,
+                    ..
+                } => {
+                    if peer.is_none() {
+                        return Err(err(EDESTADDRREQ));
+                    }
+                    client.dgram_send(handle, data, None, &[])
                 }
             },
         }
@@ -3053,12 +3553,13 @@ impl Vfs {
     pub fn lseek(&mut self, fd: i32, offset: i64, whence: i32) -> Result<i64, VfsError> {
         let file = self.file_of(fd)?;
         let mut of = file.borrow_mut();
-        if let Kind::Pipe { .. } = &of.kind {
+        if let Kind::Pipe { .. } | Kind::BrokerPipe { .. } | Kind::Socket(_) = &of.kind {
             return Err(err(ESPIPE));
         }
         let size = match &of.kind {
             Kind::Dir(entries) => entries.len() as i64,
             Kind::Shm { object } => object.borrow().data.len() as i64,
+            Kind::BrokerShm { client, handle, .. } => client.shm_size(*handle)? as i64,
             _ => of.stat.st_size,
         };
         let cur = of.offset;
@@ -3198,6 +3699,22 @@ impl Vfs {
                 st.st_blksize = pipe.capacity() as i32;
                 st.st_ino = inode_of(&format!("pipe:{fd}"));
             }
+            Kind::BrokerPipe {
+                client,
+                handle,
+                capacity,
+                ..
+            } => {
+                let p = client.poll(*handle)?;
+                st.st_size = p.read_bytes as i64;
+                st.st_blksize = *capacity as i32;
+                st.st_ino = inode_of(&format!("pipe:{fd}"));
+            }
+            Kind::BrokerShm { client, handle, .. } => {
+                let size = client.shm_size(*handle)?;
+                st.st_size = size as i64;
+                st.st_blocks = (size as i64 + 511) / 512;
+            }
             Kind::Socket(SocketEndpoint::Pair { state, index }) => {
                 st.st_size = state.borrow().readable_bytes(*index) as i64;
                 st.st_ino = inode_of(&format!("socket:{fd}"));
@@ -3211,6 +3728,14 @@ impl Vfs {
             }
             Kind::Socket(SocketEndpoint::Net(ops)) => {
                 st.st_size = ops.borrow().fionread() as i64;
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::BrokerStream { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerDatagram { client, handle, .. })
+            | Kind::Socket(SocketEndpoint::BrokerListener { client, handle, .. }) => {
+                if let Ok(p) = client.poll(*handle) {
+                    st.st_size = p.read_bytes as i64;
+                }
                 st.st_ino = inode_of(&format!("socket:{fd}"));
             }
             Kind::Shm { object } => {
@@ -3816,6 +4341,126 @@ fn synthetic_dir_stat(guest: &str) -> Stat64 {
         st_blksize: IO_BLOCK_SIZE as i32,
         ..Default::default()
     }
+}
+
+fn build_claimed_openfile(
+    client: &BrokerClient,
+    claimed: ClaimedHandle,
+    flags: i32,
+    offset: i64,
+    ofd: u64,
+) -> OpenFile {
+    let handle = claimed.handle;
+    match claimed.kind {
+        ClaimedKind::Pipe { writer, capacity } => {
+            let mut stat = synthetic_fifo_stat();
+            stat.st_blksize = capacity as i32;
+            OpenFile {
+                kind: Kind::BrokerPipe {
+                    client: client.clone(),
+                    handle,
+                    writer,
+                    capacity,
+                },
+                offset: 0,
+                flags,
+                guest_path: "pipe".to_string(),
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+        ClaimedKind::Stream {
+            sock_type,
+            local,
+            peer,
+        } => {
+            let st = sock_type_from_i32(sock_type);
+            let local_path = local.clone().unwrap_or_else(|| "socket".to_string());
+            OpenFile {
+                kind: Kind::Socket(SocketEndpoint::BrokerStream {
+                    client: client.clone(),
+                    handle,
+                    sock_type: st,
+                    local,
+                    peer,
+                }),
+                offset: 0,
+                flags,
+                guest_path: local_path,
+                stat: synthetic_socket_stat(sock_type),
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+        ClaimedKind::Listener {
+            sock_type,
+            path,
+            listening,
+        } => {
+            let st = sock_type_from_i32(sock_type);
+            let mut stat = synthetic_socket_stat(sock_type);
+            stat.st_ino = inode_of(&path);
+            OpenFile {
+                kind: Kind::Socket(SocketEndpoint::BrokerListener {
+                    client: client.clone(),
+                    handle,
+                    sock_type: st,
+                    path: path.clone(),
+                    listening,
+                }),
+                offset: 0,
+                flags,
+                guest_path: path,
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+        ClaimedKind::Datagram { local, peer } => {
+            let local_path = local.clone().unwrap_or_else(|| "socket".to_string());
+            OpenFile {
+                kind: Kind::Socket(SocketEndpoint::BrokerDatagram {
+                    client: client.clone(),
+                    handle,
+                    local,
+                    peer,
+                }),
+                offset: 0,
+                flags,
+                guest_path: local_path,
+                stat: synthetic_socket_stat(SOCK_DGRAM),
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+        ClaimedKind::Shm { name, mode, ino } => {
+            let size = client.shm_size(handle).unwrap_or(0);
+            let stat = Stat64 {
+                st_dev: ROOT_DEV,
+                st_mode: S_IFREG | mode,
+                st_nlink: 1,
+                st_ino: ino,
+                st_size: size as i64,
+                st_blksize: IO_BLOCK_SIZE as i32,
+                st_blocks: (size as i64 + 511) / 512,
+                ..Default::default()
+            };
+            OpenFile {
+                kind: Kind::BrokerShm { client: client.clone(), handle },
+                offset,
+                flags,
+                guest_path: format!("shm:{name}"),
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd),
+            }
+        }
+    }
+}
+
+fn sock_type_from_i32(v: i32) -> SocketType {
+    SocketType::from_wire(v).unwrap_or(SocketType::Stream)
 }
 
 fn synthetic_fifo_stat() -> Stat64 {

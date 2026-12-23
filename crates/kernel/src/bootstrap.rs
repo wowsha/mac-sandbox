@@ -466,6 +466,37 @@ impl crate::Kernel {
         name
     }
 
+    /// Exports the three `mach_ports_register` stash entries as global port
+    /// gids (0 for empty/invalid slots) for a child worker launch descriptor.
+    pub fn registered_port_gids(&self) -> [u64; 3] {
+        let mut out = [0u64; 3];
+        for (slot, &name) in self.registered_ports.iter().enumerate() {
+            if name != 0 && self.ports.is_valid(name) {
+                out[slot] = self.ports.object_gid(name).unwrap_or(0);
+            }
+        }
+        out
+    }
+
+    /// Materializes inherited `mach_ports_register` stash ports from global
+    /// gids into this child kernel, giving each slot a local send-right name
+    /// that `mach_ports_lookup3` (3404) returns to xpcproxy/daemons.
+    pub fn inherit_registered_port_gids(&mut self, gids: [u64; 3]) {
+        let mut names = [0u32; 3];
+        for (slot, &gid) in gids.iter().enumerate() {
+            if gid == 0 {
+                continue;
+            }
+            if let Ok(name) = self
+                .ports
+                .materialize_right_for_gid(gid, crate::abi::MACH_MSG_TYPE_COPY_SEND)
+            {
+                names[slot] = name;
+            }
+        }
+        self.registered_ports = names;
+    }
+
     /// Registers a service port in this process's bootstrap scope.
     pub fn bootstrap_register(&mut self, name: &str, port: u32) -> u64 {
         let scope = self.bootstrap_scope();

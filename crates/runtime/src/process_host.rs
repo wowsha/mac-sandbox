@@ -32,12 +32,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use macsandbox_arch::GuestState;
 use macsandbox_kernel::process::{
     AuditRef, ChildEvent, ExitStatus, FdOwnership, FdTableOwner, ProcessRecord, ProcessState,
     SpawnFileAction, SpawnKind, SpawnRequest, SpawnResult,
 };
 use macsandbox_kernel::signals::{DefaultAction, SigInfo, default_action};
-use macsandbox_kernel::{EIO, ENOSYS, ExecRequest, Kernel, ProcessHost, Rlimit, SignalState};
+use macsandbox_kernel::{
+    EIO, ENOSYS, ExecRequest, ForkMemoryAlloc, ForkMemoryRun, ForkMemorySnapshot, Kernel,
+    ProcessHost, Rlimit, SignalState,
+};
 
 use crate::mach_broker::{
     MACH_BROKER_ADDR_ENV, MACH_BROKER_TOKEN_ENV, MachBroker, MachBrokerEndpoint,
@@ -46,13 +50,15 @@ use crate::mach_broker::{
 /// Darwin `NSIG` (signals 1..NSIG are valid).
 const NSIG: usize = 32;
 use macsandbox_vfs::FdSnapshot;
+use macsandbox_vfs::broker::{BrokerClient, BrokerEndpoint, BrokerServer};
 
 /// Environment variable carrying the supervisor control endpoint address.
 pub const WORKER_ADDR_ENV: &str = "MACSANDBOX_WORKER_ADDR";
 /// Environment variable carrying the per-spawn authentication token.
 pub const WORKER_TOKEN_ENV: &str = "MACSANDBOX_WORKER_TOKEN";
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_LAUNCH_FRAME: usize = 1024 * 1024 * 1024;
 const MAX_RELAYOUT_ATTEMPTS: u32 = 16;
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -83,17 +89,36 @@ impl ProcessHostConfig {
     }
 }
 
+/// Fork/VFork start state sent to a worker: the guest CPU registers at the
+/// fork syscall return point (child x0 = 0) plus the parent's memory image.
+#[derive(Debug, Clone)]
+pub struct ForkLaunchWire {
+    pub state: GuestState,
+    pub cthread_self: u64,
+    pub memory: ForkMemorySnapshot,
+}
+
 /// Launch description sent from a supervisor to a fresh worker process.
 #[derive(Debug, Clone)]
 pub struct WorkerLaunchWire {
     pub child: ProcessRecord,
     pub file_actions: Vec<SpawnFileAction>,
     pub fds: Vec<FdSnapshot>,
+    /// Supervisor broker-backed descriptors (pipes, sockets, shm) exported
+    /// as unowned transfer tokens claimed by the worker session.
+    pub shared_fds: Vec<macsandbox_vfs::BrokerFdSnapshot>,
+    /// Shared cross-process VFS broker endpoint for this worker tree.
+    pub broker: Option<BrokerEndpoint>,
+    /// Present for `fork`/`vfork` children: start from the parent's CPU and
+    /// memory snapshot instead of a fresh dyld image.
+    pub fork: Option<ForkLaunchWire>,
     pub stdio_redirects: [Option<i32>; 3],
     pub data_root: Option<String>,
     pub suspended: bool,
     /// Inherited `TASK_BOOTSTRAP_PORT` global id (0 when no bridge).
     pub bootstrap_gid: u64,
+    /// Inherited `mach_ports_register` stash entries as global port gids.
+    pub registered_port_gids: [u64; 3],
 }
 
 /// Worker-side control session returned by [`worker_connect`].
@@ -159,7 +184,7 @@ pub fn worker_connect(addr: &str, token: &str) -> Result<WorkerSession, u64> {
     let mut len_bytes = [0u8; 4];
     stream.read_exact(&mut len_bytes).map_err(|_| EIO)?;
     let len = u32::from_le_bytes(len_bytes) as usize;
-    if len == 0 || len > 64 * 1024 * 1024 {
+    if len == 0 || len > MAX_LAUNCH_FRAME {
         return Err(EIO);
     }
     let mut payload = vec![0u8; len];
@@ -197,11 +222,30 @@ pub struct RuntimeProcessHost {
     mach_broker: Option<MachBrokerEndpoint>,
     /// Local broker control handle (only the root supervisor hosts it).
     local_broker: Option<Arc<MachBroker>>,
+    broker: Option<BrokerEndpoint>,
+    /// Root supervisor keeps the broker server alive for its worker tree.
+    broker_server: Option<Arc<BrokerServer>>,
+    /// Separate broker session used to publish process records and list
+    /// records published by other workers.
+    broker_admin: Option<BrokerClient>,
+    last_self_blob: Option<Vec<u8>>,
+    /// Discovery file written when this host owns a data-root-scoped broker;
+    /// removed on drop.
+    broker_endpoint_file: Option<PathBuf>,
 }
 
 impl RuntimeProcessHost {
-    /// Creates a supervisor host for the top-level guest process.
+    /// Creates a supervisor host for the top-level guest process and starts a
+    /// loopback VFS broker shared by the parent and all spawned workers.
     pub fn new(config: ProcessHostConfig) -> Self {
+        let (broker_server, broker, broker_admin) = match BrokerServer::start() {
+            Ok(server) => {
+                let endpoint = server.endpoint().clone();
+                let admin = server.client().ok();
+                (Some(server), Some(endpoint), admin)
+            }
+            Err(_) => (None, None, None),
+        };
         Self {
             config,
             workers: BTreeMap::new(),
@@ -210,6 +254,71 @@ impl RuntimeProcessHost {
             self_pid: 0,
             mach_broker: None,
             local_broker: None,
+            broker,
+            broker_server,
+            broker_admin,
+            last_self_blob: None,
+            broker_endpoint_file: None,
+        }
+    }
+
+    /// Creates a top-level supervisor whose broker is shared through a
+    /// discovery file under `data_root`, so independent `macsandbox-run`
+    /// invocations using the same Data directory (for example `launchd` as
+    /// PID 1 and a separate `launchctl` process) share the AF_UNIX namespace,
+    /// pipes and shm objects. If another live process already owns the
+    /// broker, this host joins it instead of starting a second one.
+    pub fn new_shared(config: ProcessHostConfig, data_root: Option<PathBuf>) -> Self {
+        let Some(root) = data_root else {
+            return Self::new(config);
+        };
+        let _ = std::fs::create_dir_all(&root);
+        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let file = root.join(".macsandbox-broker");
+        if let Some(endpoint) = read_broker_endpoint(&file)
+            && let Ok(admin) = BrokerClient::connect(&endpoint)
+        {
+            return Self {
+                config,
+                workers: BTreeMap::new(),
+                next_handle: 1,
+                upstream: None,
+                self_pid: 0,
+                mach_broker: None,
+                local_broker: None,
+                broker: Some(endpoint),
+                broker_server: None,
+                broker_admin: Some(admin),
+                last_self_blob: None,
+                broker_endpoint_file: None,
+            };
+        }
+        let (broker_server, broker, broker_admin, broker_endpoint_file) =
+            match BrokerServer::start() {
+                Ok(server) => {
+                    let endpoint = server.endpoint().clone();
+                    let admin = server.client().ok();
+                    if write_broker_endpoint(&file, &endpoint).is_ok() {
+                        (Some(server), Some(endpoint), admin, Some(file))
+                    } else {
+                        (Some(server), Some(endpoint), admin, None)
+                    }
+                }
+                Err(_) => (None, None, None, None),
+            };
+        Self {
+            config,
+            workers: BTreeMap::new(),
+            next_handle: 1,
+            upstream: None,
+            self_pid: 0,
+            mach_broker: None,
+            local_broker: None,
+            broker,
+            broker_server,
+            broker_admin,
+            last_self_blob: None,
+            broker_endpoint_file,
         }
     }
 
@@ -230,6 +339,11 @@ impl RuntimeProcessHost {
             self_pid,
             mach_broker: None,
             local_broker: None,
+            broker: None,
+            broker_server: None,
+            broker_admin: None,
+            last_self_blob: None,
+            broker_endpoint_file: None,
         }
     }
 
@@ -245,6 +359,40 @@ impl RuntimeProcessHost {
     pub fn with_local_broker(mut self, broker: Arc<MachBroker>) -> Self {
         self.local_broker = Some(broker);
         self
+    }
+
+    /// Broker endpoint (present on the root supervisor host).
+    pub fn broker_endpoint(&self) -> Option<&BrokerEndpoint> {
+        self.broker.as_ref()
+    }
+
+    /// Connects a broker client session for the root supervisor's own VFS
+    /// (works both when this host owns the broker and when it joined one
+    /// through the shared Data-root discovery file).
+    pub fn broker_client(&self) -> Option<BrokerClient> {
+        if let Some(server) = &self.broker_server {
+            return server.client().ok();
+        }
+        let endpoint = self.broker.as_ref()?;
+        BrokerClient::connect(endpoint).ok()
+    }
+
+    /// Propagates the shared broker endpoint to a worker host so its own
+    /// children join the same cross-process namespace.
+    pub fn set_broker_endpoint(&mut self, endpoint: Option<BrokerEndpoint>) {
+        self.broker_admin = endpoint
+            .as_ref()
+            .and_then(|e| BrokerClient::connect(e).ok());
+        self.broker = endpoint;
+    }
+
+    fn publish_record(&self, rec: &ProcessRecord) {
+        let Some(admin) = &self.broker_admin else {
+            return;
+        };
+        let mut blob = Vec::new();
+        encode_record(&mut blob, rec);
+        let _ = admin.publish_process(rec.pid, &blob);
     }
 
     fn send_upstream_event(&self, pid: i32, event: ChildEvent) {
@@ -390,7 +538,10 @@ impl RuntimeProcessHost {
                         && let Some(event) = apply_self_signal(kernel, sig)
                         && matches!(
                             event,
-                            ChildEvent::Exited(_) | ChildEvent::Signaled { .. }
+                            ChildEvent::Exited(_)
+                                | ChildEvent::Signaled { .. }
+                                | ChildEvent::Stopped(_)
+                                | ChildEvent::Continued
                         )
                     {
                         self.send_explicit_upstream(&up.stream, kernel.pid, event);
@@ -458,6 +609,9 @@ impl RuntimeProcessHost {
                     worker.reported_exit = true;
                 }
             }
+            if let Some(rec) = kernel.process_record(pid).cloned() {
+                self.publish_record(&rec);
+            }
             if exited
                 && let Some(worker) = self.workers.get_mut(&pid)
             {
@@ -517,6 +671,15 @@ fn apply_self_signal(kernel: &mut Kernel, sig: u32) -> Option<ChildEvent> {
         DefaultAction::Stop => {
             kernel.signals.stopped = true;
             kernel.signals.stop_signal = Some(sig);
+            let rec = kernel.current_process_mut();
+            rec.state = ProcessState::Stopped;
+            rec.stop_signal = Some(sig);
+            let pid = rec.pid;
+            for thread in kernel.threads.records_mut() {
+                if thread.task_pid == pid && thread.is_active() {
+                    thread.run_state = macsandbox_kernel::ThreadRunState::Stopped;
+                }
+            }
             Some(ChildEvent::Stopped(sig))
         }
         DefaultAction::Continue => None,
@@ -529,7 +692,12 @@ impl ProcessHost for RuntimeProcessHost {
         kernel: &mut Kernel,
         request: SpawnRequest,
     ) -> Result<SpawnResult, u64> {
-        if request.kind != SpawnKind::PosixSpawn || request.exec.is_none() {
+        let is_fork = matches!(request.kind, SpawnKind::Fork | SpawnKind::VFork);
+        if is_fork {
+            if request.exec.is_some() || request.fork_state.is_none() {
+                return Err(ENOSYS);
+            }
+        } else if request.exec.is_none() {
             return Err(ENOSYS);
         }
         let fds = kernel
@@ -537,25 +705,44 @@ impl ProcessHost for RuntimeProcessHost {
             .as_ref()
             .map(|vfs| vfs.export_fd_table())
             .unwrap_or_default();
+        let shared_fds = kernel
+            .vfs
+            .as_ref()
+            .map(|vfs| vfs.export_broker_fds())
+            .unwrap_or_default();
         let stdio_redirects = kernel.stdio_redirect_backings();
         let data_root = kernel
             .vfs
             .as_ref()
             .and_then(|vfs| vfs.data_root().map(|p| p.to_string_lossy().into_owned()));
         let suspended = request.child.state == ProcessState::Suspended;
+        let fork = if is_fork {
+            Some(ForkLaunchWire {
+                state: request.fork_state.clone().expect("checked fork state"),
+                cthread_self: request.fork_cthread_self,
+                memory: kernel.memory.export_fork_snapshot(),
+            })
+        } else {
+            None
+        };
         let bootstrap_gid = if kernel.mach_node_id != 0 {
             kernel.ensure_task_bootstrap_port()
         } else {
             0
         };
+        let registered_port_gids = kernel.registered_port_gids();
         let launch = WorkerLaunchWire {
             child: request.child.clone(),
             file_actions: request.file_actions.clone(),
             fds,
+            shared_fds,
+            broker: self.broker.clone(),
+            fork,
             stdio_redirects,
             data_root,
             suspended,
             bootstrap_gid,
+            registered_port_gids,
         };
         let payload = encode_launch(&launch);
         let (child, stream) = self.spawn_worker_process(request.child_pid, &payload)?;
@@ -578,20 +765,25 @@ impl ProcessHost for RuntimeProcessHost {
                 expected_signal: None,
             },
         );
+        self.publish_record(&request.child);
         Ok(SpawnResult {
             handle: Some(handle),
             suspended,
         })
     }
 
-    fn exec_current(&mut self, _kernel: &mut Kernel, _request: &ExecRequest) {
+    fn exec_current(&mut self, kernel: &mut Kernel, _request: &ExecRequest) {
         // The runtime loop consumes `pending_exec` at the next syscall
         // boundary and rebuilds the Sandbox in place.
+        let rec = kernel.current_process_snapshot();
+        self.publish_record(&rec);
     }
 
     fn on_child_event(&mut self, kernel: &mut Kernel, pid: i32, event: ChildEvent) {
         if self.self_pid != 0 && pid == self.self_pid {
             self.send_upstream_event(pid, event);
+            let rec = kernel.current_process_snapshot();
+            self.publish_record(&rec);
             return;
         }
         if self.self_pid != 0 && matches!(event, ChildEvent::Signaled { .. }) {
@@ -640,9 +832,55 @@ impl ProcessHost for RuntimeProcessHost {
     }
 
     fn poll(&mut self, kernel: &mut Kernel) {
+        if let Some(admin) = self.broker_admin.clone() {
+            let rec = kernel.current_process_snapshot();
+            let mut blob = Vec::new();
+            encode_record(&mut blob, &rec);
+            if self.last_self_blob.as_deref() != Some(blob.as_slice()) {
+                let _ = admin.publish_process(rec.pid, &blob);
+                self.last_self_blob = Some(blob);
+            }
+        }
         self.poll_upstream(kernel);
         self.poll_workers(kernel);
     }
+
+    fn published_processes(&self) -> Vec<ProcessRecord> {
+        let Some(admin) = &self.broker_admin else {
+            return Vec::new();
+        };
+        let Ok(blobs) = admin.list_processes() else {
+            return Vec::new();
+        };
+        blobs
+            .iter()
+            .filter_map(|blob| decode_record(&mut WireReader::new(blob)))
+            .collect()
+    }
+}
+
+impl Drop for RuntimeProcessHost {
+    fn drop(&mut self) {
+        if let Some(path) = &self.broker_endpoint_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn read_broker_endpoint(path: &std::path::Path) -> Option<BrokerEndpoint> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let addr = lines.next()?.trim().to_string();
+    let token = lines.next()?.trim().to_string();
+    if addr.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some(BrokerEndpoint { addr, token })
+}
+
+fn write_broker_endpoint(path: &std::path::Path, endpoint: &BrokerEndpoint) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(path);
+    std::fs::write(path, format!("{}\n{}\n", endpoint.addr, endpoint.token))
 }
 
 fn event_from_os_status(
@@ -1260,10 +1498,93 @@ fn decode_file_action(reader: &mut WireReader) -> Option<SpawnFileAction> {
     }
 }
 
+fn encode_guest_state(out: &mut Vec<u8>, state: &GuestState) {
+    for reg in state.x {
+        put_u64(out, reg);
+    }
+    put_u64(out, state.sp);
+    put_u64(out, state.pc);
+    put_u32(out, state.nzcv);
+    put_u32(out, state._reserved);
+}
+
+fn decode_guest_state(reader: &mut WireReader) -> Option<GuestState> {
+    let mut state = GuestState::default();
+    for reg in &mut state.x {
+        *reg = reader.u64()?;
+    }
+    state.sp = reader.u64()?;
+    state.pc = reader.u64()?;
+    state.nzcv = reader.u32()?;
+    state._reserved = reader.u32()?;
+    Some(state)
+}
+
+fn encode_fork_memory(out: &mut Vec<u8>, memory: &ForkMemorySnapshot) {
+    put_u32(out, memory.allocs.len() as u32);
+    for alloc in &memory.allocs {
+        put_u64(out, alloc.start);
+        put_u64(out, alloc.len);
+        put_u8(out, u8::from(alloc.sealed));
+    }
+    put_u32(out, memory.runs.len() as u32);
+    for run in &memory.runs {
+        put_u64(out, run.start);
+        put_u64(out, run.end);
+        put_u8(out, run.perms);
+        match &run.data {
+            Some(data) => {
+                put_u8(out, 1);
+                put_u32(out, data.len() as u32);
+                out.extend_from_slice(data);
+            }
+            None => put_u8(out, 0),
+        }
+    }
+}
+
+fn decode_fork_memory(reader: &mut WireReader) -> Option<ForkMemorySnapshot> {
+    let alloc_count = reader.u32()? as usize;
+    if alloc_count > 1_000_000 {
+        return None;
+    }
+    let mut allocs = Vec::with_capacity(alloc_count);
+    for _ in 0..alloc_count {
+        allocs.push(ForkMemoryAlloc {
+            start: reader.u64()?,
+            len: reader.u64()?,
+            sealed: reader.bool()?,
+        });
+    }
+    let run_count = reader.u32()? as usize;
+    if run_count > 4_000_000 {
+        return None;
+    }
+    let mut runs = Vec::with_capacity(run_count);
+    for _ in 0..run_count {
+        let start = reader.u64()?;
+        let end = reader.u64()?;
+        let perms = reader.u8()?;
+        let data = if reader.bool()? {
+            let len = reader.u32()? as usize;
+            Some(reader.take(len)?.to_vec())
+        } else {
+            None
+        };
+        runs.push(ForkMemoryRun {
+            start,
+            end,
+            perms,
+            data,
+        });
+    }
+    Some(ForkMemorySnapshot { allocs, runs })
+}
+
 /// Encodes a launch descriptor for the worker handshake frame.
 pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
     let mut out = Vec::new();
-    put_u32(&mut out, 1); // protocol version
+    put_u32(&mut out, 2); // protocol version 2: broker/shared-fd/fork additions
     encode_record(&mut out, &launch.child);
     put_u32(&mut out, launch.file_actions.len() as u32);
     for action in &launch.file_actions {
@@ -1278,15 +1599,43 @@ pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
         put_string(&mut out, &fd.guest_path);
         put_u8(&mut out, u8::from(fd.writable));
     }
+    put_u32(&mut out, launch.shared_fds.len() as u32);
+    for fd in &launch.shared_fds {
+        put_i32(&mut out, fd.fd);
+        put_u32(&mut out, fd.fd_flags);
+        put_i32(&mut out, fd.flags);
+        put_i64(&mut out, fd.offset);
+        put_u64(&mut out, fd.token);
+    }
+    match &launch.broker {
+        Some(endpoint) => {
+            put_u8(&mut out, 1);
+            put_string(&mut out, &endpoint.addr);
+            put_string(&mut out, &endpoint.token);
+        }
+        None => put_u8(&mut out, 0),
+    }
     for slot in launch.stdio_redirects {
         put_opt_i32(&mut out, slot);
     }
     put_opt_string(&mut out, &launch.data_root);
     put_u8(&mut out, u8::from(launch.suspended));
+    match &launch.fork {
+        Some(fork) => {
+            put_u8(&mut out, 1);
+            encode_guest_state(&mut out, &fork.state);
+            put_u64(&mut out, fork.cthread_self);
+            encode_fork_memory(&mut out, &fork.memory);
+        }
+        None => put_u8(&mut out, 0),
+    }
     // Additive trailing extension: older readers stop before this block.
     put_u32(&mut out, 0x4d41_4348); // "MACH"
-    put_u32(&mut out, 1);
+    put_u32(&mut out, 2);
     put_u64(&mut out, launch.bootstrap_gid);
+    for gid in launch.registered_port_gids {
+        put_u64(&mut out, gid);
+    }
     out
 }
 
@@ -1294,7 +1643,7 @@ pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
 pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
     let mut reader = WireReader::new(data);
     let version = reader.u32()?;
-    if version != 1 {
+    if version != 1 && version != 2 {
         return None;
     }
     let child = decode_record(&mut reader)?;
@@ -1321,27 +1670,70 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
             writable: reader.bool()?,
         });
     }
+    let mut shared_fds = Vec::new();
+    let mut broker = None;
+    if version >= 2 {
+        let shared_count = reader.u32()? as usize;
+        if shared_count > 100_000 {
+            return None;
+        }
+        for _ in 0..shared_count {
+            shared_fds.push(macsandbox_vfs::BrokerFdSnapshot {
+                fd: reader.i32()?,
+                fd_flags: reader.u32()?,
+                flags: reader.i32()?,
+                offset: reader.i64()?,
+                token: reader.u64()?,
+            });
+        }
+        if reader.bool()? {
+            let addr = reader.string()?;
+            let token = reader.string()?;
+            broker = Some(BrokerEndpoint { addr, token });
+        }
+    }
     let mut stdio_redirects = [None; 3];
     for slot in &mut stdio_redirects {
         *slot = reader.opt_i32()?;
     }
     let data_root = reader.opt_string()?;
     let suspended = reader.bool()?;
+    let mut fork = None;
+    if version >= 2 && reader.bool()? {
+        let state = decode_guest_state(&mut reader)?;
+        let cthread_self = reader.u64()?;
+        let memory = decode_fork_memory(&mut reader)?;
+        fork = Some(ForkLaunchWire {
+            state,
+            cthread_self,
+            memory,
+        });
+    }
     let mut bootstrap_gid = 0u64;
+    let mut registered_port_gids = [0u64; 3];
     if reader.remaining() >= 16 {
         let magic = reader.u32()?;
         let version = reader.u32()?;
-        if magic == 0x4d41_4348 && version == 1 {
+        if magic == 0x4d41_4348 && version >= 1 {
             bootstrap_gid = reader.u64()?;
+            if version >= 2 && reader.remaining() >= 24 {
+                for gid in &mut registered_port_gids {
+                    *gid = reader.u64()?;
+                }
+            }
         }
     }
     Some(WorkerLaunchWire {
         child,
         file_actions,
         fds,
+        shared_fds,
+        broker,
+        fork,
         stdio_redirects,
         data_root,
         suspended,
         bootstrap_gid,
+        registered_port_gids,
     })
 }
