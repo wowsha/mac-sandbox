@@ -47,6 +47,15 @@ pub enum MemoryError {
         size: usize,
         detail: String,
     },
+    /// The host process already has memory mapped where a fixed guest
+    /// mapping is required. Guest memory is identity-mapped, so the caller
+    /// can retry in a fresh host address-space layout (host ASLR chooses new
+    /// thread-stack/heap locations).
+    HostMappingOccupied {
+        addr: u64,
+        size: usize,
+        detail: String,
+    },
     InvalidRange {
         addr: u64,
         size: usize,
@@ -70,6 +79,10 @@ impl fmt::Display for MemoryError {
             MemoryError::FixedMappingUnavailable { addr, size, detail } => write!(
                 f,
                 "could not map {size} bytes at guest address {addr:#x}: {detail}"
+            ),
+            MemoryError::HostMappingOccupied { addr, size, detail } => write!(
+                f,
+                "host address space already occupies guest mapping range {addr:#x}+{size:#x}: {detail}"
             ),
             MemoryError::InvalidRange { addr, size } => {
                 write!(f, "invalid guest memory range {addr:#x}+{size:#x}")
@@ -128,6 +141,11 @@ pub struct GuestMemory {
     /// The runtime compares this after syscalls to invalidate translated code
     /// when execute permissions or mappings change.
     generation: u64,
+    /// Set when a fixed guest mapping could not be created because the host
+    /// process already has memory at that address. The runtime turns this into
+    /// [`crate::RunError`]-level relayout so the CLI can retry with a fresh
+    /// host address-space layout.
+    host_collision: bool,
 }
 
 impl Default for GuestMemory {
@@ -142,12 +160,21 @@ impl GuestMemory {
             runs: Vec::new(),
             allocs: Vec::new(),
             generation: 0,
+            host_collision: false,
         }
     }
 
     /// Monotonic counter bumped on every guest page-table change.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// True if a fixed guest mapping failed because the host already had
+    /// memory mapped at the requested address range (for example a host
+    /// thread stack placed there by Windows ASLR). Guest memory itself was
+    /// not modified. Callers can retry in a fresh process layout.
+    pub fn host_collision(&self) -> bool {
+        self.host_collision
     }
 
     /// Maps `size` bytes at exactly `addr` and copies `data` into the start.
@@ -261,7 +288,15 @@ impl GuestMemory {
         writable: bool,
     ) -> Result<(), MemoryError> {
         let size = (end - addr) as usize;
-        let ptr = platform::map_fixed(addr, size)?;
+        let ptr = match platform::map_fixed(addr, size) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                if matches!(err, MemoryError::HostMappingOccupied { .. }) {
+                    self.host_collision = true;
+                }
+                return Err(err);
+            }
+        };
         if !data.is_empty() {
             // SAFETY: `platform::map_fixed` returned a fresh writable
             // allocation covering [addr, end).
@@ -340,7 +375,12 @@ impl GuestMemory {
         if self.overlaps_allocs(addr, end) {
             return Err(MemoryError::InvalidRange { addr, size });
         }
-        platform::reserve(addr, size)?;
+        if let Err(err) = platform::reserve(addr, size) {
+            if matches!(err, MemoryError::HostMappingOccupied { .. }) {
+                self.host_collision = true;
+            }
+            return Err(err);
+        }
         self.insert_alloc(HostAlloc {
             start: addr,
             len: size as u64,
@@ -861,6 +901,17 @@ mod platform {
     }
 
     pub(super) fn map_fixed(addr: u64, size: usize) -> Result<*mut u8, MemoryError> {
+        if addr & 0xFFFF != 0 {
+            // VirtualAlloc requires an explicit address to be aligned to the
+            // 64 KiB allocation granularity; otherwise it fails with
+            // ERROR_INVALID_ADDRESS. That is a guest alignment error, not a
+            // host address-space collision.
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "address is not aligned to the Windows allocation granularity".to_string(),
+            });
+        }
         let p = unsafe {
             VirtualAlloc(
                 addr as *mut c_void,
@@ -870,7 +921,7 @@ mod platform {
             )
         };
         if p.is_null() {
-            return Err(MemoryError::FixedMappingUnavailable {
+            return Err(MemoryError::HostMappingOccupied {
                 addr,
                 size,
                 detail: std::io::Error::last_os_error().to_string(),
@@ -968,17 +1019,29 @@ mod platform {
     }
 
     pub(super) fn reserve(addr: u64, size: usize) -> Result<(), MemoryError> {
+        if addr & 0xFFFF != 0 {
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "address is not aligned to the Windows allocation granularity".to_string(),
+            });
+        }
         let p = unsafe { VirtualAlloc(addr as *mut c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
-        if p.is_null() || p as u64 != addr {
-            if !p.is_null() {
-                unsafe {
-                    VirtualFree(p, 0, MEM_RELEASE);
-                }
+        if p.is_null() {
+            return Err(MemoryError::HostMappingOccupied {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        if p as u64 != addr {
+            unsafe {
+                VirtualFree(p, 0, MEM_RELEASE);
             }
             return Err(MemoryError::FixedMappingUnavailable {
                 addr,
                 size,
-                detail: std::io::Error::last_os_error().to_string(),
+                detail: "address is not aligned to the Windows allocation granularity".to_string(),
             });
         }
         Ok(())
@@ -1067,16 +1130,24 @@ mod platform {
                 0,
             )
         };
-        if p == MAP_FAILED || p as u64 != addr {
-            if p != MAP_FAILED && p as u64 != addr {
-                unsafe {
-                    munmap(p, size);
-                }
-            }
+        if p == MAP_FAILED {
             return Err(MemoryError::FixedMappingUnavailable {
                 addr,
                 size,
                 detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        if p as u64 != addr {
+            // Without MAP_FIXED the host kernel placed the mapping elsewhere
+            // (the hint was already occupied). Release it and report the
+            // collision so the caller can retry in a fresh layout.
+            unsafe {
+                munmap(p, size);
+            }
+            return Err(MemoryError::HostMappingOccupied {
+                addr,
+                size,
+                detail: format!("host mapped the request at {:#x} instead", p as u64),
             });
         }
         Ok(p.cast::<u8>())
@@ -1093,16 +1164,21 @@ mod platform {
                 0,
             )
         };
-        if p == MAP_FAILED || p as u64 != addr {
-            if p != MAP_FAILED && p as u64 != addr {
-                unsafe {
-                    munmap(p, size);
-                }
-            }
+        if p == MAP_FAILED {
             return Err(MemoryError::FixedMappingUnavailable {
                 addr,
                 size,
                 detail: std::io::Error::last_os_error().to_string(),
+            });
+        }
+        if p as u64 != addr {
+            unsafe {
+                munmap(p, size);
+            }
+            return Err(MemoryError::HostMappingOccupied {
+                addr,
+                size,
+                detail: format!("host mapped the request at {:#x} instead", p as u64),
             });
         }
         Ok(())

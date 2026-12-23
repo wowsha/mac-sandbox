@@ -17,18 +17,78 @@
 //! execution starts at the cached dyld entry point inside the shared cache so
 //! the real macOS dyld loads and runs the main executable.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
 use macsandbox_runtime::{
-    LaunchSpec, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap, protect_cache_layout,
+    LaunchSpec, RunError, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
+    protect_cache_layout,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
 const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] <path-to-main> [args...]";
+
+/// Environment marker used while retrying in a fresh host address-space layout.
+const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
+const MAX_RELAYOUT_ATTEMPTS: u32 = 32;
+
+static RELAYOUT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn request_relayout() {
+    RELAYOUT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn relayout_attempt() -> u32 {
+    std::env::var(RELAYOUT_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Restarts the CLI in a fresh process so Windows ASLR picks new host thread
+/// stack/heap locations. Guest memory is identity-mapped, and the host's own
+/// random low-address allocations occasionally land on a guest-required
+/// address (main image, shared cache, libmalloc's pointer range, ...). A new
+/// host layout resolves the collision without weakening guest isolation.
+fn relaunch_for_layout(args: &[OsString]) -> ExitCode {
+    let attempt = relayout_attempt();
+    if attempt >= MAX_RELAYOUT_ATTEMPTS {
+        eprintln!(
+            "macsandbox-run: host address space collides with a required guest mapping \
+             (gave up after {attempt} relayout attempts)"
+        );
+        return ExitCode::FAILURE;
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            eprintln!("macsandbox-run: cannot locate executable for relayout: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if std::env::var_os("MACSANDBOX_DEBUG_RELAYOUT").is_some() {
+        eprintln!("[relayout] host address-space collision; retrying in a fresh process");
+    }
+    match std::process::Command::new(exe)
+        .args(&args[1..])
+        .env(RELAYOUT_ENV, (attempt + 1).to_string())
+        .status()
+    {
+        Ok(status) => match status.code() {
+            Some(code) => ExitCode::from((code & 0xFF) as u8),
+            None => ExitCode::FAILURE,
+        },
+        Err(e) => {
+            eprintln!("macsandbox-run: failed to restart after host address-space collision: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 struct Options {
     trace: bool,
@@ -195,6 +255,10 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
 
     let mut sandbox = match Sandbox::from_macho(&macho) {
         Ok(sandbox) => sandbox,
+        Err(RunError::HostAddressCollision) => {
+            request_relayout();
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!("macsandbox-run: {e}");
             return ExitCode::FAILURE;
@@ -211,7 +275,11 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
         Err(e) => {
-            eprintln!("macsandbox-run: {e}");
+            if sandbox.kernel.memory.host_collision() {
+                request_relayout();
+            } else {
+                eprintln!("macsandbox-run: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -240,7 +308,11 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
     ) {
         Ok(addr) => addr,
         Err(e) => {
-            eprintln!("macsandbox-run: {e}");
+            if sandbox.kernel.memory.host_collision() {
+                request_relayout();
+            } else {
+                eprintln!("macsandbox-run: {e}");
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -248,7 +320,11 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
         eprintln!("[dyldboot] dyld_all_image_infos at {all_image_info:#x}");
     }
     if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
-        eprintln!("macsandbox-run: {e}");
+        if sandbox.kernel.memory.host_collision() {
+            request_relayout();
+        } else {
+            eprintln!("macsandbox-run: {e}");
+        }
         return ExitCode::FAILURE;
     }
 
@@ -265,6 +341,15 @@ fn run_userland(options: &Options, policy: &Policy) -> ExitCode {
         mapped.dyld_mach_header,
         mapped.base,
     );
+    let host_collision = result
+        .as_ref()
+        .err()
+        .is_some_and(|e| matches!(e, RunError::HostAddressCollision))
+        || sandbox.kernel.memory.host_collision();
+    if host_collision {
+        request_relayout();
+        return ExitCode::FAILURE;
+    }
     if (options.trace || result.is_err()) && sandbox.kernel.unimplemented_total() > 0 {
         sandbox.kernel.print_unimplemented_report();
     }
@@ -311,6 +396,10 @@ fn run_image(options: &Options, policy: &Policy) -> ExitCode {
     let entry = macho.entry;
     let mut sandbox = match Sandbox::from_macho(&macho) {
         Ok(sandbox) => sandbox,
+        Err(RunError::HostAddressCollision) => {
+            request_relayout();
+            return ExitCode::FAILURE;
+        }
         Err(e) => {
             eprintln!("macsandbox-run: {e}");
             return ExitCode::FAILURE;
@@ -320,7 +409,17 @@ fn run_image(options: &Options, policy: &Policy) -> ExitCode {
     sandbox.kernel.trace = options.trace;
     sandbox.kernel.set_policy(policy.clone());
 
-    match sandbox.run(entry) {
+    let result = sandbox.run(entry);
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|e| matches!(e, RunError::HostAddressCollision))
+        || sandbox.kernel.memory.host_collision()
+    {
+        request_relayout();
+        return ExitCode::FAILURE;
+    }
+    match result {
         Ok(code) => {
             if options.trace {
                 eprintln!("[run] guest exited with status {code}");
@@ -339,6 +438,7 @@ fn run_image(options: &Options, policy: &Policy) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
     let options = match parse_args() {
         Ok(options) => options,
         Err(message) => {
@@ -358,9 +458,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if options.userland.is_some() || options.cache_dir.is_some() {
+    let result = if options.userland.is_some() || options.cache_dir.is_some() {
         run_userland(&options, &policy)
     } else {
         run_image(&options, &policy)
+    };
+    if RELAYOUT_REQUESTED.load(Ordering::SeqCst) {
+        return relaunch_for_layout(&args);
     }
+    result
 }

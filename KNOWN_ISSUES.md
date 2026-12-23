@@ -5,18 +5,27 @@ work yet and what to expect when trying real macOS software.
 
 ## Security and memory isolation
 
-- **Not safe for untrusted software yet.** Guest memory is identity-mapped and
-  the guest-only page table with full R/W/X permission checks on every JIT
-  load/store/exclusive/fetch, kernel copy, LSE/PAC fallback and guest
-  mmap/mprotect/munmap is still under audit. Until that lands, untrusted guest
-  code may read/write host memory or crash the emulator (`read_bytes_mut` and
-  similar paths do not yet enforce page protection).
-- Unaligned LSE atomics currently fault; Apple Silicon (FEAT_LSE2) allows
-  unaligned atomics within a 16-byte block.
+- Guest memory is enforced by a sandbox-owned **4 KiB page table with
+  read/write/execute permissions**. Every JIT load/store/exclusive
+  access/instruction fetch, kernel copyin/copyout, shared-cache mapping and
+  LSE/PAC fallback access validates against it and faults outside guest-owned
+  pages. Guest `mmap`/`mprotect`/`munmap`/Mach VM operations only modify
+  guest allocations and never host memory outside them.
+- Regression tests first reproduced host-memory escapes (JIT read/write/exec
+  of a host variable, syscall copyout to read-only pages crashing the host,
+  MAP_FIXED/mprotect/munmap touching host addresses) and now verify they
+  fault. X/W permission changes on guest pages and shared-cache mappings are
+  honored. This is still a young research prototype without an independent
+  third-party security audit — review the code before trusting it with
+  hostile binaries.
+- Unaligned FEAT_LSE2 1/2/4/8-byte atomics within one 16-byte block are
+  supported (via 16-byte atomic RMW); crossing a 16-byte block boundary or
+  unaligned `CASP`/exclusive accesses fault. Unaligned `LDAPR` within a block
+  works on read-only pages.
 - Sandbox policy (capability toggles and shared folders) restricts the guest
   filesystem/network surface at the kernel layer, but it is not a substitute
-  for host OS isolation until the memory audit and future supervisor sandbox
-  (Job Objects / restricted tokens; Linux namespaces later) are in place.
+  for host OS isolation; a future supervisor sandbox (Job Objects / restricted
+  tokens; Linux namespaces later) will add host-level confinement.
 
 ## Platform and host
 
@@ -25,6 +34,13 @@ work yet and what to expect when trying real macOS software.
 - Guest memory is mapped one-to-one with host memory (guest address == host
   address). There is no host fault handling or ASLR/slide yet; the dyld shared
   cache is pre-mapped unslid at a fixed address.
+- Because guest mappings are identity-mapped, Windows' randomized host thread
+  stacks/heap can occasionally land on an address the guest needs (main image
+  at 4 GiB, the shared cache at 6 GiB, or libmalloc's pointer-range arena at
+  `0x7180000000`). `GuestMemory` reports that as a host address-space collision
+  and the CLI transparently restarts itself in a fresh host layout (up to 32
+  attempts); a run may therefore take one extra startup when the host ASLR
+  layout collides.
 - Every JIT instance allocates a 128 MiB code cache and its own
   single-processor exclusive monitor. Multi-threaded guest execution still
   needs shared monitors with per-thread processor IDs and coordinated code
@@ -161,8 +177,9 @@ Longer-term gaps seen during development:
   decoder does not cover them (LSE atomics, PAC/BTI/LDRAA, LDAPR/LDAPUR/STLUR,
   SETF8/16, SB, DC CVADP, CNTVCT_EL0). Unsupported instructions stop the guest
   with an "unsupported guest instruction" error.
-- LSE atomics require naturally aligned addresses today; misaligned requests
-  fault (FEAT_LSE2 unaligned support is pending).
+- LSE atomics support FEAT_LSE2 unaligned 1/2/4/8-byte accesses within one
+  16-byte block; accesses crossing a 16-byte block boundary and unaligned
+  `CASP`/exclusive accesses fault.
 
 ## Reporting issues
 

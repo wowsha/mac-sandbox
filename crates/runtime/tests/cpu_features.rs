@@ -140,8 +140,16 @@ fn dynarmic_executes_declared_jit_features_and_falls_back_for_emulated_ones() {
     let mut memory = GuestMemory::new();
     let base = 0x3_1100_0000u64;
     memory.map_fixed(base, 0x4000, &[], true).expect("map");
+    // Code fetch and probe data accesses all live in this mapping.
+    memory.protect(base, 0x4000, 1 | 2 | 4).expect("map RWX");
     let code_addr = base + 0x1000;
     let mut executor = Executor::new().expect("create JIT");
+    unsafe {
+        executor.set_memory_validator(
+            &memory as *const GuestMemory as *mut std::ffi::c_void,
+            Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator),
+        );
+    }
 
     let mut failures = Vec::new();
     for &(name, word) in JIT_SUPPORTED {

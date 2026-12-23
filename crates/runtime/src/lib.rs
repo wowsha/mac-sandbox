@@ -42,7 +42,13 @@ impl Sandbox {
     /// [`Sandbox::commpage_mapping`].
     pub fn from_macho(macho: &MachO) -> Result<Self, RunError> {
         let mut kernel = Kernel::new();
-        kernel.map_image(macho)?;
+        if let Err(e) = kernel.map_image(macho) {
+            return Err(if kernel.memory.host_collision() {
+                RunError::HostAddressCollision
+            } else {
+                RunError::Kernel(e)
+            });
+        }
         let mut executor = Executor::new()?;
         // Re-base the JIT's 24 MHz counter on the kernel's elapsed raw ticks so
         // CNTPCT_EL0/CNTVCT_EL0 + TIME_BASE_OFFSET track mach_absolute_time.
@@ -84,6 +90,18 @@ impl Sandbox {
         self.commpage
     }
 
+    /// True if a fixed guest mapping failed because the host already had
+    /// memory at that address range (for example a Windows host thread stack
+    /// placed there by ASLR). The CLI retries the whole run in a fresh host
+    /// address-space layout; a guest mapping request that merely probed an
+    /// unavailable address keeps its normal guest-visible error instead.
+    fn map_collision<T>(&self, result: Result<T, RunError>) -> Result<T, RunError> {
+        match result {
+            Err(_) if self.kernel.memory.host_collision() => Err(RunError::HostAddressCollision),
+            other => other,
+        }
+    }
+
     /// Runs from `entry` until the guest exits.
     ///
     /// This is the M1 entry point: all general registers and SP start at zero.
@@ -92,7 +110,8 @@ impl Sandbox {
             pc: entry,
             ..Default::default()
         };
-        self.run_state(state)
+        let result = self.run_state(state);
+        self.map_collision(result)
     }
 
     /// Maps the main stack described by `spec` and lays out the initial
@@ -180,14 +199,18 @@ impl Sandbox {
     /// `mach_header*`), `x29 = x30 = 0`, `PC = entry`. All other registers
     /// start at zero.
     pub fn start(&mut self, entry: u64, spec: &LaunchSpec) -> Result<i32, RunError> {
-        let info = self.prepare_start(spec)?;
+        let info = match self.prepare_start(spec) {
+            Ok(info) => info,
+            Err(e) => return self.map_collision(Err(RunError::Startup(e))),
+        };
         let mut state = GuestState {
             pc: entry,
             sp: info.sp,
             ..Default::default()
         };
         state.x[0] = info.sp;
-        self.run_state(state)
+        let result = self.run_state(state);
+        self.map_collision(result)
     }
 
     /// Starts the cached dyld entry stub with the startup registers a real
@@ -203,7 +226,10 @@ impl Sandbox {
         prev_dyld_mh: u64,
         shared_cache_base: u64,
     ) -> Result<i32, RunError> {
-        let info = self.prepare_start(spec)?;
+        let info = match self.prepare_start(spec) {
+            Ok(info) => info,
+            Err(e) => return self.map_collision(Err(RunError::Startup(e))),
+        };
         let mut state = GuestState {
             pc: entry,
             sp: info.sp,
@@ -213,7 +239,8 @@ impl Sandbox {
         state.x[1] = prev_dyld_mh;
         state.x[2] = shared_cache_base;
         state.x[3] = 0;
-        self.run_state(state)
+        let result = self.run_state(state);
+        self.map_collision(result)
     }
 
     fn run_state(&mut self, mut state: GuestState) -> Result<i32, RunError> {
@@ -245,6 +272,9 @@ impl Sandbox {
             match halt {
                 Halt::Svc { .. } => {
                     let outcome = self.kernel.handle_syscall(&mut state);
+                    if self.kernel.memory.host_collision() {
+                        return Err(RunError::HostAddressCollision);
+                    }
                     // Probe/cthread traps can update the thread's TSD base; the
                     // JIT owns TPIDRRO_EL0, so reflect the change there.
                     let tsd_base = self.kernel.thread.cthread_self;
@@ -418,9 +448,21 @@ pub enum RunError {
     Kernel(KernelError),
     Exec(ExecError),
     Startup(StartupError),
-    GuestException { pc: u64, kind: i32 },
-    GuestMemoryFault { pc: u64, addr: u64 },
-    UnsupportedInstruction { pc: u64 },
+    /// A fixed guest mapping could not be created because the host already
+    /// has memory mapped at that address. Retrying in a fresh process gives
+    /// the host a new ASLR layout.
+    HostAddressCollision,
+    GuestException {
+        pc: u64,
+        kind: i32,
+    },
+    GuestMemoryFault {
+        pc: u64,
+        addr: u64,
+    },
+    UnsupportedInstruction {
+        pc: u64,
+    },
     Executor(String),
 }
 
@@ -431,6 +473,10 @@ impl fmt::Display for RunError {
             RunError::Kernel(e) => write!(f, "kernel setup failed: {e}"),
             RunError::Exec(e) => write!(f, "{e}"),
             RunError::Startup(e) => write!(f, "failed to prepare guest startup: {e}"),
+            RunError::HostAddressCollision => write!(
+                f,
+                "host address space collides with a required guest mapping"
+            ),
             RunError::GuestException { pc, kind } => {
                 write!(f, "guest raised JIT exception kind {kind} at {pc:#x}")
             }

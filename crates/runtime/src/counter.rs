@@ -41,7 +41,7 @@ pub(crate) fn emulate_cntvct_read(state: &mut GuestState, word: u32, ticks: u64)
 mod tests {
     use super::*;
     use macsandbox_arch::{Executor, Halt};
-    use macsandbox_kernel::GuestMemory;
+    use macsandbox_kernel::{GuestMemory, PAGE_EXEC, PAGE_READ};
 
     const SVC_80: u32 = 0xD400_1001; // svc #0x80
 
@@ -124,8 +124,17 @@ mod tests {
         bytes.extend_from_slice(&0xD53B_E040u32.to_le_bytes());
         bytes.extend_from_slice(&SVC_80.to_le_bytes());
         assert!(memory.write_bytes(code, &bytes));
+        memory
+            .protect(code, 0x1000, u32::from(PAGE_READ | PAGE_EXEC))
+            .expect("code page RX");
 
         let mut executor = Executor::new().expect("create JIT");
+        unsafe {
+            executor.set_memory_validator(
+                &memory as *const GuestMemory as *mut std::ffi::c_void,
+                Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator),
+            );
+        }
         let mut state = GuestState {
             pc: code,
             ..Default::default()

@@ -315,7 +315,7 @@ fn sysctl_identity_profile_and_feature_advertisement() {
     // JIT/fallback-advertised features: see sysctl.rs for the audit.
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_LSE"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_PAuth"), 1);
-    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_LSE2"), 0);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_LSE2"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_AES"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_CRC32"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_FP16"), 0);
@@ -2693,7 +2693,7 @@ fn sysctl_arm_optional_feature_table_matches_supported_and_deprecated_names() {
     // fully backed by Dynarmic and/or the runtime fallback.
     let expected_arm: &[(&str, i32)] = &[
         ("FEAT_LSE", 1),
-        ("FEAT_LSE2", 0),
+        ("FEAT_LSE2", 1),
         ("FEAT_SB", 1),
         ("FEAT_PAuth", 1),
         ("FEAT_PAuth2", 0),

@@ -249,8 +249,8 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
 fn lrcpc_load(memory: &mut GuestMemory, addr: u64, size: u32) -> Result<u64, EmulateOutcome> {
     let bytes = 1usize << size;
     if addr & (bytes as u64 - 1) == 0 {
-        let ptr = checked_ptr(memory, addr, bytes)?;
-        Ok(unsafe { lse_atomics::ldapr(ptr as *const u8, size) })
+        let ptr = checked_ptr_ro(memory, addr, bytes)?;
+        Ok(unsafe { lse_atomics::ldapr(ptr, size) })
     } else {
         let slice = memory
             .read_bytes(addr, bytes)
@@ -274,7 +274,11 @@ fn lrcpc_store(
     let bytes = 1usize << size;
     let value = value & mask_for(size);
     if addr & (bytes as u64 - 1) == 0 {
-        let ptr = checked_ptr(memory, addr, bytes)?;
+        check_lse_range(memory, addr, bytes, PAGE_WRITE)?;
+        let slice = memory
+            .read_bytes_mut(addr, bytes)
+            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+        let ptr = slice.as_mut_ptr();
         unsafe { lse_atomics::stlr(ptr, size, value) };
         Ok(())
     } else {

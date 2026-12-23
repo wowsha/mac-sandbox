@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use macsandbox_arch::{Executor, GuestState, Halt};
-use macsandbox_kernel::{GuestMemory, Kernel};
+use macsandbox_kernel::{GuestMemory, Kernel, PAGE_EXEC, PAGE_READ};
 
 const CODE_BASE: u64 = 0x1_0000_0000;
 const SVC_80: u32 = 0xD400_1001; // svc #0x80
@@ -33,6 +33,9 @@ impl Harness {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
         assert!(memory.write_bytes(base, &bytes));
+        memory
+            .protect(base, 0x1000, u32::from(PAGE_READ | PAGE_EXEC))
+            .expect("code page RX");
         let executor = Executor::new().expect("create JIT");
         Self { memory, executor }
     }
@@ -42,6 +45,12 @@ impl Harness {
             pc: base,
             ..Default::default()
         };
+        unsafe {
+            self.executor.set_memory_validator(
+                &self.memory as *const GuestMemory as *mut std::ffi::c_void,
+                Some(macsandbox_kernel::validate_guest_memory as macsandbox_arch::MemoryValidator),
+            );
+        }
         let halt = self.executor.run(&mut state);
         assert!(
             matches!(halt, Halt::Svc { imm: 0x80 }),

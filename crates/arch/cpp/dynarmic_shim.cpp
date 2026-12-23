@@ -162,6 +162,11 @@ public:
     bool fault_pending = false;
     std::uint64_t last_fault_addr = 0;
     std::uint64_t last_fault_pc = 0;
+    // Instruction fetch address denied during the most recent translation.
+    // A denied fetch that only aborts Dynarmic's interpret-block merge probe
+    // is not a fault; one that reaches the executed block is reported as
+    // Exception::NoExecuteFault with this address.
+    std::uint64_t last_fetch_fault_addr = 0;
 
     // Guest memory permission gate. Default deny until the sandbox installs
     // a validator backed by its page table.
@@ -187,9 +192,18 @@ public:
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr vaddr) override {
         if (!CheckMemory(vaddr, 4, DYN_MEM_ACCESS_EXEC)) {
-            RecordFault(vaddr);
+            // Do not report a fault here: Dynarmic's
+            // A64MergeInterpretBlocksPass probes the instruction after an
+            // Interpret terminal, including bytes past the end of a mapped
+            // region when that terminal is followed by zero-filled padding.
+            // A probe failure must only stop the merge lookahead. If the
+            // instruction being fetched is actually executed, the translator
+            // emits an Exception::NoExecuteFault which ExceptionRaised turns
+            // into a guest memory fault.
+            last_fetch_fault_addr = vaddr;
             return std::nullopt;
         }
+        last_fetch_fault_addr = 0;
         std::uint32_t value = 0;
         std::memcpy(&value, host_cptr(vaddr), sizeof(value));
         return value;
@@ -343,6 +357,7 @@ public:
     // --- execution events -------------------------------------------------
 
     void InterpreterFallback(VAddr pc, size_t /*num_instructions*/) override {
+        last_fetch_fault_addr = 0;
         fallback_pending = true;
         last_fallback_pc = pc;
         if (jit) {
@@ -360,10 +375,11 @@ public:
 
     void ExceptionRaised(VAddr pc, Dynarmic::A64::Exception exception) override {
         if (exception == Dynarmic::A64::Exception::NoExecuteFault) {
-            // Either the validator denied instruction fetch during translation
-            // (fault_pending is already set) or a cached block for a page that
-            // is no longer executable ran. Report both as a guest memory fault.
-            RecordFault(pc);
+            // The translator could not fetch the instruction it wanted to
+            // execute; report the denied fetch address recorded by
+            // MemoryReadCode (or the exception PC for a cached block).
+            RecordFault(last_fetch_fault_addr != 0 ? last_fetch_fault_addr : pc);
+            last_fetch_fault_addr = 0;
             return;
         }
         last_exc_pc = pc;
@@ -548,6 +564,7 @@ std::uint32_t dyn_shim_run(DynShim *shim) {
         shim->callbacks.exc_pending = false;
         shim->callbacks.fallback_pending = false;
         shim->callbacks.fault_pending = false;
+        shim->callbacks.last_fetch_fault_addr = 0;
 
         const auto reason = shim->jit->Run();
         shim->jit->ClearHalt(HaltReason::UserDefined1);

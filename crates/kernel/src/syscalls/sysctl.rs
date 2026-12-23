@@ -25,14 +25,15 @@
 //!   `FEAT_SM4`, `FEAT_DotProd`, `FEAT_FCMA` (single/double precision),
 //!   `FEAT_FlagM` (`CFINV`/`RMIF`), `FEAT_FlagM2` (`XAFlag`/`AXFlag`) and
 //!   `FEAT_DPB` (`DC CVAP`, a cache-maintenance no-op here).
-//! * Runtime fallback: `FEAT_LSE` (host atomics), `FEAT_PAuth` (register,
+//! * Runtime fallback: `FEAT_LSE` (host atomics), `FEAT_LSE2` (unaligned
+//!   1/2/4/8-byte atomics within a 16-byte block), `FEAT_PAuth` (register,
 //!   load/store and branch forms; hint-space forms are NOPs in Dynarmic's
 //!   generic `HINT` decoder), `FEAT_LRCPC` (`LDAPR*`), `FEAT_LRCPC2`
 //!   (`LDAPUR*`/`STLUR*`), `FEAT_FlagM` (`SETF8`/`SETF16`), `FEAT_SB`,
 //!   `FEAT_DPB2` (`DC CVADP`) and `FEAT_PACIMP` (`PACGA`).
 //! * Not advertised: `FEAT_FP16` is only partial (scalar/vector half
 //!   arithmetic is missing; half forms of FCMA are therefore gated by
-//!   `FEAT_FP16=0`), and `FEAT_LSE2`, `FEAT_RDM`, `FEAT_FHM`, `FEAT_JSCVT`,
+//!   `FEAT_FP16=0`), and `FEAT_RDM`, `FEAT_FHM`, `FEAT_JSCVT`,
 //!   `FEAT_FRINTTS`, `FEAT_PAuth2`, `FEAT_FPAC`, `FEAT_FPACCOMBINE`,
 //!   `FEAT_SPECRES`, `FEAT_AFP`, `FEAT_DIT`, `FP_SyncExceptions`, `FEAT_ECV`,
 //!   `FEAT_RPRES`, `FEAT_WFxT`, `FEAT_BF16`, `FEAT_I8MM`, `FEAT_CSV2`,
@@ -172,7 +173,7 @@ const APFS_PREBOOT_UUID_STR: &str = "00000000-0000-4000-8000-000000000001";
 /// appended at the end.
 pub(crate) const ARM_FEATURES: &[(&str, i32)] = &[
     ("FEAT_LSE", 1),          // runtime pac.rs LSE + lse_atomics host atomics
-    ("FEAT_LSE2", 0),         // unaligned atomics/ordered ops are not emulated
+    ("FEAT_LSE2", 1),         // unaligned 1/2/4/8-byte atomics within a 16-byte block
     ("FEAT_SB", 1),           // runtime pac.rs no-op
     ("FEAT_PAuth", 1),        // runtime pac.rs register/load-store/branch PAC
     ("FEAT_PAuth2", 0),       // enhanced PAC not modeled

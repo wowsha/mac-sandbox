@@ -14,11 +14,16 @@ download the IPSW from Apple with your consent).
 > is not yet a usable macOS desktop. See [Known issues](#known-issues) and
 > [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the current gaps.
 >
-> **Security warning:** guest memory isolation is not yet complete/audited —
-> the JIT and some kernel paths do not yet enforce a full guest-only page
-> table with R/W/X permissions. Do **not** run untrusted macOS binaries with
-> it yet; treat it as a research prototype until the memory-isolation audit
-> lands.
+> **Security model:** guest memory is enforced by a sandbox-owned 4 KiB page
+> table with read/write/execute permissions. JIT loads, stores, exclusive
+> accesses and instruction fetches, kernel copyin/copyout, shared-cache
+> mappings and LSE/PAC fallback accesses all validate against it and fault
+> outside guest-owned pages; guest `mmap`/`mprotect`/`munmap`/Mach VM
+> operations never modify host memory outside guest allocations. Unaligned
+> FEAT_LSE2 atomics within a 16-byte block are supported (cross-block and
+> unaligned CASP/exclusive accesses fault). Escape/protection regression tests
+> cover host read/write/execute attempts. This is still a young research
+> prototype — review the code before trusting it with hostile binaries.
 
 ## What works today
 
@@ -239,10 +244,11 @@ limitations. Highlights:
   volume yet. Many advanced fcntl/xattr/statfs calls are validated stubs.
 - Guest memory isolation is still being hardened/audited (see security warning
   above): full page-table R/W/X enforcement is not yet complete.
-- CPU feature reporting now matches what the JIT/runtime fallback executes
-  (LSE, PAuth, AES/SHA/CRC32/DotProd/FlagM/LRCPC2/... report 1; unimplemented
-  extensions report 0), and the guest clock uses Apple Silicon's 24 MHz
-  counter (`timebase` 125/3, `CNTFRQ_EL0`/`CNTPCT_EL0`/`CNTVCT_EL0`).
+- CPU feature reporting matches what the JIT/runtime fallback executes
+  (LSE/LSE2, PAuth, AES/SHA/CRC32/DotProd/FlagM/LRCPC2/... report 1;
+  unimplemented extensions report 0), and the guest clock uses Apple
+  Silicon's 24 MHz counter (`timebase` 125/3, `CNTFRQ_EL0`/`CNTPCT_EL0`/
+  `CNTVCT_EL0`).
 
 ## Troubleshooting
 
