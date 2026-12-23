@@ -46,9 +46,13 @@ impl MachBridge for MockIokitBridge {
             header_id: message.header_id,
             bytes: message.bytes,
             descriptors: message.descriptors,
+            ool_memory: message.ool_memory,
+            ool_ports: message.ool_ports,
             source_pid: message.source_pid,
             source_uid: message.source_uid,
             source_euid: message.source_euid,
+            source_audit_token: message.source_audit_token,
+            source_security_token: message.source_security_token,
         };
         let mut shared = self.shared.lock().unwrap();
         shared
