@@ -87,6 +87,8 @@ mod tests_waits;
 #[cfg(test)]
 mod tests_launchd_stubs;
 #[cfg(test)]
+mod tests_launchdnext;
+#[cfg(test)]
 mod tests_datafs;
 #[cfg(test)]
 mod tests_pid1;
@@ -314,6 +316,10 @@ pub struct Kernel {
     /// Special task ports installed by `task_set_special_port` / returned by
     /// `task_get_special_port`.
     special_ports: BTreeMap<u32, u32>,
+    /// Three task port rights stashed by `mach_ports_register` (3403) and
+    /// returned by `mach_ports_lookup` (3404), e.g. xpcproxy's inherited
+    /// bootstrap/host port set.
+    registered_ports: [u32; 3],
     /// Address of the task's deferred-reclamation ring buffer, if allocated.
     deferred_reclamation_buffer: Option<u64>,
     /// Kernel-to-runtime thread lifecycle notifications (create/exit).
@@ -396,6 +402,7 @@ impl Kernel {
             shared_region_base: None,
             shared_region_size: None,
             special_ports: BTreeMap::new(),
+            registered_ports: [0; 3],
             deferred_reclamation_buffer: None,
             pending_thread_events: Vec::new(),
             clock: ClockState::new(),

@@ -5,6 +5,8 @@
 //! the installer or other volumes on a real macOS system but are absent from a
 //! minimal extracted system tree:
 //!
+//! * `/System/Library/CoreServices/SystemVersion.plist` - primary version
+//!   plist (`ProductVersion = 27.3`, `ProductBuildVersion = 26C62`).
 //! * `/System/Library/CoreServices/SystemVersionCompat.plist` - compatibility
 //!   version plist (`ProductVersion = 10.16`, `ProductName = Mac OS X`).
 //! * `/System/Library/xpc/WorkloadProperties.plist` - valid empty workload
@@ -25,6 +27,28 @@ pub(crate) struct VirtualFile {
     /// Read-only file contents.
     pub data: &'static [u8],
 }
+
+const SYSTEM_VERSION_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ProductBuildVersion</key>
+	<string>26C62</string>
+	<key>ProductCopyright</key>
+	<string>1983-2026 Apple Inc.</string>
+	<key>ProductName</key>
+	<string>macOS</string>
+	<key>ProductUserVisibleVersion</key>
+	<string>27.3</string>
+	<key>ProductVersion</key>
+	<string>27.3</string>
+	<key>ReleaseType</key>
+	<string>RELEASE</string>
+	<key>iOSSupportVersion</key>
+	<string>27.3</string>
+</dict>
+</plist>
+"#;
 
 const SYSTEM_VERSION_COMPAT_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -68,6 +92,10 @@ const SYSCTL_CONF: &[u8] = b"# Synthetic read-only sysctl configuration for the 
 
 /// Synthetic regular files, sorted by canonical guest path.
 pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
+    VirtualFile {
+        path: "/System/Library/CoreServices/SystemVersion.plist",
+        data: SYSTEM_VERSION_PLIST,
+    },
     VirtualFile {
         path: "/System/Library/CoreServices/SystemVersionCompat.plist",
         data: SYSTEM_VERSION_COMPAT_PLIST,
