@@ -3780,7 +3780,8 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let lenp = map_scratch(&mut kernel, 0x4000);
 
     // __mac_syscall: Sandbox check-style calls are permissive (0);
-    // Quarantine calls 80..=83 are permissive; AMFI and unknown policies
+    // Quarantine calls 80..=83 are permissive; known AMFI operations are
+    // implemented in policy.rs; unknown AMFI calls and other policies
     // report ENOPOLICY.
     let sandbox = put_cstr(&mut kernel, b"Sandbox");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[sandbox, 2, buf]);
@@ -3791,7 +3792,7 @@ fn policy_sysctl_shm_crossarch_and_readonly_mutations() {
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[quarantine, 80, buf]);
     assert_ok(&state, 0);
     let amfi = put_cstr(&mut kernel, b"AMFI");
-    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, buf]);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 92, buf]);
     assert_err(&state, ENOPOLICY);
     let unknown = put_cstr(&mut kernel, b"Quarantine");
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[unknown, 80, buf]);

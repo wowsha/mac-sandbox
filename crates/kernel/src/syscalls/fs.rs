@@ -1142,7 +1142,8 @@ impl Kernel {
 
     /// `__mac_syscall(381)`: `(char *policy, int call, user_addr_t arg)`.
     /// Delegates to the policy dispatcher in [`super::policy`] (Sandbox
-    /// permissive, Quarantine calls 80..=83 permissive, AMFI ENOPOLICY).
+    /// permissive, Quarantine calls 80..=83 permissive, AMFI known calls
+    /// handled per policy).
     pub(crate) fn sys_mac_syscall(&mut self, state: &mut GuestState) {
         self.policy_mac_syscall(state);
     }

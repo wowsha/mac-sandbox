@@ -986,7 +986,7 @@ fn mac_syscall_policy_verdicts_and_label_calls() {
     }
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[quarantine, 84, buf]);
     assert_err(&state, ENOPOLICY);
-    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, buf]);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 92, buf]);
     assert_err(&state, ENOPOLICY);
     let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[unknown, 1, buf]);
     assert_err(&state, ENOPOLICY);
@@ -1060,6 +1060,194 @@ fn mac_syscall_policy_verdicts_and_label_calls() {
     assert_ok(&state, 0);
     let (_, state) = call_bsd(&mut kernel, 426, &[0, 0, 0, 0, 0]);
     assert_ok(&state, 0);
+}
+
+#[test]
+fn amfi_mac_syscall_ops_and_argument_validation() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1234, 1, "/bin/ls");
+    let amfi = put_cstr(&mut kernel, b"AMFI");
+    let arg = map_scratch(&mut kernel, 0x4000);
+    let out = map_scratch(&mut kernel, 0x4000);
+    let data = map_scratch(&mut kernel, 0x4000);
+
+    // Call 90: _amfi_check_dyld_policy_self({options, out_ptr}). Reports 0
+    // policy on success; rejects null/unmapped arguments and output slots.
+    write_u64_guest(&mut kernel, arg, 0x1234);
+    write_u64_guest(&mut kernel, arg + 8, out);
+    write_u64_guest(&mut kernel, out, 0xdead);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, 0]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, u64::MAX]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg + 8, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, arg]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg + 8, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 90, arg]);
+    assert_err(&state, EFAULT);
+
+    // Call 91: _amfi_check_dyld_policy_for_pid({options, out_ptr, pid}).
+    write_guest(&mut kernel, arg, &[0u8; 24]);
+    write_u64_guest(&mut kernel, arg, 0x55);
+    write_u64_guest(&mut kernel, arg + 8, out);
+    write_u32_guest(&mut kernel, arg + 16, 999);
+    write_u64_guest(&mut kernel, out, 0xdead);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 91, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 91, 0]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg + 8, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 91, arg]);
+    assert_err(&state, EFAULT);
+
+    // Call 95: cdhash trust-cache query. Empty trust cache reports not found
+    // (0) and validates length 20..=64 and the cdhash buffer.
+    write_guest(&mut kernel, data, &[0x42; 64]);
+    write_u64_guest(&mut kernel, arg, data);
+    write_u32_guest(&mut kernel, arg + 8, 20);
+    write_u32_guest(&mut kernel, arg + 12, 0);
+    write_u64_guest(&mut kernel, arg + 16, 0xdead);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, arg + 16), 0);
+    write_u32_guest(&mut kernel, arg + 8, 64);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_ok(&state, 0);
+    for bad_len in [0u32, 19, 65] {
+        write_u32_guest(&mut kernel, arg + 8, bad_len);
+        let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+        assert_err(&state, EINVAL);
+    }
+    write_u32_guest(&mut kernel, arg + 8, 20);
+    write_u64_guest(&mut kernel, arg, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, 0]);
+    assert_err(&state, EFAULT);
+
+    // Call 96: bootarg state out-pointer writes zero.
+    write_u64_guest(&mut kernel, out, 0xdead);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 96, out]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u64_guest(&kernel, out), 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 96, 0]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 96, u64::MAX]);
+    assert_err(&state, EFAULT);
+
+    // Calls 97/98: local signing key getters zero the requested fixed-size
+    // buffer (the wrapper treats an all-zero buffer as ENOENT/no key).
+    write_guest(&mut kernel, data, &[0x5a; 0x91]);
+    write_u64_guest(&mut kernel, arg, data);
+    write_u64_guest(&mut kernel, arg + 8, 0x91);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 97, arg]);
+    assert_ok(&state, 0);
+    assert!(
+        read_bytes_guest(&kernel, data, 0x91)
+            .iter()
+            .all(|&b| b == 0)
+    );
+    write_u64_guest(&mut kernel, arg + 8, 0x90);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 97, arg]);
+    assert_err(&state, EINVAL);
+    write_u64_guest(&mut kernel, arg + 8, 0x91);
+    write_u64_guest(&mut kernel, arg, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 97, arg]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 97, arg]);
+    assert_err(&state, EFAULT);
+
+    write_guest(&mut kernel, data, &[0x5a; 0x61]);
+    write_u64_guest(&mut kernel, arg, data);
+    write_u64_guest(&mut kernel, arg + 8, 0x61);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 98, arg]);
+    assert_ok(&state, 0);
+    assert!(
+        read_bytes_guest(&kernel, data, 0x61)
+            .iter()
+            .all(|&b| b == 0)
+    );
+    write_u64_guest(&mut kernel, arg + 8, 0x61 + 1);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 98, arg]);
+    assert_err(&state, EINVAL);
+
+    // Call 99: set local signing public key validates {key, 0x61}.
+    write_guest(&mut kernel, data, &[0x33; 0x61]);
+    write_u64_guest(&mut kernel, arg, data);
+    write_u64_guest(&mut kernel, arg + 8, 0x61);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 99, arg]);
+    assert_ok(&state, 0);
+    write_u64_guest(&mut kernel, arg + 8, 0x60);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 99, arg]);
+    assert_err(&state, EINVAL);
+    write_u64_guest(&mut kernel, arg + 8, 0x61);
+    write_u64_guest(&mut kernel, arg, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 99, arg]);
+    assert_err(&state, EFAULT);
+
+    // Call 100: authorize local signing with length validates {blob, 20..=64}.
+    write_guest(&mut kernel, data, &[0x44; 64]);
+    write_u64_guest(&mut kernel, arg, data);
+    write_u32_guest(&mut kernel, arg + 8, 20);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 100, arg]);
+    assert_ok(&state, 0);
+    for bad_len in [0u32, 19, 65] {
+        write_u32_guest(&mut kernel, arg + 8, bad_len);
+        let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 100, arg]);
+        assert_err(&state, EINVAL);
+    }
+    write_u32_guest(&mut kernel, arg + 8, 20);
+    write_u64_guest(&mut kernel, arg, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 100, arg]);
+    assert_err(&state, EFAULT);
+
+    // Calls 101/105: trust-cache load/unload validate the argument block.
+    write_guest(&mut kernel, arg, &[0u8; 0x38]);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 101, arg]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 101, 0]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg, 0x4141);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 105, arg]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 105, 0]);
+    assert_err(&state, EFAULT);
+
+    // Call 102: launch-constraint match reports no match (ENOENT) through the
+    // status pointer at arg+0x30 and returns syscall success.
+    write_guest(&mut kernel, arg, &[0u8; 0x38]);
+    write_u64_guest(&mut kernel, arg + 0x30, out);
+    write_u32_guest(&mut kernel, out, 5);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 102, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(read_u32_guest(&kernel, out), ENOENT as u32);
+    write_u64_guest(&mut kernel, arg + 0x30, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 102, arg]);
+    assert_err(&state, EFAULT);
+    write_u64_guest(&mut kernel, arg + 0x30, u64::MAX);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 102, arg]);
+    assert_err(&state, EFAULT);
+    let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 102, 0]);
+    assert_err(&state, EFAULT);
+
+    // Calls 103/104: restricted execution mode is reported unsupported, not
+    // ENOPOLICY (the status wrapper maps any error to false/disabled).
+    for call in [103, 104] {
+        let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, call, 0]);
+        assert_err(&state, ENOTSUP);
+    }
+
+    // Other AMFI call numbers are genuinely unknown and still yield ENOPOLICY.
+    for call in [92, 93, 94, 106, 1000] {
+        let (_, state) = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, call, arg]);
+        assert_err(&state, ENOPOLICY);
+    }
 }
 
 // ---------------------------------------------------------------------------

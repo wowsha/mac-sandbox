@@ -16,8 +16,14 @@
 //!   rule that call 2 succeeds is matched.
 //! * `__mac_syscall("Quarantine", 80..=83, ...)` returns 0 (quarantine xattr
 //!   storage lives in the VFS).
-//! * `__mac_syscall("AMFI", ...)` returns `ENOPOLICY`; unknown policy names
-//!   also return `ENOPOLICY`.
+//! * `__mac_syscall("AMFI", call, arg)` implements the operation surface
+//!   observed in libsystem_trace/libxpc/AppleMobileFileIntegrity wrappers:
+//!   calls 90/91 (dyld policy checks), 95 (cdhash trust-cache lookup), 96
+//!   (bootarg state), 97/98 (local signing keys), 99/100 (local signing
+//!   authorization), 101/105 (trust-cache load/unload) and 102 (launch
+//!   constraint match) succeed with safe permissive outputs; calls 103/104
+//!   (restricted execution mode) report `ENOTSUP` (disabled). Unknown AMFI
+//!   calls and unknown policy names return `ENOPOLICY`.
 //! * `task_for_pid`/`task_name_for_pid`/`task_inspect_for_pid`/`task_read_for_pid`
 //!   allow only the same-uid target when `IdentityState::debug_entitled` is
 //!   set and the TFP policy is not DENY; otherwise the Mach traps return
@@ -82,11 +88,180 @@ impl Kernel {
                 }
             }
             "AMFI" => {
-                // AMFI user-client queries are not modelled; the verify branch
-                // chose ENOPOLICY for this policy.
-                return_error(state, ENOPOLICY);
+                // AMFI is a registered policy (not "no policy"): dispatch its
+                // known operations instead of returning ENOPOLICY. Only
+                // genuinely unknown AMFI call numbers fall through to
+                // ENOPOLICY below.
+                match self.amfi_mac_syscall(call, arg) {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e),
+                }
             }
             _ => return_error(state, ENOPOLICY),
+        }
+    }
+
+    /// Validates and copies an AMFI syscall argument struct from guest memory.
+    fn amfi_arg(&self, arg: u64, len: usize) -> Result<Vec<u8>, u64> {
+        if arg == 0 {
+            return Err(EFAULT);
+        }
+        self.memory
+            .read_bytes(arg, len)
+            .map(|bytes| bytes.to_vec())
+            .ok_or(EFAULT)
+    }
+
+    /// Writes a u64 result to a guest pointer, rejecting null/unmapped slots.
+    fn amfi_write_u64(&mut self, ptr: u64, value: u64) -> Result<(), u64> {
+        if ptr == 0 || !self.memory.write_u64(ptr, value) {
+            Err(EFAULT)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Validates `{ buffer_ptr: u64, size: u64 }` for the local-signing-key
+    /// calls and zeroes `buffer_ptr` (meaning "no key provisioned").
+    fn amfi_zero_key_buffer(&mut self, arg: u64, expected_size: u64) -> Result<(), u64> {
+        let args = self.amfi_arg(arg, 16)?;
+        let buf = u64::from_le_bytes(args[0..8].try_into().expect("8 bytes"));
+        let size = u64::from_le_bytes(args[8..16].try_into().expect("8 bytes"));
+        if size != expected_size {
+            return Err(EINVAL);
+        }
+        if buf == 0 {
+            return Err(EFAULT);
+        }
+        let zeros = vec![0u8; usize::try_from(expected_size).map_err(|_| EINVAL)?];
+        if !self.memory.write_bytes(buf, &zeros) {
+            return Err(EFAULT);
+        }
+        Ok(())
+    }
+
+    /// `__mac_syscall("AMFI", call, arg)` dispatch.
+    ///
+    /// Call numbers and argument layouts are taken from the wrappers in
+    /// libsystem_trace (`_amfi_check_dyld_policy_self` = `0x185597e4c`) and
+    /// dyld's embedded copy (`0x1804fe864`, which is what the real launch
+    /// trace hits at LR `0x1804fe8a8`), libxpc/AMFI framework
+    /// (`_amfi_interface_*`, `_amfi_launch_constraint_matches_process`,
+    /// `_amfi_restricted_execution_mode_*`).
+    fn amfi_mac_syscall(&mut self, call: i32, arg: u64) -> Result<(), u64> {
+        match call {
+            90 => {
+                // _amfi_check_dyld_policy_self({options: u64, out: u64*}).
+                // libsystem_trace's init checks `ret == 0 && (out bit 8)` and
+                // gates OS_ACTIVITY_* env prefs on it. Report policy 0 (no
+                // extra dyld policy permissions).
+                let args = self.amfi_arg(arg, 16)?;
+                let out_ptr = u64::from_le_bytes(args[8..16].try_into().expect("8 bytes"));
+                self.amfi_write_u64(out_ptr, 0)
+            }
+            91 => {
+                // _amfi_check_dyld_policy_for_pid({options: u64, out: u64*,
+                // pid: u32}). Same zero-policy answer for any queried pid.
+                let args = self.amfi_arg(arg, 24)?;
+                let out_ptr = u64::from_le_bytes(args[8..16].try_into().expect("8 bytes"));
+                self.amfi_write_u64(out_ptr, 0)
+            }
+            95 => {
+                // _amfi_interface_cdhash_in_trustcache({cdhash: *const u8,
+                // len: u32, pad: u32, result: u64}); len is 20..=64 in the
+                // caller. Our trust cache is empty: result 0 (not found).
+                let args = self.amfi_arg(arg, 24)?;
+                let cdhash_ptr = u64::from_le_bytes(args[0..8].try_into().expect("8 bytes"));
+                let len = u32::from_le_bytes(args[8..12].try_into().expect("4 bytes"));
+                if !(20..=64).contains(&len) {
+                    return Err(EINVAL);
+                }
+                if cdhash_ptr == 0 || self.memory.read_bytes(cdhash_ptr, len as usize).is_none() {
+                    return Err(EFAULT);
+                }
+                let result_ptr = arg.checked_add(16).ok_or(EFAULT)?;
+                self.amfi_write_u64(result_ptr, 0)
+            }
+            96 => {
+                // _amfi_interface_query_bootarg_state(out: u64*): report no
+                // AMFI boot-arg overrides (state 0).
+                let _args = self.amfi_arg(arg, 8)?;
+                self.amfi_write_u64(arg, 0)
+            }
+            97 => {
+                // _amfi_interface_get_local_signing_private_key(
+                // {out: *mut u8, size: u64=0x91}). Zeroing the buffer makes
+                // the wrapper's all-zero check return ENOENT ("no key").
+                self.amfi_zero_key_buffer(arg, 0x91)
+            }
+            98 => {
+                // _amfi_interface_get_local_signing_public_key(
+                // {out: *mut u8, size: u64=0x61}).
+                self.amfi_zero_key_buffer(arg, 0x61)
+            }
+            99 => {
+                // _amfi_interface_set_local_signing_public_key(
+                // {key: *const u8, size: u64=0x61}): validate and accept
+                // (no persistent key store).
+                let args = self.amfi_arg(arg, 16)?;
+                let key_ptr = u64::from_le_bytes(args[0..8].try_into().expect("8 bytes"));
+                let size = u64::from_le_bytes(args[8..16].try_into().expect("8 bytes"));
+                if size != 0x61 {
+                    return Err(EINVAL);
+                }
+                if key_ptr == 0 || self.memory.read_bytes(key_ptr, 0x61).is_none() {
+                    return Err(EFAULT);
+                }
+                Ok(())
+            }
+            100 => {
+                // _amfi_interface_authorize_local_signing_with_length(
+                // {blob: *const u8, len: u32}); callers pass len 20..=64.
+                // Accept provisionally signed blobs.
+                let args = self.amfi_arg(arg, 16)?;
+                let blob_ptr = u64::from_le_bytes(args[0..8].try_into().expect("8 bytes"));
+                let len = u32::from_le_bytes(args[8..12].try_into().expect("4 bytes"));
+                if !(20..=64).contains(&len) {
+                    return Err(EINVAL);
+                }
+                if blob_ptr == 0 || self.memory.read_bytes(blob_ptr, len as usize).is_none() {
+                    return Err(EFAULT);
+                }
+                Ok(())
+            }
+            101 => {
+                // _amfi_load_trust_cache(args: 0x38-byte struct): no-op
+                // success; at minimum require the argument block to be mapped.
+                let _args = self.amfi_arg(arg, 0x38)?;
+                Ok(())
+            }
+            102 => {
+                // _amfi_launch_constraint_matches_process(
+                // {constraint[0x20], argv?: u64, flags?: u32, err: u32*}
+                // status pointer at +0x30). The wrapper returns true only
+                // when the syscall succeeds and *status == 0. Synthetic
+                // processes carry no launch constraints, so report ENOENT
+                // (no match) through the status pointer.
+                let args = self.amfi_arg(arg, 0x38)?;
+                let status_ptr = u64::from_le_bytes(args[0x30..0x38].try_into().expect("8 bytes"));
+                if status_ptr == 0 || !self.memory.write_u32(status_ptr, ENOENT as u32) {
+                    return Err(EFAULT);
+                }
+                Ok(())
+            }
+            103 | 104 => {
+                // _amfi_restricted_execution_mode_enable/status: the mode is
+                // not implemented. The status wrapper maps any error to
+                // false ("disabled").
+                Err(ENOTSUP)
+            }
+            105 => {
+                // _amfi_unload_trust_cache({handle: u64}): validate the
+                // argument slot and accept (nothing to unload).
+                let _args = self.amfi_arg(arg, 8)?;
+                Ok(())
+            }
+            _ => Err(ENOPOLICY),
         }
     }
 

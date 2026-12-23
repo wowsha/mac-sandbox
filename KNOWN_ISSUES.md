@@ -67,9 +67,12 @@ work yet and what to expect when trying real macOS software.
 - **Code signing / AMFI / policy:** `csops` flavours (status, hashes, blobs,
   entitlements plist, superblob, identity/team id) are permissive synthetic
   implementations; audit/persona/coalition/memorystatus tables are minimal.
-  `__mac_syscall` currently returns `ENOPOLICY` for AMFI/unknown policies
-  (Sandbox/Quarantine are permissive); caller expectations for AMFI are under
-  review. There is no real AMFI enforcement.
+  `__mac_syscall` implements the known AMFI operations used by
+  dyld/libsystem_trace (90/91 policy flags → 0, 95 trust-cache lookup → not
+  found, 96 bootarg state, 97–105 validation/stubs; invalid pointers →
+  `EFAULT`), while unknown AMFI calls and other policy names return
+  `ENOPOLICY`; Sandbox/Quarantine are permissive. There is no real AMFI
+  enforcement, trust cache or signing-key state.
 - **Sysctls / identity:** most macOS sysctls used by libSystem/Foundation and
   launchd are implemented (including 24 MHz timebase fields, launchd boot
   strings, `kern.initproc_spawned`, `kern.roots_installed`,
