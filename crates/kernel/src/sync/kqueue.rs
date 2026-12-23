@@ -1020,7 +1020,7 @@ impl Kernel {
     }
 
     /// Looks up a kqueue by scheduler-safe key.
-    fn get_kqueue_by_key(&self, key: KqueueKey) -> Option<Rc<RefCell<Kqueue>>> {
+    pub(crate) fn get_kqueue_by_key(&self, key: KqueueKey) -> Option<Rc<RefCell<Kqueue>>> {
         match key {
             KqueueKey::Fd(fd) => self.sync.kqueues.fds.get(&fd).cloned(),
             KqueueKey::Workloop(id) => self.sync.kqueues.workloops.get(&id).cloned(),
@@ -1121,11 +1121,6 @@ impl Kernel {
             Ok(()) => super::super::syscalls::return_value(state, outputs.len() as u64),
             Err(e) => super::super::syscalls::return_error(state, e),
         }
-    }
-
-    /// All kqueues (used by next-wakeup calculation in the wait model).
-    pub(crate) fn all_kqueues_for_waits(&self) -> Vec<Rc<RefCell<Kqueue>>> {
-        self.all_kqueues()
     }
 
     fn write_event_outputs(
@@ -1671,11 +1666,10 @@ impl Kernel {
                     let _ = other;
                     return Err(EALREADY);
                 }
+                let was_requested = kq.workloop.as_ref().unwrap().thread_request;
                 let wl = kq.workloop.as_mut().unwrap();
                 wl.qos = kev.qos;
                 wl.thread_request = true;
-                let wl_id_copy = wl.id;
-                let _ = wl_id_copy;
                 if let Some(i) = idx {
                     kq.knotes[i].flags = flags & PERSISTENT_FLAGS | EV_CLEAR;
                     kq.knotes[i].fflags = kev.fflags;
@@ -1705,6 +1699,13 @@ impl Kernel {
                             woken: false,
                         }),
                     });
+                }
+                if !was_requested {
+                    let mut qos = crate::threads::priority_thread_qos(u64::from(kev.qos as u32));
+                    if qos == THREAD_QOS_UNSPECIFIED {
+                        qos = THREAD_QOS_LEGACY;
+                    }
+                    let _ = self.workq_request_workloop_worker(qos, wl_id);
                 }
                 Ok(())
             }
@@ -2523,6 +2524,52 @@ impl Kernel {
             }
             _ => (EvalResult::Inactive, false),
         }
+    }
+
+    pub(crate) fn take_workloop_worker_events(
+        &mut self,
+        workloop_id: u64,
+        max_events: usize,
+    ) -> Vec<KeventQos> {
+        let Some(kq) = self.sync.kqueues.workloops.get(&workloop_id).cloned() else {
+            return Vec::new();
+        };
+        let now = self.absolute_time_ns();
+        let mut kq = kq.borrow_mut();
+        let mut out = Vec::new();
+        for idx in 0..kq.knotes.len() {
+            if out.len() >= max_events {
+                break;
+            }
+            let kn = &kq.knotes[idx];
+            if !kn.enabled || kn.filter != EVFILT_WORKLOOP || !kn.pending {
+                continue;
+            }
+            let FilterState::Workloop(state) = &kn.state else {
+                continue;
+            };
+            if state.command != NOTE_WL_THREAD_REQUEST {
+                continue;
+            }
+            out.push(KeventQos {
+                ident: kn.ident,
+                filter: EVFILT_WORKLOOP,
+                flags: kn.flags & PERSISTENT_FLAGS,
+                qos: kn.qos,
+                udata: kn.udata,
+                fflags: kn.fflags,
+                xflags: 0,
+                data: 0,
+                ext: kn.ext,
+            });
+            kq.knotes[idx].pending = false;
+            if let Some(wl) = kq.workloop.as_mut() {
+                wl.thread_request = false;
+                wl.last_activity_ns = now;
+            }
+            break;
+        }
+        out
     }
 
     // -- notifications -------------------------------------------------------

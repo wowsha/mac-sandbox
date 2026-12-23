@@ -157,7 +157,12 @@ fn workqueue_request_events_and_prepare_materialize_worker_state() {
     );
     assert!(kernel.memory.is_mapped(record.pthread, 0x100));
     assert_eq!(record.cpu_state.x[0], record.pthread);
-    assert_eq!(record.cpu_state.x[1], u64::from(record.start_flags));
+    assert_eq!(record.cpu_state.x[1], u64::from(record.port));
+    assert_eq!(record.cpu_state.x[2], record.stack_bottom);
+    assert_eq!(record.cpu_state.x[3], 0);
+    assert_ne!(record.cpu_state.x[4] & u64::from(WQ_FLAG_THREAD_TSD_BASE_SET), 0);
+    assert_eq!(record.cpu_state.x[4], u64::from(record.start_flags));
+    assert_eq!(record.cpu_state.x[5], 0);
     assert_eq!(record.cpu_state.sp, record.stack);
     assert_eq!(
         kernel.memory.read_u64(record.cthread_self + 0x18),

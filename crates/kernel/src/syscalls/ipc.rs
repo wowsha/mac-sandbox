@@ -597,7 +597,7 @@ impl Kernel {
                     .is_some_and(|w| w & (1u32 << (fd % 32)) != 0)
                     && self.is_tty_fd(fd as i32)
             });
-            if self.blocking_enabled && !timeout_zero && !tty_read {
+            if self.blocking_enabled && !timeout_zero {
                 if crate::sync::deliverable_signal(&self.signals).is_some() {
                     return_error(state, EINTR);
                     return;
@@ -622,6 +622,9 @@ impl Kernel {
                 ) {
                     return_value(state, 0);
                     return;
+                }
+                if timeout.is_some() {
+                    sleep_brief(timeout);
                 }
             } else if tty_read {
                 if timeout != Some(Duration::ZERO)
@@ -744,7 +747,7 @@ impl Kernel {
         let timeout_zero = timeout.is_some_and(|d| d.is_zero());
         let (mut count, tty_read) = self.poll_scan(nfds, &mut bytes);
         if count == 0 {
-            if self.blocking_enabled && !timeout_zero && !tty_read {
+            if self.blocking_enabled && !timeout_zero {
                 if crate::sync::deliverable_signal(&self.signals).is_some() {
                     return_error(state, EINTR);
                     return;
@@ -765,6 +768,9 @@ impl Kernel {
                 ) {
                     return_value(state, 0);
                     return;
+                }
+                if timeout_ms > 0 {
+                    sleep_brief(Some(Duration::from_millis(timeout_ms as u64)));
                 }
             } else if tty_read && timeout_ms != 0 {
                 if self.tty_wait_input(timeout) {

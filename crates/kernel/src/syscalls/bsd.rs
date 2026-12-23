@@ -516,6 +516,10 @@ impl Kernel {
                 self.sys_disable_threadsignal(state);
                 SyscallOutcome::Continue
             }
+            SYS_SEMWAIT_SIGNAL | SYS_SEMWAIT_SIGNAL_NOCANCEL => {
+                self.sys_semwait_signal(state);
+                SyscallOutcome::Continue
+            }
             SYS_SIGRETURN => {
                 self.sys_sigreturn(state);
                 SyscallOutcome::Continue

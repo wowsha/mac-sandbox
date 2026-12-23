@@ -235,13 +235,20 @@ impl Kernel {
             return_error(state, EINVAL);
             return;
         }
-        if self.signals.no_sigmask {
+        let current_tid = self.threads.current_tid();
+        let target_no_sigmask = if target_tid == current_tid {
+            self.signals.no_sigmask
+        } else {
+            self.threads
+                .record(target_tid)
+                .is_some_and(|rec| rec.no_sigmask)
+        };
+        if target_no_sigmask {
             return_error(state, ESRCH);
             return;
         }
         if sig != 0 {
             let sig = sig as u32;
-            let current_tid = self.threads.current_tid();
             if target_tid == current_tid || target_tid == self.thread.thread_id {
                 self.signals
                     .post_thread(sig, SigInfo::user(sig, self.pid, self.uid));
@@ -587,6 +594,7 @@ impl Kernel {
         }
         if let Some(rec) = self.threads.record_mut(tid) {
             rec.signal_mask = mask;
+            rec.no_sigmask = self.signals.no_sigmask;
             rec.pending_signals = thread_only;
             rec.pending_infos.clear();
             for (sig, info) in infos {
@@ -602,6 +610,7 @@ impl Kernel {
             return;
         };
         self.signals.mask = rec.signal_mask;
+        self.signals.no_sigmask = rec.no_sigmask;
         self.signals.pending = rec.pending_signals;
         for sig in 1..NSIG as u32 {
             let bit = sigmask(sig);

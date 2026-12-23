@@ -283,6 +283,9 @@ pub struct ThreadRecord {
     pub pending_infos: BTreeMap<u32, SigInfo>,
     /// Per-thread signal mask mirrored while the thread is not current.
     pub signal_mask: u32,
+    /// Per-thread `__disable_threadsignal` state (mirrored into
+    /// `SignalState::no_sigmask` while the thread is current).
+    pub no_sigmask: bool,
 }
 
 impl ThreadRecord {
@@ -332,6 +335,7 @@ impl ThreadRecord {
             pending_signals: 0,
             pending_infos: BTreeMap::new(),
             signal_mask: 0,
+            no_sigmask: false,
         }
     }
 

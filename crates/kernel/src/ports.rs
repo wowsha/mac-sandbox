@@ -623,6 +623,23 @@ impl PortTable {
             .is_some_and(|entry| entry.send_once > 0)
     }
 
+    /// True when any name in this task's namespace holds a receive right for
+    /// the object behind `name`. A send-only synthetic service port (for
+    /// example the placeholder task bootstrap port) has no possible guest
+    /// receiver, so a combined send/receive to it must not wait forever.
+    pub fn object_has_receive_right(&self, name: u32) -> bool {
+        let Some(entry) = self.entries.get(&name) else {
+            return false;
+        };
+        if entry.object == 0 {
+            return false;
+        }
+        let object = entry.object;
+        self.entries
+            .values()
+            .any(|e| e.object == object && (e.receive || e.port_set))
+    }
+
     /// Approximate port type bits for `_kernelrpc_mach_port_type_trap`.
     pub fn port_type(&self, name: u32) -> Result<u32, u64> {
         if name == MACH_PORT_NULL {

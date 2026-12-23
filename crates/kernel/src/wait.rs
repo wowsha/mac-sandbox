@@ -62,7 +62,9 @@ pub enum WaitKind {
     MachMsg { rcv_name: u32 },
     Poll,
     Net,
+    TtyRead { fd: i32 },
     MachWaitUntil,
+    WorkqPark,
 }
 
 /// Lightweight description returned in [`SyscallOutcome::Blocked`] and
@@ -139,6 +141,12 @@ pub(crate) enum PollWaitKind {
 pub(crate) enum WaitContext {
     Semaphore {
         name: u32,
+        /// True for the BSD `__semwait_signal` ABI (errno/carry return
+        /// convention) instead of the Mach trap return convention.
+        bsd: bool,
+        /// True when an absolute timeout exceeded the 32-bit Mach seconds
+        /// range; a successful wait must still report EINTR.
+        truncated: bool,
     },
     Eventlink {
         port: u32,
@@ -172,7 +180,15 @@ pub(crate) enum WaitContext {
     MachMsg(MachMsgWaitCtx),
     Poll(PollWaitKind),
     Net(crate::net::NetWaitCtx),
+    TtyRead {
+        fd: i32,
+        buf: u64,
+        len: usize,
+    },
     MachWaitUntil,
+    WorkqPark {
+        worker_id: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +253,37 @@ impl Kernel {
     /// True when `tid` currently has a recorded blocked wait.
     pub fn is_thread_blocked(&self, tid: u64) -> bool {
         self.waits.get(tid).is_some()
+    }
+
+    /// True while any guest thread has a recorded blocked wait.
+    pub fn has_blocked_waits(&self) -> bool {
+        !self.waits.is_empty()
+    }
+
+    /// True once at least one blocked wait has a wake reason ready for
+    /// [`Self::resume_blocked_thread`].
+    pub fn has_ready_waits(&self) -> bool {
+        self.waits.entries.values().any(|entry| entry.wake.is_some())
+    }
+
+    /// Number of currently blocked waits (diagnostics/tests).
+    pub fn blocked_wait_count(&self) -> usize {
+        self.waits.entries.len()
+    }
+
+    /// True when the scheduler should wake periodically to poll an external
+    /// event source (the tty backend or an active process supervisor).
+    pub fn needs_polling_wakeup(&self) -> bool {
+        self.tty.is_some() || self.process_host_needs_poll()
+    }
+
+    /// True when the installed process host has workers or an upstream
+    /// channel whose events must be pumped periodically while all threads
+    /// sleep.
+    pub fn process_host_needs_poll(&self) -> bool {
+        self.process_host
+            .as_ref()
+            .is_some_and(|host| host.needs_poll())
     }
 
     /// Information about the blocked wait of `tid`, if any.
@@ -383,6 +430,17 @@ impl Kernel {
         Some(entry.info)
     }
 
+    /// Per-thread `__disable_threadsignal` flag for `tid`.
+    fn thread_no_sigmask(&self, tid: u64) -> bool {
+        if tid == self.thread.thread_id {
+            self.signals.no_sigmask
+        } else {
+            self.threads
+                .record(tid)
+                .is_some_and(|rec| rec.no_sigmask)
+        }
+    }
+
     /// Effective pending signal mask for a thread (thread + process sets).
     fn thread_pending_mask(&self, tid: u64) -> u32 {
         if tid == self.thread.thread_id {
@@ -407,7 +465,7 @@ impl Kernel {
 
     /// Lowest deliverable signal for `tid`, if any.
     fn deliverable_signal_for(&self, tid: u64) -> Option<u32> {
-        if self.signals.no_sigmask {
+        if self.thread_no_sigmask(tid) {
             return None;
         }
         let pending = self.thread_pending_mask(tid);
@@ -438,6 +496,12 @@ impl Kernel {
             self.advance_time_ns(now_ns - current);
         }
         let now = self.absolute_time_ns().max(now_ns);
+        // Poll the tty backend non-blockingly so host input (and signal
+        // characters such as Ctrl-C) can wake blocked threads even when they
+        // are not themselves waiting on a tty descriptor.
+        if self.tty.is_some() {
+            self.tty_poll_input();
+        }
         self.fire_mk_timers_at(now);
         self.scan_waits_at(now);
     }
@@ -524,7 +588,7 @@ impl Kernel {
 
         // Conditions.
         let ready = match ctx {
-            WaitContext::Semaphore { name } => self
+            WaitContext::Semaphore { name, .. } => self
                 .sync
                 .semaphores
                 .entries
@@ -607,8 +671,13 @@ impl Kernel {
             }
             WaitContext::Poll(p) => self.poll_wait_ready(p, now).is_some(),
             WaitContext::Net(ctx) => self.net_wait_ready(ctx),
+            WaitContext::TtyRead { fd, .. } => self.tty_read_ready(*fd),
             WaitContext::MachWaitUntil => info.deadline_ns.is_some_and(|d| now >= d),
             WaitContext::SignalSuspend { .. } | WaitContext::SignalWait { .. } => false,
+            WaitContext::WorkqPark { worker_id } => self
+                .workqueue
+                .worker(*worker_id)
+                .is_some_and(|w| w.state == crate::workqueue::WorkqWorkerState::Runnable),
         };
         if ready {
             return Some(WaitWake::Woken);
@@ -631,19 +700,41 @@ impl Kernel {
         let mut consider = |v: u64| {
             next = Some(next.map_or(v, |old| old.min(v)));
         };
+        let mut kevent_keys: Vec<KqueueKey> = Vec::new();
+        let mut has_mach_receive = false;
         for entry in self.waits.entries.values() {
-            if entry.wake.is_none()
-                && let Some(d) = entry.info.deadline_ns
-            {
+            if entry.wake.is_some() {
+                continue;
+            }
+            if let Some(d) = entry.info.deadline_ns {
                 consider(d);
             }
-        }
-        for timer in self.sync.timers.entries.values() {
-            if timer.armed {
-                consider(timer.deadline);
+            match &entry.context {
+                WaitContext::Kevent(kc) => {
+                    if !kevent_keys.contains(&kc.key) {
+                        kevent_keys.push(kc.key);
+                    }
+                }
+                WaitContext::MachMsg(_) => has_mach_receive = true,
+                _ => {}
             }
         }
-        for kq in self.all_kqueues_for_waits() {
+        // Armed mk_timer expiry can only satisfy a blocked Mach receive; an
+        // unrelated timer must not make an idle scheduler spin or wake early.
+        if has_mach_receive {
+            for timer in self.sync.timers.entries.values() {
+                if timer.armed {
+                    consider(timer.deadline);
+                }
+            }
+        }
+        // Only kqueue timers watched by an active blocked kevent wait can wake
+        // the scheduler; unawaited timers fire when their kqueue is next
+        // polled by the guest.
+        for key in kevent_keys {
+            let Some(kq) = self.get_kqueue_by_key(key) else {
+                continue;
+            };
             let kq = kq.borrow();
             for kn in &kq.knotes {
                 if kn.enabled
@@ -693,8 +784,12 @@ impl Kernel {
 
     fn resume_wait_entry(&mut self, entry: &WaitEntry, wake: WaitWake, state: &mut GuestState) {
         match &entry.context {
-            WaitContext::Semaphore { name } => {
-                self.resume_semaphore(*name, entry.info.tid, wake, state);
+            WaitContext::Semaphore {
+                name,
+                bsd,
+                truncated,
+            } => {
+                self.resume_semaphore(*name, *bsd, *truncated, entry.info.tid, wake, state);
             }
             WaitContext::Eventlink { port, wait_count } => {
                 self.resume_eventlink(*port, *wait_count, entry.info.tid, wake, state);
@@ -736,8 +831,19 @@ impl Kernel {
                 let ctx = ctx.clone();
                 self.resume_net_wait(&ctx, wake, state);
             }
+            WaitContext::TtyRead { fd, buf, len } => {
+                self.resume_tty_read(*fd, *buf, *len, wake, state);
+            }
             WaitContext::MachWaitUntil => {
                 crate::syscalls::return_mach(state, KERN_SUCCESS);
+            }
+            WaitContext::WorkqPark { worker_id } => {
+                if wake == WaitWake::Woken
+                    && self.resume_workqueue_worker_state(entry.info.tid, *worker_id, state)
+                {
+                    return;
+                }
+                crate::syscalls::return_value(state, 0);
             }
         }
     }
@@ -745,6 +851,8 @@ impl Kernel {
     fn resume_semaphore(
         &mut self,
         name: u32,
+        bsd: bool,
+        truncated: bool,
         tid: u64,
         wake: WaitWake,
         state: &mut GuestState,
@@ -767,6 +875,19 @@ impl Kernel {
                 }
                 state_sema.total_waits = state_sema.total_waits.saturating_add(1);
             }
+        }
+        if bsd {
+            match wake {
+                WaitWake::Woken if truncated => {
+                    crate::syscalls::return_error(state, EINTR);
+                }
+                WaitWake::Woken => crate::syscalls::return_value(state, 0),
+                WaitWake::Timeout => crate::syscalls::return_error(state, ETIMEDOUT),
+                WaitWake::Interrupted | WaitWake::Terminated => {
+                    crate::syscalls::return_error(state, EINTR);
+                }
+            }
+            return;
         }
         let kr = match wake {
             WaitWake::Woken => KERN_SUCCESS,

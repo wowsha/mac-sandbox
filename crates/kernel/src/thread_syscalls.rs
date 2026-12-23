@@ -17,7 +17,10 @@ use crate::threads::{
     ArmThreadState64, PthreadRegistrationInfo, THREAD_TAG_WORKQUEUE, ThreadRecord,
     make_priority_from_qos, priority_relpri, priority_thread_qos,
 };
-use crate::workqueue::{WorkqReturnOutcome, WorkqWorkerKind, WorkqWorkerState};
+use crate::workqueue::{
+    KEVENT_QOS_S_SIZE, WQ_KEVENT_LIST_BYTES, WorkqReturnOutcome, WorkqWorkerKind,
+    WorkqWorkerState,
+};
 
 /// Size of `struct _pthread_registration_data` (packed).
 const PTHREAD_REGISTRATION_DATA_SIZE: usize = 56;
@@ -571,8 +574,25 @@ impl Kernel {
                     .workqueue
                     .return_worker(worker_id, options, item, affinity);
                 match outcome {
-                    Ok(_) => {
+                    Ok(WorkqReturnOutcome::Rebound { .. }) => {
                         self.sync_workqueue_workers();
+                        if !self.blocking_enabled
+                            || !self.resume_workqueue_worker_state(tid, worker_id, state)
+                        {
+                            return_value(state, 0);
+                        }
+                    }
+                    Ok(WorkqReturnOutcome::Parked) => {
+                        self.sync_workqueue_workers();
+                        if self.blocking_enabled
+                            && self.request_block(
+                                crate::wait::WaitKind::WorkqPark,
+                                None,
+                                crate::wait::WaitContext::WorkqPark { worker_id },
+                            )
+                        {
+                            return;
+                        }
                         return_value(state, 0);
                     }
                     Err(errno) => return_error(state, errno),
@@ -647,6 +667,122 @@ impl Kernel {
     ///
     /// Returns false if the record is missing, registration lacks a `wqthread`
     /// entry point, or the guest stack cannot be mapped.
+    fn workqueue_launch_state(
+        &mut self,
+        tid: u64,
+        pthread: u64,
+        stack_base: u64,
+        tsd_base: u64,
+        mut upcall_flags: u32,
+    ) -> Option<ArmThreadState64> {
+        let record = self.threads.record(tid)?.clone();
+        let reg = self.threads.registration.clone();
+        if (!reg.registered && !self.thread.pthread_registered) || reg.wqthread == 0 {
+            return None;
+        }
+        if tsd_base != 0 && reg.mach_thread_self_offset != 0 {
+            let addr = tsd_base.wrapping_add(u64::from(reg.mach_thread_self_offset));
+            if !self.memory.write_u64(addr, u64::from(record.port)) {
+                return None;
+            }
+        }
+        if tsd_base != 0 {
+            upcall_flags |= WQ_FLAG_THREAD_TSD_BASE_SET;
+        }
+        let worker_id = record.workq_worker;
+        let workloop_id = worker_id
+            .and_then(|wid| self.workqueue.worker(wid))
+            .map(|w| w.workloop_id)
+            .unwrap_or(0);
+        let kevent_flag = upcall_flags & WQ_FLAG_THREAD_KEVENT != 0;
+        let event_list = pthread - WQ_KEVENT_LIST_BYTES as u64;
+        let data_buf = event_list - WORKQ_KEVENT_DATA_SIZE as u64;
+        let mut nkevents = 0usize;
+        let mut stack_top = pthread;
+        if kevent_flag {
+            let mut data_resid = WORKQ_KEVENT_DATA_SIZE;
+            if workloop_id != 0 {
+                let id_addr = event_list - 8;
+                if !self.memory.write_u64(id_addr, workloop_id) {
+                    return None;
+                }
+                data_resid -= 8;
+                let events =
+                    self.take_workloop_worker_events(workloop_id, WORKQ_KEVENT_LIST_LEN);
+                for (i, event) in events.iter().enumerate() {
+                    let addr = event_list + (i * KEVENT_QOS_S_SIZE) as u64;
+                    if !self.memory.write_bytes(addr, &event.encode_qos()) {
+                        return None;
+                    }
+                }
+                nkevents = events.len();
+            }
+            stack_top = (data_buf + data_resid as u64) & !0xF;
+        }
+        let mut cpu = ArmThreadState64 {
+            pc: reg.wqthread,
+            sp: stack_top,
+            ..Default::default()
+        };
+        // `_pthread_wqthread(self, kport, stack_bottom, keventlist,
+        // upcall_flags, nkevents)` ABI (libpthread `workq_setup_thread`).
+        cpu.x[0] = pthread;
+        cpu.x[1] = u64::from(record.port);
+        cpu.x[2] = stack_base;
+        cpu.x[3] = if kevent_flag { event_list } else { 0 };
+        cpu.x[4] = u64::from(upcall_flags);
+        cpu.x[5] = nkevents as u64;
+        if let Some(rec) = self.threads.record_mut(tid) {
+            rec.start_flags = upcall_flags;
+        }
+        if let Some(wid) = worker_id
+            && let Some(w) = self.workqueue.worker_mut(wid)
+        {
+            w.upcall_flags = upcall_flags;
+        }
+        Some(cpu)
+    }
+
+    pub(crate) fn resume_workqueue_worker_state(
+        &mut self,
+        tid: u64,
+        worker_id: u64,
+        state: &mut GuestState,
+    ) -> bool {
+        let Some(record) = self.threads.record(tid).cloned() else {
+            return false;
+        };
+        if record.pthread == 0 || record.stack_bottom == 0 {
+            return false;
+        }
+        let upcall_flags = self
+            .workqueue
+            .worker(worker_id)
+            .map(|w| w.upcall_flags)
+            .unwrap_or(record.start_flags);
+        let Some(cpu) = self.workqueue_launch_state(
+            tid,
+            record.pthread,
+            record.stack_bottom,
+            record.cthread_self,
+            upcall_flags,
+        ) else {
+            return false;
+        };
+        if let Some(rec) = self.threads.record_mut(tid) {
+            rec.cpu_state = cpu;
+            rec.stack = record.pthread;
+        }
+        state.pc = cpu.pc;
+        state.sp = cpu.sp;
+        state.x[..6].copy_from_slice(&cpu.x[..6]);
+        state.x[29] = cpu.fp;
+        state.x[30] = cpu.lr;
+        state.nzcv = cpu.cpsr;
+        state.set_carry(false);
+        true
+    }
+
     pub fn prepare_workqueue_thread(&mut self, tid: u64) -> bool {
         let Some(record) = self.threads.record(tid).cloned() else {
             return false;
@@ -659,58 +795,54 @@ impl Kernel {
             return false;
         }
         const WORKQ_STACK_SIZE: usize = 512 * 1024;
-        let stack_base = match self.memory.map_anon(WORKQ_STACK_SIZE, 0) {
-            Ok(addr) => addr,
-            Err(_) => return false,
-        };
-        let stack_top = stack_base + WORKQ_STACK_SIZE as u64;
-        let pthsize = if reg.pthsize != 0 {
+        const WORKQ_GUARD_SIZE: usize = 4096;
+        let pthsize_raw = if reg.pthsize != 0 {
             u64::from(reg.pthsize)
         } else {
             0x1000
         };
-        let pthsize = pthsize.clamp(0x100, WORKQ_STACK_SIZE as u64);
-        let pthread = (stack_top - pthsize) & !0xF;
+        let pthsize = pthsize_raw.clamp(0x100, WORKQ_STACK_SIZE as u64) as usize;
+        let pthsize_page = (pthsize + 4095) & !4095;
+        let map_size = WORKQ_GUARD_SIZE + WORKQ_STACK_SIZE + pthsize_page;
+        let map_base = match self.memory.map_anon(map_size, 0) {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        };
+        let stack_base = map_base + WORKQ_GUARD_SIZE as u64;
+        let pthread = stack_base + WORKQ_STACK_SIZE as u64;
         let tsd_base = if reg.tsd_offset != 0 {
             pthread + u64::from(reg.tsd_offset)
         } else {
             0
         };
-        if tsd_base != 0 && reg.mach_thread_self_offset != 0 {
-            let addr = tsd_base.wrapping_add(u64::from(reg.mach_thread_self_offset));
-            if !self.memory.write_u64(addr, u64::from(record.port)) {
-                let _ = self.memory.unmap(stack_base, WORKQ_STACK_SIZE);
-                return false;
-            }
-        }
+        let worker_id = record.workq_worker;
+        let upcall_flags = worker_id
+            .and_then(|wid| self.workqueue.worker(wid))
+            .map(|w| w.upcall_flags)
+            .unwrap_or(record.start_flags);
+        let Some(cpu) = self.workqueue_launch_state(
+            tid,
+            pthread,
+            stack_base,
+            tsd_base,
+            upcall_flags,
+        ) else {
+            let _ = self.memory.unmap(map_base, map_size);
+            return false;
+        };
         let Some(worker) = self.threads.record_mut(tid) else {
-            let _ = self.memory.unmap(stack_base, WORKQ_STACK_SIZE);
+            let _ = self.memory.unmap(map_base, map_size);
             return false;
         };
         worker.pthread = pthread;
         worker.cthread_self = tsd_base;
-        worker.stack = stack_top;
+        worker.stack = pthread;
         worker.stack_bottom = stack_base;
         worker.stack_size = WORKQ_STACK_SIZE as u64;
-        let mut cpu = ArmThreadState64 {
-            pc: reg.wqthread,
-            sp: stack_top,
-            ..Default::default()
-        };
-        // `_pthread_wqthread` starts with `pthread_t self`, the upcall flags
-        // and the workqueue stack/Mach port in registers; the kernel also
-        // publishes the thread port into TSD slot MACH_THREAD_SELF.
-        cpu.x[0] = pthread;
-        cpu.x[1] = u64::from(record.start_flags);
-        cpu.x[2] = stack_top;
-        cpu.x[3] = u64::from(record.port);
-        cpu.x[4] = u64::from(record.qos);
-        cpu.x[5] = tsd_base;
         worker.cpu_state = cpu;
-        let worker_id = worker.workq_worker;
         if let Some(wid) = worker_id {
             self.workqueue
-                .set_worker_stack(wid, pthread, stack_top, stack_base);
+                .set_worker_stack(wid, pthread, pthread, stack_base);
         }
         true
     }
@@ -836,6 +968,16 @@ impl Kernel {
 
     pub fn workq_request_kevent_worker(&mut self, qos: u8, workloop: bool) -> Result<(), u64> {
         let result = self.workqueue.request_kevent_worker(qos, workloop);
+        self.sync_workqueue_workers();
+        result
+    }
+
+    pub fn workq_request_workloop_worker(
+        &mut self,
+        qos: u8,
+        workloop_id: u64,
+    ) -> Result<(), u64> {
+        let result = self.workqueue.request_workloop_worker(qos, workloop_id);
         self.sync_workqueue_workers();
         result
     }

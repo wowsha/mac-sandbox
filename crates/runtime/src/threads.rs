@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -96,6 +96,10 @@ pub(crate) enum LoopEnd {
     Stopped,
 }
 
+/// Maximum scheduler sleep while an external event source (tty input or
+/// active process-host children) needs periodic polling.
+const EXTERNAL_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
 /// Serialized access to the shared [`Kernel`].
 ///
 /// The raw pointer is valid for the lifetime of one `Sandbox::run_state`
@@ -149,10 +153,17 @@ pub(crate) struct RuntimeShared {
     free_processor_ids: Mutex<Vec<usize>>,
     failure: Mutex<Option<WorkerFailure>>,
     joins: Mutex<HashMap<u64, JoinHandle<()>>>,
+    /// Epoch bumped (and `sched_cv` notified) whenever a kernel wait became
+    /// ready or the runtime requested process/thread exit. Parked guest
+    /// workers capture it before checking the kernel so a concurrent wake
+    /// cannot be lost between the check and `Condvar::wait`.
+    sched_epoch: Mutex<u64>,
+    sched_cv: Condvar,
 }
 
 impl RuntimeShared {
     pub(crate) fn new(kernel: &mut Kernel, monitor: Arc<SharedMonitor>) -> Arc<Self> {
+        kernel.enable_blocking_waits();
         let memory_ctx = kernel.memory.validator_context() as usize;
         let generation = kernel.memory.generation();
         Arc::new(Self {
@@ -170,7 +181,22 @@ impl RuntimeShared {
             free_processor_ids: Mutex::new((1..MAX_GUEST_THREADS).rev().collect()),
             failure: Mutex::new(None),
             joins: Mutex::new(HashMap::new()),
+            sched_epoch: Mutex::new(0),
+            sched_cv: Condvar::new(),
         })
+    }
+
+    /// Wakes parked guest threads so they re-check the kernel wait table and
+    /// stop flags. Must be called after any kernel state change that may make
+    /// a blocked wait ready.
+    fn notify_waiters(&self) {
+        let mut epoch = lock_unpoison(&self.sched_epoch);
+        *epoch = epoch.wrapping_add(1);
+        self.sched_cv.notify_all();
+    }
+
+    fn sched_epoch(&self) -> u64 {
+        *lock_unpoison(&self.sched_epoch)
     }
 
     fn lock_kernel(&self) -> KernelGuard<'_> {
@@ -330,6 +356,10 @@ impl RuntimeShared {
     ) {
         let processor_id = executor.processor_id();
         let result = self.run_thread_loop(tid, state, &mut executor, &stop);
+        // Ensure no stale wait entry survives a worker that stopped while
+        // parked (the wait loop normally drops it, this covers all other
+        // exit paths).
+        self.drop_wait_if_blocked(tid);
         if let Err(failure) = result {
             self.fail_and_stop(failure);
         }
@@ -362,11 +392,14 @@ impl RuntimeShared {
             }
         }
         self.stop.store(true, Ordering::SeqCst);
-        let active = lock_unpoison(&self.active);
-        for entry in active.values() {
-            entry.stop.store(true, Ordering::SeqCst);
-            entry.control.request_halt();
+        {
+            let active = lock_unpoison(&self.active);
+            for entry in active.values() {
+                entry.stop.store(true, Ordering::SeqCst);
+                entry.control.request_halt();
+            }
         }
+        self.notify_waiters();
     }
 
     pub(crate) fn take_failure(&self) -> Option<WorkerFailure> {
@@ -384,11 +417,14 @@ impl RuntimeShared {
         }
         drop(slot);
         self.stop.store(true, Ordering::SeqCst);
-        let active = lock_unpoison(&self.active);
-        for entry in active.values() {
-            entry.stop.store(true, Ordering::SeqCst);
-            entry.control.request_halt();
+        {
+            let active = lock_unpoison(&self.active);
+            for entry in active.values() {
+                entry.stop.store(true, Ordering::SeqCst);
+                entry.control.request_halt();
+            }
         }
+        self.notify_waiters();
     }
 
     fn take_exec_request(&self) -> Option<ExecRequest> {
@@ -422,11 +458,14 @@ impl RuntimeShared {
     fn stop_active_tid(&self, tid: u64) {
         // Hold the active map while requesting halt so the shim cannot be
         // removed/destroyed by the target worker between lookup and call.
-        let active = lock_unpoison(&self.active);
-        if let Some(entry) = active.get(&tid) {
-            entry.stop.store(true, Ordering::SeqCst);
-            entry.control.request_halt();
+        {
+            let active = lock_unpoison(&self.active);
+            if let Some(entry) = active.get(&tid) {
+                entry.stop.store(true, Ordering::SeqCst);
+                entry.control.request_halt();
+            }
         }
+        self.notify_waiters();
     }
 
     fn handle_thread_events(
@@ -519,7 +558,15 @@ impl RuntimeShared {
         state: &mut GuestState,
         stop: &AtomicBool,
     ) -> Result<(SyscallOutcome, bool), WorkerFailure> {
-        let (outcome, exit_status, pending_exec, events, cthread_self, terminated) = {
+        let (
+            outcome,
+            exit_status,
+            pending_exec,
+            events,
+            cthread_self,
+            terminated,
+            waits_ready,
+        ) = {
             let mut kernel = self.lock_kernel();
             kernel.switch_current_thread(tid);
             kernel.poll_process_host();
@@ -550,6 +597,7 @@ impl RuntimeShared {
             let exit_status = kernel.current_exit_status();
             let pending_exec = kernel.take_pending_exec();
             let events = kernel.drain_thread_events();
+            let waits_ready = kernel.has_ready_waits();
             (
                 outcome,
                 exit_status,
@@ -557,8 +605,12 @@ impl RuntimeShared {
                 events,
                 cthread_self,
                 terminated,
+                waits_ready,
             )
         };
+        if waits_ready {
+            self.notify_waiters();
+        }
         if executor.tpidrro_el0() != cthread_self {
             executor.set_tpidrro_el0(cthread_self);
         }
@@ -584,6 +636,104 @@ impl RuntimeShared {
             return Ok((outcome, true));
         }
         Ok((outcome, false))
+    }
+
+    /// Parks the current guest thread until its recorded kernel wait becomes
+    /// ready, polling external events/deadlines and resuming the syscall in
+    /// place. Returns `Ok(false)` if the thread/process was stopped or
+    /// terminated while blocked.
+    /// Removes a parked thread's wait record when it exits before resuming
+    /// (for example because the process is stopping). Stale ready entries
+    /// would otherwise keep other waiters awake.
+    fn drop_wait_if_blocked(&self, tid: u64) {
+        let mut kernel = self.lock_kernel();
+        if kernel.is_thread_blocked(tid) {
+            kernel.drop_wait(tid);
+        }
+    }
+
+    fn wait_for_blocked_wait(
+        self: &Arc<Self>,
+        tid: u64,
+        state: &mut GuestState,
+        stop: &AtomicBool,
+    ) -> Result<bool, WorkerFailure> {
+        loop {
+            if stop.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                self.drop_wait_if_blocked(tid);
+                return Ok(false);
+            }
+            let observed_epoch = self.sched_epoch();
+            let mut timeout: Option<Duration> = None;
+            let notify_others;
+            {
+                let mut kernel = self.lock_kernel();
+                if !kernel.switch_current_thread(tid)
+                    || kernel
+                        .threads
+                        .record(tid)
+                        .is_none_or(|record| record.terminated)
+                {
+                    if kernel.is_thread_blocked(tid) {
+                        kernel.drop_wait(tid);
+                    }
+                    return Ok(false);
+                }
+                kernel.poll_process_host();
+                let now = kernel.absolute_time_ns();
+                kernel.poll_waits_at(now);
+                if kernel.has_ready_wait(tid) {
+                    let resumed = kernel.resume_blocked_thread(tid, state).is_some();
+                    let terminated = kernel
+                        .threads
+                        .record(tid)
+                        .is_none_or(|record| record.terminated);
+                    let notify = kernel.has_ready_waits();
+                    drop(kernel);
+                    if notify {
+                        self.notify_waiters();
+                    }
+                    return Ok(resumed && !terminated);
+                }
+                if !kernel.is_thread_blocked(tid) {
+                    return Ok(false);
+                }
+                let now = kernel.absolute_time_ns();
+                let mut next = kernel.next_wakeup_ns();
+                if kernel.needs_polling_wakeup() {
+                    let cap = now.saturating_add(
+                        EXTERNAL_POLL_INTERVAL
+                            .as_nanos()
+                            .min(u64::MAX as u128) as u64,
+                    );
+                    next = Some(next.map_or(cap, |deadline| deadline.min(cap)));
+                }
+                if let Some(deadline) = next {
+                    timeout = Some(Duration::from_nanos(deadline.saturating_sub(now)));
+                }
+                notify_others = kernel.has_ready_waits();
+            }
+            if notify_others {
+                self.notify_waiters();
+            }
+            if stop.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                self.drop_wait_if_blocked(tid);
+                return Ok(false);
+            }
+            let epoch = lock_unpoison(&self.sched_epoch);
+            if *epoch != observed_epoch {
+                drop(epoch);
+                continue;
+            }
+            match timeout {
+                Some(duration) => {
+                    let _guard = self.sched_cv.wait_timeout(epoch, duration);
+                }
+                None => {
+                    let _guard = self.sched_cv.wait(epoch);
+                }
+            }
+        }
     }
 
     fn run_thread_loop(
@@ -641,19 +791,27 @@ impl RuntimeShared {
                     if lock_unpoison(&self.exec_request).is_some() {
                         return Ok(LoopEnd::Stopped);
                     }
-                    if let SyscallOutcome::Exit(code) = outcome {
-                        self.request_process_exit(Some(code));
+                    if let SyscallOutcome::Exit(code) = &outcome {
+                        self.request_process_exit(Some(*code));
                         return Ok(LoopEnd::ProcessExit);
                     }
-                    // Blocking waits are left disabled while the runtime is
-                    // thread-scheduled; Blocked is treated as a yield/spin
-                    // until the scheduler parks waiters.
                     if exited_self {
                         return Ok(if self.stop.load(Ordering::Acquire) {
                             LoopEnd::Stopped
                         } else {
                             LoopEnd::ThreadExit
                         });
+                    }
+                    if matches!(&outcome, SyscallOutcome::Blocked(_)) {
+                        let resumed = self.wait_for_blocked_wait(tid, &mut state, stop)?;
+                        seen_generation = self.generation.load(Ordering::Acquire);
+                        if !resumed {
+                            return Ok(if self.stop.load(Ordering::Acquire) {
+                                LoopEnd::Stopped
+                            } else {
+                                LoopEnd::ThreadExit
+                            });
+                        }
                     }
                 }
                 Halt::Fallback { pc } => {

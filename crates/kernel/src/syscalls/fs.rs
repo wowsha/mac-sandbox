@@ -504,13 +504,30 @@ impl Kernel {
             }
             let want = len.min(64 * 1024);
             let mut tmp = vec![0u8; want];
-            match self.tty_read_fd(fd, &mut tmp) {
+            let nonblock = self.tty_fd_info(fd).is_some_and(|i| i.nonblock);
+            let read = if self.blocking_enabled {
+                self.tty_read_fd_nonblocking(fd, &mut tmp)
+            } else {
+                self.tty_read_fd(fd, &mut tmp)
+            };
+            match read {
                 Ok(n) => {
                     if n > 0 && !self.memory.write_bytes(buf, &tmp[..n]) {
                         return_error(state, EFAULT);
                     } else {
                         return_value(state, n as u64);
                     }
+                }
+                Err(EAGAIN) if self.blocking_enabled && !nonblock => {
+                    if self.request_block(
+                        crate::wait::WaitKind::TtyRead { fd },
+                        None,
+                        crate::wait::WaitContext::TtyRead { fd, buf, len: want },
+                    ) {
+                        return_value(state, 0);
+                        return;
+                    }
+                    return_error(state, EAGAIN);
                 }
                 Err(e) => return_error(state, e),
             }

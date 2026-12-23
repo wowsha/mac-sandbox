@@ -716,6 +716,7 @@ impl Kernel {
         }
 
         let mut header = call.packed_header;
+        let mut send_destination_has_receiver = true;
         if send {
             if call.send_size < 24 || call.send_size & 3 != 0 {
                 return MACH_SEND_MSG_TOO_SMALL;
@@ -879,6 +880,7 @@ impl Kernel {
             if let Err(kr) = self.ports.send_destination(h.remote, remote_disp) {
                 return kr;
             }
+            send_destination_has_receiver = self.ports.object_has_receive_right(h.remote);
             let Some(raw) = self.memory.read_bytes(call.data, call.send_size as usize) else {
                 return MACH_SEND_INVALID_MEMORY;
             };
@@ -940,7 +942,7 @@ impl Kernel {
                 call.options,
                 call.timeout,
                 pending_signal,
-                true,
+                send_destination_has_receiver,
             );
         }
         KERN_SUCCESS
@@ -1928,6 +1930,9 @@ impl Kernel {
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
                 413 => self.complete_host_set_special_port(data, send_size, rcv_size),
+                415 => {
+                    self.complete_host_get_exception_ports(data, send_size, rcv_size)
+                }
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
                 4822 => {
@@ -2410,6 +2415,44 @@ impl Kernel {
         let port_name = self.ports.allocate_send_right(PortKind::Clock);
         self.ports.set_object_context(port_name, clock_id as u64);
         self.mig_port_reply(data, rcv_size, 206, port_name)
+    }
+
+    /// Id 415: `host_get_exception_ports(host_priv, mask, out arrays)`.
+    ///
+    /// The sandbox has no host exception handlers; a successful reply with a
+    /// zero handler count satisfies launchd's bootstrap exception setup.
+    fn complete_host_get_exception_ports(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        const REPLY_SIZE: usize = 424;
+        const PORT_DESCRIPTORS: usize = 32;
+        const NDR_OFFSET: usize = 24 + 4 + PORT_DESCRIPTORS * 12;
+        if data == 0
+            || send_size < 36
+            || rcv_size < REPLY_SIZE as u32
+            || !self.memory.is_mapped(data, REPLY_SIZE)
+        {
+            return false;
+        }
+        let mut reply = [0u8; REPLY_SIZE];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&(REPLY_SIZE as u32).to_le_bytes());
+        reply[20..24].copy_from_slice(&(415 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&(PORT_DESCRIPTORS as u32).to_le_bytes());
+        for i in 0..PORT_DESCRIPTORS {
+            let off = 28 + i * 12;
+            reply[off..off + 4].copy_from_slice(&0u32.to_le_bytes());
+            reply[off + 4..off + 8].copy_from_slice(&0u32.to_le_bytes());
+            reply[off + 8..off + 12].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        }
+        reply[NDR_OFFSET..NDR_OFFSET + 8]
+            .copy_from_slice(&[0u8, 0, 0, 0, 1, 0, 0, 0]);
+        // RetCode (NDR_OFFSET+8) and masksCnt (NDR_OFFSET+12) are zero; with
+        // a zero count the variable masks/behaviors/flavors arrays are empty.
+        self.memory.write_bytes(data, &reply)
     }
 
     /// Synthesizes the complex `host_get_special_port` reply (host_priv

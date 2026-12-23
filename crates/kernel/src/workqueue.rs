@@ -76,6 +76,8 @@ pub struct WorkqRequest {
     pub remaining: u32,
     pub kevent: bool,
     pub workloop: bool,
+    /// Workloop dynamic id bound to this request (`0` for non-workloops).
+    pub workloop_id: u64,
     pub outside_qos: bool,
     pub permanent_bind: bool,
 }
@@ -107,6 +109,8 @@ pub struct WorkqWorker {
     pub upcall_flags: u32,
     pub kevent_bound: bool,
     pub workloop_bound: bool,
+    /// Binding id of the workloop this worker is servicing (`0` if none).
+    pub workloop_id: u64,
     pub has_stack: bool,
     pub request_id: Option<u64>,
     pub bind_count: u64,
@@ -491,6 +495,7 @@ impl Workqueue {
             remaining: 1,
             kevent: true,
             workloop: false,
+            workloop_id: 0,
             outside_qos: false,
             permanent_bind: false,
         }
@@ -575,6 +580,7 @@ impl Workqueue {
         worker.upcall_flags = flags;
         worker.kevent_bound = req.kevent || req.kind == WorkqWorkerKind::EventManager;
         worker.workloop_bound = req.workloop;
+        worker.workloop_id = req.workloop_id;
         worker.last_kevent_return = None;
         worker.request_id = if req.kind == WorkqWorkerKind::EventManager {
             None
@@ -611,6 +617,7 @@ impl Workqueue {
             upcall_flags: flags,
             kevent_bound: req.kevent || req.kind == WorkqWorkerKind::EventManager,
             workloop_bound: req.workloop,
+            workloop_id: req.workloop_id,
             has_stack: true,
             request_id: if req.kind == WorkqWorkerKind::EventManager {
                 None
@@ -708,6 +715,20 @@ impl Workqueue {
         workloop: bool,
         outside_qos: bool,
     ) -> Result<(), u64> {
+        self.request_worker_for_workloop(kind, qos, count, kevent, workloop, outside_qos, 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_worker_for_workloop(
+        &mut self,
+        kind: WorkqWorkerKind,
+        qos: u8,
+        count: u32,
+        kevent: bool,
+        workloop: bool,
+        outside_qos: bool,
+        workloop_id: u64,
+    ) -> Result<(), u64> {
         if self.exiting {
             return Ok(());
         }
@@ -739,6 +760,7 @@ impl Workqueue {
             remaining: count,
             kevent,
             workloop,
+            workloop_id,
             outside_qos,
             permanent_bind: false,
         });
@@ -765,6 +787,19 @@ impl Workqueue {
     /// model it as an overcommit worker with KEVENT/WORKLOOP flags.
     pub fn request_kevent_worker(&mut self, qos: u8, workloop: bool) -> Result<(), u64> {
         self.request_worker(WorkqWorkerKind::Overcommit, qos, 1, true, workloop, false)
+    }
+
+    /// Queues an overcommit worker bound to a specific workloop.
+    pub fn request_workloop_worker(&mut self, qos: u8, workloop_id: u64) -> Result<(), u64> {
+        self.request_worker_for_workloop(
+            WorkqWorkerKind::Overcommit,
+            qos,
+            1,
+            true,
+            true,
+            false,
+            workloop_id,
+        )
     }
 
     /// `workq_kernreturn` WQOPS_SET_EVENT_MANAGER_PRIORITY.
@@ -964,6 +999,7 @@ impl Workqueue {
         worker.upcall_flags = 0;
         worker.kevent_bound = false;
         worker.workloop_bound = false;
+        worker.workloop_id = 0;
         worker.has_stack = true;
         if self.event_manager_worker == Some(id) {
             self.event_manager_worker = None;

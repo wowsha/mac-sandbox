@@ -1200,6 +1200,27 @@ impl Tty {
         self.pending.len()
     }
 
+    /// True when a non-blocking attempt to read from the tty would return
+    /// data, EOF, or an interruption rather than would-block.
+    pub fn read_ready(&mut self) -> bool {
+        if self.pending_signals.is_empty() {
+            self.poll_backend_once();
+        }
+        if !self.pending_signals.is_empty() {
+            return true;
+        }
+        let canonical = self.termios.c_lflag & ICANON != 0;
+        if canonical {
+            !self.pending.is_empty() || self.eof_pending || self.backend_eof
+        } else if self.pending.is_empty() {
+            self.eof_pending
+                || self.backend_eof
+                || (self.termios.c_cc[VMIN] == 0 && self.termios.c_cc[VTIME] == 0)
+        } else {
+            self.raw_min_ready() || self.termios.c_cc[VMIN] == 0
+        }
+    }
+
     /// Readiness for `poll`/`select`/`kevent`: polls the host backend
     /// non-blockingly and reports whether guest `read` would return data/EOF.
     pub fn poll_readable(&mut self) -> bool {

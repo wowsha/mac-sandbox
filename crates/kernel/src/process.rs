@@ -1371,6 +1371,12 @@ pub trait ProcessHost {
     fn published_processes(&self) -> Vec<ProcessRecord> {
         Vec::new()
     }
+
+    /// True when the host has active workers or a control channel that should
+    /// be pumped periodically even while every guest thread is blocked.
+    fn needs_poll(&self) -> bool {
+        false
+    }
 }
 
 /// Signal summary used for `kill`-style reporting: `SigInfo::user`.

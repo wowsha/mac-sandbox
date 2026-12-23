@@ -799,6 +799,26 @@ impl Kernel {
     /// Reads from a kernel tty descriptor into `out`. Returns bytes read or a
     /// Darwin errno (`EAGAIN`, `EINTR`, `EBADF`, ...).
     pub(crate) fn tty_read_fd(&mut self, fd: i32, out: &mut [u8]) -> Result<usize, u64> {
+        self.tty_read_fd_inner(fd, out, None)
+    }
+
+    /// Non-blocking variant used by the scheduler's blocking-wait engine so
+    /// a guest blocking read never stalls a host worker while holding the
+    /// kernel lock.
+    pub(crate) fn tty_read_fd_nonblocking(
+        &mut self,
+        fd: i32,
+        out: &mut [u8],
+    ) -> Result<usize, u64> {
+        self.tty_read_fd_inner(fd, out, Some(true))
+    }
+
+    fn tty_read_fd_inner(
+        &mut self,
+        fd: i32,
+        out: &mut [u8],
+        nonblock_override: Option<bool>,
+    ) -> Result<usize, u64> {
         let Some(info) = self.tty_fd_info(fd) else {
             return Err(EBADF);
         };
@@ -824,7 +844,7 @@ impl Kernel {
             self.kqueue_notify_signal(SIGTTIN);
             return Err(EINTR);
         }
-        let nonblock = info.nonblock;
+        let nonblock = nonblock_override.unwrap_or(info.nonblock);
         let endpoint = info.endpoint;
         let Some(tty) = self.endpoint_tty_mut(endpoint) else {
             return Err(EBADF);
@@ -837,6 +857,94 @@ impl Kernel {
             TtyRead::WouldBlock => Err(EAGAIN),
             TtyRead::Interrupted => Err(EINTR),
             TtyRead::Error(e) => Err(e),
+        }
+    }
+
+    /// True when a blocking read from tty `fd` could complete (or fail)
+    /// without waiting for more host input.
+    pub(crate) fn tty_read_ready(&mut self, fd: i32) -> bool {
+        let Some(info) = self.tty_fd_info(fd) else {
+            return true;
+        };
+        if !info.readable {
+            return true;
+        }
+        let endpoint = info.endpoint;
+        if let TtyEndpoint::PtyMaster(id) = endpoint {
+            return self
+                .ptys
+                .get_mut(&id)
+                .is_none_or(|pty| pty.master_readable());
+        }
+        if self.endpoint_is_background(endpoint) {
+            return true;
+        }
+        let master_closed = match endpoint {
+            TtyEndpoint::PtySlave(id) => self
+                .ptys
+                .get(&id)
+                .is_some_and(|p| p.master_closed || p.queues.borrow().master_closed),
+            _ => false,
+        };
+        let ready = master_closed
+            || self
+                .endpoint_tty_mut(endpoint)
+                .is_some_and(|tty| tty.read_ready());
+        // A queued signal character makes read return EINTR, not data; still
+        // wake so the caller observes the interruption.
+        self.deliver_endpoint_signals(endpoint);
+        ready
+    }
+
+    /// Polls the tty backend non-blockingly and delivers terminal-generated
+    /// signals to the foreground process group. Called by the wait scheduler
+    /// so host input can wake arbitrary blocked threads (sigsuspend, poll,
+    /// kevent, ...).
+    pub(crate) fn tty_poll_input(&mut self) {
+        if let Some(tty) = self.tty.as_mut() {
+            let _ = tty.poll_readable();
+        }
+        self.deliver_endpoint_signals(TtyEndpoint::Console);
+        // PTY input is delivered synchronously by master writes; poll the
+        // slave backends too so pending signal characters wake waiters.
+        let ids: Vec<u32> = self.ptys.keys().copied().collect();
+        for id in ids {
+            if let Some(pty) = self.ptys.get_mut(&id) {
+                let _ = pty.slave.poll_readable();
+                let signals = pty.slave.take_signals();
+                let fg = pty.slave.fg_pgid;
+                for sig in signals {
+                    self.deliver_tty_signal_to_pgrp(fg, sig);
+                }
+            }
+        }
+    }
+
+    /// Resumes a blocking tty `read` once input or an interruption arrives.
+    pub(crate) fn resume_tty_read(
+        &mut self,
+        fd: i32,
+        buf: u64,
+        len: usize,
+        wake: crate::wait::WaitWake,
+        state: &mut GuestState,
+    ) {
+        use crate::wait::WaitWake;
+        if matches!(wake, WaitWake::Interrupted | WaitWake::Terminated) {
+            super::return_error(state, EINTR);
+            return;
+        }
+        let want = len.min(64 * 1024);
+        let mut tmp = vec![0u8; want];
+        match self.tty_read_fd_nonblocking(fd, &mut tmp) {
+            Ok(n) => {
+                if n > 0 && !self.memory.write_bytes(buf, &tmp[..n]) {
+                    super::return_error(state, EFAULT);
+                } else {
+                    super::return_value(state, n as u64);
+                }
+            }
+            Err(e) => super::return_error(state, e),
         }
     }
 

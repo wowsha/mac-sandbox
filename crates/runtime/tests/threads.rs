@@ -282,10 +282,11 @@ fn workqueue_worker_request_spawns_guest_worker_with_kernel_stack() {
     let counter_addr = DATA_BASE + 0x1000;
 
     // Synthetic `_pthread_wqthread`: prepare_workqueue_thread sets up a guest
-    // stack and starts us with x0=pthread, x1=upcall_flags, x2=stack_top,
-    // x3=thread port, x5=TSD base. Increment the counter with LSE atomics
-    // using x7 as the pointer (leaving x2 intact), then compute stack_base
-    // from x2 and terminate with bsdthread_terminate.
+    // stack and starts us with x0=pthread, x1=thread port, x2=stack_bottom,
+    // x3=keventlist, x4=upcall_flags, x5=nkevents. Increment the counter with
+    // LSE atomics using x7 as the pointer (leaving x2 intact), then unmap the
+    // guard+stack+pthread allocation (4 KiB guard + 512 KiB stack + 4 KiB
+    // legacy pthread area) and terminate with bsdthread_terminate.
     let mut worker = Vec::new();
     emit_mov_imm(&mut worker, 7, counter_addr);
     emit_mov_imm(&mut worker, 4, INCREMENTS);
@@ -294,9 +295,9 @@ fn workqueue_worker_request_spawns_guest_worker_with_kernel_stack() {
     worker.push(ldaddal_x(5, 6, 7));
     worker.push(subs_imm_x(4, 4, 1));
     worker.push(b_cond(1, (loop_start as i32 - worker.len() as i32) * 4));
-    emit_mov_imm(&mut worker, 0, 512 * 1024);
-    worker.push(sub_reg_x(0, 2, 0)); // x0 = x2 - 512 KiB = stack base
-    emit_mov_imm(&mut worker, 1, 512 * 1024);
+    emit_mov_imm(&mut worker, 0, 4096);
+    worker.push(sub_reg_x(0, 2, 0)); // x0 = stack_bottom - guard page
+    emit_mov_imm(&mut worker, 1, 4096 + 512 * 1024 + 4096);
     emit_mov_imm(&mut worker, 2, 0);
     emit_mov_imm(&mut worker, 3, 0);
     emit_mov_imm(&mut worker, 16, 361); // bsdthread_terminate

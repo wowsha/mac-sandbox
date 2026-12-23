@@ -857,6 +857,10 @@ impl ProcessHost for RuntimeProcessHost {
             .filter_map(|blob| decode_record(&mut WireReader::new(blob)))
             .collect()
     }
+
+    fn needs_poll(&self) -> bool {
+        !self.workers.is_empty() || self.upstream.is_some()
+    }
 }
 
 impl Drop for RuntimeProcessHost {

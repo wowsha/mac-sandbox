@@ -94,6 +94,10 @@ mod tests_launchdprobe;
 #[cfg(test)]
 mod tests_waits;
 #[cfg(test)]
+mod tests_wait_sched;
+#[cfg(test)]
+mod tests_workloop;
+#[cfg(test)]
 mod tests_launchd_stubs;
 #[cfg(test)]
 mod tests_launchdnext;

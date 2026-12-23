@@ -174,6 +174,8 @@ impl Kernel {
         abortable: bool,
         deadline: Option<u64>,
         no_block: bool,
+        bsd: bool,
+        truncated: bool,
     ) -> u64 {
         if !self.sema_valid(name) {
             return KERN_INVALID_ARGUMENT;
@@ -236,7 +238,11 @@ impl Kernel {
         if self.request_block(
             WaitKind::Semaphore { name },
             effective_deadline,
-            WaitContext::Semaphore { name },
+            WaitContext::Semaphore {
+                name,
+                bsd,
+                truncated,
+            },
         ) {
             return KERN_SUCCESS;
         }
@@ -246,7 +252,7 @@ impl Kernel {
     /// `semaphore_wait_trap` (-36): `(semaphore_name)`.
     pub(crate) fn mach_semaphore_wait(&mut self, state: &mut GuestState) {
         let name = state.x[0] as u32;
-        let kr = self.sema_wait(name, true, None, false);
+        let kr = self.sema_wait(name, true, None, false, false, false);
         super::super::syscalls::return_mach(state, kr);
     }
 
@@ -260,7 +266,7 @@ impl Kernel {
             return;
         }
         let _ = self.sync.semaphores.signal_one(signal_name);
-        let kr = self.sema_wait(wait_name, true, None, false);
+        let kr = self.sema_wait(wait_name, true, None, false, false, false);
         super::super::syscalls::return_mach(state, kr);
     }
 
@@ -274,7 +280,7 @@ impl Kernel {
             return;
         }
         if sec == 0 && nsec == 0 {
-            let kr = self.sema_wait(name, true, None, true);
+            let kr = self.sema_wait(name, true, None, true, false, false);
             super::super::syscalls::return_mach(state, kr);
             return;
         }
@@ -283,7 +289,7 @@ impl Kernel {
             .saturating_mul(1_000_000_000)
             .saturating_add(nsec as u64);
         let deadline = Some(now.saturating_add(delta));
-        let kr = self.sema_wait(name, true, deadline, false);
+        let kr = self.sema_wait(name, true, deadline, false, false, false);
         super::super::syscalls::return_mach(state, kr);
     }
 
@@ -304,7 +310,7 @@ impl Kernel {
         }
         let _ = self.sync.semaphores.signal_one(signal_name);
         if sec == 0 && nsec == 0 {
-            let kr = self.sema_wait(wait_name, true, None, true);
+            let kr = self.sema_wait(wait_name, true, None, true, false, false);
             super::super::syscalls::return_mach(state, kr);
             return;
         }
@@ -313,8 +319,83 @@ impl Kernel {
             .saturating_mul(1_000_000_000)
             .saturating_add(nsec as u64);
         let deadline = Some(now.saturating_add(delta));
-        let kr = self.sema_wait(wait_name, true, deadline, false);
+        let kr = self.sema_wait(wait_name, true, deadline, false, false, false);
         super::super::syscalls::return_mach(state, kr);
+    }
+
+    /// `__semwait_signal(334)` / `__semwait_signal_nocancel(423)`:
+    /// `(int cond_sem, int mutex_sem, int timeout, int relative,
+    /// int64_t tv_sec, int32_t tv_nsec)`.
+    ///
+    /// Maps the POSIX semaphore wait onto the Mach semaphore primitives and
+    /// returns the BSD errno/carry convention (0, EINTR, ETIMEDOUT or EINVAL).
+    pub(crate) fn sys_semwait_signal(&mut self, state: &mut GuestState) {
+        let cond_sem = state.x[0] as u32;
+        let mutex_sem = state.x[1] as u32;
+        let has_timeout = state.x[2] as i32 != 0;
+        let relative = state.x[3] as i32 != 0;
+        let sec_raw = state.x[4];
+        let nsec_raw = state.x[5] as i32;
+        if !self.sema_valid(cond_sem)
+            || (mutex_sem != 0 && !self.sema_valid(mutex_sem))
+        {
+            super::super::syscalls::return_error(state, EINVAL);
+            return;
+        }
+        let mut truncated = false;
+        let (no_block, deadline) = if has_timeout {
+            let (mut sec, mut nsec) = (sec_raw, nsec_raw);
+            if sec_raw & 0xFFFF_FFFF_0000_0000 != 0 {
+                sec = u64::from(u32::MAX);
+                nsec = 0;
+                truncated = true;
+            }
+            if !(0..1_000_000_000).contains(&nsec) {
+                super::super::syscalls::return_error(state, EINVAL);
+                return;
+            }
+            let delta_ns = if relative {
+                (sec & 0xFFFF_FFFF) * 1_000_000_000 + nsec as u64
+            } else {
+                let target_ns = sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64);
+                let now_ns = self.wall_time().as_nanos().min(u128::from(u64::MAX)) as u64;
+                target_ns.saturating_sub(now_ns)
+            };
+            if delta_ns == 0 {
+                (true, None)
+            } else {
+                (false, Some(self.absolute_time_ns().saturating_add(delta_ns)))
+            }
+        } else {
+            (false, None)
+        };
+        if mutex_sem != 0 {
+            let _ = self.sync.semaphores.signal_one(mutex_sem);
+        }
+        let kr = self.sema_wait(
+            cond_sem,
+            true,
+            deadline,
+            no_block,
+            true,
+            truncated,
+        );
+        let errno = if kr == KERN_SUCCESS {
+            if truncated { EINTR } else { 0 }
+        } else if kr == KERN_ABORTED {
+            EINTR
+        } else if kr == KERN_OPERATION_TIMED_OUT {
+            ETIMEDOUT
+        } else {
+            EINVAL
+        };
+        if errno == 0 {
+            super::super::syscalls::return_value(state, 0);
+        } else {
+            super::super::syscalls::return_error(state, errno);
+        }
     }
 }
 
