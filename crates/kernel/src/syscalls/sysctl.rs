@@ -59,6 +59,7 @@ use macsandbox_arch::GuestState;
 use super::{TrapKind, return_error, return_value};
 use crate::Kernel;
 use crate::abi::*;
+use crate::process::ProcessRecord;
 
 // Existing synthetic OID_AUTO second-level IDs (kept stable).
 pub(crate) const KERN_MIB_OSPRODUCTVERSION: i32 = 1000;
@@ -643,6 +644,10 @@ pub(crate) fn resolve_name(name: &str) -> Option<Vec<i32>> {
     if name == "kern.proc.pathname" {
         return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME]);
     }
+    if let Some(pid) = name.strip_prefix("kern.proc.pathname.") {
+        let pid: i32 = pid.parse().ok()?;
+        return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME, pid]);
+    }
     if let Some(uid) = name.strip_prefix("kern.proc.uid.") {
         let uid: i32 = uid.parse().ok()?;
         return Some(vec![CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, uid]);
@@ -730,7 +735,7 @@ fn put_u64(buf: &mut [u8], off: usize, value: u64) {
     buf[off..off + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn put_i16(buf: &mut [u8], off: usize, value: i16) {
+fn put_u16(buf: &mut [u8], off: usize, value: u16) {
     buf[off..off + 2].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -741,19 +746,30 @@ fn put_cstr(buf: &mut [u8], off: usize, max: usize, value: &str) {
 }
 
 impl Kernel {
-    /// Builds the LP64 `struct kinfo_proc` (648 bytes) for the synthetic
+    /// Builds the LP64 `struct kinfo_proc` (648 bytes) for the current
     /// process at the offsets of XNU's `user64_kinfo_proc`.
-    pub(crate) fn synthetic_kinfo_proc(&self) -> [u8; KINFO_PROC_SIZE] {
+    pub fn synthetic_kinfo_proc(&self) -> [u8; KINFO_PROC_SIZE] {
+        self.synthetic_kinfo_proc_for(&self.current_process_snapshot())
+    }
+
+    /// Builds `struct kinfo_proc` (648 bytes) for a process record.
+    pub(crate) fn synthetic_kinfo_proc_for(&self, rec: &ProcessRecord) -> [u8; KINFO_PROC_SIZE] {
         let mut out = [0u8; KINFO_PROC_SIZE];
         let boot = self.boot_time();
+        let start_secs = boot
+            .as_secs()
+            .saturating_add(rec.start_time_ns / 1_000_000_000);
+        let start_usecs = (boot.subsec_micros() as u64
+            + (rec.start_time_ns % 1_000_000_000) / 1_000)
+            .min(999_999) as u32;
         // kp_proc (user64_extern_proc), offsets relative to 0.
-        put_u64(&mut out, 0, boot.as_secs());
-        put_u32(&mut out, 8, boot.subsec_micros());
+        put_u64(&mut out, 0, start_secs);
+        put_u32(&mut out, 8, start_usecs);
         put_u64(&mut out, 16, 0); // p_vmspace
         put_u64(&mut out, 24, 0); // p_sigacts
         put_u32(&mut out, 32, 0x0000_0004); // P_LP64
-        out[36] = SRUN as u8; // p_stat
-        put_i32(&mut out, 40, self.pid);
+        out[36] = rec.state.as_darwin_stat() as u8; // p_stat
+        put_i32(&mut out, 40, rec.pid);
         put_i32(&mut out, 44, 0); // p_oppid
         put_u64(&mut out, 64, 0); // exit_thread
         put_i32(&mut out, 72, 0); // p_debugger
@@ -761,32 +777,49 @@ impl Kernel {
         put_i32(&mut out, 192, 0); // p_traceflag
         put_i32(&mut out, 208, 0); // p_siglist
         put_i32(&mut out, 224, 1); // p_holdcnt
-        out[240] = 0; // p_priority
-        out[241] = 0; // p_usrpri
-        out[242] = 0; // p_nice
-        put_cstr(&mut out, 243, MAXCOMLEN + 1, &self.process_name);
-        put_u64(&mut out, 264, self.pgid as u64); // p_pgrp
+        out[240] = rec.priority.clamp(0, 255) as u8; // p_priority
+        out[241] = rec.priority.clamp(0, 255) as u8; // p_usrpri
+        out[242] = rec.nice.clamp(-128, 127) as i8 as u8; // p_nice
+        put_cstr(&mut out, 243, MAXCOMLEN + 1, &rec.process_name);
+        put_u64(&mut out, 264, rec.pgid as u64); // p_pgrp
         // kp_eproc starts at 296.
         const EPROC: usize = 296;
         put_u64(&mut out, EPROC, 0); // e_paddr
-        put_u64(&mut out, EPROC + 8, 0); // e_sess
+        put_u64(&mut out, EPROC + 8, rec.sid as u64); // e_sess
         // e_pcred at EPROC + 16.
         let pcred = EPROC + 16;
         put_u64(&mut out, pcred + 72, 0); // pc_ucred
-        put_u32(&mut out, pcred + 80, self.uid);
-        put_u32(&mut out, pcred + 84, self.svuid);
-        put_u32(&mut out, pcred + 88, self.gid);
-        put_u32(&mut out, pcred + 92, self.svgid);
+        put_u32(&mut out, pcred + 80, rec.ruid);
+        put_u32(&mut out, pcred + 84, rec.suid);
+        put_u32(&mut out, pcred + 88, rec.rgid);
+        put_u32(&mut out, pcred + 92, rec.sgid);
         put_i32(&mut out, pcred + 96, 1); // p_refcnt
         // e_ucred at EPROC + 120.
         let ucred = EPROC + 120;
         put_i32(&mut out, ucred, 1); // cr_ref
-        put_u32(&mut out, ucred + 4, self.euid);
-        put_i16(&mut out, ucred + 8, 1); // cr_ngroups
-        put_u32(&mut out, ucred + 12, self.gid); // cr_groups[0]
+        put_u32(&mut out, ucred + 4, rec.euid);
+        let mut ngroups = 1usize;
+        put_u16(&mut out, ucred + 8, 1); // cr_ngroups
+        put_u32(&mut out, ucred + 12, rec.rgid); // cr_groups[0]
+        for gid in rec.groups.iter() {
+            if ngroups >= 16 {
+                break;
+            }
+            let off = ucred + 12 + ngroups * 4;
+            if off + 4 > ucred + 80 {
+                break;
+            }
+            put_u32(&mut out, off, *gid);
+            ngroups += 1;
+        }
+        put_u16(&mut out, ucred + 8, ngroups as u16);
         // e_vm at EPROC + 200 (aligned 8, 64 bytes).
         let vm = EPROC + 200;
-        let mapped = self.memory.total_mapped_bytes();
+        let mapped = if rec.pid == self.pid {
+            self.memory.total_mapped_bytes()
+        } else {
+            rec.rusage.maxrss.max(0) as u64
+        };
         let pages = (mapped / GUEST_PAGE_SIZE) as i32;
         put_i32(&mut out, vm, 1); // vm_refcnt
         put_u64(&mut out, vm + 8, 0); // vm_shm
@@ -799,30 +832,42 @@ impl Kernel {
         put_u64(&mut out, vm + 48, 0); // vm_daddr
         put_u64(&mut out, vm + 56, self.usrstack); // vm_maxsaddr
         // e_ppid.. etc at EPROC + 264.
-        put_i32(&mut out, EPROC + 264, self.ppid); // e_ppid
-        put_i32(&mut out, EPROC + 268, self.pgid); // e_pgid
+        put_i32(&mut out, EPROC + 264, rec.ppid); // e_ppid
+        put_i32(&mut out, EPROC + 268, rec.pgid); // e_pgid
         put_i32(&mut out, EPROC + 272, 0); // e_jobc
         put_i32(&mut out, EPROC + 276, -1); // e_tdev (NODEV)
-        put_i32(&mut out, EPROC + 280, self.pgid); // e_tpgid
+        put_i32(&mut out, EPROC + 280, rec.pgid); // e_tpgid
         put_u64(&mut out, EPROC + 288, 0); // e_tsess
-        put_cstr(&mut out, EPROC + 320, 12, &self.process_name); // e_login
+        put_cstr(&mut out, EPROC + 320, 12, &rec.process_name); // e_login
         out
     }
 
-    /// Builds the `kern.procargs2` payload for the current process: `argc`,
-    /// then the executable path, argv strings (one synthesized `process_name`
-    /// entry), and a terminating empty environment.
+    /// Builds the `kern.procargs2` payload for the current process.
     pub(crate) fn synthetic_procargs2(&self) -> Vec<u8> {
+        self.synthetic_procargs2_for(&self.current_process_snapshot())
+    }
+
+    /// Builds the `kern.procargs2` payload for a record: `argc`, executable
+    /// path, padding to a 4-byte boundary, each argv string NUL-terminated,
+    /// each environment string NUL-terminated, then a terminating NUL.
+    pub(crate) fn synthetic_procargs2_for(&self, rec: &ProcessRecord) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&1i32.to_le_bytes()); // argc
-        out.extend_from_slice(self.exec_path.as_bytes());
+        let argc = rec.argv.len() as i32;
+        out.extend_from_slice(&argc.to_le_bytes());
+        out.extend_from_slice(rec.exec_path.as_bytes());
         out.push(0);
         while out.len() % 4 != 0 {
             out.push(0);
         }
-        out.extend_from_slice(self.process_name.as_bytes());
-        out.push(0);
-        // Empty environment terminator.
+        for arg in &rec.argv {
+            out.extend_from_slice(arg.as_bytes());
+            out.push(0);
+        }
+        for var in &rec.env {
+            out.extend_from_slice(var.as_bytes());
+            out.push(0);
+        }
+        // Empty environment / end-of-list terminator.
         out.push(0);
         out
     }
@@ -910,33 +955,51 @@ impl Kernel {
                     .ok_or(ENOENT);
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL] => {
-                return Ok(self.synthetic_kinfo_proc().to_vec());
+                let mut out = Vec::new();
+                for rec in self.process_snapshots_sorted() {
+                    out.extend_from_slice(&self.synthetic_kinfo_proc_for(&rec));
+                }
+                return Ok(out);
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PID, pid] => {
-                if *pid == self.pid {
-                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                if let Some(rec) = self
+                    .process_snapshots_sorted()
+                    .into_iter()
+                    .find(|r| r.pid == *pid)
+                {
+                    return Ok(self.synthetic_kinfo_proc_for(&rec).to_vec());
                 }
                 return Err(ENOENT);
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_UID, uid] => {
-                if *uid == self.uid as i32 || *uid == self.euid as i32 {
-                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                let mut out = Vec::new();
+                for rec in self.process_snapshots_sorted() {
+                    if *uid == rec.ruid as i32 || *uid == rec.euid as i32 {
+                        out.extend_from_slice(&self.synthetic_kinfo_proc_for(&rec));
+                    }
                 }
-                return Ok(Vec::new());
+                return Ok(out);
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_RUID, uid] => {
-                if *uid == self.uid as i32 {
-                    return Ok(self.synthetic_kinfo_proc().to_vec());
+                let mut out = Vec::new();
+                for rec in self.process_snapshots_sorted() {
+                    if *uid == rec.ruid as i32 {
+                        out.extend_from_slice(&self.synthetic_kinfo_proc_for(&rec));
+                    }
                 }
-                return Ok(Vec::new());
+                return Ok(out);
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME]
             | [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME, 0] => {
                 return Ok(sysctl_string(&self.exec_path));
             }
             [CTL_KERN, KERN_PROC_MIB, KERN_PROC_PATHNAME, pid] => {
-                if *pid == self.pid {
-                    return Ok(sysctl_string(&self.exec_path));
+                if let Some(rec) = self
+                    .process_snapshots_sorted()
+                    .into_iter()
+                    .find(|r| r.pid == *pid)
+                {
+                    return Ok(sysctl_string(&rec.exec_path));
                 }
                 return Err(ENOENT);
             }
@@ -944,8 +1007,12 @@ impl Kernel {
                 return Ok(self.synthetic_procargs2());
             }
             [CTL_KERN, KERN_PROCARGS2, pid] => {
-                if *pid == self.pid {
-                    return Ok(self.synthetic_procargs2());
+                if let Some(rec) = self
+                    .process_snapshots_sorted()
+                    .into_iter()
+                    .find(|r| r.pid == *pid)
+                {
+                    return Ok(self.synthetic_procargs2_for(&rec));
                 }
                 return Err(ENOENT);
             }

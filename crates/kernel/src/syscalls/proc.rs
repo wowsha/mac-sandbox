@@ -10,18 +10,10 @@ use std::io::Write;
 
 use macsandbox_arch::GuestState;
 
-use super::{TrapKind, read_c_string_lossy, return_error, return_value};
+use super::{read_c_string_lossy, return_error, return_value};
 use crate::Kernel;
 use crate::abi::*;
 use crate::limits::{RLIMIT_NLIMITS, Rlimit};
-
-/// `struct timeval` (16 bytes: `tv_sec: u64`, `tv_usec: u32`, 4 pad).
-fn timeval_bytes(secs: u64, usecs: u32) -> Vec<u8> {
-    let mut out = vec![0u8; 16];
-    out[0..8].copy_from_slice(&secs.to_le_bytes());
-    out[8..12].copy_from_slice(&usecs.to_le_bytes());
-    out
-}
 
 impl Kernel {
     // -----------------------------------------------------------------------
@@ -32,6 +24,7 @@ impl Kernel {
     /// and saved uid; root may set all three.
     pub(crate) fn sys_setuid(&mut self, state: &mut GuestState) {
         let uid = state.x[0] as u32;
+        let before = (self.uid, self.euid, self.svuid);
         if self.euid == 0 {
             self.uid = uid;
             self.euid = uid;
@@ -42,14 +35,17 @@ impl Kernel {
             return_error(state, EPERM);
             return;
         }
+        self.after_credential_change(before != (self.uid, self.euid, self.svuid));
         return_value(state, 0);
     }
 
     /// `seteuid(183)`.
     pub(crate) fn sys_seteuid(&mut self, state: &mut GuestState) {
         let euid = state.x[0] as u32;
+        let before = self.euid;
         if self.euid == 0 || euid == self.uid || euid == self.euid || euid == self.svuid {
             self.euid = euid;
+            self.after_credential_change(before != self.euid);
             return_value(state, 0);
         } else {
             return_error(state, EPERM);
@@ -80,12 +76,16 @@ impl Kernel {
             // new effective uid.
             self.svuid = new_euid;
         }
+        self.after_credential_change(
+            (old_uid, old_euid, old_svuid) != (self.uid, self.euid, self.svuid),
+        );
         return_value(state, 0);
     }
 
     /// `setgid(181)`.
     pub(crate) fn sys_setgid(&mut self, state: &mut GuestState) {
         let gid = state.x[0] as u32;
+        let before = (self.gid, self.egid, self.svgid);
         if self.egid == 0 {
             self.gid = gid;
             self.egid = gid;
@@ -96,14 +96,17 @@ impl Kernel {
             return_error(state, EPERM);
             return;
         }
+        self.after_credential_change(before != (self.gid, self.egid, self.svgid));
         return_value(state, 0);
     }
 
     /// `setegid(182)`.
     pub(crate) fn sys_setegid(&mut self, state: &mut GuestState) {
         let egid = state.x[0] as u32;
+        let before = self.egid;
         if self.egid == 0 || egid == self.gid || egid == self.egid || egid == self.svgid {
             self.egid = egid;
+            self.after_credential_change(before != self.egid);
             return_value(state, 0);
         } else {
             return_error(state, EPERM);
@@ -132,6 +135,9 @@ impl Kernel {
         if rgid != u32::MAX {
             self.svgid = new_egid;
         }
+        self.after_credential_change(
+            (old_gid, old_egid, old_svgid) != (self.gid, self.egid, self.svgid),
+        );
         return_value(state, 0);
     }
 
@@ -234,12 +240,15 @@ impl Kernel {
             return;
         }
         self.limits[which] = new;
+        self.sync_current_process();
         return_value(state, 0);
     }
 
     /// `getrusage(117)`: `(int who, struct rusage *rusage)`. Returns a
-    /// zero-based synthetic `struct rusage` (144 bytes) with elapsed kernel
-    /// time as user time and the mapped guest address space as `ru_maxrss`.
+    /// 144-byte synthetic `struct rusage`: RUSAGE_SELF/THREAD report elapsed
+    /// kernel time as user time and the mapped guest address space as
+    /// `ru_maxrss` (plus recorded fields); RUSAGE_CHILDREN reports the
+    /// accumulated rusage of reaped children.
     pub(crate) fn sys_getrusage(&mut self, state: &mut GuestState) {
         let who = state.x[0] as i32;
         let rusage_ptr = state.x[1];
@@ -252,13 +261,19 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         }
-        let mut out = [0u8; 144];
-        let elapsed = self.elapsed_since_start();
-        let tv = timeval_bytes(elapsed.as_secs(), elapsed.subsec_micros());
-        out[0..16].copy_from_slice(&tv);
-        // ru_stime stays zero.
-        let maxrss = self.memory.total_mapped_bytes();
-        out[32..40].copy_from_slice(&maxrss.to_le_bytes());
+        self.sync_current_process();
+        let rec = self.current_process_snapshot();
+        let out = if who == -1 {
+            rec.children_rusage.encode()
+        } else {
+            let mut ru = rec.rusage;
+            ru.utime = crate::process::Timeval::from_duration(self.elapsed_since_start());
+            if who == 1 {
+                ru.stime = crate::process::Timeval::default();
+            }
+            ru.maxrss = self.memory.total_mapped_bytes() as i64;
+            ru.encode()
+        };
         if !self.memory.write_bytes(rusage_ptr, &out) {
             return_error(state, EFAULT);
             return;
@@ -282,7 +297,6 @@ impl Kernel {
     pub(crate) fn sys_csops_audittoken(&mut self, state: &mut GuestState) {
         self.csops_dispatch(state, true);
     }
-
 
     /// `csrctl(483)`: `(uint32_t op, void *useraddr, size_t usersize)`.
     ///
@@ -326,6 +340,12 @@ impl Kernel {
 
     /// Deterministic synthetic executable UUID derived from pid and path.
     pub(crate) fn synthetic_uuid(&self) -> [u8; 16] {
+        self.synthetic_uuid_for(self.pid, &self.exec_path)
+    }
+
+    /// Deterministic synthetic executable UUID for an arbitrary process
+    /// record (`proc_info` uniq-identifier / originator queries on children).
+    pub(crate) fn synthetic_uuid_for(&self, pid: i32, exec_path: &str) -> [u8; 16] {
         let mut state: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
             for &b in bytes {
@@ -333,8 +353,8 @@ impl Kernel {
                 state = state.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        mix(&self.pid.to_le_bytes());
-        mix(self.exec_path.as_bytes());
+        mix(&pid.to_le_bytes());
+        mix(exec_path.as_bytes());
         let mut out = [0u8; 16];
         let mut x = state;
         for chunk in out.chunks_mut(8) {
@@ -384,252 +404,31 @@ impl Kernel {
 
     /// `proc_info(336)`: `(callnum, pid, flavor, arg, buffer, buffersize)`.
     ///
-    /// Supports `PROC_INFO_CALL_PIDINFO` (2) for the current process:
-    /// * `PROC_PIDT_SHORTBSDINFO` (13, 64 bytes)
-    /// * `PROC_PIDPATHINFO` (11, path copied NUL-terminated into a buffer of
-    ///   1024..=4096 bytes, zero padded; XNU returns `ENOMEM` below 1024 and
-    ///   `EOVERFLOW` above 4096)
-    /// * `PROC_PIDTASKINFO` (4, 96 bytes)
-    ///
-    /// Unknown call numbers/flavors return `ENOTSUP`/`EINVAL` and are counted.
+    /// Implemented call numbers: `PROC_INFO_CALL_LISTPIDS` (1), `PIDINFO` (2)
+    /// for any process record, `TERMINATE` (7), and `PIDORIGINATORINFO` (0xa).
+    /// PIDINFO flavors: `PROC_PIDLISTFDS` (1), `PROC_PIDTASKALLINFO` (2),
+    /// `PROC_PIDTBSDINFO` (3), `PROC_PIDTASKINFO` (4), `PROC_PIDLISTTHREADS`
+    /// (6), `PROC_PIDPATHINFO` (11), `PROC_PIDT_SHORTBSDINFO` (13) and
+    /// `PROC_PIDUNIQIDENTIFIERINFO` (17). Unknown call numbers/flavors return
+    /// `ENOTSUP`/`EINVAL` and are counted.
     pub(crate) fn sys_proc_info(&mut self, state: &mut GuestState) {
         let callnum = state.x[0] as i32;
         let pid = state.x[1] as i32;
         let flavor = state.x[2] as u32;
-        let _arg = state.x[3];
+        let arg = state.x[3];
         let buffer = state.x[4];
         let buffersize_raw = state.x[5] as i32;
-
-        // PROC_INFO_CALL_PIDORIGINATORINFO (0xa): libproc
-        // proc_pidoriginatorinfo / responsibility attribution basics.
-        if callnum == 0xa {
-            if pid != 0 && pid != self.pid {
-                return_error(state, EINVAL);
-                return;
-            }
-            if buffersize_raw < 0 {
-                return_error(state, EINVAL);
-                return;
-            }
-            let buffersize = buffersize_raw as u32 as usize;
-            let size = match flavor {
-                1 => 16usize, // PROC_PIDORIGINATOR_UUID
-                2 => 4usize,  // PROC_PIDORIGINATOR_BGSTATE
-                3 => 48usize, // PROC_PIDORIGINATOR_PID_UUID
-                _ => {
-                    return_error(state, EINVAL);
-                    return;
-                }
-            };
-            if buffersize < size {
-                return_error(state, ENOMEM);
-                return;
-            }
-            if buffer == 0 {
-                return_error(state, EFAULT);
-                return;
-            }
-            let responsible = self.identity.responsible_for(self.pid);
-            let mut out = vec![0u8; size];
-            match flavor {
-                1 => out[..16].copy_from_slice(&self.synthetic_uuid()),
-                2 => out[..4].copy_from_slice(&0u32.to_le_bytes()),
-                3 => {
-                    out[..16].copy_from_slice(&self.synthetic_uuid());
-                    out[16..20].copy_from_slice(&(responsible as u32).to_le_bytes());
-                }
-                _ => {}
-            }
-            if !self.memory.write_bytes(buffer, &out) {
-                return_error(state, EFAULT);
-                return;
-            }
-            return_value(state, size as u64);
-            return;
-        }
-
-        if callnum != PROC_INFO_CALL_PIDINFO {
-            let key = format!("proc_info(callnum={callnum})");
-            self.note_unimplemented(TrapKind::Bsd, SYS_PROC_INFO as i64, key, state, None);
-            return_error(state, ENOTSUP);
-            return;
-        }
-        if pid != 0 && pid != self.pid {
-            return_error(state, ESRCH);
-            return;
-        }
-        if buffersize_raw < 0 {
-            return_error(state, EINVAL);
-            return;
-        }
-        let buffersize = buffersize_raw as u32 as usize;
-
-        match flavor {
-            PROC_PIDT_SHORTBSDINFO => {
-                if buffersize < 64 {
-                    return_error(state, ENOMEM);
-                    return;
-                }
-                if buffer == 0 {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                let mut out = [0u8; 64];
-                out[0..4].copy_from_slice(&(self.pid as u32).to_le_bytes());
-                out[4..8].copy_from_slice(&(self.ppid as u32).to_le_bytes());
-                out[8..12].copy_from_slice(&(self.pgid as u32).to_le_bytes());
-                out[12..16].copy_from_slice(&SRUN.to_le_bytes());
-                let comm = self.process_name.as_bytes();
-                let comm_len = comm.len().min(MAXCOMLEN - 1);
-                out[16..16 + comm_len].copy_from_slice(&comm[..comm_len]);
-                out[32..36].copy_from_slice(&PROC_FLAG_LP64.to_le_bytes());
-                out[36..40].copy_from_slice(&self.uid.to_le_bytes());
-                out[40..44].copy_from_slice(&self.gid.to_le_bytes());
-                out[44..48].copy_from_slice(&self.uid.to_le_bytes());
-                out[48..52].copy_from_slice(&self.gid.to_le_bytes());
-                out[52..56].copy_from_slice(&self.svuid.to_le_bytes());
-                out[56..60].copy_from_slice(&self.svgid.to_le_bytes());
-                if !self.memory.write_bytes(buffer, &out) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                return_value(state, 64);
-            }
-            PROC_PIDPATHINFO => {
-                if buffersize < MAXPATHLEN {
-                    return_error(state, ENOMEM);
-                    return;
-                }
-                if buffersize > PROC_PIDPATHINFO_MAXSIZE {
-                    return_error(state, EOVERFLOW);
-                    return;
-                }
-                if buffer == 0 {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                let mut out = vec![0u8; buffersize];
-                let path = self.exec_path.as_bytes();
-                let copy_len = path.len().min(buffersize - 1);
-                out[..copy_len].copy_from_slice(&path[..copy_len]);
-                if !self.memory.write_bytes(buffer, &out) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                // XNU's proc_pidpathinfo reports the copied path length
-                // including the terminating NUL via the syscall return value.
-                return_value(state, (copy_len + 1) as u64);
-            }
-            PROC_PIDTASKINFO => {
-                if buffersize < 96 {
-                    return_error(state, ENOMEM);
-                    return;
-                }
-                if buffer == 0 {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                let mut out = [0u8; 96];
-                let virt = self.memory.total_mapped_bytes();
-                let elapsed_ns = self.elapsed_since_start().as_nanos() as u64;
-                out[0..8].copy_from_slice(&virt.to_le_bytes()); // pti_virtual_size
-                out[8..16].copy_from_slice(&virt.to_le_bytes()); // pti_resident_size
-                out[16..24].copy_from_slice(&elapsed_ns.to_le_bytes()); // pti_total_user
-                out[32..40].copy_from_slice(&elapsed_ns.to_le_bytes()); // pti_threads_user
-                let clamp_i32 = |v: u64| v.min(i32::MAX as u64) as i32;
-                out[72..76].copy_from_slice(&clamp_i32(self.mach_trap_count).to_le_bytes());
-                out[76..80].copy_from_slice(&clamp_i32(self.bsd_syscall_count).to_le_bytes());
-                out[84..88].copy_from_slice(&1i32.to_le_bytes()); // pti_threadnum
-                out[88..92].copy_from_slice(&1i32.to_le_bytes()); // pti_numrunning
-                out[92..96].copy_from_slice(&31i32.to_le_bytes()); // pti_priority
-                if !self.memory.write_bytes(buffer, &out) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                return_value(state, 96);
-            }
-            PROC_PIDUNIQIDENTIFIERINFO => {
-                if buffersize < 56 {
-                    return_error(state, ENOMEM);
-                    return;
-                }
-                if buffer == 0 {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                let mut out = [0u8; 56];
-                let uuid = self.synthetic_uuid();
-                out[0..16].copy_from_slice(&uuid);
-                out[16..24].copy_from_slice(&(self.pid as u64).to_le_bytes());
-                out[24..32].copy_from_slice(&(self.ppid as u64).to_le_bytes());
-                out[32..36].copy_from_slice(&1i32.to_le_bytes()); // p_idversion
-                out[36..40].copy_from_slice(&1i32.to_le_bytes()); // p_orig_ppidversion
-                if !self.memory.write_bytes(buffer, &out) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                return_value(state, 56);
-            }
-            PROC_PIDT_BSDINFOWITHUNIQID => {
-                const BSDINFO_SIZE: usize = 136;
-                const UNIQID_SIZE: usize = 56;
-                if buffersize < BSDINFO_SIZE + UNIQID_SIZE {
-                    return_error(state, ENOMEM);
-                    return;
-                }
-                if buffer == 0 {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                let mut out = [0u8; BSDINFO_SIZE + UNIQID_SIZE];
-                // struct proc_bsdinfo (136 bytes on LP64).
-                out[0..4].copy_from_slice(&PROC_FLAG_LP64.to_le_bytes()); // pbi_flags
-                out[4..8].copy_from_slice(&SRUN.to_le_bytes()); // pbi_status
-                out[12..16].copy_from_slice(&(self.pid as u32).to_le_bytes());
-                out[16..20].copy_from_slice(&(self.ppid as u32).to_le_bytes());
-                out[20..24].copy_from_slice(&self.uid.to_le_bytes());
-                out[24..28].copy_from_slice(&self.gid.to_le_bytes());
-                out[28..32].copy_from_slice(&self.uid.to_le_bytes());
-                out[32..36].copy_from_slice(&self.gid.to_le_bytes());
-                out[36..40].copy_from_slice(&self.svuid.to_le_bytes());
-                out[40..44].copy_from_slice(&self.svgid.to_le_bytes());
-                let comm = self.process_name.as_bytes();
-                let comm_len = comm.len().min(15);
-                out[48..48 + comm_len].copy_from_slice(&comm[..comm_len]);
-                let name = self.process_name.as_bytes();
-                let name_len = name.len().min(31);
-                out[64..64 + name_len].copy_from_slice(&name[..name_len]);
-                out[96..100].copy_from_slice(&3u32.to_le_bytes()); // pbi_nfiles
-                out[100..104].copy_from_slice(&(self.pgid as u32).to_le_bytes());
-                out[108..112].copy_from_slice(&(-1i32).to_le_bytes()); // e_tdev = NODEV
-                out[112..116].copy_from_slice(&(self.pgid as u32).to_le_bytes());
-                // pbi_start_tvsec / tvusec: use the synthetic boot time.
-                let boot = self.boot_time();
-                out[120..128].copy_from_slice(&boot.as_secs().to_le_bytes());
-                out[128..136].copy_from_slice(&(boot.subsec_micros() as u64).to_le_bytes());
-                // struct proc_uniqidentifierinfo at offset 136.
-                let uuid = self.synthetic_uuid();
-                out[BSDINFO_SIZE..BSDINFO_SIZE + 16].copy_from_slice(&uuid);
-                out[BSDINFO_SIZE + 16..BSDINFO_SIZE + 24]
-                    .copy_from_slice(&(self.pid as u64).to_le_bytes());
-                out[BSDINFO_SIZE + 24..BSDINFO_SIZE + 32]
-                    .copy_from_slice(&(self.ppid as u64).to_le_bytes());
-                out[BSDINFO_SIZE + 32..BSDINFO_SIZE + 36]
-                    .copy_from_slice(&1i32.to_le_bytes());
-                out[BSDINFO_SIZE + 36..BSDINFO_SIZE + 40]
-                    .copy_from_slice(&1i32.to_le_bytes());
-                if !self.memory.write_bytes(buffer, &out) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                return_value(state, (BSDINFO_SIZE + UNIQID_SIZE) as u64);
-            }
-            _ => {
-                let key = format!("proc_info(flavor={flavor})");
-                self.note_unimplemented(TrapKind::Bsd, SYS_PROC_INFO as i64, key, state, None);
-                return_error(state, EINVAL);
-            }
-        }
+        self.proc_info_impl(
+            callnum,
+            pid,
+            flavor,
+            arg,
+            buffer,
+            buffersize_raw,
+            0,
+            0,
+            state,
+        );
     }
 
     // -----------------------------------------------------------------------

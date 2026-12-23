@@ -43,6 +43,7 @@ pub mod limits;
 pub mod memory;
 mod names;
 mod ports;
+pub mod process;
 mod rng;
 pub mod signals;
 pub mod sync;
@@ -57,6 +58,8 @@ mod tests_launchd_sysctls;
 mod tests_ipc;
 #[cfg(test)]
 mod tests_memory_security;
+#[cfg(test)]
+mod tests_process;
 #[cfg(test)]
 mod tests_sysctlcs;
 #[cfg(test)]
@@ -90,6 +93,11 @@ pub use crate::memory::{
     Access, GuestMemory, MemoryError, PAGE_EXEC, PAGE_READ, PAGE_WRITE, validate_guest_memory,
 };
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
+pub use crate::process::{
+    ChildEvent, ExecRequest, ExitStatus, FdOwnership, FdTableOwner, ForkNotes, ProcessError,
+    ProcessHost, ProcessRecord, ProcessState, ProcessTable, Rusage, SpawnAttributes,
+    SpawnFileAction, SpawnKind, SpawnRequest, SpawnResult, Timeval,
+};
 pub use crate::signals::{
     ExceptionPort, ExceptionPorts, InterruptDecision, NeonState, SigAction, SigAltStack, SigInfo,
     SignalDeliveryInfo, SignalOutcome, SignalState, SignalTarget,
@@ -154,6 +162,7 @@ pub struct Kernel {
     pub pid: i32,
     pub ppid: i32,
     pub pgid: i32,
+    pub sid: i32,
     pub uid: u32,
     pub euid: u32,
     pub svuid: u32,
@@ -189,6 +198,13 @@ pub struct Kernel {
     pub bootstrap: BootstrapRegistry,
     /// IOKit registry and MIG service (IOKit user clients and registry calls).
     pub iokit: macsandbox_iokit::Iokit,
+    /// Kernel process table. The record for `pid` mirrors the legacy fields
+    /// below; see [`process`] for synchronization and the supervisor hook.
+    pub processes: ProcessTable,
+    /// Supervisor/runtime hook used by fork/vfork/posix_spawn.
+    process_host: Option<Box<dyn ProcessHost>>,
+    /// Image replacement requested by `execve` / `posix_spawn(SETEXEC)`.
+    pending_exec: Option<ExecRequest>,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
@@ -249,12 +265,13 @@ impl Kernel {
     /// Creates a kernel with a default synthetic process: pid 1000, parent 1,
     /// uid/euid 501, gid/egid 20, path `/guest`, macOS 27.3 identities.
     pub fn new() -> Self {
-        Self {
+        let mut kernel = Self {
             memory: GuestMemory::new(),
             trace: false,
             pid: 1000,
             ppid: 1,
             pgid: 1000,
+            sid: 1000,
             uid: 501,
             euid: 501,
             svuid: 501,
@@ -273,6 +290,9 @@ impl Kernel {
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
             iokit: macsandbox_iokit::Iokit::new(),
+            processes: ProcessTable::new(),
+            process_host: None,
+            pending_exec: None,
             limits: limits::default_limits(),
             sync: sync::SyncState::new(),
             vfs: None,
@@ -291,15 +311,22 @@ impl Kernel {
             next_activity_id: 1,
             unimplemented: BTreeMap::new(),
             last_unimplemented: None,
-        }
+        };
+        kernel.sync_current_process();
+        kernel
     }
 
     /// Sets the synthetic process identity and executable path. The process
     /// name is derived from the final path component.
     pub fn set_process(&mut self, pid: i32, ppid: i32, exec_path: impl Into<String>) {
+        let old_pid = self.pid;
+        if old_pid != pid {
+            self.processes.remove_record(old_pid);
+        }
         self.pid = pid;
         self.ppid = ppid;
         self.pgid = pid;
+        self.sid = if pid == 1 { 1 } else { pid };
         self.threads.update_task_pid(pid);
         let path = exec_path.into();
         self.process_name = path
@@ -309,6 +336,7 @@ impl Kernel {
             .unwrap_or("guest")
             .to_string();
         self.exec_path = path;
+        self.sync_current_process();
     }
 
     /// Attaches a host-backed read-only VFS; file syscalls then serve guest

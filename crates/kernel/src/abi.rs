@@ -36,6 +36,7 @@ pub const GUEST_PAGE_SHIFT: u32 = 14;
 // ---------------------------------------------------------------------------
 
 pub const SYS_EXIT: u16 = 1;
+pub const SYS_FORK: u16 = 2;
 pub const SYS_READ: u16 = 3;
 pub const SYS_WRITE: u16 = 4;
 pub const SYS_OPEN: u16 = 5;
@@ -43,6 +44,26 @@ pub const SYS_CLOSE: u16 = 6;
 pub const SYS_CHDIR: u16 = 12;
 pub const SYS_FCHDIR: u16 = 13;
 pub const SYS_GETPID: u16 = 20;
+pub const SYS_WAIT4: u16 = 7;
+pub const SYS_EXECVE: u16 = 59;
+pub const SYS_VFORK: u16 = 66;
+pub const SYS_UMASK: u16 = 60;
+pub const SYS_GETGROUPS: u16 = 79;
+pub const SYS_SETGROUPS: u16 = 80;
+pub const SYS_GETPGRP: u16 = 81;
+pub const SYS_SETPGID: u16 = 82;
+pub const SYS_SETPRIORITY: u16 = 96;
+pub const SYS_GETPRIORITY: u16 = 100;
+pub const SYS_SETSID: u16 = 147;
+pub const SYS_GETPGID: u16 = 151;
+pub const SYS_WAITID: u16 = 173;
+pub const SYS_INITGROUPS: u16 = 243;
+pub const SYS_POSIX_SPAWN: u16 = 244;
+pub const SYS_GETSID: u16 = 310;
+pub const SYS_MAC_EXECVE: u16 = 380;
+pub const SYS_WAIT4_NOCANCEL: u16 = 400;
+pub const SYS_WAITID_NOCANCEL: u16 = 416;
+pub const SYS_UMASK_EXTENDED: u16 = 278;
 pub const SYS_SETUID: u16 = 23;
 pub const SYS_GETUID: u16 = 24;
 pub const SYS_GETEUID: u16 = 25;
@@ -51,11 +72,6 @@ pub const SYS_KILL: u16 = 37;
 pub const SYS_GETPPID: u16 = 39;
 pub const SYS_GETLOGIN: u16 = 49;
 pub const SYS_SETLOGIN: u16 = 50;
-pub const SYS_GETPGRP: u16 = 81;
-pub const SYS_SETPGID: u16 = 82;
-pub const SYS_SETSID: u16 = 147;
-pub const SYS_GETPGID: u16 = 151;
-pub const SYS_GETSID: u16 = 310;
 pub const SYS_DUP: u16 = 41;
 pub const SYS_PIPE: u16 = 42;
 pub const SYS_GETEGID: u16 = 43;
@@ -968,8 +984,71 @@ pub const PROC_PIDPATHINFO_MAXSIZE: usize = 4 * MAXPATHLEN;
 
 /// `p_stat` value for a running process (`SRUN`).
 pub const SRUN: u32 = 2;
+/// `p_stat` value for a job-control stopped process (`SSTOP`).
+pub const SSTOP: u32 = 4;
+/// `p_stat` value for a zombie waiting for `wait` (`SZOMB`).
+pub const SZOMB: u32 = 5;
 /// `PROC_FLAG_LP64`: this is a 64-bit process.
 pub const PROC_FLAG_LP64: u32 = 0x10;
+/// `PROC_FLAG_SYSTEM`: system process (init).
+pub const PROC_FLAG_SYSTEM: u32 = 1;
+/// `PROC_FLAG_SLEADER`: session leader.
+pub const PROC_FLAG_SLEADER: u32 = 0x20;
+/// `PROC_FLAG_CTTY`: has a controlling terminal.
+pub const PROC_FLAG_CTTY: u32 = 0x40;
+/// `PROC_FLAG_CONTROLT`: controlling terminal flag.
+pub const PROC_FLAG_CONTROLT: u32 = 0x80;
+/// `PROC_FLAG_PSUGID`: changed credentials since last exec.
+pub const PROC_FLAG_PSUGID: u32 = 0x2000;
+
+// Additional proc_info flavors / call numbers (`bsd/sys/proc_info*.h`).
+pub const PROC_INFO_CALL_LISTPIDS: i32 = 0x1;
+pub const PROC_INFO_CALL_TERMINATE: i32 = 0x7;
+pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 0x9;
+pub const PROC_INFO_CALL_PIDORIGINATORINFO: i32 = 0xa;
+pub const PROC_PIDLISTFDS: u32 = 1;
+pub const PROC_PIDTASKALLINFO: u32 = 2;
+pub const PROC_PIDTBSDINFO: u32 = 3;
+pub const PROC_PIDLISTTHREADS: u32 = 6;
+pub const PROC_FDINFO_SIZE: usize = 8;
+pub const PROC_BSDINFO_SIZE: usize = 136;
+pub const PROC_TASKALLINFO_SIZE: usize = 232;
+/// `PROC_ALL_PIDS` etc (`proc_listpids` filter types).
+pub const PROC_ALL_PIDS: i32 = 1;
+pub const PROC_PGRP_ONLY: i32 = 2;
+pub const PROC_TTY_ONLY: i32 = 3;
+pub const PROC_UID_ONLY: i32 = 4;
+pub const PROC_RUID_ONLY: i32 = 5;
+pub const PROC_PPID_ONLY: i32 = 6;
+/// `PIF_COMPARE_*` flags for `proc_info_extended_id`.
+pub const PIF_COMPARE_IDVERSION: u32 = 1;
+pub const PIF_COMPARE_UNIQUEID: u32 = 2;
+
+// wait4/waitid flags and selectors (`bsd/sys/wait.h`).
+pub const WNOHANG: i32 = 0x0000_0001;
+pub const WUNTRACED: i32 = 0x0000_0002;
+pub const WEXITED: i32 = 0x0000_0004;
+pub const WSTOPPED: i32 = 0x0000_0008;
+pub const WCONTINUED: i32 = 0x0000_0010;
+pub const WNOWAIT: i32 = 0x0000_0020;
+pub const WAIT_ANY: i32 = -1;
+/// `idtype_t` for waitid.
+pub const P_ALL: i32 = 0;
+pub const P_PID: i32 = 1;
+pub const P_PGID: i32 = 2;
+// getpriority/setpriority `which` values (`bsd/sys/resource*.h`).
+pub const PRIO_PROCESS: i32 = 0;
+pub const PRIO_PGRP: i32 = 1;
+pub const PRIO_USER: i32 = 2;
+pub const PRIO_DARWIN_THREAD: i32 = 3;
+pub const PRIO_DARWIN_PROCESS: i32 = 4;
+pub const PRIO_DARWIN_GPU: i32 = 5;
+pub const PRIO_DARWIN_ROLE: i32 = 6;
+pub const PRIO_MIN: i32 = -20;
+pub const PRIO_MAX: i32 = 20;
+pub const PRIO_DARWIN_BG: i32 = 0x1000;
+/// `NGROUPS_MAX` (`bsd/sys/param.h`).
+pub const NGROUPS_MAX: usize = 16;
 
 pub const CS_OPS_STATUS: u32 = 0;
 pub const CS_OPS_MARKINVALID: u32 = 1;
@@ -1208,8 +1287,9 @@ pub const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
     | KEVENT_FLAG_WORKLOOP
     | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
     | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
-pub const KEVENT_ID_FLAG_USER: u32 =
-    KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
+pub const KEVENT_ID_FLAG_USER: u32 = KEVENT_FLAG_WORKLOOP
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
 
 // filter-specific fflags
 pub const NOTE_LOWAT: u32 = 0x0000_0001;

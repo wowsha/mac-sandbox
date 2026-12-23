@@ -36,11 +36,31 @@ impl Kernel {
             return outcome;
         }
         match number {
-            // -- process lifetime / console + VFS I/O (fs.rs) --
-            SYS_EXIT => {
-                let code = state.x[0] as i32;
-                self.kqueue_notify_proc_event(self.pid, NOTE_EXIT, code);
-                SyscallOutcome::Exit(code)
+            // -- process lifetime / console + VFS I/O (process.rs, fs.rs) --
+            SYS_EXIT => self.sys_exit(state),
+            SYS_FORK => {
+                self.sys_fork(state, crate::process::SpawnKind::Fork);
+                SyscallOutcome::Continue
+            }
+            SYS_VFORK => {
+                self.sys_fork(state, crate::process::SpawnKind::VFork);
+                SyscallOutcome::Continue
+            }
+            SYS_EXECVE | SYS_MAC_EXECVE => {
+                self.sys_execve(state);
+                SyscallOutcome::Continue
+            }
+            SYS_POSIX_SPAWN => {
+                self.sys_posix_spawn(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WAIT4 | SYS_WAIT4_NOCANCEL => {
+                self.sys_wait4(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WAITID | SYS_WAITID_NOCANCEL => {
+                self.sys_waitid(state);
+                SyscallOutcome::Continue
             }
             SYS_READ | SYS_READ_NOCANCEL => {
                 self.sys_read(state);
@@ -304,19 +324,22 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_GETPPID => {
-                return_value(state, self.ppid as u64);
+                self.sync_current_process();
+                let ppid = self.ppid;
+                return_value(state, ppid as u64);
                 SyscallOutcome::Continue
             }
             SYS_GETPGRP => {
-                self.sys_getpgrp(state);
-                SyscallOutcome::Continue
-            }
-            SYS_GETPGID => {
-                self.sys_getpgid(state);
+                self.sync_current_process();
+                return_value(state, self.pgid as u64);
                 SyscallOutcome::Continue
             }
             SYS_SETPGID => {
                 self.sys_setpgid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETPGID => {
+                self.sys_getpgid(state);
                 SyscallOutcome::Continue
             }
             SYS_SETSID => {
@@ -325,6 +348,30 @@ impl Kernel {
             }
             SYS_GETSID => {
                 self.sys_getsid(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETGROUPS => {
+                self.sys_getgroups(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETGROUPS => {
+                self.sys_setgroups(state);
+                SyscallOutcome::Continue
+            }
+            SYS_INITGROUPS => {
+                self.sys_initgroups(state);
+                SyscallOutcome::Continue
+            }
+            SYS_UMASK | SYS_UMASK_EXTENDED => {
+                self.sys_umask(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETPRIORITY => {
+                self.sys_getpriority(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SETPRIORITY => {
+                self.sys_setpriority(state);
                 SyscallOutcome::Continue
             }
             SYS_SETLOGIN => {
@@ -372,7 +419,7 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_ISSETUGID => {
-                return_value(state, 0);
+                self.sys_issetugid(state);
                 SyscallOutcome::Continue
             }
 
@@ -479,6 +526,10 @@ impl Kernel {
             }
             SYS_PROC_INFO => {
                 self.sys_proc_info(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PROC_INFO_EXTENDED_ID => {
+                self.sys_proc_info_extended_id(state);
                 SyscallOutcome::Continue
             }
             SYS_CSOPS => {

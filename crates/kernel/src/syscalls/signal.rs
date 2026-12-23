@@ -43,9 +43,10 @@ use crate::abi::{
     SIGALTSTACK_MIN_SIZE, SS_DISABLE, sigmask,
 };
 use crate::ports::PortKind;
+use crate::process::ProcessState;
 use crate::signals::frame;
 use crate::signals::{
-    DefaultAction, NeonState, SIGKILL, SIGPIPE, SIGSTOP, SIGXFSZ, SigAction, SigInfo,
+    DefaultAction, NeonState, SIGKILL, SIGPIPE, SIGSTOP, SIGXFSZ, SigAction, SigInfo, SignalCred,
     SignalDeliveryInfo, SignalOutcome, UC_RESET_ALT_STACK, UC_SET_ALT_STACK, default_action,
     signal_exit_code,
 };
@@ -248,77 +249,115 @@ impl Kernel {
 
     /// `kill(37)`: `(int pid, int signum, int posix)`.
     ///
-    /// Only the sandbox process exists, so the pid forms resolve as:
-    /// `pid > 0` targets self (`ESRCH` for any other pid); `pid == 0`
-    /// targets the caller's process group (self); `pid == -1` broadcasts to
-    /// all signalable processes (self, except init); `pid < -1` targets the
-    /// process group `-pid` (`ESRCH` if no such group). Init (pid 1) is
-    /// excluded from group/broadcast targets, yielding `EPERM` when `posix`
-    /// is non-zero and `ESRCH` otherwise, matching XNU's `killpg1`.
+    /// Targets are resolved against the process table: `pid > 0` selects one
+    /// process (zombies report success, missing pids `ESRCH`), `pid == 0`
+    /// selects the caller's process group, `pid == -1` broadcasts (excluding
+    /// pid 1 and, when `posix == 0`, the caller), and `pid < -1` selects the
+    /// process group `-pid`. `cansignal` permissions apply per target; pid 1
+    /// cannot be signalled from another process even by root. For non-running
+    /// target records default actions update the record state immediately so
+    /// `wait4`/`waitid` and the supervisor observe terminate/stop/continue.
     pub(crate) fn sys_kill(&mut self, state: &mut GuestState) {
         let pid = state.x[0] as i32;
         let sig = state.x[1] as i32;
         let posix = state.x[2] as i32 != 0;
-
         if (sig as u32) >= NSIG as u32 {
             return_error(state, EINVAL);
             return;
         }
-
-        let self_pid = self.pid;
-        let self_pgid = self.pgid;
+        self.sync_current_process();
+        let signal = sig as u32;
+        let sender_pid = self.pid;
+        let sender_uid = self.uid;
+        let sender_cred = SignalCred {
+            pid: self.pid,
+            uid: self.uid,
+            euid: self.euid,
+            svuid: self.svuid,
+            sid: self.sid,
+        };
+        let mut targets: Vec<i32> = Vec::new();
         let not_found = |posix: bool| if posix { EPERM } else { ESRCH };
-        let mut deliver = false;
-        let mut err = None;
 
         if pid > 0 {
-            if pid == self_pid {
-                deliver = true;
+            if pid == sender_pid {
+                targets.push(pid);
             } else {
-                err = Some(ESRCH);
+                match self.processes.get(pid) {
+                    None => {
+                        return_error(state, ESRCH);
+                        return;
+                    }
+                    Some(rec) if rec.state == ProcessState::Zombie => {
+                        // POSIX: signalling a zombie succeeds.
+                        return_value(state, 0);
+                        return;
+                    }
+                    Some(rec) => {
+                        if !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
+                            return_error(state, EPERM);
+                            return;
+                        }
+                        targets.push(pid);
+                    }
+                }
             }
         } else if pid == 0 {
-            // Current process group; init is excluded from pgrp iteration.
-            if self_pid == 1 {
-                err = Some(not_found(posix));
-            } else {
-                deliver = true;
+            let pgid = self.pgid;
+            for rec in self.processes.records() {
+                if rec.pgid != pgid || rec.pid == 1 || rec.state == ProcessState::Zombie {
+                    continue;
+                }
+                if rec.pid == sender_pid
+                    || crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    targets.push(rec.pid);
+                }
+            }
+            if targets.is_empty() {
+                return_error(state, not_found(posix));
+                return;
             }
         } else if pid == -1 {
-            // Broadcast: every signalable process except init.
-            if self_pid == 1 {
-                err = Some(not_found(posix));
-            } else {
-                deliver = true;
+            for rec in self.processes.records() {
+                if rec.pid <= 1 {
+                    continue;
+                }
+                if rec.pid != sender_pid
+                    && !crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal)
+                {
+                    continue;
+                }
+                targets.push(rec.pid);
+            }
+            if targets.is_empty() {
+                return_error(state, not_found(posix));
+                return;
             }
         } else {
-            // Explicit process group `-pid`.
-            let pgid = pid.unsigned_abs();
-            if pgid == self_pgid as u32 {
-                if self_pid == 1 {
-                    err = Some(not_found(posix));
-                } else {
-                    deliver = true;
+            let pgid = pid.unsigned_abs() as i32;
+            if !self.processes.records().any(|r| r.pgid == pgid) {
+                return_error(state, ESRCH);
+                return;
+            }
+            for rec in self.processes.records() {
+                if rec.pgid != pgid || rec.pid == 1 || rec.state == ProcessState::Zombie {
+                    continue;
                 }
-            } else {
-                // No such process group.
-                err = Some(ESRCH);
+                if crate::signals::can_signal(&sender_cred, &rec.signal_cred(), signal) {
+                    targets.push(rec.pid);
+                }
+            }
+            if targets.is_empty() {
+                return_error(state, not_found(posix));
+                return;
             }
         }
 
-        if let Some(e) = err {
-            return_error(state, e);
-            return;
-        }
-        if !deliver {
-            return_error(state, ESRCH);
-            return;
-        }
-        if sig != 0 {
-            let sig = sig as u32;
-            self.signals
-                .post_process(sig, SigInfo::user(sig, self_pid, self.uid));
-            self.kqueue_notify_signal(sig);
+        for target in targets {
+            if signal != 0 {
+                self.kernel_deliver_signal(target, signal, sender_pid, sender_uid);
+            }
         }
         return_value(state, 0);
     }
@@ -567,6 +606,7 @@ impl Kernel {
                     }
                     DefaultAction::Terminate => {
                         self.signals.consume_pending(sig);
+                        self.apply_current_signal_default(sig, false);
                         return SignalOutcome::Terminate {
                             signal: sig,
                             exit_code: signal_exit_code(sig),
@@ -575,6 +615,7 @@ impl Kernel {
                     }
                     DefaultAction::CoreDump => {
                         self.signals.consume_pending(sig);
+                        self.apply_current_signal_default(sig, true);
                         return SignalOutcome::Terminate {
                             signal: sig,
                             exit_code: signal_exit_code(sig),

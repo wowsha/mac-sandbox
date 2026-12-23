@@ -221,7 +221,8 @@ fn setsid_and_pgroup_semantics() {
     assert_ok(&state, 1000);
     assert_eq!(kernel.pgid, 1000);
     let state = call_bsd(&mut kernel, SYS_SETPGID, &[0, 0]);
-    assert_ok(&state, 0);
+    // A session leader cannot change its process group.
+    assert_err(&state, EPERM);
     let state = call_bsd(&mut kernel, SYS_GETPGID, &[999]);
     assert_err(&state, ESRCH);
 }
