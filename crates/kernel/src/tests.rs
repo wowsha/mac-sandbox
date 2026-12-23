@@ -206,31 +206,54 @@ fn indirect_syscall_shifts_arguments() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn absolute_and_continuous_time_are_monotonic_nanoseconds() {
+fn absolute_and_continuous_time_are_monotonic_24mhz_ticks() {
     let mut kernel = Kernel::new();
     let first = call_special(&mut kernel, MACH_ARM_TRAP_ABSTIME as i64);
     assert!(!first.carry());
-    assert!(first.x[0] >= 1_000_000_000, "synthetic base must be set");
+    assert!(
+        first.x[0] >= timebase::TIME_BASE_OFFSET_TICKS,
+        "synthetic one-second base must be set in ticks"
+    );
 
     std::thread::sleep(std::time::Duration::from_millis(2));
     let second = call_special(&mut kernel, MACH_ARM_TRAP_ABSTIME as i64);
     assert!(second.x[0] > first.x[0], "clock must be monotonic");
+    assert!(
+        second.x[0] - first.x[0] >= timebase::ns_to_ticks(1_000_000),
+        "2 ms sleep must advance at least 1 ms of 24 MHz ticks"
+    );
 
     let cont = call_special(&mut kernel, MACH_ARM_TRAP_CONTTIME as i64);
     assert!(cont.x[0] >= second.x[0]);
-    assert!(cont.x[0] <= kernel.absolute_time_ns());
+    assert!(cont.x[0] <= kernel.absolute_time_ticks());
     assert_eq!(first.x[1], 0);
+
+    // The traps return the same 24 MHz tick count as the kernel helper.
+    let before_ns = kernel.elapsed_since_start().as_nanos() as u64;
+    let now_ticks = kernel.absolute_time_ticks();
+    let after_ns = kernel.elapsed_since_start().as_nanos() as u64;
+    let raw_ticks = now_ticks - timebase::TIME_BASE_OFFSET_TICKS;
+    assert!(
+        raw_ticks >= timebase::ns_to_ticks(before_ns)
+            && raw_ticks <= timebase::ns_to_ticks(after_ns),
+        "absolute time must be synthetic base plus elapsed ns * 3 / 125"
+    );
+    let ns_equivalent = kernel.absolute_time_ns();
+    assert!(
+        ns_equivalent >= 1_000_000_000,
+        "absolute_time_ns is the ns equivalent of the tick clock"
+    );
 }
 
 #[test]
-fn timebase_info_reports_identity_and_validates_pointer() {
+fn timebase_info_reports_125_over_3_and_validates_pointer() {
     let mut kernel = Kernel::new();
     let cell = map_scratch(&mut kernel, 0x4000);
     let (_, state) = call_mach(&mut kernel, MACH_TIMEBASE_INFO, &[cell]);
     assert!(!state.carry());
     assert_eq!(state.x[0], KERN_SUCCESS);
-    assert_eq!(read_u32_guest(&kernel, cell), 1);
-    assert_eq!(read_u32_guest(&kernel, cell + 4), 1);
+    assert_eq!(read_u32_guest(&kernel, cell), 125);
+    assert_eq!(read_u32_guest(&kernel, cell + 4), 3);
 
     let (_, state) = call_mach(&mut kernel, MACH_TIMEBASE_INFO, &[0x1234]);
     assert_eq!(state.x[0], KERN_INVALID_ADDRESS);
@@ -262,10 +285,17 @@ fn gettimeofday_fills_timeval_timezone_and_mach_time() {
     assert!(tv_usec < 1_000_000);
     assert_eq!(read_u32_guest(&kernel, tp + 12), 0, "timeval padding");
     assert_eq!(read_bytes_guest(&kernel, tzp, 8), vec![0u8; 8]);
-    let mach = read_u64_guest(&kernel, mat);
-    let now = kernel.absolute_time_ns();
-    assert!(mach <= now);
-    assert!(now - mach < 200_000_000, "mach time must match the trap");
+    let mach_ticks = read_u64_guest(&kernel, mat);
+    let now_ticks = kernel.absolute_time_ticks();
+    assert!(mach_ticks <= now_ticks);
+    assert!(
+        now_ticks - mach_ticks < timebase::ns_to_ticks(200_000_000),
+        "mach time out-parameter must be 24 MHz ticks matching the trap"
+    );
+    assert!(
+        mach_ticks >= timebase::TIME_BASE_OFFSET_TICKS,
+        "mach time out-parameter includes the synthetic base"
+    );
 
     let (_, state) = call_bsd(&mut kernel, SYS_GETTIMEOFDAY, &[0x10, 0, 0]);
     assert_err(&state, EFAULT);
@@ -275,7 +305,7 @@ fn gettimeofday_fills_timeval_timezone_and_mach_time() {
 fn mach_wait_until_sleeps_for_near_deadline_and_accepts_past_deadlines() {
     let mut kernel = Kernel::new();
     let start = Instant::now();
-    let deadline = kernel.absolute_time_ns() + 3_000_000;
+    let deadline = kernel.absolute_time_ticks() + timebase::ns_to_ticks(3_000_000);
     let (_, state) = call_mach(&mut kernel, MACH_WAIT_UNTIL, &[deadline]);
     assert_eq!(state.x[0], KERN_SUCCESS);
     assert!(!state.carry());
@@ -285,6 +315,17 @@ fn mach_wait_until_sleeps_for_near_deadline_and_accepts_past_deadlines() {
     let (_, state) = call_mach(&mut kernel, MACH_WAIT_UNTIL, &[1]);
     assert_eq!(state.x[0], KERN_SUCCESS);
     assert!(start.elapsed() < std::time::Duration::from_millis(50));
+
+    // Deadline in ticks: +100 ms of ticks (2_400_000) is capped at MAX_MACH_WAIT
+    // (100 ms) by the single-threaded wait stub; just verify it returns success
+    // without treating the tick value as nanoseconds.
+    let start = Instant::now();
+    let deadline = kernel.absolute_time_ticks() + timebase::ns_to_ticks(200_000_000);
+    let (_, state) = call_mach(&mut kernel, MACH_WAIT_UNTIL, &[deadline]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let elapsed = start.elapsed();
+    assert!(elapsed >= std::time::Duration::from_millis(80));
+    assert!(elapsed < std::time::Duration::from_millis(500));
 }
 
 // ---------------------------------------------------------------------------
@@ -714,9 +755,18 @@ fn bsdthread_register_ctl_and_thread_ids() {
 
     let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFID, &[]);
     assert_ok(&state, kernel.thread.thread_id);
+    let before = kernel.elapsed_since_start().as_nanos() as u64;
     let (_, state) = call_bsd(&mut kernel, SYS_THREAD_SELFUSAGE, &[]);
+    let after = kernel.elapsed_since_start().as_nanos() as u64;
     assert!(!state.carry());
     assert!(state.x[0] > 0, "thread_selfusage must never return 0");
+    // thread_selfusage is synthetic CPU time in 24 MHz timebase ticks.
+    let used_ticks = state.x[0] - timebase::TIME_BASE_OFFSET_TICKS;
+    assert!(
+        used_ticks >= timebase::ns_to_ticks(before) && used_ticks <= timebase::ns_to_ticks(after),
+        "thread_selfusage must be elapsed ns * 3 / 125 (used={used_ticks})"
+    );
+    assert!(timebase::ticks_to_ns(state.x[0]) >= 1_000_000_000);
 }
 
 #[test]
@@ -1355,7 +1405,11 @@ fn sysctl_by_name_and_name2oid() {
     write_guest(&mut kernel, len_cell, &8u64.to_le_bytes());
     let (_, state) = sysctl_by_name(&mut kernel, "hw.tbfrequency", out, len_cell, 0, 0);
     assert_ok(&state, 0);
-    assert_eq!(read_u32_guest(&kernel, out), 1_000_000_000);
+    assert_eq!(
+        read_u32_guest(&kernel, out),
+        timebase::TIMEBASE_FREQUENCY_HZ as u32
+    );
+    assert_eq!(read_u32_guest(&kernel, out), 24_000_000);
 
     // kern.osproductversion "27.3\0" and kern.dyld_flags = 0x80 (u64).
     write_guest(&mut kernel, len_cell, &64u64.to_le_bytes());

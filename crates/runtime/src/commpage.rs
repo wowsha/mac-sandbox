@@ -55,7 +55,9 @@ pub const COMMPAGE_VERSION: u16 = 3;
 pub const COMMPAGE_LAYOUT_VERSION: u32 = 1;
 
 /// `USER_TIMEBASE_NONE`: `mach_absolute_time()` falls back to trap `x16 = -3`,
-/// so the JIT never needs to virtualize `CNTVCT_EL0` reads for time.
+/// which returns 24 MHz timebase ticks. Direct guest `CNTPCT_EL0` reads come
+/// from the shim's 24 MHz host counter, and `CNTVCT_EL0` reads are emulated
+/// from the same tick source in the runtime fallback handler.
 pub const USER_TIMEBASE_NONE: u8 = 0;
 
 /// `kCache128` (0x40): Apple Silicon cache line is 128 bytes.
@@ -235,6 +237,10 @@ fn put_u64(page: &mut [u8], offset: usize, value: u64) {
 /// Deliberately conservative values (see the notes §5):
 /// * `USER_TIMEBASE = 0` (`NONE`): the guest uses the `x16 = -3` trap for
 ///   `mach_absolute_time()`, and `CONT_HWCLOCK = 0`, `CONT_TIMEBASE = 0`.
+///   The timebase fields are expressed in 24 MHz ticks: `TIMEBASE_OFFSET`
+///   and `CONT_HW_TIMEBASE` carry the synthetic one-second uptime base
+///   (`24_000_000` ticks), matching the kernel's `mach_absolute_time`
+///   offset relative to `CNTVCT_EL0`/`CNTPCT_EL0`.
 /// * Time-of-day fast paths are left zeroed (`TimeStamp_tick == 0`), which
 ///   makes libSystem's commpage `gettimeofday` helper return 1 and fall back
 ///   to syscall 116, where the kernel returns the host wall clock.
@@ -266,13 +272,17 @@ pub fn build_commpage_data(params: &CommPageParams) -> Vec<u8> {
 
     put_u32(&mut page, off::CPUFAMILY, params.cpufamily);
     put_u32(&mut page, off::DEV_FIRM_LEGACY, 0);
-    put_u64(&mut page, off::TIMEBASE_OFFSET, 0);
+    // 24 MHz timebase offsets, in ticks: CNTVCT + TIMEBASE_OFFSET constructs
+    // mach_absolute_time; no sleep means CONT_TIMEBASE = 0 and the hardware
+    // continuous timebase shares the same synthetic one-second base.
+    let timebase_offset_ticks = macsandbox_kernel::timebase::TIME_BASE_OFFSET_TICKS;
+    put_u64(&mut page, off::TIMEBASE_OFFSET, timebase_offset_ticks);
     page[off::USER_TIMEBASE] = USER_TIMEBASE_NONE;
     page[off::CONT_HWCLOCK] = 0;
     page[off::DTRACE_DOF_ENABLED] = 0;
     put_u64(&mut page, off::CONT_TIMEBASE, 0);
     put_u64(&mut page, off::BOOTTIME_USEC, params.boottime_usec);
-    put_u64(&mut page, off::CONT_HW_TIMEBASE, 0);
+    put_u64(&mut page, off::CONT_HW_TIMEBASE, timebase_offset_ticks);
     put_u64(&mut page, off::APPROX_TIME, 0);
     page[off::APPROX_TIME_SUPPORTED] = 0;
 
@@ -565,13 +575,25 @@ mod tests {
     #[test]
     fn time_fields_force_kernel_trap_and_syscall_paths() {
         let page = build_commpage_data(&CommPageParams::default());
-        assert_eq!(read_u64(&page, 0x088), 0, "TIMEBASE_OFFSET");
+        // Timebase offsets are in 24 MHz ticks ({125,3} ns/tick), carrying the
+        // synthetic one-second base matching the kernel (+24_000_000 ticks).
+        let base_ticks = macsandbox_kernel::timebase::TIME_BASE_OFFSET_TICKS;
+        assert_eq!(base_ticks, 24_000_000);
+        assert_eq!(
+            read_u64(&page, 0x088),
+            base_ticks,
+            "TIMEBASE_OFFSET (CNTVCT -> mach_absolute_time)"
+        );
         assert_eq!(page[0x090], 0, "USER_TIMEBASE = NONE");
         assert_eq!(page[0x091], 0, "CONT_HWCLOCK");
         assert_eq!(page[0x092], 0, "DTRACE_DOF_ENABLED");
-        assert_eq!(read_u64(&page, 0x098), 0, "CONT_TIMEBASE");
+        assert_eq!(read_u64(&page, 0x098), 0, "CONT_TIMEBASE (no sleep)");
         assert_eq!(read_u64(&page, 0x0A0), 0, "BOOTTIME_USEC default");
-        assert_eq!(read_u64(&page, 0x0A8), 0, "CONT_HW_TIMEBASE");
+        assert_eq!(
+            read_u64(&page, 0x0A8),
+            base_ticks,
+            "CONT_HW_TIMEBASE (CNTVCT -> mach_continuous_time)"
+        );
         assert_eq!(read_u64(&page, 0x0C0), 0, "APPROX_TIME");
         assert_eq!(page[0x0C8], 0, "APPROX_TIME_SUPPORTED");
 

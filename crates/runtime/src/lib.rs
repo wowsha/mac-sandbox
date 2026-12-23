@@ -9,6 +9,7 @@ use macsandbox_kernel::{Kernel, KernelError, SyscallOutcome};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod commpage;
+mod counter;
 mod lse_atomics;
 mod pac;
 pub mod shared_cache;
@@ -42,7 +43,10 @@ impl Sandbox {
     pub fn from_macho(macho: &MachO) -> Result<Self, RunError> {
         let mut kernel = Kernel::new();
         kernel.map_image(macho)?;
-        let executor = Executor::new()?;
+        let mut executor = Executor::new()?;
+        // Re-base the JIT's 24 MHz counter on the kernel's elapsed raw ticks so
+        // CNTPCT_EL0/CNTVCT_EL0 + TIME_BASE_OFFSET track mach_absolute_time.
+        executor.set_timebase_ticks(kernel.elapsed_timebase_ticks());
         let mut sandbox = Self {
             kernel,
             executor,
@@ -352,6 +356,13 @@ impl Sandbox {
                             state.x[23],
                             state.x[26],
                         );
+                    }
+                    if counter::emulate_cntvct_read(
+                        &mut state,
+                        word,
+                        self.kernel.elapsed_timebase_ticks(),
+                    ) {
+                        continue;
                     }
                     match pac::emulate(&mut state, &mut self.kernel.memory, word) {
                         pac::EmulateOutcome::Emulated => continue,

@@ -16,6 +16,7 @@ struct DynShim {
 unsafe extern "C" {
     fn dyn_shim_create() -> *mut DynShim;
     fn dyn_shim_destroy(shim: *mut DynShim);
+    fn dyn_shim_set_clock_base(shim: *mut DynShim, ticks: u64);
 
     fn dyn_shim_get_gprs(shim: *const DynShim, out: *mut u64);
     fn dyn_shim_set_gprs(shim: *mut DynShim, input: *const u64);
@@ -132,6 +133,15 @@ impl Executor {
             return Err(ExecError::CreateFailed);
         }
         Ok(Self { shim })
+    }
+
+    /// Sets the value that guest reads of `CNTPCT_EL0` (and the runtime's
+    /// `CNTVCT_EL0` fallback) return at this instant. The counter is a host
+    /// monotonic clock advancing at Apple Silicon's 24 MHz (`125/3` ns per
+    /// tick); the runtime re-bases it to the kernel's elapsed raw ticks so
+    /// that `CNTVCT_EL0 + TIME_BASE_OFFSET_TICKS` tracks `mach_absolute_time`.
+    pub fn set_timebase_ticks(&mut self, ticks: u64) {
+        unsafe { dyn_shim_set_clock_base(self.shim, ticks) };
     }
 
     /// Copies `state` into the JIT register file.

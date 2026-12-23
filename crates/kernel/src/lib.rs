@@ -10,7 +10,7 @@
 //! * Positive `x16` (16-bit) selects the BSD table; `x16 == 0` is the
 //!   indirect syscall with the number in `x0` and arguments from `x1`.
 //! * Negative `x16` selects a Mach trap `-x16`; `-3`/`-4` are the special
-//!   `mach_absolute_time`/`mach_continuous_time` probes (nanoseconds in `x0`).
+//!   `mach_absolute_time`/`mach_continuous_time` probes (timebase ticks in `x0`).
 //! * `x16 == 0x80000000` is the platform trap (cthread get/set in `x3`).
 //! * BSD errors set the carry flag and return a positive errno in `x0`
 //!   (`x1 = 0`); success clears carry. Mach traps never use the carry flag and
@@ -30,10 +30,11 @@
 //!
 //! # Time base
 //!
-//! The kernel has one monotonic nanosecond clock (see [`syscalls::time`]).
-//! `mach_timebase_info_trap` (-89) reports `{ numer = 1, denom = 1 }` and the
-//! absolute/continuous time probes return nanoseconds directly, so timebase
-//! conversion is the identity.
+//! The kernel has one monotonic clock in Apple Silicon timebase ticks (24 MHz,
+//! one tick = `125 / 3` ns; see [`timebase`]). `mach_timebase_info_trap` (-89)
+//! reports `{ numer = 125, denom = 3 }`, and the absolute/continuous time
+//! probes, `thread_selfusage`, `gettimeofday`'s Mach out-parameter and
+//! `mach_wait_until` deadlines all use those ticks.
 
 pub mod abi;
 pub mod identity;
@@ -51,6 +52,7 @@ mod tests_launchd_sysctls;
 #[cfg(test)]
 mod tests_sysctlcs;
 mod thread;
+pub mod timebase;
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,9 +73,7 @@ pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
 pub use macsandbox_vfs::{Vfs, VfsError};
 
-/// Synthetic uptime base added to the monotonic clock so Mach time is never
-/// zero right after kernel creation (one second).
-pub(crate) const TIME_BASE_OFFSET_NS: u64 = 1_000_000_000;
+pub(crate) use timebase::TIME_BASE_OFFSET_NS;
 
 /// Result of handling one syscall.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,16 +312,33 @@ impl Kernel {
 
     // -- clock --------------------------------------------------------------
 
-    /// `mach_absolute_time`: monotonic nanoseconds (synthetic 1 s base +
-    /// elapsed) since kernel creation.
-    pub fn absolute_time_ns(&self) -> u64 {
-        let elapsed = self.clock.start.elapsed();
-        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        TIME_BASE_OFFSET_NS.saturating_add(ns)
+    /// Raw timebase ticks elapsed since kernel creation (equivalent to
+    /// `CNTPCT_EL0`/`CNTVCT_EL0` before the synthetic boot offset).
+    pub fn elapsed_timebase_ticks(&self) -> u64 {
+        timebase::duration_to_ticks(self.clock.start.elapsed())
     }
 
-    /// `mach_continuous_time`: identical to [`Self::absolute_time_ns`] because
-    /// the sandbox has no suspend state.
+    /// `mach_absolute_time`: monotonic 24 MHz timebase ticks (synthetic 1 s
+    /// base + elapsed ticks).
+    pub fn absolute_time_ticks(&self) -> u64 {
+        timebase::TIME_BASE_OFFSET_TICKS.saturating_add(self.elapsed_timebase_ticks())
+    }
+
+    /// `mach_continuous_time`: identical to [`Self::absolute_time_ticks`]
+    /// because the sandbox has no suspend state.
+    pub fn continuous_time_ticks(&self) -> u64 {
+        self.absolute_time_ticks()
+    }
+
+    /// Nanosecond equivalent of `mach_absolute_time` (via
+    /// [`timebase::ticks_to_ns`], truncated toward zero). Prefer
+    /// [`Self::absolute_time_ticks`] for Mach-facing values.
+    pub fn absolute_time_ns(&self) -> u64 {
+        timebase::ticks_to_ns(self.absolute_time_ticks())
+    }
+
+    /// `mach_continuous_time` in nanoseconds: identical to
+    /// [`Self::absolute_time_ns`] because the sandbox has no suspend state.
     pub fn continuous_time_ns(&self) -> u64 {
         self.absolute_time_ns()
     }
@@ -350,13 +367,13 @@ impl Kernel {
     }
 
     /// One consistent snapshot for `gettimeofday`: `(unix_secs, unix_usecs,
-    /// mach_absolute_time_ns)`.
+    /// mach_absolute_time ticks)`.
     pub(crate) fn clock_snapshot(&self) -> (u64, u32, u64) {
         let elapsed = self.clock.start.elapsed();
-        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        let mach_ns = TIME_BASE_OFFSET_NS.saturating_add(ns);
+        let mach_ticks =
+            timebase::TIME_BASE_OFFSET_TICKS.saturating_add(timebase::duration_to_ticks(elapsed));
         let wall = self.clock.wall_base.saturating_add(elapsed);
-        (wall.as_secs(), wall.subsec_micros(), mach_ns)
+        (wall.as_secs(), wall.subsec_micros(), mach_ticks)
     }
 
     // -- observability ------------------------------------------------------

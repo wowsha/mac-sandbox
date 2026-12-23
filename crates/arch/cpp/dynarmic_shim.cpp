@@ -7,6 +7,7 @@
 #include "dynarmic_shim.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -115,6 +116,40 @@ bool ExclusiveStore128(void *p, std::uint64_t expected_lo, std::uint64_t expecte
 
 class ShimCallbacks final : public UserCallbacks {
 public:
+    // Apple Silicon's architected counter: 24 MHz, one tick = 125/3 ns.
+    // `GetCNTPCT()` models CNTPCT_EL0/CNTVCT_EL0 as a host monotonic clock
+    // advancing in these ticks. `clock_epoch` is the instant at which the
+    // counter read `clock_base_ticks`; the runtime re-bases both when it
+    // attaches an executor to a kernel so the counter is cleanly related to
+    // mach_absolute_time (mach_absolute_time = CNTVCT + TIME_BASE_OFFSET).
+    using HostClock = std::chrono::steady_clock;
+    static constexpr std::uint64_t kTimebaseFrequencyHz = 24000000ULL;
+    static constexpr std::uint64_t kTimebaseNumer = 125ULL;
+    static constexpr std::uint64_t kTimebaseDenom = 3ULL;
+
+    HostClock::time_point clock_epoch = HostClock::now();
+    std::uint64_t clock_base_ticks = 0;
+
+    void SetClockBase(std::uint64_t ticks) {
+        clock_base_ticks = ticks;
+        clock_epoch = HostClock::now();
+    }
+
+    std::uint64_t CounterTicks() const {
+        const auto elapsed = HostClock::now() - clock_epoch;
+        const auto ns_dur =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
+        std::uint64_t ns = ns_dur.count() > 0
+                               ? static_cast<std::uint64_t>(ns_dur.count())
+                               : 0ULL;
+        // ticks = ns * 3 / 125 without overflowing for large host uptimes:
+        // (ns / 125) * 3 + ((ns % 125) * 3) / 125.
+        const std::uint64_t ticks = (ns / kTimebaseNumer) * kTimebaseDenom +
+                                    ((ns % kTimebaseNumer) * kTimebaseDenom) /
+                                        kTimebaseNumer;
+        return clock_base_ticks + ticks;
+    }
+
     Jit *jit = nullptr;
     bool svc_pending = false;
     std::uint32_t last_svc = 0;
@@ -327,7 +362,7 @@ public:
 
     std::uint64_t GetTicksRemaining() override { return 1000000; }
 
-    std::uint64_t GetCNTPCT() override { return 0; }
+    std::uint64_t GetCNTPCT() override { return CounterTicks(); }
 };
 
 }  // namespace
@@ -354,6 +389,8 @@ struct DynShim {
         conf.hook_data_cache_operations = false;
         conf.hook_isb = false;
         conf.hook_hint_instructions = false;
+        conf.cntfrq_el0 = static_cast<std::uint32_t>(ShimCallbacks::kTimebaseFrequencyHz);
+        conf.wall_clock_cntpct = true;
         conf.tpidr_el0 = &tpidr_el0;
         conf.tpidrro_el0 = &tpidrro_el0;
         conf.code_cache_size = 128 * 1024 * 1024;
@@ -382,6 +419,12 @@ DynShim *dyn_shim_create(void) {
 
 void dyn_shim_destroy(DynShim *shim) {
     delete shim;
+}
+
+void dyn_shim_set_clock_base(DynShim *shim, std::uint64_t ticks) {
+    if (shim) {
+        shim->callbacks.SetClockBase(ticks);
+    }
 }
 
 void dyn_shim_get_gprs(const DynShim *shim, std::uint64_t out[31]) {

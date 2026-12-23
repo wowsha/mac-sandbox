@@ -8,11 +8,11 @@
 //! Identity profile (VirtualMac2,1): `hw.model`/`hw.target`/`hw.product` =
 //! `VirtualMac2,1`, `hw.cputype` = ARM64, `hw.cpusubtype` = 2, `hw.cpufamily`
 //! = 0x2876f5b5, `kern.hv_vmm_present` = 1, one CPU, 8 GiB, 16 KiB pages, 128
-//! byte cache lines. The kernel clock is nanosecond-based (`mach_timebase_info`
-//! is `{1,1}`, see `syscalls::time`), so `hw.tbfrequency` = 1 GHz and
-//! `thread_selfusage` ticks are nanoseconds; this supersedes the 24 MHz
-//! counter mentioned in the spec and is kept consistent between the timebase
-//! trap and sysctls.
+//! byte cache lines. The kernel clock uses Apple Silicon's 24 MHz timebase
+//! ticks (`mach_timebase_info` is `{125,3}`, see `syscalls::time`), so
+//! `hw.tbfrequency` = 24_000_000 and `thread_selfusage` ticks are timebase
+//! ticks; this is kept consistent between the timebase trap, counter
+//! registers and sysctls.
 //!
 //! ARM optional features are advertised to match what guest code can actually
 //! execute: a `FEAT_*` entry is 1 only when its instructions are implemented
@@ -1039,7 +1039,9 @@ impl Kernel {
             [CTL_KERN, KERN_MIB_HV_VMM_PRESENT] => sysctl_i32(1),
             [CTL_KERN, KERN_MIB_PROCNAME] => sysctl_string(&self.process_name),
             [CTL_KERN, KERN_MIB_BOOTARGS] => sysctl_string(""),
-            [CTL_KERN, KERN_MIB_MONOTONICCLOCK_USECS] => sysctl_u64(self.absolute_time_ns() / 1000),
+            [CTL_KERN, KERN_MIB_MONOTONICCLOCK_USECS] => {
+                sysctl_u64(crate::timebase::ticks_to_ns(self.absolute_time_ticks()) / 1000)
+            }
             [CTL_KERN, KERN_MIB_WQ_MAX_THREADS] => sysctl_i32(64),
             [CTL_KERN, KERN_MIB_WQ_MAX_CONSTRAINED_THREADS] => sysctl_i32(16),
             [CTL_KERN, KERN_MIB_UUID] => sysctl_string(&uuid_string(&self.synthetic_uuid())),
@@ -1150,7 +1152,7 @@ impl Kernel {
             [CTL_HW, HW_L2SETTINGS] => sysctl_i32(0),
             [CTL_HW, HW_L2CACHESIZE] => sysctl_i32(4 * 1024 * 1024),
             [CTL_HW, HW_L3CACHESIZE] => sysctl_i32(0),
-            [CTL_HW, HW_TB_FREQ] => sysctl_i32(1_000_000_000),
+            [CTL_HW, HW_TB_FREQ] => sysctl_i32(crate::timebase::TIMEBASE_FREQUENCY_HZ as i32),
             [CTL_HW, HW_MEMSIZE] | [CTL_HW, 1020] => sysctl_u64(DEFAULT_MEMORY_SIZE),
             [CTL_HW, HW_AVAILCPU] => sysctl_i32(1),
             [CTL_HW, HW_TARGET] => sysctl_string("VirtualMac2,1"),

@@ -18,6 +18,8 @@ typedef struct DynShim DynShim;
 
 DynShim *dyn_shim_create(void);
 void dyn_shim_destroy(DynShim *shim);
+/* Sets the value returned by CNTPCT_EL0 at this instant; it advances at 24 MHz. */
+void dyn_shim_set_clock_base(DynShim *shim, uint64_t ticks);
 
 void dyn_shim_get_gprs(const DynShim *shim, uint64_t out[31]);
 void dyn_shim_set_gprs(DynShim *shim, const uint64_t in[31]);

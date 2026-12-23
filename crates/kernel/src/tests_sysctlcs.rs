@@ -308,7 +308,7 @@ fn sysctl_identity_profile_and_feature_advertisement() {
         sysctl_get_i32(&mut kernel, "hw.l2cachesize"),
         4 * 1024 * 1024
     );
-    assert_eq!(sysctl_get_i32(&mut kernel, "hw.tbfrequency"), 1_000_000_000);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.tbfrequency"), 24_000_000);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm64"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.ephemeral_storage"), 0);
 
@@ -477,11 +477,12 @@ fn sysctl_sizes_enomem_and_absent_names() {
     let (_, state) = call_bsd(&mut kernel, SYS_SYSCTL, &[0, 2, 0, 0, 0, 0]);
     assert_err(&state, EFAULT);
 
-    // monotonicclock_usecs increases between calls (nanosecond clock).
+    // monotonicclock_usecs increases between calls (24 MHz tick clock).
     let a = sysctl_get_u64(&mut kernel, "kern.monotonicclock_usecs");
     std::thread::sleep(std::time::Duration::from_millis(2));
     let b = sysctl_get_u64(&mut kernel, "kern.monotonicclock_usecs");
-    assert!(b >= a);
+    assert!(b > a);
+    assert!(a >= 1_000_000, "synthetic 1 s base is included");
 }
 
 #[test]
@@ -2244,14 +2245,29 @@ fn rlimit_control_suspend_thread_selfusage_and_selfcounts() {
     let (_, state) = call_bsd(&mut kernel, eabi::SYS_PID_SHUTDOWN_SOCKETS, &[9999]);
     assert_err(&state, ESRCH);
 
-    // thread_selfusage is nonzero and monotonic.
+    // thread_selfusage is nonzero in 24 MHz timebase ticks, monotonic, and
+    // tracks wall elapsed time through the 125/3 ns-per-tick conversion.
     let (_, first) = call_bsd(&mut kernel, SYS_THREAD_SELFUSAGE, &[]);
     assert!(!first.carry());
     assert!(first.x[0] > 0);
-    std::thread::sleep(std::time::Duration::from_millis(1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
     let (_, second) = call_bsd(&mut kernel, SYS_THREAD_SELFUSAGE, &[]);
     assert!(!second.carry());
     assert!(second.x[0] > first.x[0]);
+    let delta_ticks = second.x[0] - first.x[0];
+    assert!(
+        delta_ticks >= timebase::ns_to_ticks(4_000_000),
+        "selfusage delta must use 24 MHz ticks, got {delta_ticks}"
+    );
+    let elapsed_ns = kernel.elapsed_since_start().as_nanos() as u64;
+    let expected_ticks = timebase::ns_to_ticks(elapsed_ns);
+    let actual_raw_ticks = second.x[0] - timebase::TIME_BASE_OFFSET_TICKS;
+    assert!(
+        actual_raw_ticks <= expected_ticks
+            && expected_ticks - actual_raw_ticks <= timebase::ns_to_ticks(50_000_000),
+        "thread_selfusage ticks must roughly equal elapsed ns * 3 / 125 \
+         (ticks={actual_raw_ticks}, expected~{expected_ticks})"
+    );
 
     // thread_selfcounts: known kinds and layout.
     for (kind, entry_size, time_off) in [
