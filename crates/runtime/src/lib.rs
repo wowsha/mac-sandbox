@@ -13,7 +13,8 @@ use macsandbox_loader::{LoaderError, MachO};
 pub mod commpage;
 mod counter;
 pub mod exec;
-mod lse_atomics;
+pub mod lse_atomics;
+pub mod mach_broker;
 mod pac;
 pub mod process_host;
 pub mod shared_cache;
@@ -25,6 +26,7 @@ mod tests_pid1;
 
 pub use commpage::*;
 pub use exec::*;
+pub use mach_broker::*;
 pub use process_host::*;
 pub use shared_cache::*;
 pub use startup::*;

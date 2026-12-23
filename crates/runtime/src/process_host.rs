@@ -39,6 +39,10 @@ use macsandbox_kernel::process::{
 use macsandbox_kernel::signals::{DefaultAction, SigInfo, default_action};
 use macsandbox_kernel::{EIO, ENOSYS, ExecRequest, Kernel, ProcessHost, Rlimit, SignalState};
 
+use crate::mach_broker::{
+    MACH_BROKER_ADDR_ENV, MACH_BROKER_TOKEN_ENV, MachBroker, MachBrokerEndpoint,
+};
+
 /// Darwin `NSIG` (signals 1..NSIG are valid).
 const NSIG: usize = 32;
 use macsandbox_vfs::FdSnapshot;
@@ -88,6 +92,8 @@ pub struct WorkerLaunchWire {
     pub stdio_redirects: [Option<i32>; 3],
     pub data_root: Option<String>,
     pub suspended: bool,
+    /// Inherited `TASK_BOOTSTRAP_PORT` global id (0 when no bridge).
+    pub bootstrap_gid: u64,
 }
 
 /// Worker-side control session returned by [`worker_connect`].
@@ -186,6 +192,11 @@ pub struct RuntimeProcessHost {
     next_handle: u64,
     upstream: Option<Upstream>,
     self_pid: i32,
+    /// Loopback broker coordinates handed to child workers (and their
+    /// grandchildren).
+    mach_broker: Option<MachBrokerEndpoint>,
+    /// Local broker control handle (only the root supervisor hosts it).
+    local_broker: Option<Arc<MachBroker>>,
 }
 
 impl RuntimeProcessHost {
@@ -197,6 +208,8 @@ impl RuntimeProcessHost {
             next_handle: 1,
             upstream: None,
             self_pid: 0,
+            mach_broker: None,
+            local_broker: None,
         }
     }
 
@@ -215,7 +228,23 @@ impl RuntimeProcessHost {
                 rx_buf: Vec::new(),
             }),
             self_pid,
+            mach_broker: None,
+            local_broker: None,
         }
+    }
+
+    /// Configures the Mach broker endpoint passed to child workers via the
+    /// environment. Returns `self` for builder-style use.
+    pub fn with_mach_broker(mut self, endpoint: MachBrokerEndpoint) -> Self {
+        self.mach_broker = Some(endpoint);
+        self
+    }
+
+    /// Installs the root broker control handle so child exits immediately
+    /// convert their ports into dead names.
+    pub fn with_local_broker(mut self, broker: Arc<MachBroker>) -> Self {
+        self.local_broker = Some(broker);
+        self
     }
 
     fn send_upstream_event(&self, pid: i32, event: ChildEvent) {
@@ -253,6 +282,10 @@ impl RuntimeProcessHost {
             command.args(&self.config.worker_args);
             command.env(WORKER_ADDR_ENV, &addr_text);
             command.env(WORKER_TOKEN_ENV, &token);
+            if let Some(broker) = &self.mach_broker {
+                command.env(MACH_BROKER_ADDR_ENV, &broker.addr);
+                command.env(MACH_BROKER_TOKEN_ENV, &broker.token);
+            }
             let mut child = command.spawn().map_err(|_| EIO)?;
 
             let stream = loop {
@@ -438,6 +471,9 @@ impl RuntimeProcessHost {
                 && let Some(mut worker) = self.workers.remove(&pid)
             {
                 let _ = worker.child.wait();
+                if let Some(broker) = &self.local_broker {
+                    broker.node_exited(pid as u32);
+                }
             }
         }
     }
@@ -507,6 +543,11 @@ impl ProcessHost for RuntimeProcessHost {
             .as_ref()
             .and_then(|vfs| vfs.data_root().map(|p| p.to_string_lossy().into_owned()));
         let suspended = request.child.state == ProcessState::Suspended;
+        let bootstrap_gid = if kernel.mach_node_id != 0 {
+            kernel.ensure_task_bootstrap_port()
+        } else {
+            0
+        };
         let launch = WorkerLaunchWire {
             child: request.child.clone(),
             file_actions: request.file_actions.clone(),
@@ -514,6 +555,7 @@ impl ProcessHost for RuntimeProcessHost {
             stdio_redirects,
             data_root,
             suspended,
+            bootstrap_gid,
         };
         let payload = encode_launch(&launch);
         let (child, stream) = self.spawn_worker_process(request.child_pid, &payload)?;
@@ -849,6 +891,10 @@ impl<'a> WireReader<'a> {
         } else {
             Some(None)
         }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
     }
 }
 
@@ -1237,6 +1283,10 @@ pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
     }
     put_opt_string(&mut out, &launch.data_root);
     put_u8(&mut out, u8::from(launch.suspended));
+    // Additive trailing extension: older readers stop before this block.
+    put_u32(&mut out, 0x4d41_4348); // "MACH"
+    put_u32(&mut out, 1);
+    put_u64(&mut out, launch.bootstrap_gid);
     out
 }
 
@@ -1277,6 +1327,14 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
     }
     let data_root = reader.opt_string()?;
     let suspended = reader.bool()?;
+    let mut bootstrap_gid = 0u64;
+    if reader.remaining() >= 16 {
+        let magic = reader.u32()?;
+        let version = reader.u32()?;
+        if magic == 0x4d41_4348 && version == 1 {
+            bootstrap_gid = reader.u64()?;
+        }
+    }
     Some(WorkerLaunchWire {
         child,
         file_actions,
@@ -1284,5 +1342,6 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
         stdio_redirects,
         data_root,
         suspended,
+        bootstrap_gid,
     })
 }

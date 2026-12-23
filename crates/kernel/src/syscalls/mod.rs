@@ -293,6 +293,7 @@ impl Kernel {
     /// next. Never panics: invalid or unimplemented calls return the Darwin
     /// error convention and are counted in [`Kernel::unimplemented_syscalls`].
     pub fn handle_syscall(&mut self, state: &mut GuestState) -> SyscallOutcome {
+        self.poll_mach_bridge();
         self.pending_block = None;
         // XNU only uses the low 32 bits of x16 to classify the trap.
         let raw = state.x[16] as u32;
