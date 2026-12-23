@@ -385,7 +385,13 @@ impl Kernel {
             }
         };
         match result {
-            Ok(()) => return_value(state, 0),
+            Ok(()) => {
+                if level == SOL_SOCKET && name == SO_NOSIGPIPE && value.len() >= 4 {
+                    let v = i32::from_le_bytes([value[0], value[1], value[2], value[3]]);
+                    self.signals.set_nosigpipe(fd, v != 0);
+                }
+                return_value(state, 0);
+            }
             Err(e) => return_error(state, e.errno()),
         }
     }

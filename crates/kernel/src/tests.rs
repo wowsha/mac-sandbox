@@ -673,9 +673,9 @@ fn pthread_kill_and_kill_mark_pending() {
     let (_, state) = call_bsd(&mut kernel, SYS_KILL, &[pid, 40, 0]);
     assert_err(&state, EINVAL);
 
+    // sigreturn is implemented now: a null ucontext is EFAULT.
     let (_, state) = call_bsd(&mut kernel, SYS_SIGRETURN, &[0, 0, 0]);
-    assert_err(&state, ENOSYS);
-    assert_eq!(kernel.unimplemented_syscalls().get("sigreturn"), Some(&1));
+    assert_err(&state, EFAULT);
 }
 
 // ---------------------------------------------------------------------------

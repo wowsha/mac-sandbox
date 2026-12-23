@@ -43,8 +43,10 @@ pub mod memory;
 mod names;
 mod ports;
 mod rng;
-mod signals;
+pub mod signals;
 pub mod syscalls;
+#[cfg(test)]
+mod signal_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -68,7 +70,10 @@ pub use crate::identity::IdentityState;
 pub use crate::limits::Rlimit;
 pub use crate::memory::{GuestMemory, MemoryError};
 pub use crate::ports::{HOST_SELF_PORT, PortTable, TASK_SELF_PORT, THREAD_SELF_PORT};
-pub use crate::signals::{SigAction, SigAltStack, SignalState};
+pub use crate::signals::{
+    ExceptionPort, ExceptionPorts, InterruptDecision, NeonState, SigAction, SigAltStack, SigInfo,
+    SignalDeliveryInfo, SignalOutcome, SignalState, SignalTarget,
+};
 pub use crate::syscalls::{TrapKind, UnimplementedCall};
 pub use crate::thread::{PthreadRegistration, ThreadState};
 pub use macsandbox_vfs::{Vfs, VfsError};

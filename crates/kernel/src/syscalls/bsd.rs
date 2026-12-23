@@ -10,6 +10,10 @@ use macsandbox_arch::GuestState;
 
 use super::{TrapKind, bsd_syscall_name, return_error, return_value};
 use crate::abi::*;
+use crate::signals::{
+    SYS_DISABLE_THREADSIGNAL, SYS_SIGSUSPEND, SYS_SIGSUSPEND_NOCANCEL, SYS_SIGWAIT,
+    SYS_SIGWAIT_NOCANCEL,
+};
 use crate::syscalls::ext_abi as eabi;
 use crate::{Kernel, SyscallOutcome};
 
@@ -347,6 +351,22 @@ impl Kernel {
             }
             SYS_KILL => {
                 self.sys_kill(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SIGSUSPEND | SYS_SIGSUSPEND_NOCANCEL => {
+                self.sys_sigsuspend(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SIGWAIT | SYS_SIGWAIT_NOCANCEL => {
+                self.sys_sigwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_DISABLE_THREADSIGNAL => {
+                self.sys_disable_threadsignal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SIGRETURN => {
+                self.sys_sigreturn(state);
                 SyscallOutcome::Continue
             }
 

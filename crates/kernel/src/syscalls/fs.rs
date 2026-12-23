@@ -205,7 +205,10 @@ impl Kernel {
             return;
         };
         match vfs.close(fd) {
-            Ok(()) => return_value(state, 0),
+            Ok(()) => {
+                self.signals.forget_fd(fd);
+                return_value(state, 0);
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
@@ -222,7 +225,10 @@ impl Kernel {
             return;
         };
         match vfs.dup(fd) {
-            Ok(newfd) => return_value(state, newfd as u64),
+            Ok(newfd) => {
+                self.signals.copy_fd_flags(fd, newfd);
+                return_value(state, newfd as u64)
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
@@ -258,7 +264,10 @@ impl Kernel {
             return;
         };
         match vfs.dup2(from, to) {
-            Ok(newfd) => return_value(state, newfd as u64),
+            Ok(newfd) => {
+                self.signals.copy_fd_flags(from, to);
+                return_value(state, newfd as u64)
+            }
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
     }
@@ -367,9 +376,13 @@ impl Kernel {
             return;
         };
         if len == 0 {
-            match vfs.write(fd, &[]) {
+            let write_result = vfs.write(fd, &[]);
+            match write_result {
                 Ok(_) => return_value(state, 0),
-                Err(e) => return_error(state, errno_from_vfs(e)),
+                Err(e) => {
+                    let errno = self.note_write_error(fd, errno_from_vfs(e));
+                    return_error(state, errno);
+                }
             }
             return;
         }
@@ -377,9 +390,13 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         };
-        match vfs.write(fd, bytes) {
+        let write_result = vfs.write(fd, bytes);
+        match write_result {
             Ok(n) => return_value(state, n as u64),
-            Err(e) => return_error(state, errno_from_vfs(e)),
+            Err(e) => {
+                let errno = self.note_write_error(fd, errno_from_vfs(e));
+                return_error(state, errno);
+            }
         }
     }
 
@@ -933,16 +950,19 @@ impl Kernel {
                 | vabi::F_SETFL
                 | vabi::F_NOCACHE
                 | vabi::F_RDAHEAD
-                | vabi::F_SETNOSIGPIPE
                 | vabi::F_FULLFSYNC
                 | vabi::F_SETLK
                 | vabi::F_SETLKW => Ok(0),
+                vabi::F_SETNOSIGPIPE => {
+                    self.signals.set_nosigpipe(fd, arg != 0);
+                    Ok(0)
+                }
                 vabi::F_GETFL => Ok((if fd == 0 {
                     vabi::O_RDONLY
                 } else {
                     vabi::O_WRONLY
                 }) as u64),
-                vabi::F_GETNOSIGPIPE => Ok(0),
+                vabi::F_GETNOSIGPIPE => Ok(if self.signals.nosigpipe(fd) { 1 } else { 0 }),
                 vabi::F_GETPATH | vabi::F_GETPATH_NOFIRMLINK => {
                     if self.memory.write_bytes(arg, b"/dev/console\0") {
                         Ok(0)
@@ -963,6 +983,16 @@ impl Kernel {
             return;
         }
         match cmd {
+            vabi::F_SETNOSIGPIPE => {
+                self.signals.set_nosigpipe(fd, arg != 0);
+                if let Some(vfs) = self.vfs.as_mut() {
+                    let _ = vfs.fcntl(fd, vabi::F_SETNOSIGPIPE, i64::from(arg != 0));
+                }
+                return_value(state, 0);
+            }
+            vabi::F_GETNOSIGPIPE => {
+                return_value(state, u64::from(self.signals.nosigpipe(fd)));
+            }
             vabi::F_GETPATH | vabi::F_GETPATH_NOFIRMLINK => {
                 let Some(path) = self.vfs.as_ref().and_then(|vfs| vfs.fd_path(fd)) else {
                     return_error(state, EBADF);

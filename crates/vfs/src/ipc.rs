@@ -92,14 +92,15 @@ impl PipeState {
         Ok(n)
     }
 
-    /// Writes to the write endpoint: `EPIPE` with no readers, partial write
-    /// when the buffer only has room for part of the data, `EAGAIN` when full.
+    /// Writes to the write endpoint: `EPIPE` with no readers (even for an
+    /// empty write, matching Darwin), partial write when the buffer only has
+    /// room for part of the data, `EAGAIN` when full.
     pub fn write(&mut self, data: &[u8]) -> Result<usize, VfsError> {
-        if data.is_empty() {
-            return Ok(0);
-        }
         if self.readers == 0 {
             return Err(err(EPIPE));
+        }
+        if data.is_empty() {
+            return Ok(0);
         }
         let space = self.capacity.saturating_sub(self.buf.len());
         if space == 0 {

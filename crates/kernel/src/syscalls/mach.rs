@@ -111,7 +111,19 @@ fn mig_error_to_u64(kr: i32) -> u64 {
 fn is_kobject_id(id: i32) -> bool {
     matches!(
         id,
-        200 | 206 | 222 | 3405 | 3409 | 3410 | 3418 | 412 | 4811 | 4822 | 8000 | 8001
+        200 | 206
+            | 222
+            | 3405
+            | 3409
+            | 3410
+            | 3413
+            | 3418
+            | 3613
+            | 412
+            | 4811
+            | 4822
+            | 8000
+            | 8001
     )
 }
 
@@ -922,6 +934,8 @@ impl Kernel {
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
                 3405 => self.complete_task_info(data, send_size, rcv_size),
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
+                3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
+                3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
@@ -979,6 +993,44 @@ impl Kernel {
     }
 
     // -- synthetic MIG replies ----------------------------------------------
+
+    /// Handles `task_set_exception_ports` (3400 + 13) and
+    /// `thread_set_exception_ports` (3600 + 13): stores the exception port /
+    /// behavior / flavor for the selected exception types and replies with a
+    /// simple `RetCode`.
+    fn complete_exception_ports_set(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+        thread: bool,
+    ) -> bool {
+        if data == 0 || send_size < 52 || rcv_size < 36 {
+            return false;
+        }
+        let Some(request) = self.memory.read_bytes(data, 52) else {
+            return false;
+        };
+        let request = request.to_vec();
+        let Some((mask, new_port, behavior, flavor)) =
+            crate::signals::exception::parse_exception_ports_request(&request)
+        else {
+            return false;
+        };
+        let kr = if thread {
+            self.set_thread_exception_ports(mask, new_port, behavior, flavor)
+        } else {
+            self.set_task_exception_ports(mask, new_port, behavior, flavor)
+        };
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        let msg_id = if thread { 3613 } else { 3413 };
+        reply[20..24].copy_from_slice(&(msg_id + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&request[24..32]);
+        reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
 
     /// Synthesizes the reply to a `host_info` MIG kobject call (`mach_host`
     /// subsystem message id 200) in-place in the caller's send/receive buffer.
