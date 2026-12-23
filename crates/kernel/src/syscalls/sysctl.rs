@@ -54,6 +54,27 @@ pub(crate) const KERN_MIB_UUID: i32 = 1016;
 pub(crate) const KERN_MIB_BOOTSESSIONUUID: i32 = 1017;
 pub(crate) const KERN_MIB_WAKETIME: i32 = 1018;
 pub(crate) const KERN_MIB_OSBUILDCONFIG: i32 = 1019;
+// Launchd-relevant dynamic sysctls (synthetic OID_AUTO ids; names match XNU).
+pub(crate) const KERN_MIB_OSPRODUCTVERSIONCOMPAT: i32 = 1022;
+pub(crate) const KERN_MIB_OSRELEASETYPE: i32 = 1023;
+pub(crate) const KERN_MIB_INITPROC_SPAWNED: i32 = 1024;
+pub(crate) const KERN_MIB_ROOTS_INSTALLED: i32 = 1025;
+pub(crate) const KERN_MIB_USERSPACEREBOOTPURPOSE: i32 = 1026;
+pub(crate) const KERN_MIB_USERSPACEREBOOTTIME: i32 = 1027;
+pub(crate) const KERN_MIB_WILLSHUTDOWN: i32 = 1028;
+pub(crate) const KERN_MIB_WILLUSERSPACEREBOOT: i32 = 1029;
+pub(crate) const KERN_MIB_APFSPREBOOTUUID: i32 = 1030;
+pub(crate) const KERN_MIB_BOOTUUID: i32 = 1031;
+pub(crate) const KERN_MIB_BOOTOBJECTSPATH: i32 = 1032;
+pub(crate) const KERN_MIB_NETBOOT: i32 = 1033;
+pub(crate) const KERN_MIB_MINIMALBOOT: i32 = 1034;
+pub(crate) const KERN_MIB_SERVERPERFMODE: i32 = 1035;
+pub(crate) const KERN_MIB_WORKLOAD_CONFIG: i32 = 1036;
+pub(crate) const KERN_MIB_SYSCALL_REJECTION_MASKS: i32 = 1037;
+pub(crate) const KERN_MIB_ASP_WILLSHUTDOWN: i32 = 1038;
+pub(crate) const KERN_MIB_AMFI_ALLOW_ONLY_PLATFORM: i32 = 1039;
+pub(crate) const KERN_MIB_SANDCASTLE_ENABLED: i32 = 1040;
+pub(crate) const KERN_MIB_SHARED_REGION_PIVOT: i32 = 1041;
 pub(crate) const KERN_MIB_SYSV_BASE: i32 = 1200;
 
 const KERN_ARGMAX: i32 = 8;
@@ -93,6 +114,8 @@ const HW_MIB_OPTIONAL_ARM64: i32 = 1009;
 const HW_MIB_EPHEMERAL_STORAGE: i32 = 1010;
 const HW_MIB_PAGESIZE32: i32 = 1011;
 const HW_MIB_FLOATINGPOINT: i32 = 1012;
+const HW_MIB_OSENVIRONMENT: i32 = 1013;
+const HW_MIB_MEMPATH: i32 = 1014;
 const HW_MIB_NPERFLEVELS: i32 = 1299;
 const HW_MIB_OPTIONAL_ARM_FEAT: i32 = 1100;
 const HW_MIB_OPTIONAL_ARMV8: i32 = 1200;
@@ -112,6 +135,9 @@ const VM_MIB_PAGE_FREE_TARGET: i32 = 2003;
 
 // Synthetic security.mac.amfi ids are under CTL_KERN above.
 const NET_LINK_GENERIC_SYSTEM_IFCOUNT: &[i32] = &[CTL_NET, 18, 0, 1, 5];
+/// Deterministic Preboot/recovery volume UUID exposed by
+/// `kern.apfsprebootuuid` (canonical uppercase string form).
+const APFS_PREBOOT_UUID_STR: &str = "00000000-0000-4000-8000-000000000001";
 
 /// `hw.optional.arm.FEAT_*` names and values; must match what the JIT executes.
 /// Dynarmic emulates LSE atomics (and the runtime implements PAC helpers); the
@@ -268,6 +294,72 @@ const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
         "kern.bootsessionuuid",
         &[CTL_KERN, KERN_MIB_BOOTSESSIONUUID],
     ),
+    // Launchd/init-relevant dynamic sysctls (XNU populates or exposes these
+    // during boot; names match real macOS).
+    (
+        "kern.osproductversioncompat",
+        &[CTL_KERN, KERN_MIB_OSPRODUCTVERSIONCOMPAT],
+    ),
+    ("kern.osreleasetype", &[CTL_KERN, KERN_MIB_OSRELEASETYPE]),
+    (
+        "kern.initproc_spawned",
+        &[CTL_KERN, KERN_MIB_INITPROC_SPAWNED],
+    ),
+    (
+        "kern.roots_installed",
+        &[CTL_KERN, KERN_MIB_ROOTS_INSTALLED],
+    ),
+    (
+        "kern.userspacerebootpurpose",
+        &[CTL_KERN, KERN_MIB_USERSPACEREBOOTPURPOSE],
+    ),
+    (
+        "kern.userspacereboottime",
+        &[CTL_KERN, KERN_MIB_USERSPACEREBOOTTIME],
+    ),
+    ("kern.willshutdown", &[CTL_KERN, KERN_MIB_WILLSHUTDOWN]),
+    (
+        "kern.willuserspacereboot",
+        &[CTL_KERN, KERN_MIB_WILLUSERSPACEREBOOT],
+    ),
+    (
+        "kern.apfsprebootuuid",
+        &[CTL_KERN, KERN_MIB_APFSPREBOOTUUID],
+    ),
+    ("kern.bootuuid", &[CTL_KERN, KERN_MIB_BOOTUUID]),
+    (
+        "kern.bootobjectspath",
+        &[CTL_KERN, KERN_MIB_BOOTOBJECTSPATH],
+    ),
+    ("kern.netboot", &[CTL_KERN, KERN_MIB_NETBOOT]),
+    ("kern.minimalboot", &[CTL_KERN, KERN_MIB_MINIMALBOOT]),
+    ("kern.serverperfmode", &[CTL_KERN, KERN_MIB_SERVERPERFMODE]),
+    (
+        "kern.workload_config",
+        &[CTL_KERN, KERN_MIB_WORKLOAD_CONFIG],
+    ),
+    (
+        "kern.syscall_rejection_masks",
+        &[CTL_KERN, KERN_MIB_SYSCALL_REJECTION_MASKS],
+    ),
+    (
+        "security.mac.asp.willshutdown",
+        &[CTL_KERN, KERN_MIB_ASP_WILLSHUTDOWN],
+    ),
+    (
+        "security.mac.amfi.allow_only_platform_code",
+        &[CTL_KERN, KERN_MIB_AMFI_ALLOW_ONLY_PLATFORM],
+    ),
+    (
+        "security.mac.sandbox.sandcastle.enabled",
+        &[CTL_KERN, KERN_MIB_SANDCASTLE_ENABLED],
+    ),
+    (
+        "vm.shared_region_pivot",
+        &[CTL_KERN, KERN_MIB_SHARED_REGION_PIVOT],
+    ),
+    ("hw.osenvironment", &[CTL_HW, HW_MIB_OSENVIRONMENT]),
+    ("hw.mempath", &[CTL_HW, HW_MIB_MEMPATH]),
     // kern.sysv.* (System V IPC limits; synthetic OID_AUTO ids)
     (
         "kern.sysv.shmmax",
@@ -712,6 +804,33 @@ impl Kernel {
     }
 }
 
+fn sysctl_write_i32(data: &[u8]) -> Result<i32, u64> {
+    let bytes: [u8; 4] = data.try_into().map_err(|_| EINVAL)?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+fn sysctl_write_u32(data: &[u8]) -> Result<u32, u64> {
+    let bytes: [u8; 4] = data.try_into().map_err(|_| EINVAL)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn sysctl_write_u64(data: &[u8]) -> Result<u64, u64> {
+    let bytes: [u8; 8] = data.try_into().map_err(|_| EINVAL)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+/// Treats `data` as a C string (bytes before the first NUL, if any); rejects
+/// values longer than `max` bytes or invalid UTF-8.
+fn sysctl_write_string(data: &[u8], max: usize) -> Result<String, u64> {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    if end > max {
+        return Err(EINVAL);
+    }
+    std::str::from_utf8(&data[..end])
+        .map(str::to_string)
+        .map_err(|_| EINVAL)
+}
+
 impl Kernel {
     // -----------------------------------------------------------------------
     // Lookup
@@ -822,7 +941,13 @@ impl Kernel {
             [CTL_KERN, KERN_MAXFILES] => sysctl_i32(10240),
             [CTL_KERN, KERN_ARGMAX] => sysctl_i32(1024 * 1024),
             [CTL_KERN, KERN_SECURELVL] => sysctl_i32(0),
-            [CTL_KERN, KERN_HOSTNAME] => sysctl_string("macsandbox"),
+            [CTL_KERN, KERN_HOSTNAME] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .hostname
+                    .as_deref()
+                    .unwrap_or("macsandbox"),
+            ),
             [CTL_KERN, KERN_HOSTID] => sysctl_i32(0),
             [CTL_KERN, KERN_POSIX1] => sysctl_i32(199009),
             [CTL_KERN, KERN_BOOTTIME] => {
@@ -846,8 +971,34 @@ impl Kernel {
             [CTL_KERN, KERN_IPC, 9] => sysctl_i32(2048),
             [CTL_KERN, KERN_USRSTACK64] => sysctl_u64(self.usrstack),
             [CTL_KERN, KERN_NX_PROTECTION] => sysctl_i32(1),
-            [CTL_KERN, KERN_MIB_OSPRODUCTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
-            [CTL_KERN, KERN_MIB_IOSSUPPORTVERSION] => sysctl_string(OS_PRODUCT_VERSION),
+            [CTL_KERN, KERN_MIB_OSPRODUCTVERSION] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .osproductversion
+                    .as_deref()
+                    .unwrap_or(OS_PRODUCT_VERSION),
+            ),
+            [CTL_KERN, KERN_MIB_OSPRODUCTVERSIONCOMPAT] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .osproductversioncompat
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
+            [CTL_KERN, KERN_MIB_OSRELEASETYPE] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .osreleasetype
+                    .as_deref()
+                    .unwrap_or("RELEASE"),
+            ),
+            [CTL_KERN, KERN_MIB_IOSSUPPORTVERSION] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .iossupportversion
+                    .as_deref()
+                    .unwrap_or(OS_PRODUCT_VERSION),
+            ),
             [CTL_KERN, KERN_MIB_OSVARIANT_STATUS] => sysctl_u64(0),
             [CTL_KERN, KERN_MIB_OSBUILDCONFIG] => sysctl_string("RELEASE"),
             [CTL_KERN, KERN_MIB_DYLD_FLAGS] => sysctl_u64(DYLD_FLAGS_DISABLE_PAGE_IN_LINKING),
@@ -864,6 +1015,60 @@ impl Kernel {
             [CTL_KERN, KERN_MIB_BOOTSESSIONUUID] => sysctl_string(&self.boot_uuid_string()),
             [CTL_KERN, KERN_OSVERSION] => sysctl_string(OS_BUILD_VERSION),
             [CTL_KERN, KERN_SPECULATIVE_READS] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_INITPROC_SPAWNED] => {
+                sysctl_i32(self.identity.sysctl.initproc_spawned)
+            }
+            [CTL_KERN, KERN_MIB_ROOTS_INSTALLED] => {
+                sysctl_u64(self.identity.sysctl.roots_installed)
+            }
+            [CTL_KERN, KERN_MIB_USERSPACEREBOOTTIME] => {
+                sysctl_u64(self.identity.sysctl.userspacereboottime)
+            }
+            [CTL_KERN, KERN_MIB_USERSPACEREBOOTPURPOSE] => {
+                sysctl_i32(self.identity.sysctl.userspacerebootpurpose as i32)
+            }
+            [CTL_KERN, KERN_MIB_WILLSHUTDOWN] => sysctl_i32(self.identity.sysctl.willshutdown),
+            [CTL_KERN, KERN_MIB_WILLUSERSPACEREBOOT] => {
+                sysctl_i32(self.identity.sysctl.willuserspacereboot)
+            }
+            [CTL_KERN, KERN_MIB_ASP_WILLSHUTDOWN] => {
+                sysctl_i32(self.identity.sysctl.asp_willshutdown)
+            }
+            [CTL_KERN, KERN_MIB_APFSPREBOOTUUID] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .apfsprebootuuid
+                    .as_deref()
+                    .unwrap_or(APFS_PREBOOT_UUID_STR),
+            ),
+            [CTL_KERN, KERN_MIB_BOOTUUID] => {
+                if let Some(uuid) = &self.identity.sysctl.bootuuid {
+                    sysctl_string(uuid)
+                } else {
+                    sysctl_string(&uuid_string(&self.synthetic_uuid()))
+                }
+            }
+            [CTL_KERN, KERN_MIB_BOOTOBJECTSPATH] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .bootobjectspath
+                    .as_deref()
+                    .unwrap_or("/System/Volumes/Preboot"),
+            ),
+            [CTL_KERN, KERN_MIB_NETBOOT]
+            | [CTL_KERN, KERN_MIB_MINIMALBOOT]
+            | [CTL_KERN, KERN_MIB_SERVERPERFMODE]
+            | [CTL_KERN, KERN_MIB_SHARED_REGION_PIVOT]
+            | [CTL_KERN, KERN_MIB_AMFI_ALLOW_ONLY_PLATFORM]
+            | [CTL_KERN, KERN_MIB_SANDCASTLE_ENABLED] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_WORKLOAD_CONFIG] => sysctl_string(
+                self.identity
+                    .sysctl
+                    .workload_config
+                    .as_deref()
+                    .unwrap_or(""),
+            ),
+            [CTL_KERN, KERN_MIB_SYSCALL_REJECTION_MASKS] => vec![0u8; 128],
             [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE] => sysctl_i32(0),
             [CTL_KERN, KERN_MIB_AMFI_DEVELOPER_MODE]
             | [CTL_KERN, KERN_MIB_AMFI_UNSIGNED_POLICY]
@@ -932,6 +1137,11 @@ impl Kernel {
             | [CTL_HW, HW_MIB_OPTIONAL_ARM64]
             | [CTL_HW, HW_MIB_FLOATINGPOINT] => sysctl_i32(1),
             [CTL_HW, HW_MIB_EPHEMERAL_STORAGE] => sysctl_i32(0),
+            [CTL_HW, HW_MIB_OSENVIRONMENT] => sysctl_string(""),
+            [CTL_HW, HW_MIB_MEMPATH] => match &self.identity.sysctl.mempath {
+                Some(path) => sysctl_string(path),
+                None => return Err(EIO),
+            },
             // -- machdep.cpu.* --
             [CTL_MACHDEP, MACHDEP_CPU_BRAND_STRING] => sysctl_string("Apple arm64 (macsandbox)"),
             [CTL_MACHDEP, MACHDEP_CPU_CORE_COUNT] | [CTL_MACHDEP, MACHDEP_CPU_THREAD_COUNT] => {
@@ -974,6 +1184,142 @@ impl Kernel {
             _ => return Err(ENOENT),
         };
         Ok(value)
+    }
+
+    /// Applies a write to a dynamic sysctl. `kern.tfp.policy` and the
+    /// launchd/init-populated sysctls (SystemVersion strings, boot progress,
+    /// userspace reboot state, jetsam mempath, workload config) are writable
+    /// by pid 1 (or root) with validation and read-back state; everything else
+    /// is read-only (`EPERM`).
+    fn sysctl_apply_write(&mut self, mib: &[i32], data: &[u8]) -> Result<(), u64> {
+        let launchd = self.pid == 1 || self.euid == 0;
+        let require_launchd = || -> Result<(), u64> { if launchd { Ok(()) } else { Err(EPERM) } };
+        match mib {
+            [CTL_KERN, KERN_TFP, KERN_TFP_POLICY] => {
+                let value = sysctl_write_u32(data)?;
+                match value {
+                    0 | 2 => {
+                        self.identity.task_for_pid_deny = value == 0;
+                        Ok(())
+                    }
+                    _ => Err(EINVAL),
+                }
+            }
+            [CTL_KERN, KERN_HOSTNAME] => {
+                require_launchd()?;
+                let value = sysctl_write_string(data, 255)?;
+                if value.is_empty() {
+                    return Err(EINVAL);
+                }
+                self.identity.sysctl.hostname = Some(value);
+                Ok(())
+            }
+            [CTL_KERN, id]
+                if matches!(
+                    *id,
+                    KERN_MIB_OSPRODUCTVERSION
+                        | KERN_MIB_OSPRODUCTVERSIONCOMPAT
+                        | KERN_MIB_OSRELEASETYPE
+                        | KERN_MIB_IOSSUPPORTVERSION
+                ) =>
+            {
+                require_launchd()?;
+                let value = sysctl_write_string(data, 47)?;
+                match *id {
+                    KERN_MIB_OSPRODUCTVERSION => {
+                        self.identity.sysctl.osproductversion = Some(value)
+                    }
+                    KERN_MIB_OSPRODUCTVERSIONCOMPAT => {
+                        self.identity.sysctl.osproductversioncompat = Some(value)
+                    }
+                    KERN_MIB_OSRELEASETYPE => self.identity.sysctl.osreleasetype = Some(value),
+                    _ => self.identity.sysctl.iossupportversion = Some(value),
+                }
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_INITPROC_SPAWNED] => {
+                require_launchd()?;
+                let value = sysctl_write_i32(data)?;
+                if self.identity.sysctl.initproc_spawned != 0 {
+                    return Err(EPERM);
+                }
+                self.identity.sysctl.initproc_spawned = value;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_ROOTS_INSTALLED] => {
+                require_launchd()?;
+                let value = sysctl_write_u64(data)?;
+                if self.identity.sysctl.roots_installed != 0 {
+                    return Err(EPERM);
+                }
+                self.identity.sysctl.roots_installed = value;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_USERSPACEREBOOTTIME] => {
+                require_launchd()?;
+                self.identity.sysctl.userspacereboottime = sysctl_write_u64(data)?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_USERSPACEREBOOTPURPOSE] => {
+                require_launchd()?;
+                self.identity.sysctl.userspacerebootpurpose = sysctl_write_u32(data)?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_WILLSHUTDOWN] => {
+                require_launchd()?;
+                self.identity.sysctl.willshutdown = sysctl_write_i32(data)?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_WILLUSERSPACEREBOOT] => {
+                require_launchd()?;
+                self.identity.sysctl.willuserspacereboot = sysctl_write_i32(data)?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_ASP_WILLSHUTDOWN] => {
+                require_launchd()?;
+                self.identity.sysctl.asp_willshutdown = sysctl_write_i32(data)?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_APFSPREBOOTUUID] => {
+                require_launchd()?;
+                self.identity.sysctl.apfsprebootuuid = Some(sysctl_write_string(data, 36)?);
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_BOOTUUID] => {
+                require_launchd()?;
+                self.identity.sysctl.bootuuid = Some(sysctl_write_string(data, 36)?);
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_BOOTOBJECTSPATH] => {
+                require_launchd()?;
+                self.identity.sysctl.bootobjectspath = Some(sysctl_write_string(data, 1023)?);
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_WORKLOAD_CONFIG] => {
+                require_launchd()?;
+                self.identity.sysctl.workload_config = Some(sysctl_write_string(data, 4095)?);
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_SYSCALL_REJECTION_MASKS] => {
+                require_launchd()?;
+                Ok(())
+            }
+            [CTL_KERN, KERN_MIB_SHARED_REGION_PIVOT] => {
+                require_launchd()?;
+                let _ = sysctl_write_i32(data)?;
+                Ok(())
+            }
+            [CTL_HW, HW_MIB_MEMPATH] => {
+                require_launchd()?;
+                let value = sysctl_write_string(data, 1023)?;
+                if value.is_empty() {
+                    return Err(EINVAL);
+                }
+                self.identity.sysctl.mempath = Some(value);
+                Ok(())
+            }
+            _ => Err(EPERM),
+        }
     }
 
     /// Copies a sysctl value out with BSD `oldp`/`oldlenp` semantics.
@@ -1101,27 +1447,19 @@ impl Kernel {
         }
 
         if newp != 0 || newlen != 0 {
-            // Only kern.tfp.policy is writable (u32 0 = DENY, 2 = DEFAULT).
-            if mib.as_slice() == [CTL_KERN, KERN_TFP, KERN_TFP_POLICY] {
-                if newlen != 4 || newp == 0 {
-                    return_error(state, EINVAL);
-                    return;
-                }
-                let Some(bytes) = self.memory.read_bytes(newp, 4) else {
-                    return_error(state, EFAULT);
-                    return;
-                };
-                let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                match value {
-                    0 | 2 => {
-                        self.identity.task_for_pid_deny = value == 0;
-                        return_value(state, 0);
-                    }
-                    _ => return_error(state, EINVAL),
-                }
+            if newp == 0 || newlen == 0 || newlen > 65536 {
+                return_error(state, EINVAL);
                 return;
             }
-            return_error(state, EPERM);
+            let Some(bytes) = self.memory.read_bytes(newp, newlen as usize) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let data = bytes.to_vec();
+            match self.sysctl_apply_write(&mib, &data) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
             return;
         }
 
@@ -1158,14 +1496,33 @@ impl Kernel {
         };
         let name_str = String::from_utf8_lossy(name_bytes);
         let name = name_str.split('\0').next().unwrap_or("");
-        if newp != 0 || newlen != 0 {
-            return_error(state, EPERM);
-            return;
-        }
         let Some(mib) = resolve_name(name) else {
             return_error(state, ENOENT);
             return;
         };
+        if newp != 0 || newlen != 0 {
+            if newp == 0 || newlen == 0 {
+                // Preserve the historical sysctlbyname behavior: a malformed
+                // write (missing pointer or zero length) is rejected as a
+                // write attempt rather than a value validation error.
+                return_error(state, EPERM);
+                return;
+            }
+            if newlen > 65536 {
+                return_error(state, EINVAL);
+                return;
+            }
+            let Some(bytes) = self.memory.read_bytes(newp, newlen as usize) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let data = bytes.to_vec();
+            match self.sysctl_apply_write(&mib, &data) {
+                Ok(()) => return_value(state, 0),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         match self.sysctl_lookup_mib(&mib) {
             Ok(value) => match self.sysctl_out(oldp, oldlenp, &value) {
                 Ok(()) => return_value(state, 0),

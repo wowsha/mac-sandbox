@@ -47,6 +47,8 @@ pub mod syscalls;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_launchd_sysctls;
+#[cfg(test)]
 mod tests_sysctlcs;
 mod thread;
 

@@ -219,9 +219,54 @@ impl AuditSessionRecord {
     }
 }
 
+/// Mutable state behind launchd-relevant dynamic sysctls.
+///
+/// XNU lets the init process (`launchd`, pid 1) populate several kern.* strings
+/// from `/System/Library/CoreServices/SystemVersion*.plist`, publish the
+/// jetsam mempath and userspace-reboot state, and toggle `kern.initproc_spawned`.
+/// The fields below mirror those kernel globals so a guest launchd can write
+/// and read them back.
+#[derive(Debug, Clone, Default)]
+pub struct SysctlDynamicState {
+    /// `kern.osproductversion` override written by launchd.
+    pub osproductversion: Option<String>,
+    /// `kern.osproductversioncompat` (ProductVersion from SystemVersionCompat).
+    pub osproductversioncompat: Option<String>,
+    /// `kern.osreleasetype` (ReleaseType from SystemVersion.plist).
+    pub osreleasetype: Option<String>,
+    /// `kern.iossupportversion`.
+    pub iossupportversion: Option<String>,
+    /// `kern.hostname` override.
+    pub hostname: Option<String>,
+    /// `kern.initproc_spawned`: set once to 1 by launchd when it reaches main.
+    pub initproc_spawned: i32,
+    /// `kern.roots_installed` (64-bit; set once by launchd).
+    pub roots_installed: u64,
+    /// `kern.userspacereboottime` (64-bit; writable by pid 1).
+    pub userspacereboottime: u64,
+    /// `kern.userspacerebootpurpose` (32-bit; writable by pid 1).
+    pub userspacerebootpurpose: u32,
+    /// `kern.willshutdown` / `kern.willuserspacereboot` /
+    /// `security.mac.asp.willshutdown` flags.
+    pub willshutdown: i32,
+    pub willuserspacereboot: i32,
+    pub asp_willshutdown: i32,
+    /// `hw.mempath` (string set by launchd before spawning services).
+    pub mempath: Option<String>,
+    /// `kern.workload_config` (plist/string set by launchd or tests).
+    pub workload_config: Option<String>,
+    /// `kern.bootobjectspath` override.
+    pub bootobjectspath: Option<String>,
+    /// `kern.apfsprebootuuid` / `kern.bootuuid` overrides.
+    pub apfsprebootuuid: Option<String>,
+    pub bootuuid: Option<String>,
+}
+
 /// Shared identity state attached to [`crate::Kernel`].
 #[derive(Debug, Clone)]
 pub struct IdentityState {
+    /// Launchd/dynamic sysctl state (strings and flags writable by pid 1).
+    pub sysctl: SysctlDynamicState,
     /// Audit user id carried in audit tokens (default `AU_DEFAUDITID`).
     pub audit_auid: u32,
     /// Current audit session id of the process.
@@ -349,6 +394,7 @@ impl IdentityState {
         );
 
         Self {
+            sysctl: SysctlDynamicState::default(),
             audit_auid: AU_DEFAUDITID,
             audit_asid: DEFAULT_AUDIT_SESSION_ID,
             audit_mask_success: 0,
