@@ -238,8 +238,10 @@ impl Kernel {
             return;
         }
         if sig != 0 {
+            let sig = sig as u32;
             self.signals
-                .post_thread(sig as u32, SigInfo::user(sig as u32, self.pid, self.uid));
+                .post_thread(sig, SigInfo::user(sig, self.pid, self.uid));
+            self.kqueue_notify_signal(sig);
         }
         return_value(state, 0);
     }
@@ -316,6 +318,7 @@ impl Kernel {
             let sig = sig as u32;
             self.signals
                 .post_process(sig, SigInfo::user(sig, self_pid, self.uid));
+            self.kqueue_notify_signal(sig);
         }
         return_value(state, 0);
     }

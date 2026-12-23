@@ -2384,9 +2384,6 @@ fn unimplemented_calls_are_counted_with_stable_names() {
         (5u16, "open"),
         (6, "close"),
         (54, "ioctl"),
-        (362, "kqueue"),
-        (363, "kevent"),
-        (515, "ulock_wait"),
         (51, "acct"),
         (550, "map_with_linking_np"),
     ] {
@@ -2405,7 +2402,6 @@ fn unimplemented_calls_are_counted_with_stable_names() {
 
     // Known-but-unimplemented Mach traps use canonical trap names.
     for (trap, name) in [
-        (MACH_SEMAPHORE_WAIT, "semaphore_wait_trap"),
         (
             MACH_PORT_GET_ATTRIBUTES,
             "_kernelrpc_mach_port_get_attributes_trap",
@@ -2421,7 +2417,7 @@ fn unimplemented_calls_are_counted_with_stable_names() {
     let report = kernel.format_unimplemented_report();
     assert!(report.contains("open: 1\n"));
     assert!(report.contains("bsd#999: 2\n"));
-    assert!(kernel.unimplemented_total() >= 13);
+    assert!(kernel.unimplemented_total() >= 9);
 }
 
 // ---------------------------------------------------------------------------

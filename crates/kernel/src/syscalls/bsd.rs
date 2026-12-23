@@ -21,7 +21,11 @@ impl Kernel {
     pub(crate) fn dispatch_bsd(&mut self, number: u16, state: &mut GuestState) -> SyscallOutcome {
         match number {
             // -- process lifetime / console + VFS I/O (fs.rs) --
-            SYS_EXIT => SyscallOutcome::Exit(state.x[0] as i32),
+            SYS_EXIT => {
+                let code = state.x[0] as i32;
+                self.kqueue_notify_proc_event(self.pid, NOTE_EXIT, code);
+                SyscallOutcome::Exit(code)
+            }
             SYS_READ | SYS_READ_NOCANCEL => {
                 self.sys_read(state);
                 SyscallOutcome::Continue
@@ -525,6 +529,116 @@ impl Kernel {
             }
             SYS_WORKQ_KERNRETURN => {
                 self.handle_workq_kernreturn(state);
+                SyscallOutcome::Continue
+            }
+
+            // -- synchronisation primitives (sync/*.rs) --
+            SYS_PSYNCH_RW_LONGRDLOCK => {
+                self.sys_psynch_rw_longrdlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_YIELDWRLOCK => {
+                self.sys_psynch_rw_yieldwrlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_DOWNGRADE => {
+                self.sys_psynch_rw_downgrade(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UPGRADE => {
+                self.sys_psynch_rw_upgrade(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_MUTEXWAIT => {
+                self.sys_psynch_mutexwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_MUTEXDROP => {
+                self.sys_psynch_mutexdrop(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVBROAD => {
+                self.sys_psynch_cvbroad(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVSIGNAL => {
+                self.sys_psynch_cvsignal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVWAIT => {
+                self.sys_psynch_cvwait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_RDLOCK => {
+                self.sys_psynch_rw_rdlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_WRLOCK => {
+                self.sys_psynch_rw_wrlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UNLOCK => {
+                self.sys_psynch_rw_unlock(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_RW_UNLOCK2 => {
+                self.sys_psynch_rw_unlock2(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PSYNCH_CVCLRPREPOST => {
+                self.sys_psynch_cvclrprepost(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAIT => {
+                self.sys_ulock_wait(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAIT2 => {
+                self.sys_ulock_wait2(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ULOCK_WAKE => {
+                self.sys_ulock_wake(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_SIGNAL => {
+                self.sys_mach_eventlink_signal(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_WAIT_UNTIL => {
+                self.sys_mach_eventlink_wait_until(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL => {
+                self.sys_mach_eventlink_signal_wait_until(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KQUEUE => {
+                self.sys_kqueue(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT => {
+                self.sys_kevent(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT64 => {
+                self.sys_kevent64(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT_QOS => {
+                self.sys_kevent_qos(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KEVENT_ID => {
+                self.sys_kevent_id(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GUARDED_KQUEUE_NP => {
+                self.sys_guarded_kqueue_np(state);
+                SyscallOutcome::Continue
+            }
+            SYS_KQUEUE_WORKLOOP_CTL => {
+                self.sys_kqueue_workloop_ctl(state);
                 SyscallOutcome::Continue
             }
 

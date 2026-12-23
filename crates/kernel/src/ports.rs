@@ -1266,6 +1266,34 @@ impl PortTable {
             .map(|object| object.messages.len())
             .unwrap_or(0)
     }
+
+    /// Number of queued messages reachable through `name`, including port
+    /// sets (sum over member objects).
+    pub fn queued_messages_for(&self, name: u32) -> usize {
+        let Ok(sources) = self.receive_sources(name) else {
+            return 0;
+        };
+        sources
+            .iter()
+            .map(|object_id| {
+                self.objects
+                    .get(object_id)
+                    .map(|object| object.messages.len())
+                    .unwrap_or(0)
+            })
+            .sum()
+    }
+
+    /// Dequeues one message from the first member object with data.
+    pub fn dequeue_message_for(&mut self, name: u32) -> Option<DequeuedMessage> {
+        let sources = self.receive_sources(name).ok()?;
+        for object_id in sources {
+            if let Some(message) = self.dequeue_object(object_id) {
+                return Some(message);
+            }
+        }
+        None
+    }
 }
 
 fn is_well_known(name: u32) -> bool {

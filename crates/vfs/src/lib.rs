@@ -25,12 +25,15 @@
 
 pub mod abi;
 pub mod ipc;
+mod poll;
+
+pub use poll::{FdPollKind, PIPE_CAPACITY};
 
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -415,6 +418,9 @@ pub struct Vfs {
     cwd: String,
     /// Open descriptors; numbers start at [`FIRST_FD`].
     fds: BTreeMap<i32, FdEntry>,
+    /// Descriptor slots reserved by the kernel for non-VFS objects such as
+    /// kqueues; `alloc_fd_from` skips them so `open` cannot collide.
+    reserved: BTreeSet<i32>,
     rng_state: u64,
     /// POSIX shared-memory name namespace (`shm_open`/`shm_unlink`).
     shm_objects: BTreeMap<String, Rc<RefCell<ShmObject>>>,
@@ -519,6 +525,7 @@ impl Vfs {
             root,
             cwd: "/".to_string(),
             fds: BTreeMap::new(),
+            reserved: BTreeSet::new(),
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
             shm_objects: BTreeMap::new(),
             next_shm_ino: 0x5348_4d00_0000_0000,
@@ -1060,7 +1067,7 @@ impl Vfs {
 
     fn alloc_fd_from(&self, min: i32) -> Result<i32, VfsError> {
         for fd in min.max(FIRST_FD)..MAX_OPEN_FDS {
-            if !self.fds.contains_key(&fd) {
+            if !self.fds.contains_key(&fd) && !self.reserved.contains(&fd) {
                 return Ok(fd);
             }
         }
@@ -1070,7 +1077,7 @@ impl Vfs {
     fn alloc_two_fds(&self) -> Result<(i32, i32), VfsError> {
         let mut first: Option<i32> = None;
         for fd in FIRST_FD..MAX_OPEN_FDS {
-            if !self.fds.contains_key(&fd) {
+            if !self.fds.contains_key(&fd) && !self.reserved.contains(&fd) {
                 if let Some(a) = first {
                     return Ok((a, fd));
                 }

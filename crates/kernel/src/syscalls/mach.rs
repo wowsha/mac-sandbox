@@ -208,17 +208,21 @@ impl Kernel {
             MACH_TIMEBASE_INFO => self.handle_mach_timebase_info(state),
             MACH_WAIT_UNTIL => self.handle_mach_wait_until(state),
 
-            // -- mk_timer: names exist, but timers never fire yet --
-            MACH_MK_TIMER_CREATE => {
-                let name = self.ports.allocate_send_right(PortKind::Timer);
-                return_mach(state, name as u64);
-            }
-            MACH_MK_TIMER_DESTROY
-            | MACH_MK_TIMER_ARM
-            | MACH_MK_TIMER_CANCEL
-            | MACH_MK_TIMER_ARM_LEEWAY => {
-                return_mach(state, KERN_SUCCESS);
-            }
+            // -- synchronisation: mk_timer (sync/timer.rs) --
+            MACH_MK_TIMER_CREATE => self.handle_mk_timer_create(state),
+            MACH_MK_TIMER_DESTROY => self.handle_mk_timer_destroy(state),
+            MACH_MK_TIMER_ARM => self.handle_mk_timer_arm(state),
+            MACH_MK_TIMER_CANCEL => self.handle_mk_timer_cancel(state),
+            MACH_MK_TIMER_ARM_LEEWAY => self.handle_mk_timer_arm_leeway(state),
+
+            // -- synchronisation: semaphore traps (sync/semaphore.rs) --
+            MACH_SEMAPHORE_SIGNAL => self.mach_semaphore_signal(state),
+            MACH_SEMAPHORE_SIGNAL_ALL => self.mach_semaphore_signal_all(state),
+            MACH_SEMAPHORE_SIGNAL_THREAD => self.mach_semaphore_signal_thread(state),
+            MACH_SEMAPHORE_WAIT => self.mach_semaphore_wait(state),
+            MACH_SEMAPHORE_WAIT_SIGNAL => self.mach_semaphore_wait_signal(state),
+            MACH_SEMAPHORE_TIMEDWAIT => self.mach_semaphore_timedwait(state),
+            MACH_SEMAPHORE_TIMEDWAIT_SIGNAL => self.mach_semaphore_timedwait_signal(state),
 
             // -- everything else: not implemented, reported and counted --
             _ => return self.unimplemented_mach(trap, state, KERN_INVALID_ARGUMENT),
@@ -1432,7 +1436,16 @@ impl Kernel {
         if data == 0 || send_size < 40 || rcv_size < 40 {
             return false;
         }
+        let value = if send_size >= 40 {
+            self.memory
+                .read_bytes(data + 36, 4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let port_name = self.ports.allocate_send_right(PortKind::Semaphore);
+        self.sync.semaphores.create(port_name, value);
         let mut reply = [0u8; 40];
         reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
         reply[4..8].copy_from_slice(&40u32.to_le_bytes());

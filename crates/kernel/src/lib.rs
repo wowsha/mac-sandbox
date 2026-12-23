@@ -44,6 +44,7 @@ mod names;
 mod ports;
 mod rng;
 pub mod signals;
+pub mod sync;
 pub mod syscalls;
 #[cfg(test)]
 mod signal_tests;
@@ -177,6 +178,9 @@ pub struct Kernel {
     pub bootstrap: BootstrapRegistry,
     /// Per-process resource limits (`getrlimit`/`setrlimit`).
     pub limits: [Rlimit; limits::RLIMIT_NLIMITS],
+    /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
+    /// semaphores, eventlinks, timers, kqueues).
+    pub(crate) sync: sync::SyncState,
     /// Optional host-backed read-only VFS. Descriptors 0/1/2 stay console;
     /// VFS descriptors are numbered from 3. `None` keeps file syscalls in
     /// their pre-VFS (no file system) behavior.
@@ -243,6 +247,7 @@ impl Kernel {
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
             limits: limits::default_limits(),
+            sync: sync::SyncState::new(),
             vfs: None,
             shared_region_base: None,
             shared_region_size: None,

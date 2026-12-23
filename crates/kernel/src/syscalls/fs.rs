@@ -186,11 +186,15 @@ impl Kernel {
 
     /// `close(6)` / `close_nocancel(399)`.
     pub(crate) fn sys_close(&mut self, state: &mut GuestState, number: u16) {
+        let fd = state.x[0] as i32;
+        if fd >= 3 && self.close_kqueue_fd(fd) {
+            return_value(state, 0);
+            return;
+        }
         if self.vfs.is_none() {
             self.unimplemented_bsd(number, state);
             return;
         }
-        let fd = state.x[0] as i32;
         if fd < 0 {
             return_error(state, EBADF);
             return;
@@ -220,6 +224,13 @@ impl Kernel {
             return_error(state, EBADF);
             return;
         }
+        if let Some(res) = self.dup_kqueue_fd(fd) {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
         let Some(vfs) = self.vfs.as_mut() else {
             return_error(state, EBADF);
             return;
@@ -239,6 +250,13 @@ impl Kernel {
         let to = state.x[1] as i32;
         if from < 0 || to < 0 {
             return_error(state, EBADF);
+            return;
+        }
+        if let Some(res) = self.dup2_kqueue_fd(from, to) {
+            match res {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, e),
+            }
             return;
         }
         if from == to {

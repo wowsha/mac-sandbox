@@ -338,12 +338,14 @@ pub fn errno_name(errno: u64) -> &'static str {
         ENXIO => "ENXIO",
         EBADF => "EBADF",
         ECHILD => "ECHILD",
+        EDEADLK => "EDEADLK",
         ENOMEM => "ENOMEM",
         EACCES => "EACCES",
         EFAULT => "EFAULT",
         EBUSY => "EBUSY",
         EEXIST => "EEXIST",
         ENODEV => "ENODEV",
+        EXDEV => "EXDEV",
         ENOTDIR => "ENOTDIR",
         EISDIR => "EISDIR",
         EINVAL => "EINVAL",
@@ -355,6 +357,7 @@ pub fn errno_name(errno: u64) -> &'static str {
         ESPIPE => "ESPIPE",
         EROFS => "EROFS",
         EPIPE => "EPIPE",
+        EDOM => "EDOM",
         ERANGE => "ERANGE",
         EAGAIN => "EAGAIN",
         EINPROGRESS => "EINPROGRESS",
@@ -375,12 +378,14 @@ pub fn errno_name(errno: u64) -> &'static str {
         ELOOP => "ELOOP",
         ENAMETOOLONG => "ENAMETOOLONG",
         ENOTEMPTY => "ENOTEMPTY",
+        ESTALE => "ESTALE",
         ENOSYS => "ENOSYS",
         EOVERFLOW => "EOVERFLOW",
         ECANCELED => "ECANCELED",
         ENOATTR => "ENOATTR",
         EOPNOTSUPP => "EOPNOTSUPP",
         ENOPOLICY => "ENOPOLICY",
+        EOWNERDEAD => "EOWNERDEAD",
         _ => "?",
     }
 }
@@ -560,6 +565,8 @@ pub fn kern_return_name(kr: u64) -> &'static str {
         KERN_RIGHT_EXISTS => "KERN_RIGHT_EXISTS",
         KERN_INVALID_POLICY => "KERN_INVALID_POLICY",
         KERN_TERMINATED => "KERN_TERMINATED",
+        KERN_NOT_WAITING => "KERN_NOT_WAITING",
+        KERN_OPERATION_TIMED_OUT => "KERN_OPERATION_TIMED_OUT",
         KERN_NOT_SUPPORTED => "KERN_NOT_SUPPORTED",
         KERN_DENIED => "KERN_DENIED",
         _ => "?",
@@ -969,3 +976,226 @@ pub const KERN_OSREVISION_VALUE: i32 = 199506;
 /// Default main-thread stack top (`kern.usrstack64`). The M2 runtime overrides
 /// `Kernel::usrstack` when it lays out the real main stack.
 pub const DEFAULT_USRSTACK: u64 = 0x0000_0001_6FE0_0000;
+
+// ---------------------------------------------------------------------------
+// Synchronisation primitives (synchronisation / ulock / psynch ABI)
+// ---------------------------------------------------------------------------
+
+/// `EDEADLK` (bsd/sys/errno.h).
+pub const EDEADLK: u64 = 11;
+/// `EXDEV`.
+pub const EXDEV: u64 = 18;
+/// `EDOM` (ulock opcode mismatch).
+pub const EDOM: u64 = 33;
+/// `ESTALE` (workloop debounce mismatch).
+pub const ESTALE: u64 = 70;
+/// `EOWNERDEAD` (dead owner port).
+pub const EOWNERDEAD: u64 = 105;
+
+/// `KERN_NOT_WAITING` (semaphore wakeup found no waiter).
+pub const KERN_NOT_WAITING: u64 = 48;
+/// `KERN_OPERATION_TIMED_OUT` (timeout / non-blocking would-block status).
+pub const KERN_OPERATION_TIMED_OUT: u64 = 49;
+
+// BSD syscall numbers: psynch (bsd/kern/syscalls.master 297..312).
+pub const SYS_PSYNCH_RW_LONGRDLOCK: u16 = 297;
+pub const SYS_PSYNCH_RW_YIELDWRLOCK: u16 = 298;
+pub const SYS_PSYNCH_RW_DOWNGRADE: u16 = 299;
+pub const SYS_PSYNCH_RW_UPGRADE: u16 = 300;
+pub const SYS_PSYNCH_MUTEXWAIT: u16 = 301;
+pub const SYS_PSYNCH_MUTEXDROP: u16 = 302;
+pub const SYS_PSYNCH_CVBROAD: u16 = 303;
+pub const SYS_PSYNCH_CVSIGNAL: u16 = 304;
+pub const SYS_PSYNCH_CVWAIT: u16 = 305;
+pub const SYS_PSYNCH_RW_RDLOCK: u16 = 306;
+pub const SYS_PSYNCH_RW_WRLOCK: u16 = 307;
+pub const SYS_PSYNCH_RW_UNLOCK: u16 = 308;
+pub const SYS_PSYNCH_RW_UNLOCK2: u16 = 309;
+pub const SYS_PSYNCH_CVCLRPREPOST: u16 = 312;
+
+// BSD syscall numbers: kqueue / kevent / ulock / eventlink.
+pub const SYS_KQUEUE: u16 = 362;
+pub const SYS_KEVENT: u16 = 363;
+pub const SYS_KEVENT64: u16 = 369;
+pub const SYS_KEVENT_QOS: u16 = 374;
+pub const SYS_KEVENT_ID: u16 = 375;
+pub const SYS_GUARDED_KQUEUE_NP: u16 = 443;
+pub const SYS_MACH_EVENTLINK_SIGNAL: u16 = 496;
+pub const SYS_MACH_EVENTLINK_WAIT_UNTIL: u16 = 497;
+pub const SYS_MACH_EVENTLINK_SIGNAL_WAIT_UNTIL: u16 = 498;
+pub const SYS_ULOCK_WAIT: u16 = 515;
+pub const SYS_ULOCK_WAKE: u16 = 516;
+pub const SYS_KQUEUE_WORKLOOP_CTL: u16 = 530;
+pub const SYS_ULOCK_WAIT2: u16 = 544;
+
+// ulock (bsd/sys/ulock.h)
+pub const UL_COMPARE_AND_WAIT: u32 = 1;
+pub const UL_UNFAIR_LOCK: u32 = 2;
+pub const UL_COMPARE_AND_WAIT_SHARED: u32 = 3;
+pub const UL_UNFAIR_LOCK64_SHARED: u32 = 4;
+pub const UL_COMPARE_AND_WAIT64: u32 = 5;
+pub const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
+pub const UL_OPCODE_MASK: u32 = 0x0000_00ff;
+pub const UL_FLAGS_MASK: u32 = 0xffff_ff00;
+pub const ULF_WAKE_ALL: u32 = 0x0000_0100;
+pub const ULF_WAKE_THREAD: u32 = 0x0000_0200;
+pub const ULF_WAKE_ALLOW_NON_OWNER: u32 = 0x0000_0400;
+pub const ULF_WAIT_WORKQ_DATA_CONTENTION: u32 = 0x0001_0000;
+pub const ULF_WAIT_CANCEL_POINT: u32 = 0x0002_0000;
+pub const ULF_WAIT_ADAPTIVE_SPIN: u32 = 0x0004_0000;
+pub const ULF_NO_ERRNO: u32 = 0x0100_0000;
+pub const ULF_DEADLINE: u32 = 0x0200_0000;
+pub const ULF_WAIT_MASK: u32 = ULF_NO_ERRNO
+    | ULF_DEADLINE
+    | ULF_WAIT_WORKQ_DATA_CONTENTION
+    | ULF_WAIT_CANCEL_POINT
+    | ULF_WAIT_ADAPTIVE_SPIN;
+pub const ULF_WAKE_MASK: u32 =
+    ULF_NO_ERRNO | ULF_WAKE_ALL | ULF_WAKE_THREAD | ULF_WAKE_ALLOW_NON_OWNER;
+
+// kqueue filters (bsd/sys/event.h, bsd/sys/event_private.h)
+pub const EVFILT_READ: i16 = -1;
+pub const EVFILT_WRITE: i16 = -2;
+pub const EVFILT_AIO: i16 = -3;
+pub const EVFILT_VNODE: i16 = -4;
+pub const EVFILT_PROC: i16 = -5;
+pub const EVFILT_SIGNAL: i16 = -6;
+pub const EVFILT_TIMER: i16 = -7;
+pub const EVFILT_MACHPORT: i16 = -8;
+pub const EVFILT_FS: i16 = -9;
+pub const EVFILT_USER: i16 = -10;
+pub const EVFILT_VM: i16 = -12;
+pub const EVFILT_SOCK: i16 = -13;
+pub const EVFILT_MEMORYSTATUS: i16 = -14;
+pub const EVFILT_EXCEPT: i16 = -15;
+pub const EVFILT_NW_CHANNEL: i16 = -16;
+pub const EVFILT_WORKLOOP: i16 = -17;
+pub const EVFILT_SYSCOUNT: i16 = 18;
+
+// kevent flags
+pub const EV_ADD: u16 = 0x0001;
+pub const EV_DELETE: u16 = 0x0002;
+pub const EV_ENABLE: u16 = 0x0004;
+pub const EV_DISABLE: u16 = 0x0008;
+pub const EV_ONESHOT: u16 = 0x0010;
+pub const EV_CLEAR: u16 = 0x0020;
+pub const EV_RECEIPT: u16 = 0x0040;
+pub const EV_DISPATCH: u16 = 0x0080;
+pub const EV_UDATA_SPECIFIC: u16 = 0x0100;
+pub const EV_DISPATCH2: u16 = EV_DISPATCH | EV_UDATA_SPECIFIC;
+pub const EV_VANISHED: u16 = 0x0200;
+pub const EV_SYSFLAGS: u16 = 0xF000;
+pub const EV_FLAG0: u16 = 0x1000;
+pub const EV_FLAG1: u16 = 0x2000;
+pub const EV_ERROR: u16 = 0x4000;
+pub const EV_EOF: u16 = 0x8000;
+
+// kevent syscall flags (bsd/sys/event.h / event_private.h)
+pub const KEVENT_FLAG_NONE: u32 = 0x000000;
+pub const KEVENT_FLAG_IMMEDIATE: u32 = 0x000001;
+pub const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x000002;
+pub const KEVENT_FLAG_STACK_DATA: u32 = 0x000008;
+pub const KEVENT_FLAG_WORKQ: u32 = 0x000020;
+pub const KEVENT_FLAG_WORKLOOP: u32 = 0x000400;
+pub const KEVENT_FLAG_PARKING: u32 = 0x000800;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x020000;
+pub const KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST: u32 = 0x040000;
+pub const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
+    | KEVENT_FLAG_ERROR_EVENTS
+    | KEVENT_FLAG_STACK_DATA
+    | KEVENT_FLAG_WORKQ
+    | KEVENT_FLAG_WORKLOOP
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
+pub const KEVENT_ID_FLAG_USER: u32 =
+    KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST;
+
+// filter-specific fflags
+pub const NOTE_LOWAT: u32 = 0x0000_0001;
+pub const NOTE_OOB: u32 = 0x0000_0002;
+pub const NOTE_DELETE: u32 = 0x0000_0001;
+pub const NOTE_WRITE: u32 = 0x0000_0002;
+pub const NOTE_EXTEND: u32 = 0x0000_0004;
+pub const NOTE_ATTRIB: u32 = 0x0000_0008;
+pub const NOTE_LINK: u32 = 0x0000_0010;
+pub const NOTE_RENAME: u32 = 0x0000_0020;
+pub const NOTE_REVOKE: u32 = 0x0000_0040;
+pub const NOTE_NONE: u32 = 0x0000_0080;
+pub const NOTE_FUNLOCK: u32 = 0x0000_0100;
+pub const NOTE_LEASE_DOWNGRADE: u32 = 0x0000_0200;
+pub const NOTE_LEASE_RELEASE: u32 = 0x0000_0400;
+
+pub const NOTE_SECONDS: u32 = 0x0000_0001;
+pub const NOTE_USECONDS: u32 = 0x0000_0002;
+pub const NOTE_NSECONDS: u32 = 0x0000_0004;
+pub const NOTE_ABSOLUTE: u32 = 0x0000_0008;
+pub const NOTE_LEEWAY: u32 = 0x0000_0010;
+pub const NOTE_CRITICAL: u32 = 0x0000_0020;
+pub const NOTE_BACKGROUND: u32 = 0x0000_0040;
+pub const NOTE_MACH_CONTINUOUS_TIME: u32 = 0x0000_0080;
+pub const NOTE_MACHTIME: u32 = 0x0000_0100;
+
+pub const NOTE_TRIGGER: u32 = 0x0100_0000;
+pub const NOTE_FFNOP: u32 = 0x0000_0000;
+pub const NOTE_FFAND: u32 = 0x4000_0000;
+pub const NOTE_FFOR: u32 = 0x8000_0000;
+pub const NOTE_FFCOPY: u32 = 0xc000_0000;
+pub const NOTE_FFCTRLMASK: u32 = 0xc000_0000;
+pub const NOTE_FFLAGSMASK: u32 = 0x00ff_ffff;
+
+pub const NOTE_EXIT: u32 = 0x8000_0000;
+pub const NOTE_FORK: u32 = 0x4000_0000;
+pub const NOTE_EXEC: u32 = 0x2000_0000;
+pub const NOTE_SIGNAL: u32 = 0x0800_0000;
+pub const NOTE_EXITSTATUS: u32 = 0x0400_0000;
+pub const NOTE_EXIT_DETAIL: u32 = 0x0200_0000;
+pub const NOTE_REAP: u32 = 0x1000_0000;
+pub const NOTE_PDATAMASK: u32 = 0x000f_ffff;
+pub const NOTE_PCTRLMASK: u32 = !NOTE_PDATAMASK;
+pub const NOTE_TRACK: u32 = 0x0000_0001;
+pub const NOTE_TRACKERR: u32 = 0x0000_0002;
+pub const NOTE_CHILD: u32 = 0x0000_0004;
+
+pub const NOTE_VM_PRESSURE: u32 = 0x8000_0000;
+pub const NOTE_VM_PRESSURE_TERMINATE: u32 = 0x4000_0000;
+pub const NOTE_VM_PRESSURE_SUDDEN_TERMINATE: u32 = 0x2000_0000;
+pub const NOTE_VM_ERROR: u32 = 0x1000_0000;
+
+pub const NOTE_MEMORYSTATUS_PRESSURE_NORMAL: u32 = 0x0000_0001;
+pub const NOTE_MEMORYSTATUS_PRESSURE_WARN: u32 = 0x0000_0002;
+pub const NOTE_MEMORYSTATUS_PRESSURE_CRITICAL: u32 = 0x0000_0004;
+pub const NOTE_MEMORYSTATUS_LOW_SWAP: u32 = 0x0000_0008;
+pub const NOTE_MEMORYSTATUS_PROC_LIMIT_WARN: u32 = 0x0000_0010;
+pub const NOTE_MEMORYSTATUS_PROC_LIMIT_CRITICAL: u32 = 0x0000_0020;
+
+// workloop filter (bsd/sys/event_private.h)
+pub const KQ_WORKLOOP_CREATE: u32 = 0x01;
+pub const KQ_WORKLOOP_DESTROY: u32 = 0x02;
+pub const KQ_WORKLOOP_CREATE_SCHED_PRI: i32 = 0x01;
+pub const KQ_WORKLOOP_CREATE_SCHED_POL: i32 = 0x02;
+pub const KQ_WORKLOOP_CREATE_CPU_PERCENT: i32 = 0x04;
+pub const KQ_WORKLOOP_CREATE_WORK_INTERVAL: i32 = 0x08;
+pub const KQ_WORKLOOP_CREATE_WITH_BOUND_THREAD: i32 = 0x10;
+pub const NOTE_WL_THREAD_REQUEST: u32 = 0x0000_0001;
+pub const NOTE_WL_SYNC_WAIT: u32 = 0x0000_0004;
+pub const NOTE_WL_SYNC_WAKE: u32 = 0x0000_0008;
+pub const NOTE_WL_UPDATE_QOS: u32 = 0x0000_0010;
+pub const NOTE_WL_END_OWNERSHIP: u32 = 0x0000_0020;
+pub const NOTE_WL_DISCOVER_OWNER: u32 = 0x0000_0080;
+pub const NOTE_WL_IGNORE_ESTALE: u32 = 0x0000_0100;
+pub const NOTE_WL_SYNC_IPC: u32 = 0x8000_0000;
+pub const NOTE_WL_COMMANDS_MASK: u32 = 0x8000_000f;
+pub const NOTE_WL_UPDATES_MASK: u32 = 0x0000_01f0;
+pub const EV_EXTIDX_WL_LANE: usize = 0;
+pub const EV_EXTIDX_WL_ADDR: usize = 1;
+pub const EV_EXTIDX_WL_MASK: usize = 2;
+pub const EV_EXTIDX_WL_VALUE: usize = 3;
+
+// Mach eventlink (osfmk/mach/mach_eventlink_types.h)
+pub const EVENTLINK_SIGNAL_COUNT_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+pub const EVENTLINK_SIGNAL_ERROR_SHIFT: u32 = 56;
+pub const MELC_OPTION_NONE: u32 = 0;
+pub const MELA_OPTION_NONE: u32 = 0;
+pub const MELSW_OPTION_NONE: u32 = 0;
+pub const MELSW_OPTION_NO_WAIT: u32 = 0x1;
+pub const KERN_CLOCK_MACH_ABSOLUTE_TIME: u32 = 1;
