@@ -42,6 +42,8 @@ const SYSTEM_VERSION_COMPAT_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF
 	<string>10.16</string>
 	<key>ProductVersion</key>
 	<string>10.16</string>
+	<key>ReleaseType</key>
+	<string>RELEASE</string>
 	<key>iOSSupportVersion</key>
 	<string>27.3</string>
 </dict>
@@ -52,6 +54,12 @@ const WORKLOAD_PROPERTIES_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>SystemCallMasks</key>
+	<dict>
+	</dict>
+	<key>SystemCalls</key>
+	<dict>
+	</dict>
 </dict>
 </plist>
 "#;
