@@ -14,10 +14,36 @@
 //! counter mentioned in the spec and is kept consistent between the timebase
 //! trap and sysctls.
 //!
-//! ARM optional features are advertised to match the JIT: LSE atomics
-//! (`FEAT_LSE`, deprecated `armv8_1_atomics`) and pointer authentication
-//! (`FEAT_PAuth`, emulated by the runtime PAC helpers) are 1; every other
-//! `FEAT_*`/`armv8_*` feature is 0. Unknown feature names return `ENOENT`.
+//! ARM optional features are advertised to match what guest code can actually
+//! execute: a `FEAT_*` entry is 1 only when its instructions are implemented
+//! by the Dynarmic decoder/translator or by the runtime fallback in
+//! `crates/runtime/src/pac.rs` (and `lse_atomics.rs`), and 0 when not (or only
+//! partially) implemented. Advertised extensions:
+//!
+//! * Dynarmic: `FEAT_CRC32`, `FEAT_AES`, `FEAT_PMULL` (64-bit form),
+//!   `FEAT_SHA1`, `FEAT_SHA256`, `FEAT_SHA3`, `FEAT_SHA512`, `FEAT_SM3`,
+//!   `FEAT_SM4`, `FEAT_DotProd`, `FEAT_FCMA` (single/double precision),
+//!   `FEAT_FlagM` (`CFINV`/`RMIF`), `FEAT_FlagM2` (`XAFlag`/`AXFlag`) and
+//!   `FEAT_DPB` (`DC CVAP`, a cache-maintenance no-op here).
+//! * Runtime fallback: `FEAT_LSE` (host atomics), `FEAT_PAuth` (register,
+//!   load/store and branch forms; hint-space forms are NOPs in Dynarmic's
+//!   generic `HINT` decoder), `FEAT_LRCPC` (`LDAPR*`), `FEAT_LRCPC2`
+//!   (`LDAPUR*`/`STLUR*`), `FEAT_FlagM` (`SETF8`/`SETF16`), `FEAT_SB`,
+//!   `FEAT_DPB2` (`DC CVADP`) and `FEAT_PACIMP` (`PACGA`).
+//! * Not advertised: `FEAT_FP16` is only partial (scalar/vector half
+//!   arithmetic is missing; half forms of FCMA are therefore gated by
+//!   `FEAT_FP16=0`), and `FEAT_LSE2`, `FEAT_RDM`, `FEAT_FHM`, `FEAT_JSCVT`,
+//!   `FEAT_FRINTTS`, `FEAT_PAuth2`, `FEAT_FPAC`, `FEAT_FPACCOMBINE`,
+//!   `FEAT_SPECRES`, `FEAT_AFP`, `FEAT_DIT`, `FP_SyncExceptions`, `FEAT_ECV`,
+//!   `FEAT_RPRES`, `FEAT_WFxT`, `FEAT_BF16`, `FEAT_I8MM`, `FEAT_CSV2`,
+//!   `FEAT_CSV3`, `FEAT_SME`/`FEAT_SME2`/`SME_*` are 0.
+//!
+//! Deprecated `hw.optional.armv8_*` names mirror their `FEAT_*` equivalents:
+//! `armv8_1_atomics`=`FEAT_LSE`, `armv8_crc32`=`FEAT_CRC32`,
+//! `armv8_2_fhm`/`armv8_2_fhm_alt`=`FEAT_FHM`,
+//! `armv8_2_sha512`=`FEAT_SHA512`, `armv8_2_sha3`=`FEAT_SHA3`,
+//! `armv8_3_compnum`=`FEAT_FCMA`, `armv8_gpi`=`FEAT_PACIMP`.
+//! Unknown feature names return `ENOENT`.
 //!
 //! Output semantics follow BSD `oldp`/`oldlenp`: `oldp == NULL` is a size
 //! query (`*oldlenp = needed`, success); a short buffer receives the prefix,
@@ -139,70 +165,75 @@ const NET_LINK_GENERIC_SYSTEM_IFCOUNT: &[i32] = &[CTL_NET, 18, 0, 1, 5];
 /// `kern.apfsprebootuuid` (canonical uppercase string form).
 const APFS_PREBOOT_UUID_STR: &str = "00000000-0000-4000-8000-000000000001";
 
-/// `hw.optional.arm.FEAT_*` names and values; must match what the JIT executes.
-/// Dynarmic emulates LSE atomics (and the runtime implements PAC helpers); the
-/// remaining extensions are not advertised.
+/// `hw.optional.arm.FEAT_*` names and values. Each 1 must be backed by the
+/// Dynarmic decoder/translator or by the runtime fallback (see the module
+/// documentation for the full audit); entries are ordered so existing MIB ids
+/// (`HW_MIB_OPTIONAL_ARM_FEAT + index`) stay stable, with newly added names
+/// appended at the end.
 pub(crate) const ARM_FEATURES: &[(&str, i32)] = &[
-    ("FEAT_LSE", 1),
-    ("FEAT_LSE2", 0),
-    ("FEAT_SB", 0),
-    ("FEAT_PAuth", 1),
-    ("FEAT_PAuth2", 0),
-    ("FEAT_FPAC", 0),
-    ("FEAT_FPACCOMBINE", 0),
-    ("FEAT_AES", 0),
-    ("FEAT_PMULL", 0),
-    ("FEAT_SHA1", 0),
-    ("FEAT_SHA256", 0),
-    ("FEAT_SHA3", 0),
-    ("FEAT_SHA512", 0),
-    ("FEAT_CRC32", 0),
-    ("FEAT_FP16", 0),
-    ("FEAT_DotProd", 0),
-    ("FEAT_RDM", 0),
-    ("FEAT_FHM", 0),
-    ("FEAT_FCMA", 0),
-    ("FEAT_JSCVT", 0),
-    ("FEAT_FRINTTS", 0),
-    ("FEAT_FlagM", 0),
-    ("FEAT_FlagM2", 0),
-    ("FEAT_LRCPC", 0),
-    ("FEAT_LRCPC2", 0),
-    ("FEAT_DPB", 0),
-    ("FEAT_DPB2", 0),
-    ("FEAT_PACIMP", 0),
-    ("FEAT_SPECRES", 0),
-    ("FEAT_AFP", 0),
-    ("FEAT_DIT", 0),
-    ("FP_SyncExceptions", 0),
-    ("FEAT_ECV", 0),
-    ("FEAT_RPRES", 0),
-    ("FEAT_WFxT", 0),
-    ("FEAT_BF16", 0),
-    ("FEAT_I8MM", 0),
-    ("FEAT_CSV2", 0),
-    ("FEAT_CSV3", 0),
-    ("FEAT_SME", 0),
-    ("FEAT_SME2", 0),
-    ("SME_F32F32", 0),
-    ("SME_BI32I32", 0),
-    ("SME_B16F32", 0),
-    ("SME_F16F32", 0),
-    ("SME_I8I32", 0),
-    ("SME_F64F64", 0),
-    ("SME_I16I64", 0),
+    ("FEAT_LSE", 1),          // runtime pac.rs LSE + lse_atomics host atomics
+    ("FEAT_LSE2", 0),         // unaligned atomics/ordered ops are not emulated
+    ("FEAT_SB", 1),           // runtime pac.rs no-op
+    ("FEAT_PAuth", 1),        // runtime pac.rs register/load-store/branch PAC
+    ("FEAT_PAuth2", 0),       // enhanced PAC not modeled
+    ("FEAT_FPAC", 0),         // auth failure never traps
+    ("FEAT_FPACCOMBINE", 0),  // auth failure never traps
+    ("FEAT_AES", 1),          // Dynarmic AESE/AESD/AESMC/AESIMC
+    ("FEAT_PMULL", 1),        // Dynarmic 64x64->128 PMULL/PMULL2
+    ("FEAT_SHA1", 1),         // Dynarmic SHA1*
+    ("FEAT_SHA256", 1),       // Dynarmic SHA256*
+    ("FEAT_SHA3", 1),         // Dynarmic EOR3/BCAX/RAX1/XAR
+    ("FEAT_SHA512", 1),       // Dynarmic SHA512*
+    ("FEAT_CRC32", 1),        // Dynarmic CRC32/CRC32C
+    ("FEAT_FP16", 0),         // partial: half arithmetic/FCMLA still fallback
+    ("FEAT_DotProd", 1),      // Dynarmic SDOT/UDOT vector and by-element
+    ("FEAT_RDM", 0),          // SQRDMLAH/SQRDMLSH undecoded
+    ("FEAT_FHM", 0),          // FMLAL/FMLSL undecoded
+    ("FEAT_FCMA", 1),         // Dynarmic FCMLA/FCADD 32/64; half needs FEAT_FP16
+    ("FEAT_JSCVT", 0),        // FJCVTZS undecoded
+    ("FEAT_FRINTTS", 0),      // FRINT32/64 undecoded
+    ("FEAT_FlagM", 1),        // Dynarmic CFINV/RMIF + runtime SETF8/SETF16
+    ("FEAT_FlagM2", 1),       // Dynarmic XAFlag/AXFlag
+    ("FEAT_LRCPC", 1),        // runtime pac.rs LDAPR/LDAPRB/LDAPRH
+    ("FEAT_LRCPC2", 1),       // runtime pac.rs LDAPUR*/STLUR*
+    ("FEAT_DPB", 1),          // Dynarmic DC CVAP (NOP cache maintenance)
+    ("FEAT_DPB2", 1),         // runtime pac.rs DC CVADP (NOP cache maintenance)
+    ("FEAT_PACIMP", 1),       // runtime pac.rs PACGA (generic auth)
+    ("FEAT_SPECRES", 0),      // CFPRCTX/CPPRCTX/DVPRCTX undecoded
+    ("FEAT_AFP", 0),          // alternate FP mode not modeled
+    ("FEAT_DIT", 0),          // PSTATE.DIT not modeled
+    ("FP_SyncExceptions", 0), // FP synchronous exceptions not modeled
+    ("FEAT_ECV", 0),          // enhanced counter virtualization not modeled
+    ("FEAT_RPRES", 0),        // FP rounding precision control not modeled
+    ("FEAT_WFxT", 0),         // WFET/WFIT undecoded
+    ("FEAT_BF16", 0),         // BFDOT/BFMMLA undecoded
+    ("FEAT_I8MM", 0),         // SMMLA/UMMLA/USMMLA/USDOT undecoded
+    ("FEAT_CSV2", 0),         // speculative behavior not modeled
+    ("FEAT_CSV3", 0),         // speculative behavior not modeled
+    ("FEAT_SME", 0),          // SME not implemented
+    ("FEAT_SME2", 0),         // SME2 not implemented
+    ("SME_F32F32", 0),        // SME not implemented
+    ("SME_BI32I32", 0),       // SME not implemented
+    ("SME_B16F32", 0),        // SME not implemented
+    ("SME_F16F32", 0),        // SME not implemented
+    ("SME_I8I32", 0),         // SME not implemented
+    ("SME_F64F64", 0),        // SME not implemented
+    ("SME_I16I64", 0),        // SME not implemented
+    ("FEAT_SM3", 1),          // Dynarmic SM3SS1/SM3TT*/SM3PARTW*
+    ("FEAT_SM4", 1),          // Dynarmic SM4E/SM4EKEY
 ];
 
-/// Deprecated `hw.optional.armv8_*` feature names and values.
+/// Deprecated `hw.optional.armv8_*` feature names and values. They mirror the
+/// corresponding `ARM_FEATURES` value so both spellings stay consistent.
 pub(crate) const ARMV8_FEATURES: &[(&str, i32)] = &[
-    ("armv8_1_atomics", 1),
-    ("armv8_crc32", 0),
-    ("armv8_2_fhm", 0),
-    ("armv8_2_sha512", 0),
-    ("armv8_2_sha3", 0),
-    ("armv8_3_compnum", 0),
-    ("armv8_gpi", 0),
-    ("armv8_2_fhm_alt", 0),
+    ("armv8_1_atomics", 1), // FEAT_LSE
+    ("armv8_crc32", 1),     // FEAT_CRC32
+    ("armv8_2_fhm", 0),     // FEAT_FHM
+    ("armv8_2_sha512", 1),  // FEAT_SHA512
+    ("armv8_2_sha3", 1),    // FEAT_SHA3
+    ("armv8_3_compnum", 1), // FEAT_FCMA
+    ("armv8_gpi", 1),       // FEAT_PACIMP
+    ("armv8_2_fhm_alt", 0), // FEAT_FHM
 ];
 
 /// `hw.perflevel{0,1}.*` field names, indexed by field id.

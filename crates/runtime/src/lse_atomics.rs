@@ -272,6 +272,23 @@ pub(crate) unsafe fn ldapr(addr: *const u8, size: u32) -> u64 {
     }
 }
 
+/// Ordered store used by LRCPC2 (`STLUR*`) fallback. B/H/W/X (`size` 0..=3).
+///
+/// # Safety
+/// `addr` must be aligned to `1 << size` and `addr .. addr + (1 << size)` must
+/// be valid, writable guest memory for the duration of the call.
+pub(crate) unsafe fn stlr(addr: *mut u8, size: u32, value: u64) {
+    let value = value & mask_for(size);
+    unsafe {
+        match size {
+            0 => (&*addr.cast::<AtomicU8>()).store(value as u8, Ordering::Release),
+            1 => (&*addr.cast::<AtomicU16>()).store(value as u16, Ordering::Release),
+            2 => (&*addr.cast::<AtomicU32>()).store(value as u32, Ordering::Release),
+            _ => (&*addr.cast::<AtomicU64>()).store(value, Ordering::Release),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -312,16 +312,18 @@ fn sysctl_identity_profile_and_feature_advertisement() {
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm64"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.ephemeral_storage"), 0);
 
-    // JIT-advertised options: LSE and PAuth are on, LSE2/others off.
+    // JIT/fallback-advertised features: see sysctl.rs for the audit.
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_LSE"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_PAuth"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_LSE2"), 0);
-    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_AES"), 0);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_AES"), 1);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_CRC32"), 1);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.arm.FEAT_FP16"), 0);
     assert_eq!(
         sysctl_get_i32(&mut kernel, "hw.optional.armv8_1_atomics"),
         1
     );
-    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.armv8_crc32"), 0);
+    assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.armv8_crc32"), 1);
     assert_eq!(sysctl_get_i32(&mut kernel, "hw.optional.armv8_2_fhm"), 0);
     assert_eq!(sysctl_get_i32(&mut kernel, "machdep.cpu.core_count"), 1);
     assert_eq!(
@@ -2477,4 +2479,140 @@ fn misc_policy_stubs_kas_reboot_usrctl_work_interval() {
         &[0, 0, 0, 0, 0, 0],
     );
     assert_ok(&state, 0);
+}
+
+#[test]
+fn sysctl_arm_optional_feature_table_matches_supported_and_deprecated_names() {
+    use crate::syscalls::sysctl::{ARM_FEATURES, ARMV8_FEATURES, resolve_name};
+    use std::collections::HashSet;
+
+    // Expected values mirror the audit in sysctl.rs: 1 only for extensions
+    // fully backed by Dynarmic and/or the runtime fallback.
+    let expected_arm: &[(&str, i32)] = &[
+        ("FEAT_LSE", 1),
+        ("FEAT_LSE2", 0),
+        ("FEAT_SB", 1),
+        ("FEAT_PAuth", 1),
+        ("FEAT_PAuth2", 0),
+        ("FEAT_FPAC", 0),
+        ("FEAT_FPACCOMBINE", 0),
+        ("FEAT_AES", 1),
+        ("FEAT_PMULL", 1),
+        ("FEAT_SHA1", 1),
+        ("FEAT_SHA256", 1),
+        ("FEAT_SHA3", 1),
+        ("FEAT_SHA512", 1),
+        ("FEAT_CRC32", 1),
+        ("FEAT_FP16", 0),
+        ("FEAT_DotProd", 1),
+        ("FEAT_RDM", 0),
+        ("FEAT_FHM", 0),
+        ("FEAT_FCMA", 1),
+        ("FEAT_JSCVT", 0),
+        ("FEAT_FRINTTS", 0),
+        ("FEAT_FlagM", 1),
+        ("FEAT_FlagM2", 1),
+        ("FEAT_LRCPC", 1),
+        ("FEAT_LRCPC2", 1),
+        ("FEAT_DPB", 1),
+        ("FEAT_DPB2", 1),
+        ("FEAT_PACIMP", 1),
+        ("FEAT_SPECRES", 0),
+        ("FEAT_AFP", 0),
+        ("FEAT_DIT", 0),
+        ("FP_SyncExceptions", 0),
+        ("FEAT_ECV", 0),
+        ("FEAT_RPRES", 0),
+        ("FEAT_WFxT", 0),
+        ("FEAT_BF16", 0),
+        ("FEAT_I8MM", 0),
+        ("FEAT_CSV2", 0),
+        ("FEAT_CSV3", 0),
+        ("FEAT_SME", 0),
+        ("FEAT_SME2", 0),
+        ("SME_F32F32", 0),
+        ("SME_BI32I32", 0),
+        ("SME_B16F32", 0),
+        ("SME_F16F32", 0),
+        ("SME_I8I32", 0),
+        ("SME_F64F64", 0),
+        ("SME_I16I64", 0),
+        ("FEAT_SM3", 1),
+        ("FEAT_SM4", 1),
+    ];
+    assert_eq!(ARM_FEATURES.len(), expected_arm.len());
+    let mut names = HashSet::new();
+    for (name, expected) in expected_arm {
+        assert!(names.insert(*name), "duplicate ARM feature {name}");
+        let table_val = ARM_FEATURES
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("missing ARM feature {name}"));
+        assert_eq!(table_val, *expected, "table value for {name}");
+        assert!(matches!(table_val, 0 | 1), "non-boolean value for {name}");
+    }
+    for (name, _) in ARM_FEATURES {
+        assert!(
+            expected_arm.iter().any(|(n, _)| n == name),
+            "unexpected ARM feature {name}"
+        );
+    }
+
+    let expected_armv8: &[(&str, &str)] = &[
+        ("armv8_1_atomics", "FEAT_LSE"),
+        ("armv8_crc32", "FEAT_CRC32"),
+        ("armv8_2_fhm", "FEAT_FHM"),
+        ("armv8_2_sha512", "FEAT_SHA512"),
+        ("armv8_2_sha3", "FEAT_SHA3"),
+        ("armv8_3_compnum", "FEAT_FCMA"),
+        ("armv8_gpi", "FEAT_PACIMP"),
+        ("armv8_2_fhm_alt", "FEAT_FHM"),
+    ];
+    assert_eq!(ARMV8_FEATURES.len(), expected_armv8.len());
+    let mut kernel = Kernel::new();
+    kernel.set_process(4242, 1, "/usr/bin/sysctl-test");
+
+    for (idx, (name, expected)) in expected_arm.iter().enumerate() {
+        assert_eq!(
+            sysctl_get_i32(&mut kernel, &format!("hw.optional.arm.{name}")),
+            *expected,
+            "sysctlbyname hw.optional.arm.{name}"
+        );
+        // MIB ids remain contiguous from the existing base (1100).
+        let mib = resolve_name(&format!("hw.optional.arm.{name}"))
+            .unwrap_or_else(|| panic!("resolve_name failed for {name}"));
+        assert_eq!(mib, vec![CTL_HW, 1100 + idx as i32]);
+    }
+    for (idx, (name, feat)) in expected_armv8.iter().enumerate() {
+        let feat_val = ARM_FEATURES
+            .iter()
+            .find(|(n, _)| n == feat)
+            .map(|(_, v)| *v)
+            .unwrap();
+        let table_val = ARMV8_FEATURES
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or_else(|| panic!("missing armv8 feature {name}"));
+        assert_eq!(table_val, feat_val, "{name} must mirror {feat}");
+        assert_eq!(
+            sysctl_get_i32(&mut kernel, &format!("hw.optional.{name}")),
+            feat_val,
+            "sysctlbyname hw.optional.{name}"
+        );
+        let mib = resolve_name(&format!("hw.optional.{name}"))
+            .unwrap_or_else(|| panic!("resolve_name failed for {name}"));
+        assert_eq!(mib, vec![CTL_HW, 1200 + idx as i32]);
+    }
+
+    // No duplicate names across the two deprecated/current namespaces.
+    let mut all = HashSet::new();
+    for (name, _) in ARM_FEATURES
+        .iter()
+        .map(|(n, v)| (*n, *v))
+        .chain(ARMV8_FEATURES.iter().map(|(n, v)| (*n, *v)))
+    {
+        assert!(all.insert(name), "duplicate optional feature name {name}");
+    }
 }

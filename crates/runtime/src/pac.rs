@@ -1,10 +1,13 @@
 //! Emulation of arm64 fallback instructions that the Eden Dynarmic frontend
-//! leaves undecoded: ARMv8.1 LSE atomic memory operations and the arm64e
-//! pointer-authentication and pointer-auth load/store instructions.
+//! leaves undecoded: ARMv8.1 LSE atomic memory operations, the arm64e
+//! pointer-authentication and pointer-auth load/store instructions, ARMv8.4
+//! flag evaluation (`SETF8`/`SETF16`), the `SB` speculation barrier, the
+//! ARMv8.4 LRCPC2 unprivileged ordered load/store instructions, and the
+//! `DC CVADP` cache-clean alias (`FEAT_DPB2`).
 //!
-//! Dynarmic's decoder tables comment out both the ARMv8.1 LSE atomics
-//! (CAS/CASP/LDADD/.../SWP/LDAPR) and the ARMv8.3 PAuth extension, so
-//! reaching either produces an interpreter fallback.
+//! Dynarmic's decoder tables comment out these encodings (the LSE atomics,
+//! PAuth, SETF8/SETF16, SB, LRCPC2 and DPB2), so reaching any of them produces
+//! an interpreter fallback.
 //!
 //! LSE atomics are executed through [`crate::lse_atomics`], which applies host
 //! atomics directly to guest memory (x86-64 `LOCK` operations for 1–8 bytes
@@ -31,11 +34,25 @@
 //!   add the signed scaled immediate, and load the 64-bit value.
 //! * `BTI` is a NOP.
 //!
+//! The remaining fallback instructions are integer-only:
+//!
+//! * `SETF8`/`SETF16` set N and Z from the low 8/16 bits of Rn, set
+//!   `V = Rn<size> XOR Rn<size-1>` (bits 8/16 participate) and leave C
+//!   unchanged.
+//! * `SB` and `DC CVADP` are no-ops: speculation barriers have no
+//!   architectural effect and cache-clean hints are unnecessary in a single
+//!   coherent host address space. (`DC CVAP` is already decoded by Dynarmic.)
+//! * `LDAPUR*`/`STLUR*` perform ordered (acquire/release) loads/stores with a
+//!   signed 9-bit unscaled offset. Aligned accesses use host atomics through
+//!   [`lse_atomics`]; unaligned accesses are permitted and byte-composed, and
+//!   all accesses are range/alignment validated against [`GuestMemory`].
+//!
 //! This is the behavior described in `docs/research/m2-abi-notes.md` §7.4,
 //! chosen so the JIT never raises a PAC failure and never needs Apple's
 //! per-process keys.
 
 use macsandbox_arch::GuestState;
+use macsandbox_arch::state::{NZCV_C, NZCV_N, NZCV_V, NZCV_Z};
 use macsandbox_kernel::GuestMemory;
 
 use crate::lse_atomics;
@@ -180,6 +197,56 @@ fn mask_for(size: u32) -> u64 {
 
 fn base_addr(state: &GuestState, n: u8) -> u64 {
     if n == 31 { state.sp } else { state.reg(n) }
+}
+
+/// Sign-extends the low `bits` of `value`.
+fn sign_extend(value: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((value << shift) as i64) >> shift
+}
+
+/// Ordered guest load for LRCPC2 (`LDAPUR*`). Aligned accesses use an acquire
+/// load through [`lse_atomics`]; unaligned ones are composed from validated
+/// guest bytes (matching the unaligned tolerance of unprivileged loads).
+fn lrcpc_load(memory: &mut GuestMemory, addr: u64, size: u32) -> Result<u64, EmulateOutcome> {
+    let bytes = 1usize << size;
+    if addr & (bytes as u64 - 1) == 0 {
+        let ptr = checked_ptr(memory, addr, bytes)?;
+        Ok(unsafe { lse_atomics::ldapr(ptr as *const u8, size) })
+    } else {
+        let slice = memory
+            .read_bytes(addr, bytes)
+            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+        let mut value = 0u64;
+        for (index, &byte) in slice.iter().enumerate() {
+            value |= u64::from(byte) << (8 * index);
+        }
+        Ok(value)
+    }
+}
+
+/// Ordered guest store for LRCPC2 (`STLUR*`). Aligned accesses use a release
+/// store through [`lse_atomics`]; unaligned ones write validated guest bytes.
+fn lrcpc_store(
+    memory: &mut GuestMemory,
+    addr: u64,
+    size: u32,
+    value: u64,
+) -> Result<(), EmulateOutcome> {
+    let bytes = 1usize << size;
+    let value = value & mask_for(size);
+    if addr & (bytes as u64 - 1) == 0 {
+        let ptr = checked_ptr(memory, addr, bytes)?;
+        unsafe { lse_atomics::stlr(ptr, size, value) };
+        Ok(())
+    } else {
+        let encoded = value.to_le_bytes();
+        let dst = memory
+            .read_bytes_mut(addr, bytes)
+            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+        dst.copy_from_slice(&encoded[..bytes]);
+        Ok(())
+    }
 }
 
 fn emulate_inner(
@@ -428,6 +495,83 @@ fn emulate_inner(
         return Ok("BLRAA/BLRAB");
     }
 
+    // --- ARMv8.4 flag evaluation (SETF8/SETF16) -----------------------------
+    if matches(word, "0011101000000000000010nnnnn01101")
+        || matches(word, "0011101000000000010010nnnnn01101")
+    {
+        let is16 = matches(word, "0011101000000000010010nnnnn01101");
+        let msb = if is16 { 15 } else { 7 };
+        let reg = state.reg(rn(word)) as u32;
+        let low_mask = if is16 { 0xffff } else { 0xff };
+        let mut flags = state.nzcv & NZCV_C;
+        if (reg >> msb) & 1 != 0 {
+            flags |= NZCV_N;
+        }
+        if reg & low_mask == 0 {
+            flags |= NZCV_Z;
+        }
+        if ((reg >> (msb + 1)) ^ (reg >> msb)) & 1 != 0 {
+            flags |= NZCV_V;
+        }
+        state.nzcv = flags;
+        state.pc = state.pc.wrapping_add(4);
+        return Ok(if is16 { "SETF16" } else { "SETF8" });
+    }
+
+    // --- FEAT_SB speculation barrier ----------------------------------------
+    if matches(word, "11010101000000110011000011111111") {
+        state.pc = state.pc.wrapping_add(4);
+        return Ok("SB");
+    }
+
+    // --- ARMv8.4 LRCPC2 unprivileged ordered loads/stores -------------------
+    // size | 011001 | oo | 0 | imm9 | 00 | Rn | Rt, with oo=00 STLUR,
+    // oo=01 LDAPUR (zero-extended), oo=10 LDAPURSB/SH/SW (sign-extend to X),
+    // oo=11 LDAPURSB/SH (sign-extend to W). Signed size=3 and oo=11 size>=2
+    // are unallocated.
+    if matches(word, "zz011001oo0iiiiiiiii00nnnnnttttt") {
+        let size = (word >> 30) & 3;
+        let opc = (word >> 22) & 3;
+        let imm9 = sign_extend(((word >> 12) & 0x1ff) as u64, 9);
+        let n = ((word >> 5) & 31) as u8;
+        let t = (word & 31) as u8;
+        let addr = base_addr(state, n).wrapping_add(imm9 as u64);
+        if opc == 0 {
+            lrcpc_store(memory, addr, size, state.reg(t))?;
+            state.pc = state.pc.wrapping_add(4);
+            return Ok("STLUR");
+        }
+        let value = match opc {
+            1 => lrcpc_load(memory, addr, size)?,
+            2 => {
+                if size == 3 {
+                    return Err(EmulateOutcome::Unsupported);
+                }
+                sign_extend(lrcpc_load(memory, addr, size)?, 8 << size) as u64
+            }
+            _ => {
+                if size > 1 {
+                    return Err(EmulateOutcome::Unsupported);
+                }
+                let extended = sign_extend(lrcpc_load(memory, addr, size)?, 8 << size) as i32;
+                u64::from(extended as u32)
+            }
+        };
+        state.set_reg(t, value);
+        state.pc = state.pc.wrapping_add(4);
+        return Ok(match opc {
+            1 => "LDAPUR",
+            2 => "LDAPUR (signed X)",
+            _ => "LDAPUR (signed W)",
+        });
+    }
+
+    // --- FEAT_DPB2: DC CVADP (op0=01, op1=011, CRn=0111, CRm=1101, op2=001) -
+    if (word & 0xffff_ffe0) == 0xd50b_7d20 {
+        state.pc = state.pc.wrapping_add(4);
+        return Ok("DC CVADP");
+    }
+
     Err(EmulateOutcome::Unsupported)
 }
 
@@ -491,6 +635,32 @@ mod tests {
             | (0b1100 << 12)
             | ((rn as u32) << 5)
             | (rt as u32)
+    }
+
+    fn enc_ldapur(size: u32, opc: u32, imm9: i32, rn: u8, rt: u8) -> u32 {
+        (size << 30)
+            | (0b011001 << 24)
+            | ((opc & 3) << 22)
+            | (((imm9 as u32) & 0x1ff) << 12)
+            | ((rn as u32) << 5)
+            | (rt as u32)
+    }
+
+    fn enc_setf(is16: bool, rn: u8) -> u32 {
+        let base = if is16 { 0x3a00_480d } else { 0x3a00_080d };
+        base | ((u32::from(rn) & 31) << 5)
+    }
+
+    fn enc_ldraa(m: bool, s: bool, imm9: u32, wback: bool, rn: u8, rt: u8) -> u32 {
+        (0b11111000 << 24)
+            | (u32::from(m) << 23)
+            | (u32::from(s) << 22)
+            | (1 << 21)
+            | ((imm9 & 0x1ff) << 12)
+            | (u32::from(wback) << 11)
+            | (1 << 10)
+            | ((u32::from(rn) & 31) << 5)
+            | (u32::from(rt) & 31)
     }
 
     fn ref_rmw(opc: u32, old: u64, operand: u64, size: u32) -> u64 {
@@ -1287,5 +1457,802 @@ mod tests {
             EmulateOutcome::Unsupported
         );
         assert_eq!(state.pc, PC);
+    }
+
+    // -----------------------------------------------------------------------
+    // PAuth / BTI fallback
+    // -----------------------------------------------------------------------
+
+    const TAGGED: u64 = 0xABFF_8001_2345_6789;
+
+    #[test]
+    fn pac_hint_forms_authenticate_and_bti() {
+        let (mut memory, _) = test_memory();
+
+        // Sign hints are no-ops on both X17 and X30 (and X30/SP untouched).
+        for word in [
+            0xd503_211f, // pacia1716
+            0xd503_215f, // pacib1716
+            0xd503_231f, // paciaz
+            0xd503_235f, // pacibz
+            0xd503_233f, // paciasp
+            0xd503_237f, // pacibsp
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(17, TAGGED);
+            state.set_reg(30, TAGGED ^ 0x0f0f);
+            let before = state.clone();
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, PC + 4);
+            assert_eq!(state.reg(17), before.reg(17));
+            assert_eq!(state.reg(30), before.reg(30));
+        }
+
+        // AUTIA1716/AUTIB1716 strip only X17.
+        for word in [0xd503_219f, 0xd503_21df] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(17, TAGGED);
+            state.set_reg(30, TAGGED ^ 0x00ff);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(17), TAGGED & CODE_PTR_MASK);
+            assert_eq!(state.reg(30), TAGGED ^ 0x00ff);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // AUTIASP/AUTIAZ/AUTIBSP/AUTIBZ strip X30 only.
+        for word in [0xd503_239f, 0xd503_23bf, 0xd503_23df, 0xd503_23ff] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(17, TAGGED);
+            state.set_reg(30, TAGGED ^ 0x000f_0000);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(17), TAGGED);
+            assert_eq!(state.reg(30), (TAGGED ^ 0x000f_0000) & CODE_PTR_MASK);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // All four BTI landing-pad hints are NOPs.
+        for ii in 0..4u32 {
+            let word = 0xd503_241f | (ii << 6);
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            let before = state.clone();
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.pc, PC + 4);
+            assert_eq!(state.x, before.x);
+        }
+    }
+
+    #[test]
+    fn pac_general_register_forms_and_xpac() {
+        let (mut memory, _) = test_memory();
+
+        // Signing forms (PACIA/PACIB/PACDA/PACDB and *Z aliases) are no-ops:
+        // the signed pointer stays plain, and modifier registers are untouched.
+        for word in [
+            0xdac1_0110, // pacia x16, x8
+            0xdac1_0510, // pacib x16, x8
+            0xdac1_0a30, // pacda x16, x17
+            0xdac1_0e11, // pacdb x17, x16
+            0xdac1_23f0, // paciza x16
+            0xdac1_27f0, // pacizb x16
+            0xdac1_2bf0, // pacdza x16
+            0xdac1_2ff0, // pacdzb x16
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(16, TAGGED);
+            state.set_reg(17, TAGGED ^ 0x1111);
+            state.set_reg(8, TAGGED ^ 0x2222);
+            let before = state.clone();
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, PC + 4);
+            assert_eq!(state.x, before.x);
+        }
+
+        // AUTIA/AUTIB/AUTIZ* strip the code-pointer signature field only.
+        for (word, target) in [
+            (0xdac1_1230u32, 16u8), // autia x16, x17
+            (0xdac1_161e, 30),      // autib x30, x16
+            (0xdac1_33f0, 16),      // autiza x16
+            (0xdac1_37f0, 16),      // autizb x16
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(16, TAGGED);
+            state.set_reg(17, TAGGED ^ 0x5555);
+            state.set_reg(30, TAGGED ^ 0xaaaa);
+            let original = state.clone();
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.reg(target), original.reg(target) & CODE_PTR_MASK);
+            for reg in [16u8, 17, 30] {
+                if reg != target {
+                    assert_eq!(state.reg(reg), original.reg(reg));
+                }
+            }
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // AUTDA/AUTDB/AUTDZ* preserve the TBI top byte and bit 55.
+        for (word, target) in [
+            (0xdac1_1a30u32, 16u8), // autda x16, x17
+            (0xdac1_1e30, 16),      // autdb x16, x17
+            (0xdac1_3bf0, 16),      // autdza x16
+            (0xdac1_3ff0, 16),      // autdzb x16
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(16, TAGGED);
+            state.set_reg(17, TAGGED ^ 0x7777);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.reg(target), TAGGED & DATA_PTR_MASK);
+            assert_eq!(state.reg(17), TAGGED ^ 0x7777);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // XPACI/XPACD strip in place; XPACLRI strips X30 only.
+        for (word, mask) in [
+            (0xdac1_43e5u32, CODE_PTR_MASK), // xpaci x5
+            (0xdac1_47e5, DATA_PTR_MASK),    // xpacd x5
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, TAGGED);
+            state.set_reg(6, TAGGED ^ 0x0101);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(5), TAGGED & mask);
+            assert_eq!(state.reg(6), TAGGED ^ 0x0101);
+            assert_eq!(state.pc, PC + 4);
+        }
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(17, TAGGED);
+            state.set_reg(30, TAGGED ^ 0x0202);
+            assert_eq!(
+                emulate(&mut state, &mut memory, 0xd503_20ff),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(30), (TAGGED ^ 0x0202) & CODE_PTR_MASK);
+            assert_eq!(state.reg(17), TAGGED);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // PACGA mixes Xn and Xm into Xd and leaves the inputs untouched.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(0, 0xdead_beef);
+            state.set_reg(1, 0x0123_4567_89ab_cdef);
+            state.set_reg(2, 0xfedc_ba98_7654_3210);
+            assert_eq!(
+                emulate(&mut state, &mut memory, 0x9ac2_3020),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(
+                state.reg(0),
+                0x0123_4567_89ab_cdefu64.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    ^ 0xfedc_ba98_7654_3210
+            );
+            assert_eq!(state.reg(1), 0x0123_4567_89ab_cdef);
+            assert_eq!(state.reg(2), 0xfedc_ba98_7654_3210);
+            assert_eq!(state.pc, PC + 4);
+        }
+        // PACGA with Rd = XZR discards the result.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(1, 1);
+            state.set_reg(2, 2);
+            let word = (0x9ac2_3020 & !31) | 31;
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.x[0], 0);
+            assert_eq!(state.pc, PC + 4);
+        }
+    }
+
+    #[test]
+    fn pac_authenticated_branches_returns_and_ldraa() {
+        let (mut memory, base) = test_memory();
+        let signed_target = TAGGED;
+        let plain = TAGGED & CODE_PTR_MASK;
+
+        // RETAA/RETAB branch to the masked LR without modifying X30.
+        for word in [0xd65f_0bff, 0xd65f_0fff] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(30, signed_target);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.pc, plain);
+            assert_eq!(state.reg(30), signed_target);
+        }
+
+        // BRAA/BRAB and their Z aliases branch to the masked target register.
+        for word in [
+            0xd71f_0870, // braa x3, x16
+            0xd71f_0c70, // brab x3, x16
+            0xd61f_083f, // braaz x1
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(3, signed_target);
+            state.set_reg(1, signed_target);
+            state.set_reg(16, 0x1234);
+            state.set_reg(30, 0xcafe);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, plain);
+            assert_eq!(state.reg(30), 0xcafe, "branch must not link");
+        }
+
+        // BLRAA/BLRAB and BLRAAZ link the unmasked return address into X30.
+        for (word, rn) in [
+            (0xd73f_0a11u32, 16u8), // blraa x16, x17
+            (0xd73f_0e11, 16),      // blrab x16, x17
+            (0xd63f_091f, 8),       // blraaz x8
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(16, signed_target);
+            state.set_reg(8, signed_target);
+            state.set_reg(17, 0x1234);
+            state.set_reg(30, 0xcafe);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, plain);
+            assert_eq!(state.reg(30), PC + 4);
+            assert_eq!(state.reg(rn), signed_target);
+        }
+        // BLRAA with Rn = X30 targets the old masked X30 and then links X30.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            let word = (0xd73f_0a11 & !(0x1f << 5)) | (30 << 5);
+            state.set_reg(30, signed_target);
+            state.set_reg(17, 0x1234);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.pc, plain);
+            assert_eq!(state.reg(30), PC + 4);
+        }
+
+        // LDRAA: authenticate base (clearing signature bits), add scaled
+        // signed offset, load Xt, optionally write back.
+        let data_addr = base + 0x100;
+        let stored = 0x1122_3344_5566_7788u64;
+        assert!(memory.write_u64(data_addr + 8, stored));
+        let polluted_base = data_addr | (0x7fu64 << 47);
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(1, polluted_base);
+            state.set_reg(2, 0);
+            let word = enc_ldraa(false, false, 1, false, 1, 2);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(2), stored);
+            assert_eq!(state.reg(1), polluted_base);
+            assert_eq!(state.pc, PC + 4);
+        }
+        // LDRAB with negative scaled offset and writeback.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            let base2 = data_addr + 0x10;
+            state.set_reg(2, base2 | (0x55u64 << 48));
+            state.set_reg(3, 0);
+            // signed 10-bit -1 (S=1, imm9=0x1ff) scaled by 8 == -8.
+            let word = enc_ldraa(true, true, 0x1ff, true, 2, 3);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(3), stored);
+            assert_eq!(state.reg(2), data_addr + 8);
+            assert_eq!(state.pc, PC + 4);
+        }
+        // Rn = SP is the base and writeback updates SP.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                sp: polluted_base,
+                ..Default::default()
+            };
+            state.set_reg(4, 0);
+            let word = enc_ldraa(false, false, 1, true, 31, 4);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(4), stored);
+            assert_eq!(state.sp, data_addr + 8);
+            assert_eq!(state.pc, PC + 4);
+        }
+        // Faulting load reports the authenticated address and does not write
+        // the destination or perform writeback.
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            let bad = base + 0x5000;
+            state.set_reg(1, bad | (0x7fu64 << 47));
+            state.set_reg(2, 0xdead);
+            let word = enc_ldraa(false, false, 0, true, 1, 2);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::MemoryFault(bad)
+            );
+            assert_eq!(state.reg(2), 0xdead);
+            assert_eq!(state.reg(1), bad | (0x7fu64 << 47));
+            assert_eq!(state.pc, PC);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // LRCPC2: LDAPUR* / STLUR*
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn lrcpc2_ldapur_stlur_all_forms() {
+        let (mut memory, base) = test_memory();
+        let addr = base + 0x100;
+
+        // Store forms: STLUR{B,H,W,X}, positive/negative unscaled offsets.
+        for size in 0..=3u32 {
+            let mask = mask_for(size);
+            let value = 0x0123_4567_89ab_cdef & mask;
+            let stored = value | !mask; // upper bits must be ignored
+            for imm in [0i32, 1, -1, 0xff, -0x100] {
+                let target = addr.wrapping_add(imm as i64 as u64);
+                write_sized(&mut memory, target, size, !mask).unwrap();
+                let mut state = GuestState {
+                    pc: PC,
+                    ..Default::default()
+                };
+                state.set_reg(5, addr);
+                state.set_reg(7, stored);
+                let word = enc_ldapur(size, 0, imm, 5, 7);
+                assert_eq!(
+                    emulate(&mut state, &mut memory, word),
+                    EmulateOutcome::Emulated,
+                    "size={size} imm={imm}"
+                );
+                assert_eq!(read_sized(&memory, target, size).unwrap(), value);
+                assert_eq!(state.reg(5), addr);
+                assert_eq!(state.reg(7), stored);
+                assert_eq!(state.pc, PC + 4);
+            }
+        }
+        // STLUR with Rt = XZR stores zero; Rn = SP is the base.
+        {
+            let target = addr + 8;
+            write_sized(&mut memory, target, 3, u64::MAX).unwrap();
+            let mut state = GuestState {
+                pc: PC,
+                sp: addr,
+                ..Default::default()
+            };
+            let word = enc_ldapur(3, 0, 8, 31, 31);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(read_sized(&memory, target, 3).unwrap(), 0);
+            assert_eq!(state.sp, addr);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // Unsigned load forms: LDAPUR{B,H,W,X}, zero-extended.
+        for size in 0..=3u32 {
+            let mask = mask_for(size);
+            let value = 0xfedc_ba98_7654_3210 & mask;
+            let target = addr - 1;
+            write_sized(&mut memory, target, size, value).unwrap();
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr);
+            state.set_reg(8, u64::MAX);
+            let word = enc_ldapur(size, 1, -1, 5, 8);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "size={size}"
+            );
+            assert_eq!(state.reg(8), value, "size={size}");
+            assert_eq!(state.pc, PC + 4);
+        }
+        // Rt = XZR discards the loaded value; Rn = SP is the base.
+        {
+            write_sized(&mut memory, addr, 3, 0x1234).unwrap();
+            let mut state = GuestState {
+                pc: PC,
+                sp: addr,
+                ..Default::default()
+            };
+            state.set_reg(8, 0xdead);
+            let word = enc_ldapur(3, 1, 0, 31, 31);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(8), 0xdead);
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // Signed load to X: LDAPURSB/SH/SW.
+        for (size, raw, expected) in [
+            (0u32, 0x80u64, (-128i64) as u64),
+            (0, 0x7f, 0x7f),
+            (1, 0x8000, (-0x8000i64) as u64),
+            (1, 0x7fff, 0x7fff),
+            (2, 0x8000_0000, 0xffff_ffff_8000_0000u64),
+            (2, 0x7fff_ffff, 0x7fff_ffff),
+        ] {
+            write_sized(&mut memory, addr, size, raw).unwrap();
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr);
+            let word = enc_ldapur(size, 2, 0, 5, 9);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(9), expected, "size={size} raw={raw:#x}");
+            assert_eq!(state.pc, PC + 4);
+        }
+        // Signed load to W (zero-extended into the 64-bit register view).
+        for (size, raw, expected) in [
+            (0u32, 0x80u64, 0x0000_0000_ffff_ff80u64),
+            (0, 0x7f, 0x7f),
+            (1, 0x8000, 0x0000_0000_ffff_8000),
+            (1, 0x7fff, 0x7fff),
+        ] {
+            write_sized(&mut memory, addr, size, raw).unwrap();
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr);
+            state.set_reg(9, 0xdead_beef);
+            let word = enc_ldapur(size, 3, 0, 5, 9);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(9), expected, "size={size} raw={raw:#x}");
+            assert_eq!(state.pc, PC + 4);
+        }
+
+        // Unaligned accesses are allowed for both loads and stores.
+        assert!(memory.write_bytes(addr + 1, &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]));
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr + 1);
+            let word = enc_ldapur(3, 1, 0, 5, 1);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(state.reg(1), 0x8877_6655_4433_2211);
+        }
+        {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, addr + 3);
+            state.set_reg(2, 0xbeef);
+            let word = enc_ldapur(1, 0, 0, 5, 2);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated
+            );
+            assert_eq!(read_sized(&memory, addr + 3, 1).unwrap(), 0xbeef);
+        }
+    }
+
+    #[test]
+    fn lrcpc2_reserved_and_faulting_forms() {
+        let (mut memory, base) = test_memory();
+
+        // Reserved opc/size combinations return Unsupported before touching
+        // memory (base register 0 would otherwise fault).
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        for word in [
+            enc_ldapur(3, 2, 0, 5, 1),             // signed X with size 3
+            enc_ldapur(3, 3, 0, 5, 1),             // signed W with size 3
+            enc_ldapur(2, 3, 0, 5, 1),             // signed W with size 2
+            enc_ldapur(2, 1, 0, 5, 1) | (1 << 10), // bits 11:10 != 00
+            enc_ldapur(2, 1, 0, 5, 1) | (1 << 11),
+            enc_ldapur(2, 1, 0, 5, 1) | (1 << 21),
+        ] {
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Unsupported,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, PC);
+        }
+
+        // Unmapped load/store faults without modifying registers or PC.
+        let bad = base + 0x5000;
+        for (opc, size) in [(0u32, 3u32), (1, 3)] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            state.set_reg(5, bad);
+            state.set_reg(7, 0x55aa);
+            let word = enc_ldapur(size, opc, 4, 5, 7);
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::MemoryFault(bad + 4)
+            );
+            assert_eq!(state.pc, PC);
+            assert_eq!(state.reg(5), bad);
+            assert_eq!(state.reg(7), 0x55aa);
+        }
+
+        // Access crossing the end of the mapping faults at the starting
+        // address, with no partial store and no PC advance.
+        let edge = base + 0x4000 - 1;
+        assert!(memory.write_bytes(base + 0x4000 - 1, &[0xaa]));
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, edge);
+        state.set_reg(7, 0x1122);
+        let word = enc_ldapur(1, 0, 0, 5, 7); // STLURH crosses mapping end
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(edge)
+        );
+        assert_eq!(state.pc, PC);
+        assert_eq!(memory.read_bytes(edge, 1), Some(&[0xaa][..]));
+
+        // Wrapping base + negative offset faults on the wrapped address.
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, 0);
+        let word = enc_ldapur(2, 1, -1, 5, 1);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::MemoryFault(u64::MAX)
+        );
+        assert_eq!(state.pc, PC);
+
+        // Aligned access right up to the mapping edge succeeds.
+        let last = base + 0x4000 - 8;
+        assert!(memory.write_u64(last, 0x0123_4567_89ab_cdef));
+        let mut state = GuestState {
+            pc: PC,
+            ..Default::default()
+        };
+        state.set_reg(5, last);
+        let word = enc_ldapur(3, 1, 0, 5, 6);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(state.reg(6), 0x0123_4567_89ab_cdef);
+        assert_eq!(state.pc, PC + 4);
+    }
+
+    // -----------------------------------------------------------------------
+    // FlagM SETF8/SETF16, SB, DPB2 DC CVADP
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn setf8_setf16_evaluate_nzv_and_preserve_c() {
+        let (mut memory, _) = test_memory();
+
+        let cases8: [(u64, u32, u32, u32); 7] = [
+            (0x0000_0000, 0, 1, 0), // N, Z, V
+            (0x0000_0001, 0, 0, 0),
+            (0x0000_0080, 1, 0, 1), // bit8=0 ^ bit7=1
+            (0x0000_0180, 1, 0, 0),
+            (0x0000_0100, 0, 1, 1), // low byte zero, bit8=1 ^ bit7=0
+            (0xabcd_ef7f, 0, 0, 1), // high bits ignored for N/Z
+            (0xffff_ffff_ffff_ff00, 0, 1, 1),
+        ];
+        let cases16: [(u64, u32, u32, u32); 7] = [
+            (0x0000_0000, 0, 1, 0),
+            (0x0000_7fff, 0, 0, 0),
+            (0x0000_8000, 1, 0, 1), // bit16=0 ^ bit15=1
+            (0x0001_8000, 1, 0, 0),
+            (0x0001_0000, 0, 1, 1), // low half zero, bit16=1 ^ bit15=0
+            (0xffff_0000_ffff_0000, 0, 1, 1),
+            (0xffff_ffff_ffff_ff7f, 1, 0, 0),
+        ];
+        for (is16, cases) in [(false, &cases8[..]), (true, &cases16[..])] {
+            for &(reg, n, z, v) in cases {
+                for carry_in in [false, true] {
+                    let mut state = GuestState {
+                        pc: PC,
+                        ..Default::default()
+                    };
+                    state.set_reg(5, reg);
+                    let mut initial = NZCV_N | NZCV_Z | NZCV_V;
+                    if carry_in {
+                        initial |= NZCV_C;
+                    }
+                    state.nzcv = initial;
+                    let word = enc_setf(is16, 5);
+                    assert_eq!(
+                        emulate(&mut state, &mut memory, word),
+                        EmulateOutcome::Emulated
+                    );
+                    let mut expected = 0;
+                    if n != 0 {
+                        expected |= NZCV_N;
+                    }
+                    if z != 0 {
+                        expected |= NZCV_Z;
+                    }
+                    if v != 0 {
+                        expected |= NZCV_V;
+                    }
+                    if carry_in {
+                        expected |= NZCV_C;
+                    }
+                    assert_eq!(state.nzcv, expected, "is16={is16} reg={reg:#x}");
+                    assert_eq!(state.pc, PC + 4);
+                }
+            }
+        }
+
+        // WZR source: low value is zero, so N=0, Z=1, V=0 (C preserved).
+        let mut state = GuestState {
+            pc: PC,
+            nzcv: NZCV_C | NZCV_N,
+            ..Default::default()
+        };
+        let word = enc_setf(false, 31);
+        assert_eq!(
+            emulate(&mut state, &mut memory, word),
+            EmulateOutcome::Emulated
+        );
+        assert_eq!(state.nzcv, NZCV_C | NZCV_Z);
+        assert_eq!(state.pc, PC + 4);
+    }
+
+    #[test]
+    fn sb_and_dc_cvadp_are_noops_and_near_misses_unsupported() {
+        let (mut memory, _) = test_memory();
+        for word in [
+            0xd503_30ff, // sb
+            0xd50b_7d20, // dc cvadp, x0
+            0xd50b_7d27, // dc cvadp, x7
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                nzcv: 0xa,
+                ..Default::default()
+            };
+            state.set_reg(0, 0x1234);
+            state.set_reg(7, 0x5678);
+            let before = state.clone();
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Emulated,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, PC + 4);
+            let mut expected = before;
+            expected.pc = PC + 4;
+            assert_eq!(state, expected);
+        }
+
+        // Similar-looking words that are not SB / DC CVADP fall through.
+        for word in [
+            0xd503_30bf, // dmb ish (decoded by JIT, not pac.rs)
+            0xd50b_7c20, // dc cvap (decoded by Dynarmic sys_dc)
+            0xd50b_7d40, // reserved bit6 variant
+        ] {
+            let mut state = GuestState {
+                pc: PC,
+                ..Default::default()
+            };
+            assert_eq!(
+                emulate(&mut state, &mut memory, word),
+                EmulateOutcome::Unsupported,
+                "word={word:#010x}"
+            );
+            assert_eq!(state.pc, PC);
+        }
     }
 }
