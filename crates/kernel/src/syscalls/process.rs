@@ -236,6 +236,10 @@ impl Kernel {
                 return;
             }
         };
+        if let Err(e) = self.validate_exec_path(&path) {
+            return_error(state, e);
+            return;
+        }
         let argv = match read_guest_string_vector(self, state.x[1]) {
             Ok(v) => v,
             Err(e) => {
@@ -319,6 +323,10 @@ impl Kernel {
             return;
         }
         if attrs.has(POSIX_SPAWN_SETEXEC) {
+            if let Err(e) = self.validate_exec_path(&path) {
+                return_error(state, e);
+                return;
+            }
             // SETEXEC replaces the calling image; validate session/group
             // rules that would fail after image activation.
             if attrs.has(POSIX_SPAWN_SETSID) && self.pgid == self.pid {
@@ -1965,6 +1973,7 @@ impl Kernel {
         if state == ProcessState::Zombie {
             return;
         }
+        self.notify_host_signal(target_pid, sig, sender_pid, sender_uid);
         if sig == SIGKILL {
             let _ = self.apply_child_event(
                 target_pid,

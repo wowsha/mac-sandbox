@@ -9,7 +9,11 @@ name = "macsandbox-run"
 path = "src/main.rs"
 
 [dependencies]
+macsandbox-kernel = { workspace = true }
 macsandbox-loader = { workspace = true }
 macsandbox-runtime = { workspace = true }
 macsandbox-vfs = { workspace = true }
 macsandbox-policy = { workspace = true }
+
+[dev-dependencies]
+macsandbox-fixture = { workspace = true }

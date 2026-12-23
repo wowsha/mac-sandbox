@@ -1339,6 +1339,24 @@ pub trait ProcessHost {
     /// host report (for example a signal delivered to a non-running child,
     /// or the current process exiting). Default: ignore.
     fn on_child_event(&mut self, _kernel: &mut Kernel, _pid: i32, _event: ChildEvent) {}
+
+    /// Called for a non-current process target of `kill(2)` /
+    /// `proc_terminate` with the guest signal number. The supervisor can
+    /// forward the signal to the child worker. Default: ignore.
+    fn signal_child(
+        &mut self,
+        _kernel: &mut Kernel,
+        _pid: i32,
+        _signal: u32,
+        _sender_pid: i32,
+        _sender_uid: u32,
+    ) {
+    }
+
+    /// Polls the host for child/control events. The runtime calls this at
+    /// syscall boundaries (and [`Kernel::poll_process_host`] is public so a
+    /// supervisor can pump it explicitly). Default: no-op.
+    fn poll(&mut self, _kernel: &mut Kernel) {}
 }
 
 /// Signal summary used for `kill`-style reporting: `SigInfo::user`.
@@ -1594,6 +1612,54 @@ impl Kernel {
         self.process_host.is_some()
     }
 
+    /// Pumps the installed [`ProcessHost`] (child exit messages, upstream
+    /// signal/control commands). Never re-enters itself: the host is taken
+    /// out of the kernel while `poll` runs.
+    pub fn poll_process_host(&mut self) {
+        if self.process_host.is_none() {
+            return;
+        }
+        let mut host = self.process_host.take();
+        if let Some(h) = host.as_mut() {
+            h.poll(self);
+        }
+        self.process_host = host;
+    }
+
+    /// Current process exit status once its record is a zombie (used by the
+    /// runtime to stop executing after a supervisor/upstream kill).
+    pub fn current_exit_status(&mut self) -> Option<ExitStatus> {
+        self.sync_current_process();
+        let rec = self.processes.get(self.pid)?;
+        if rec.state == ProcessState::Zombie {
+            rec.exit
+        } else {
+            None
+        }
+    }
+
+    /// Console redirect backing descriptors (`dup2(fd >= 3, 0..=2)`), used by
+    /// a supervisor cloning the descriptor table into a child worker.
+    pub fn stdio_redirect_backings(&self) -> [Option<i32>; 3] {
+        self.stdio_redirect
+    }
+
+    /// Installs a hidden VFS backing descriptor for console slot `slot`
+    /// (`0..=2`) after a supervisor cloned the descriptor table. Returns false
+    /// when the slot is invalid or the backing descriptor is not open.
+    pub fn restore_stdio_redirect(&mut self, slot: usize, backing: i32) -> bool {
+        if slot >= 3 || !self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(backing)) {
+            return false;
+        }
+        if let Some(old) = self.stdio_redirect[slot].replace(backing) {
+            if let Some(vfs) = self.vfs.as_mut() {
+                let _ = vfs.close(old);
+            }
+            self.signals.forget_fd(old);
+        }
+        true
+    }
+
     /// Image replacement requested by the most recent successful
     /// `execve`/`posix_spawn(SETEXEC)`. The runtime should consume this
     /// after the syscall returns `Continue` and load the new image.
@@ -1846,6 +1912,23 @@ impl Kernel {
         self.process_host = host;
     }
 
+    pub(crate) fn notify_host_signal(
+        &mut self,
+        pid: i32,
+        signal: u32,
+        sender_pid: i32,
+        sender_uid: u32,
+    ) {
+        if self.process_host.is_none() {
+            return;
+        }
+        let mut host = self.process_host.take();
+        if let Some(h) = host.as_mut() {
+            h.signal_child(self, pid, signal, sender_pid, sender_uid);
+        }
+        self.process_host = host;
+    }
+
     /// Replaces the current process's image metadata (`execve` /
     /// `posix_spawn(SETEXEC)`): keeps pid/ppid/pgid/sid/credentials/limits/
     /// children, replaces path/name/argv/env, resets caught signals and
@@ -1990,6 +2073,172 @@ impl Kernel {
                 self.gid = cred.gid;
                 self.egid = cred.gid;
                 self.svgid = cred.gid;
+            }
+        }
+    }
+
+    /// Validates an executable guest path when a VFS is attached. Returns
+    /// `Ok(())` without a VFS (preserving the metadata-only kernel tests).
+    pub fn validate_exec_path(&self, path: &str) -> Result<(), u64> {
+        let Some(vfs) = &self.vfs else {
+            return Ok(());
+        };
+        let stat = vfs.stat(path).map_err(|e| e.errno())?;
+        if stat.st_mode & macsandbox_vfs::abi::S_IFMT != macsandbox_vfs::abi::S_IFREG {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
+    /// Maps a console slot to its hidden VFS backing descriptor, if any.
+    fn raw_fd_source(&self, fd: i32) -> i32 {
+        if (0..3).contains(&fd)
+            && let Some(backing) = self.stdio_redirect[fd as usize]
+        {
+            return backing;
+        }
+        fd
+    }
+
+    /// Closes a descriptor on behalf of the supervisor (file actions).
+    pub fn close_fd_raw(&mut self, fd: i32) {
+        if fd < 0 {
+            return;
+        }
+        if fd < 3 {
+            if let Some(backing) = self.stdio_redirect[fd as usize].take() {
+                if let Some(vfs) = self.vfs.as_mut() {
+                    let _ = vfs.close(backing);
+                }
+                self.signals.forget_fd(backing);
+            }
+            return;
+        }
+        if let Some(vfs) = self.vfs.as_mut() {
+            let _ = vfs.close(fd);
+        }
+        self.signals.forget_fd(fd);
+    }
+
+    /// `dup2` used by supervisor file actions, supporting console targets
+    /// (`0..=2`) by installing a hidden VFS backing duplicate.
+    pub fn dup2_fd_raw(&mut self, from: i32, to: i32) -> Result<(), u64> {
+        if from < 0 || to < 0 {
+            return Err(EBADF);
+        }
+        if from == to {
+            if from < 3 {
+                return Ok(());
+            }
+            if self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(from)) {
+                return Ok(());
+            }
+            return Err(EBADF);
+        }
+        let source = self.raw_fd_source(from);
+        if to < 3 {
+            if source < 3 {
+                return Err(EBADF);
+            }
+            let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+            if !vfs.is_open(source) {
+                return Err(EBADF);
+            }
+            let backing = vfs.dup(source).map_err(|e| e.errno())?;
+            if let Some(old) = self.stdio_redirect[to as usize].replace(backing) {
+                if let Some(vfs) = self.vfs.as_mut() {
+                    let _ = vfs.close(old);
+                }
+                self.signals.forget_fd(old);
+            }
+            self.signals.copy_fd_flags(from, to);
+            return Ok(());
+        }
+        if source < 3 {
+            return Err(EBADF);
+        }
+        let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+        vfs.dup2(source, to).map_err(|e| e.errno())?;
+        self.signals.copy_fd_flags(from, to);
+        Ok(())
+    }
+
+    /// Applies validated `posix_spawn` file actions to the current process's
+    /// VFS/stdio table (called by a supervisor worker before it starts the
+    /// child image).
+    pub fn apply_spawn_file_actions(
+        &mut self,
+        actions: &[SpawnFileAction],
+    ) -> Result<(), u64> {
+        for action in actions {
+            match action {
+                SpawnFileAction::Open {
+                    fd, oflag, path, ..
+                } => {
+                    let opened = {
+                        let vfs = self.vfs.as_mut().ok_or(ENOENT)?;
+                        vfs.open(path, *oflag).map_err(|e| e.errno())?
+                    };
+                    let result = self.dup2_fd_raw(opened, *fd);
+                    if opened != *fd {
+                        self.close_fd_raw(opened);
+                    }
+                    result?;
+                }
+                SpawnFileAction::Close { fd } => self.close_fd_raw(*fd),
+                SpawnFileAction::Dup2 { fd, new_fd } => {
+                    self.dup2_fd_raw(*fd, *new_fd)?;
+                }
+                SpawnFileAction::Inherit { .. } => {}
+                SpawnFileAction::FileportDup2 { .. } => return Err(ENOTSUP),
+                SpawnFileAction::Chdir { path } => {
+                    let vfs = self.vfs.as_mut().ok_or(ENOENT)?;
+                    vfs.chdir(path).map_err(|e| e.errno())?;
+                }
+                SpawnFileAction::Fchdir { fd } => {
+                    let source = self.raw_fd_source(*fd);
+                    if source < 3 {
+                        return Err(ENOTDIR);
+                    }
+                    let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+                    vfs.fchdir(source).map_err(|e| e.errno())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the descriptor closing part of an exec/spawn after file
+    /// actions: `POSIX_SPAWN_CLOEXEC_DEFAULT` closes every fd except explicit
+    /// `Inherit`/`Open`/`Dup2` targets (and their sources while actions run);
+    /// otherwise `FD_CLOEXEC` descriptors not kept are closed.
+    pub fn finish_spawn_fd_table(&mut self, actions: &[SpawnFileAction], cloexec_default: bool) {
+        let mut keep = BTreeSet::new();
+        for backing in self.stdio_redirect.into_iter().flatten() {
+            keep.insert(backing);
+        }
+        for action in actions {
+            match action {
+                SpawnFileAction::Inherit { fd } => {
+                    keep.insert(*fd);
+                }
+                SpawnFileAction::Open { fd, .. } => {
+                    keep.insert(*fd);
+                }
+                SpawnFileAction::Dup2 { new_fd, .. } => {
+                    keep.insert(*new_fd);
+                }
+                SpawnFileAction::Close { fd } => {
+                    keep.remove(fd);
+                }
+                _ => {}
+            }
+        }
+        if let Some(vfs) = self.vfs.as_mut() {
+            if cloexec_default {
+                vfs.close_all_except(&keep);
+            } else {
+                vfs.close_cloexec_except(&keep);
             }
         }
     }

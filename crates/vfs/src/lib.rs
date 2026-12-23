@@ -43,6 +43,8 @@ mod tests;
 #[cfg(test)]
 mod tests_data;
 #[cfg(test)]
+mod tests_process_host;
+#[cfg(test)]
 mod tests_fsgaps;
 
 use std::cell::RefCell;
@@ -456,6 +458,20 @@ impl Drop for OpenFile {
 struct FdEntry {
     file: Rc<RefCell<OpenFile>>,
     fd_flags: u32,
+}
+
+/// Cross-process snapshot of one vnode-backed descriptor (regular file,
+/// directory, or synthetic `/dev` device). Pipes, sockets and POSIX shared
+/// memory objects hold in-process `Rc` state and are not exported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FdSnapshot {
+    pub fd: i32,
+    pub fd_flags: u32,
+    /// Open-file-status flags (`O_ACCMODE` plus status bits).
+    pub flags: i32,
+    pub offset: i64,
+    pub guest_path: String,
+    pub writable: bool,
 }
 
 /// Host-backed read-only virtual file system with a per-process descriptor
@@ -1883,6 +1899,104 @@ impl Vfs {
             self.release_closed_fd(&old);
         }
         Ok(to)
+    }
+
+    /// Snapshots every vnode-backed descriptor (`>= 3`) for cloning the
+    /// descriptor table into a supervisor child worker. Pipes, sockets and
+    /// shared-memory descriptors are skipped.
+    pub fn export_fd_table(&self) -> Vec<FdSnapshot> {
+        let mut out = Vec::new();
+        for (&fd, entry) in &self.fds {
+            if fd < FIRST_FD {
+                continue;
+            }
+            let Ok(of) = entry.file.try_borrow() else {
+                continue;
+            };
+            if !of.is_vnode() {
+                continue;
+            }
+            out.push(FdSnapshot {
+                fd,
+                fd_flags: entry.fd_flags,
+                flags: of.flags,
+                offset: of.offset,
+                guest_path: of.guest_path.clone(),
+                writable: of.writable,
+            });
+        }
+        out
+    }
+
+    /// Restores descriptors previously exported with [`Self::export_fd_table`]
+    /// into this (fresh) VFS. Descriptors whose path can no longer be reopened
+    /// are skipped. Returns the number restored.
+    pub fn import_fd_table(&mut self, snapshots: &[FdSnapshot]) -> usize {
+        let mut restored = 0usize;
+        let mut sorted: Vec<&FdSnapshot> = snapshots.iter().collect();
+        sorted.sort_by_key(|s| s.fd);
+        for snap in sorted {
+            if snap.fd < FIRST_FD || snap.fd >= MAX_OPEN_FDS {
+                continue;
+            }
+            let flags = snap.flags & !(O_CREAT | O_TRUNC | O_EXCL | O_CLOEXEC | O_CLOFORK);
+            let Ok(opened) = self.open(&snap.guest_path, flags) else {
+                continue;
+            };
+            let target = if opened == snap.fd {
+                opened
+            } else {
+                match self.dup2(opened, snap.fd) {
+                    Ok(fd) => {
+                        let _ = self.close(opened);
+                        fd
+                    }
+                    Err(_) => {
+                        let _ = self.close(opened);
+                        continue;
+                    }
+                }
+            };
+            if snap.offset > 0 {
+                let _ = self.lseek(target, snap.offset, SEEK_SET);
+            }
+            if let Some(entry) = self.fds.get_mut(&target) {
+                entry.fd_flags = snap.fd_flags;
+            }
+            restored += 1;
+        }
+        restored
+    }
+
+    /// Closes every descriptor `>= 3` carrying `FD_CLOEXEC` whose number is
+    /// not in `keep` (used by a supervisor cloning a table for `posix_spawn`).
+    pub fn close_cloexec_except(&mut self, keep: &BTreeSet<i32>) -> Vec<i32> {
+        let victims: Vec<i32> = self
+            .fds
+            .iter()
+            .filter(|(fd, entry)| {
+                **fd >= FIRST_FD && entry.fd_flags & FD_CLOEXEC != 0 && !keep.contains(fd)
+            })
+            .map(|(fd, _)| *fd)
+            .collect();
+        for fd in &victims {
+            let _ = self.close(*fd);
+        }
+        victims
+    }
+
+    /// Closes every descriptor `>= 3` whose number is not in `keep`.
+    pub fn close_all_except(&mut self, keep: &BTreeSet<i32>) -> Vec<i32> {
+        let victims: Vec<i32> = self
+            .fds
+            .keys()
+            .copied()
+            .filter(|fd| *fd >= FIRST_FD && !keep.contains(fd))
+            .collect();
+        for fd in &victims {
+            let _ = self.close(*fd);
+        }
+        victims
     }
 
     // -- I/O ----------------------------------------------------------------

@@ -1621,6 +1621,8 @@ dependencies = [
 name = "macsandbox-cli"
 version = "0.0.1"
 dependencies = [
+ "macsandbox-fixture",
+ "macsandbox-kernel",
  "macsandbox-loader",
  "macsandbox-policy",
  "macsandbox-runtime",
@@ -1684,6 +1686,7 @@ dependencies = [
  "macsandbox-fixture",
  "macsandbox-kernel",
  "macsandbox-loader",
+ "macsandbox-vfs",
 ]
 
 [[package]]

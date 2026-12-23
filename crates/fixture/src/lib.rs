@@ -183,6 +183,129 @@ pub fn hello_macho(message: &str) -> Result<Vec<u8>, FixtureError> {
     Ok(out)
 }
 
+/// Builds a tiny arm64 Mach-O that calls `posix_spawn(0, path, NULL, argv,
+/// envp)` with `argv = [path, arg]` and then loops on `wait4(0, &status, 0,
+/// NULL)` until a child is reaped, exiting with the child's wait status (or
+/// 99 if spawn/wait errored). Used to exercise the runtime worker supervisor.
+pub fn spawn_macho(path: &str, arg: &str) -> Result<Vec<u8>, FixtureError> {
+    const N_INS: usize = 23;
+    let cmds_size = SEGMENT_COMMAND_SIZE + SECTION_SIZE + LC_MAIN_SIZE;
+    let code_off = align_up(HEADER_SIZE + cmds_size, 8);
+    let code_len = N_INS * 4;
+    let data_off = code_off + code_len;
+    let path_off = data_off;
+    let arg_off = path_off + path.len() + 1;
+    let argv_off = align_up(arg_off + arg.len() + 1, 8);
+    let envp_off = argv_off + 24;
+    let file_size = envp_off + 8;
+    let vmsize = align_up_u64(file_size as u64, PAGE_SIZE);
+
+    let mut out = Vec::with_capacity(file_size);
+    out.resize(HEADER_SIZE + cmds_size, 0);
+    put_u32(&mut out, 0, MH_MAGIC_64);
+    put_u32(&mut out, 4, CPU_TYPE_ARM64);
+    put_u32(&mut out, 8, 0);
+    put_u32(&mut out, 12, MH_EXECUTE);
+    put_u32(&mut out, 16, 2);
+    put_u32(&mut out, 20, cmds_size as u32);
+    put_u32(&mut out, 24, MH_NOUNDEFS);
+    let seg = HEADER_SIZE;
+    put_u32(&mut out, seg, LC_SEGMENT_64);
+    put_u32(
+        &mut out,
+        seg + 4,
+        (SEGMENT_COMMAND_SIZE + SECTION_SIZE) as u32,
+    );
+    put_name(&mut out, seg + 8, "__TEXT");
+    put_u64(&mut out, seg + 24, GUEST_BASE);
+    put_u64(&mut out, seg + 32, vmsize);
+    put_u64(&mut out, seg + 40, 0);
+    put_u64(&mut out, seg + 48, file_size as u64);
+    put_u32(&mut out, seg + 56, 7);
+    put_u32(&mut out, seg + 60, 5);
+    put_u32(&mut out, seg + 64, 1);
+    put_u32(&mut out, seg + 68, 0);
+    let sect = seg + SEGMENT_COMMAND_SIZE;
+    put_name(&mut out, sect, "__text");
+    put_name(&mut out, sect + 16, "__TEXT");
+    put_u64(&mut out, sect + 32, GUEST_BASE + code_off as u64);
+    put_u64(&mut out, sect + 40, code_len as u64);
+    put_u32(&mut out, sect + 48, code_off as u32);
+    put_u32(&mut out, sect + 52, 2);
+    put_u32(&mut out, sect + 56, 0);
+    put_u32(&mut out, sect + 60, 0);
+    put_u32(
+        &mut out,
+        sect + 64,
+        S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS,
+    );
+    put_u32(&mut out, sect + 68, 0);
+    put_u32(&mut out, sect + 72, 0);
+    put_u32(&mut out, sect + 76, 0);
+    let main = sect + SECTION_SIZE;
+    put_u32(&mut out, main, LC_MAIN);
+    put_u32(&mut out, main + 4, LC_MAIN_SIZE as u32);
+    put_u64(&mut out, main + 8, code_off as u64);
+    put_u64(&mut out, main + 16, 0);
+
+    out.resize(code_off, 0);
+    let mut code = vec![nop(); N_INS];
+    let addr_of = |idx: usize| code_off as i64 + (idx as i64) * 4;
+    code[0] = 0xD100_43FF; // sub sp, sp, #16
+    code[1] = 0xF900_03FF; // str xzr, [sp] (status = 0)
+    code[3] = movz(2, 0, 0); // x2 = NULL adesc
+    code[6] = movz(16, 244, 0); // SYS_posix_spawn
+    code[7] = svc(0x80);
+    // wait loop (indices 8..=13)
+    code[8] = movz(0, 0, 0); // pid 0 = same process group
+    code[9] = 0x9100_03E1; // mov x1, sp
+    code[10] = movz(2, 0, 0);
+    code[11] = movz(3, 0, 0);
+    code[12] = movz(16, 7, 0); // SYS_wait4
+    code[13] = svc(0x80);
+    // b.cs error (idx 20): offset 24 -> imm19 6
+    code[14] = 0x5400_00C2;
+    // cbz x0, wait (idx 8): offset -28 -> imm19 -7
+    code[15] = 0x3400_0000 | (((-7i32 as u32) & 0x7ffff) << 5);
+    code[16] = 0xB940_03E0; // ldr w0, [sp]
+    code[17] = 0x9100_43FF; // add sp, sp, #16
+    code[18] = movz(16, 1, 0); // SYS_exit
+    code[19] = svc(0x80);
+    code[20] = movz(0, 99, 0);
+    code[21] = movz(16, 1, 0);
+    code[22] = svc(0x80);
+    // Patch ADR instructions now that the full code vector is final (the
+    // helper computes from instruction 0; adjust each individually).
+    for (idx, target) in [(2usize, path_off), (4, argv_off), (5, envp_off)] {
+        let rel = (target as i64 - addr_of(idx)) as i32;
+        let rd = match idx {
+            2 => 1,
+            4 => 3,
+            _ => 4,
+        };
+        code[idx] = adr(rd, rel);
+    }
+    for word in code {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut data = vec![0u8; file_size - data_off];
+    data[..path.len()].copy_from_slice(path.as_bytes());
+    data[path.len()] = 0;
+    let arg_rel = arg_off - data_off;
+    data[arg_rel..arg_rel + arg.len()].copy_from_slice(arg.as_bytes());
+    data[arg_rel + arg.len()] = 0;
+    let argv_rel = argv_off - data_off;
+    data[argv_rel..argv_rel + 8]
+        .copy_from_slice(&(GUEST_BASE + path_off as u64).to_le_bytes());
+    data[argv_rel + 8..argv_rel + 16]
+        .copy_from_slice(&(GUEST_BASE + arg_off as u64).to_le_bytes());
+    let envp_rel = envp_off - data_off;
+    data[envp_rel..envp_rel + 8].copy_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&data);
+    debug_assert_eq!(out.len(), file_size);
+    Ok(out)
+}
+
 fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }

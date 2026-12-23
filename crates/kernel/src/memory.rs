@@ -169,6 +169,28 @@ impl GuestMemory {
         self.generation
     }
 
+    /// Drops every non-sealed guest allocation (image, stack, heap, commpage)
+    /// while keeping sealed system mappings such as the pre-mapped shared
+    /// cache. Used to rebuild guest memory in place for `execve`.
+    pub fn reset_preserving_sealed(&mut self) {
+        let mut kept = Vec::new();
+        for alloc in self.allocs.drain(..) {
+            if alloc.sealed {
+                kept.push(alloc);
+            } else {
+                platform::unmap(alloc.start, alloc.len as usize);
+            }
+        }
+        self.allocs = kept;
+        self.runs.retain(|run| {
+            self.allocs
+                .iter()
+                .any(|alloc| run.start >= alloc.start && run.end <= alloc.end())
+        });
+        self.generation = self.generation.wrapping_add(1);
+        self.host_collision = false;
+    }
+
     /// True if a fixed guest mapping failed because the host already had
     /// memory mapped at the requested address range (for example a host
     /// thread stack placed there by Windows ASLR). Guest memory itself was

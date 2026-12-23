@@ -5,13 +5,15 @@
 use std::fmt;
 
 use macsandbox_arch::{ExecError, Executor, GuestState, Halt};
-use macsandbox_kernel::{Kernel, KernelError, SyscallOutcome};
+use macsandbox_kernel::{ExecRequest, Kernel, KernelError, SyscallOutcome};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod commpage;
 mod counter;
+pub mod exec;
 mod lse_atomics;
 mod pac;
+pub mod process_host;
 pub mod shared_cache;
 pub mod startup;
 
@@ -19,8 +21,18 @@ pub mod startup;
 mod tests_pid1;
 
 pub use commpage::*;
+pub use exec::*;
+pub use process_host::*;
 pub use shared_cache::*;
 pub use startup::*;
+
+/// Outcome of running the guest until it exits or requests an in-place
+/// `execve` image replacement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunOutcome {
+    Exited(i32),
+    Exec(Box<ExecRequest>),
+}
 
 /// Guest arm64 page size (16 KiB), used to validate main-stack geometry.
 const GUEST_PAGE: u64 = 0x4000;
@@ -229,9 +241,30 @@ impl Sandbox {
         prev_dyld_mh: u64,
         shared_cache_base: u64,
     ) -> Result<i32, RunError> {
+        let result = self.start_dyld_in_cache_outcome(entry, spec, prev_dyld_mh, shared_cache_base);
+        self.map_collision(match result {
+            Ok(RunOutcome::Exited(code)) => Ok(code),
+            Ok(RunOutcome::Exec(_)) => {
+                Err(RunError::Executor("guest requested execve; use the outcome API".into()))
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Like [`Self::start_dyld_in_cache`] but returns [`RunOutcome::Exec`] when
+    /// the guest replaced its image with `execve` or `posix_spawn(SETEXEC)`.
+    /// The caller resets the sandbox memory with [`Self::reset_for_exec`],
+    /// maps the new image, and calls this again.
+    pub fn start_dyld_in_cache_outcome(
+        &mut self,
+        entry: u64,
+        spec: &LaunchSpec,
+        prev_dyld_mh: u64,
+        shared_cache_base: u64,
+    ) -> Result<RunOutcome, RunError> {
         let info = match self.prepare_start(spec) {
             Ok(info) => info,
-            Err(e) => return self.map_collision(Err(RunError::Startup(e))),
+            Err(e) => return Err(RunError::Startup(e)),
         };
         let mut state = GuestState {
             pc: entry,
@@ -242,13 +275,45 @@ impl Sandbox {
         state.x[1] = prev_dyld_mh;
         state.x[2] = shared_cache_base;
         state.x[3] = 0;
-        let result = self.run_state(state);
-        self.map_collision(result)
+        self.run_state_outcome(state)
     }
 
-    fn run_state(&mut self, mut state: GuestState) -> Result<i32, RunError> {
+    /// Drops all guest mappings for an in-place `execve` (image, stack, heap
+    /// and the mutable shared-cache image), creates a fresh guest address
+    /// space, and re-installs the commpage. The supervisor/kernel state
+    /// (process record, VFS, credentials, descriptors, host hook) stays
+    /// intact; the caller remaps the shared cache and new image.
+    pub fn reset_for_exec(&mut self) {
+        self.kernel.memory = macsandbox_kernel::GuestMemory::new();
+        self.commpage = CommPageMapping::Unavailable;
+        self.executor.clear_cache();
+        let mapping = self.install_commpage();
+        if !mapping.is_mapped() {
+            eprintln!(
+                "[runtime] warning: guest commpage could not be mapped after exec at {:#x}",
+                COMMPAGE_DATA_ADDR
+            );
+        }
+    }
+
+    fn run_state(&mut self, state: GuestState) -> Result<i32, RunError> {
+        let result = self.run_state_outcome(state);
+        self.map_collision(match result {
+            Ok(RunOutcome::Exited(code)) => Ok(code),
+            Ok(RunOutcome::Exec(_)) => {
+                Err(RunError::Executor("guest requested execve; use the outcome API".into()))
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    fn run_state_outcome(&mut self, mut state: GuestState) -> Result<RunOutcome, RunError> {
         let mut last_generation = self.kernel.memory.generation();
         loop {
+            self.kernel.poll_process_host();
+            if let Some(exit) = self.kernel.current_exit_status() {
+                return Ok(RunOutcome::Exited(exit.shell_code()));
+            }
             // Guest mprotect/mmap/munmap syscalls can change execute
             // permissions; drop translated blocks so stale NoExecute blocks
             // from a previous permission state are not reused.
@@ -284,9 +349,16 @@ impl Sandbox {
                     if self.executor.tpidrro_el0() != tsd_base {
                         self.executor.set_tpidrro_el0(tsd_base);
                     }
+                    self.kernel.poll_process_host();
+                    if let Some(exit) = self.kernel.current_exit_status() {
+                        return Ok(RunOutcome::Exited(exit.shell_code()));
+                    }
+                    if let Some(request) = self.kernel.take_pending_exec() {
+                        return Ok(RunOutcome::Exec(Box::new(request)));
+                    }
                     match outcome {
                         SyscallOutcome::Continue => {}
-                        SyscallOutcome::Exit(code) => return Ok(code),
+                        SyscallOutcome::Exit(code) => return Ok(RunOutcome::Exited(code)),
                     }
                 }
                 Halt::Exception { pc, kind } => {

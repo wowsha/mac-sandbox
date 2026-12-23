@@ -23,12 +23,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use macsandbox_kernel::{ChildEvent, EINVAL, EIO, ENOENT, ExitStatus, ProcessState};
 use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
 use macsandbox_runtime::{
-    LaunchSpec, RunError, Sandbox, map_cache_layout, prepare_direct_in_cache_bootstrap,
-    protect_cache_layout,
+    LaunchSpec, ProcessHostConfig, RunError, RunOutcome, RuntimeProcessHost, Sandbox,
+    WORKER_ADDR_ENV, WORKER_TOKEN_ENV, load_guest_macho, map_cache_layout,
+    prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout, worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -416,6 +418,16 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
             .kernel
             .set_process_credentials(options.identity.uid, options.identity.gid);
     }
+    if let Ok(worker_exe) = std::env::current_exe() {
+        let host_config = ProcessHostConfig {
+            worker_exe,
+            worker_args: std::env::args_os().skip(1).collect(),
+            trace: options.trace,
+        };
+        sandbox
+            .kernel
+            .set_process_host(Box::new(RuntimeProcessHost::new(host_config)));
+    }
 
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
@@ -481,12 +493,30 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         .with_macho_hashes(&macho);
     spec.executable_file = Some((ROOT_DEV as u64, inode_of(&guest_path)));
 
-    let result = sandbox.start_dyld_in_cache(
-        mapped.dyld_entry,
-        &spec,
-        mapped.dyld_mach_header,
-        mapped.base,
-    );
+    let mut entry = mapped.dyld_entry;
+    let result: Result<i32, RunError> = loop {
+        match sandbox.start_dyld_in_cache_outcome(
+            entry,
+            &spec,
+            mapped.dyld_mach_header,
+            mapped.base,
+        ) {
+            Ok(RunOutcome::Exited(code)) => break Ok(code),
+            Ok(RunOutcome::Exec(request)) => {
+                if options.trace {
+                    eprintln!("[exec] replacing image with {}", request.path);
+                }
+                match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, userland) {
+                    Ok(new_spec) => {
+                        spec = new_spec;
+                        entry = mapped.dyld_entry;
+                    }
+                    Err(e) => break Err(e),
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
     let host_collision = result
         .as_ref()
         .err()
@@ -583,6 +613,221 @@ fn run_image(options: &Options, policy: &Policy) -> ExitCode {
     }
 }
 
+fn event_for_exit(exit: ExitStatus) -> ChildEvent {
+    match exit {
+        ExitStatus::Exited(code) => ChildEvent::Exited(code),
+        ExitStatus::Signaled { signal, core } => ChildEvent::Signaled { signal, core },
+    }
+}
+
+/// Hidden worker mode: executes one spawned child process described by the
+/// supervisor's launch frame over its loopback control connection.
+fn run_worker(
+    options: &Options,
+    policy: &Policy,
+    config_data_root: Option<PathBuf>,
+    addr: &str,
+    token: &str,
+) -> ExitCode {
+    let session = match worker_connect(addr, token) {
+        Ok(session) => session,
+        Err(_) => return ExitCode::FAILURE,
+    };
+    let launch = session.launch.clone();
+    let pid = launch.child.pid;
+    let Some(userland) = options.userland.clone() else {
+        session.send_error(EINVAL);
+        return ExitCode::FAILURE;
+    };
+    let Some(cache_dir) = options.cache_dir.clone() else {
+        session.send_error(EINVAL);
+        return ExitCode::FAILURE;
+    };
+    let layout = match load_cache_layout(&cache_dir, &options.arch) {
+        Ok(layout) => layout,
+        Err(e) => {
+            eprintln!("[worker {pid}] dyld cache layout: {e}");
+            session.send_error(ENOENT);
+            return ExitCode::FAILURE;
+        }
+    };
+    let path = launch.child.exec_path.clone();
+    let macho = match load_guest_macho(&userland, &path) {
+        Ok(macho) => macho,
+        Err(errno) => {
+            eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
+            session.send_error(errno);
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut sandbox = match Sandbox::from_macho(&macho) {
+        Ok(sandbox) => sandbox,
+        Err(RunError::HostAddressCollision) => {
+            session.send_retry();
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("[worker {pid}] map guest image {path}: {e}");
+            session.send_error(EIO);
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox.trace = options.trace;
+    sandbox.kernel.trace = options.trace;
+    sandbox.kernel.set_policy(policy.clone());
+    sandbox.kernel.configure_from_record(launch.child.clone());
+
+    let data_root = launch
+        .data_root
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| options.data_dir.clone())
+        .or(config_data_root);
+    if let Some(data_dir) = data_root {
+        sandbox
+            .kernel
+            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir));
+    } else {
+        sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
+    }
+    if let Some(vfs) = sandbox.kernel.vfs.as_mut() {
+        let _ = vfs.chdir(&launch.child.cwd);
+        vfs.import_fd_table(&launch.fds);
+    }
+    for (slot, backing) in launch.stdio_redirects.iter().enumerate() {
+        if let Some(backing) = backing {
+            sandbox.kernel.restore_stdio_redirect(slot, *backing);
+        }
+    }
+    if let Err(errno) = sandbox.kernel.apply_spawn_file_actions(&launch.file_actions) {
+        eprintln!("[worker {pid}] spawn file action failed: errno {errno}");
+        session.send_error(errno);
+        return ExitCode::FAILURE;
+    }
+    sandbox
+        .kernel
+        .finish_spawn_fd_table(&launch.file_actions, launch.child.fds.cloexec_default);
+
+    let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
+        Ok(mapped) => mapped,
+        Err(e) => {
+            if sandbox.kernel.memory.host_collision() {
+                session.send_retry();
+            } else {
+                eprintln!("[worker {pid}] map shared cache: {e}");
+                session.send_error(EIO);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    sandbox.kernel.shared_region_base = Some(mapped.base);
+    sandbox.kernel.shared_region_size = Some(mapped.size);
+    if mapped.dyld_entry == 0 {
+        session.send_error(ENOENT);
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) =
+        prepare_direct_in_cache_bootstrap(&mut sandbox.kernel.memory, mapped.dyld_mach_header)
+    {
+        if sandbox.kernel.memory.host_collision() {
+            session.send_retry();
+        } else {
+            eprintln!("[worker {pid}] dyld bootstrap: {e}");
+            session.send_error(EIO);
+        }
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = protect_cache_layout(&mut sandbox.kernel.memory, &layout) {
+        if sandbox.kernel.memory.host_collision() {
+            session.send_retry();
+        } else {
+            eprintln!("[worker {pid}] protect cache: {e}");
+            session.send_error(EIO);
+        }
+        return ExitCode::FAILURE;
+    }
+
+    if let Ok(worker_exe) = std::env::current_exe() {
+        let host_config = ProcessHostConfig {
+            worker_exe,
+            worker_args: std::env::args_os().skip(1).collect(),
+            trace: options.trace,
+        };
+        sandbox.kernel.set_process_host(Box::new(
+            RuntimeProcessHost::new_worker(host_config, session.stream(), pid),
+        ));
+    }
+    if session.send_ready().is_err() {
+        return ExitCode::FAILURE;
+    }
+
+    if launch.suspended {
+        loop {
+            sandbox.kernel.poll_process_host();
+            if let Some(exit) = sandbox.kernel.current_exit_status() {
+                session.send_event(pid, event_for_exit(exit));
+                return ExitCode::from((exit.shell_code() & 0xFF) as u8);
+            }
+            if sandbox.kernel.current_process().state != ProcessState::Suspended {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    let mut argv = launch.child.argv.clone();
+    if argv.is_empty() {
+        argv.push(path.clone());
+    }
+    let mut spec = LaunchSpec::new(path.clone(), argv, launch.child.env.clone(), macho.preferred_load_address())
+        .with_ptrauth_disabled(!macho.is_arm64e());
+    spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+    let mut entry = mapped.dyld_entry;
+    let worker_code = loop {
+        match sandbox.start_dyld_in_cache_outcome(
+            entry,
+            &spec,
+            mapped.dyld_mach_header,
+            mapped.base,
+        ) {
+            Ok(RunOutcome::Exited(code)) => {
+                let exit = sandbox
+                    .kernel
+                    .current_exit_status()
+                    .unwrap_or(ExitStatus::Exited(code));
+                session.send_event(pid, event_for_exit(exit));
+                break exit.shell_code();
+            }
+            Ok(RunOutcome::Exec(request)) => {
+                if options.trace {
+                    eprintln!("[worker {pid}] exec {}", request.path);
+                }
+                match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, &userland) {
+                    Ok(new_spec) => {
+                        spec = new_spec;
+                        entry = mapped.dyld_entry;
+                    }
+                    Err(e) => {
+                        eprintln!("[worker {pid}] exec failed: {e}");
+                        session.send_event(pid, ChildEvent::Exited(1));
+                        break 1;
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[worker {pid}] run error: {e}");
+                let exit = sandbox
+                    .kernel
+                    .current_exit_status()
+                    .unwrap_or(ExitStatus::Exited(1));
+                session.send_event(pid, event_for_exit(exit));
+                break exit.shell_code();
+            }
+        }
+    };
+    ExitCode::from((worker_code & 0xFF) as u8)
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     let options = match parse_args() {
@@ -593,10 +838,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if options.positional.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    }
     let (policy, config_data_root) = match resolve_policy(&options) {
         Ok(result) => result,
         Err(message) => {
@@ -604,6 +845,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let (Ok(addr), Ok(token)) = (
+        std::env::var(WORKER_ADDR_ENV),
+        std::env::var(WORKER_TOKEN_ENV),
+    ) {
+        return run_worker(&options, &policy, config_data_root, &addr, &token);
+    }
+    if options.positional.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
     let result = if options.userland.is_some() || options.cache_dir.is_some() {
         run_userland(&options, &policy, config_data_root)
     } else {

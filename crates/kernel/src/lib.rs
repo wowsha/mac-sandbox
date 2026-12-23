@@ -61,6 +61,8 @@ mod tests_memory_security;
 #[cfg(test)]
 mod tests_process;
 #[cfg(test)]
+mod tests_process_host;
+#[cfg(test)]
 mod tests_sysctlcs;
 #[cfg(test)]
 mod tests_threads;

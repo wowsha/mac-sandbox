@@ -1,0 +1,1288 @@
+//! Runtime process supervisor: spawns guest children as separate host worker
+//! processes and supervises them over a loopback control channel.
+//!
+//! Guest memory is identity-mapped (`guest VA == host VA`) and the dyld shared
+//! cache/images live at fixed addresses, so two guest address spaces cannot
+//! share one host process. [`RuntimeProcessHost`] therefore builds a
+//! self-contained launch descriptor for every `posix_spawn` child (process
+//! record, file actions, cloned descriptor table, data root), starts a fresh
+//! host worker (`macsandbox-run` in hidden worker mode) that maps its own copy
+//! of the shared cache/image, and exchanges line-framed control messages over
+//! a loopback TCP connection.
+//!
+//! Supported today:
+//! * `posix_spawn` of a real guest image (fork + exec semantics).
+//! * In-place `execve` / `posix_spawn(SETEXEC)` handled by the runtime loop
+//!   (`RunOutcome::Exec` + [`Sandbox::reset_for_exec`]).
+//! * Child exit/stop/continue reports (`Kernel::report_child_status`), SIGCHLD
+//!   posting, `wait4`/`waitid` readiness and signal forwarding to workers.
+//! * Descriptor inheritance for vnode-backed descriptors and stdio
+//!   redirection; pipes/sockets are in-process objects and are not cloned.
+//!
+//! Limitation: plain `fork`/`vfork` without an immediate exec cannot clone a
+//! live identity-mapped address space into a new host process here, so
+//! `spawn_child` returns `ENOSYS` for `SpawnKind::Fork`/`VFork`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use macsandbox_kernel::process::{
+    AuditRef, ChildEvent, ExitStatus, FdOwnership, FdTableOwner, ProcessRecord, ProcessState,
+    SpawnFileAction, SpawnKind, SpawnRequest, SpawnResult,
+};
+use macsandbox_kernel::signals::{DefaultAction, SigInfo, default_action};
+use macsandbox_kernel::{EIO, ENOSYS, ExecRequest, Kernel, ProcessHost, Rlimit, SignalState};
+
+/// Darwin `NSIG` (signals 1..NSIG are valid).
+const NSIG: usize = 32;
+use macsandbox_vfs::FdSnapshot;
+
+/// Environment variable carrying the supervisor control endpoint address.
+pub const WORKER_ADDR_ENV: &str = "MACSANDBOX_WORKER_ADDR";
+/// Environment variable carrying the per-spawn authentication token.
+pub const WORKER_TOKEN_ENV: &str = "MACSANDBOX_WORKER_TOKEN";
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_RELAYOUT_ATTEMPTS: u32 = 16;
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for creating a [`RuntimeProcessHost`].
+#[derive(Debug, Clone)]
+pub struct ProcessHostConfig {
+    /// Host executable to start for each guest child (normally the current
+    /// `macsandbox-run` executable).
+    pub worker_exe: PathBuf,
+    /// Base CLI arguments forwarded to workers (userland root, cache dir,
+    /// arch, config/data-dir/network flags, trace, ...) so children inherit
+    /// the same sandbox policy and persistent data root as the parent.
+    pub worker_args: Vec<OsString>,
+    /// Enable worker handshake/supervision diagnostics on stderr.
+    pub trace: bool,
+}
+
+impl ProcessHostConfig {
+    /// Builds a config for the currently running CLI executable.
+    pub fn current_cli(args: &[OsString], trace: bool) -> Option<Self> {
+        let worker_exe = std::env::current_exe().ok()?;
+        Some(Self {
+            worker_exe,
+            worker_args: args.iter().skip(1).cloned().collect(),
+            trace,
+        })
+    }
+}
+
+/// Launch description sent from a supervisor to a fresh worker process.
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchWire {
+    pub child: ProcessRecord,
+    pub file_actions: Vec<SpawnFileAction>,
+    pub fds: Vec<FdSnapshot>,
+    pub stdio_redirects: [Option<i32>; 3],
+    pub data_root: Option<String>,
+    pub suspended: bool,
+}
+
+/// Worker-side control session returned by [`worker_connect`].
+pub struct WorkerSession {
+    stream: Arc<Mutex<TcpStream>>,
+    pub launch: WorkerLaunchWire,
+}
+
+impl WorkerSession {
+    /// Shared socket handle for the worker's [`RuntimeProcessHost`].
+    pub fn stream(&self) -> Arc<Mutex<TcpStream>> {
+        Arc::clone(&self.stream)
+    }
+
+    /// Signals successful image setup to the supervisor.
+    pub fn send_ready(&self) -> Result<(), u64> {
+        write_all_blocking(&self.stream, b"OK\n")?;
+        let guard = self.stream.lock().map_err(|_| EIO)?;
+        guard.set_nonblocking(true).map_err(|_| EIO)?;
+        Ok(())
+    }
+
+    /// Reports a setup failure (errno) and lets the supervisor roll back.
+    pub fn send_error(&self, errno: u64) {
+        let line = format!("ERR {errno}\n");
+        let _ = write_all_blocking(&self.stream, line.as_bytes());
+    }
+
+    /// Reports a host address-space collision; the supervisor spawns a fresh
+    /// worker process with a new ASLR layout.
+    pub fn send_retry(&self) {
+        let _ = write_all_blocking(&self.stream, b"RETRY\n");
+    }
+
+    /// Sends a child state-change event to the supervisor.
+    pub fn send_event(&self, pid: i32, event: ChildEvent) {
+        let line = event_line(pid, event);
+        let _ = write_line(&self.stream, &line);
+    }
+}
+
+/// Connects a hidden worker to its supervisor and reads the launch
+/// descriptor. The caller answers with [`WorkerSession::send_ready`],
+/// [`WorkerSession::send_error`] or [`WorkerSession::send_retry`].
+pub fn worker_connect(addr: &str, token: &str) -> Result<WorkerSession, u64> {
+    let socket: SocketAddr = addr.parse().map_err(|_| EIO)?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut stream = loop {
+        match TcpStream::connect(socket) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err(EIO),
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+    stream.write_all(token.as_bytes()).map_err(|_| EIO)?;
+    stream.write_all(b"\n").map_err(|_| EIO)?;
+    stream.flush().map_err(|_| EIO)?;
+    let mut len_bytes = [0u8; 4];
+    stream.read_exact(&mut len_bytes).map_err(|_| EIO)?;
+    let len = u32::from_le_bytes(len_bytes) as usize;
+    if len == 0 || len > 64 * 1024 * 1024 {
+        return Err(EIO);
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).map_err(|_| EIO)?;
+    let launch = decode_launch(&payload).ok_or(EIO)?;
+    Ok(WorkerSession {
+        stream: Arc::new(Mutex::new(stream)),
+        launch,
+    })
+}
+
+struct Upstream {
+    stream: Arc<Mutex<TcpStream>>,
+    rx_buf: Vec<u8>,
+}
+
+struct Worker {
+    child: std::process::Child,
+    stream: Arc<Mutex<TcpStream>>,
+    rx_buf: Vec<u8>,
+    reported_exit: bool,
+    exited: bool,
+    expected_signal: Option<u32>,
+}
+
+/// Supervisor [`ProcessHost`] spawning real guest workers.
+pub struct RuntimeProcessHost {
+    config: ProcessHostConfig,
+    workers: BTreeMap<i32, Worker>,
+    next_handle: u64,
+    upstream: Option<Upstream>,
+    self_pid: i32,
+}
+
+impl RuntimeProcessHost {
+    /// Creates a supervisor host for the top-level guest process.
+    pub fn new(config: ProcessHostConfig) -> Self {
+        Self {
+            config,
+            workers: BTreeMap::new(),
+            next_handle: 1,
+            upstream: None,
+            self_pid: 0,
+        }
+    }
+
+    /// Creates a worker host connected to its parent supervisor.
+    pub fn new_worker(
+        config: ProcessHostConfig,
+        stream: Arc<Mutex<TcpStream>>,
+        self_pid: i32,
+    ) -> Self {
+        Self {
+            config,
+            workers: BTreeMap::new(),
+            next_handle: 1,
+            upstream: Some(Upstream {
+                stream,
+                rx_buf: Vec::new(),
+            }),
+            self_pid,
+        }
+    }
+
+    fn send_upstream_event(&self, pid: i32, event: ChildEvent) {
+        if let Some(up) = &self.upstream {
+            let _ = write_line(&up.stream, &event_line(pid, event));
+        }
+    }
+
+    fn send_worker_line(&self, pid: i32, line: &str) {
+        if let Some(worker) = self.workers.get(&pid) {
+            let _ = write_line(&worker.stream, line);
+        }
+    }
+
+    fn spawn_worker_process(
+        &self,
+        child_pid: i32,
+        payload: &[u8],
+    ) -> Result<(std::process::Child, TcpStream), u64> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| EIO)?;
+        listener.set_nonblocking(true).map_err(|_| EIO)?;
+        let addr = listener.local_addr().map_err(|_| EIO)?;
+        let addr_text = addr.to_string();
+
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        for attempt in 0..MAX_RELAYOUT_ATTEMPTS {
+            let token = format!(
+                "{:x}-{:x}-{:x}-{:x}",
+                std::process::id(),
+                TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed),
+                Instant::now().elapsed().as_nanos(),
+                child_pid as u32
+            );
+            let mut command = std::process::Command::new(&self.config.worker_exe);
+            command.args(&self.config.worker_args);
+            command.env(WORKER_ADDR_ENV, &addr_text);
+            command.env(WORKER_TOKEN_ENV, &token);
+            let mut child = command.spawn().map_err(|_| EIO)?;
+
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            return Err(EIO);
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(EIO);
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(EIO);
+                    }
+                }
+            };
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+
+            let received = match read_line_blocking(&stream, HANDSHAKE_TIMEOUT) {
+                Some(line) => line,
+                None => {
+                    if self.config.trace {
+                        eprintln!("[supervisor] worker pid {child_pid} sent no token");
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                }
+            };
+            if self.config.trace {
+                eprintln!("[supervisor] worker pid {child_pid} connected");
+            }
+            if received != token {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(EIO);
+            }
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            frame.extend_from_slice(payload);
+            let mut writer = &stream;
+            if writer.write_all(&frame).is_err() || writer.flush().is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(EIO);
+            }
+            let response = read_line_blocking(&stream, HANDSHAKE_TIMEOUT).unwrap_or_default();
+            if self.config.trace {
+                eprintln!("[supervisor] worker pid {child_pid} handshake response={response:?}");
+            }
+            if response == "OK" {
+                let _ = stream.set_read_timeout(None);
+                let _ = stream.set_write_timeout(None);
+                stream.set_nonblocking(true).map_err(|_| EIO)?;
+                return Ok((child, stream));
+            }
+            if response == "RETRY" {
+                if self.config.trace {
+                    eprintln!(
+                        "[supervisor] worker for pid {child_pid} hit host address collision; \
+                         retrying (attempt {})",
+                        attempt + 2
+                    );
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                continue;
+            }
+            let errno = response
+                .strip_prefix("ERR ")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(EIO);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(if errno == 0 { EIO } else { errno });
+        }
+        Err(EIO)
+    }
+
+    fn poll_upstream(&mut self, kernel: &mut Kernel) {
+        let Some(mut up) = self.upstream.take() else {
+            return;
+        };
+        let lines = pump_lines(&up.stream, &mut up.rx_buf);
+        for line in lines {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            match parts[0] {
+                "SIG" => {
+                    if let Some(sig) = parts.get(1).and_then(|v| v.parse::<u32>().ok())
+                        && let Some(event) = apply_self_signal(kernel, sig)
+                        && matches!(
+                            event,
+                            ChildEvent::Exited(_) | ChildEvent::Signaled { .. }
+                        )
+                    {
+                        self.send_explicit_upstream(&up.stream, kernel.pid, event);
+                    }
+                }
+                "CONT" => {
+                    if kernel.signals.stopped {
+                        kernel.signals.stopped = false;
+                        kernel.signals.stop_signal = None;
+                    }
+                    let rec = kernel.current_process_mut();
+                    if rec.state == ProcessState::Suspended || rec.state == ProcessState::Stopped {
+                        rec.state = ProcessState::Runnable;
+                        rec.stop_signal = None;
+                        rec.continued = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.upstream = Some(up);
+    }
+
+    fn send_explicit_upstream(&self, stream: &Arc<Mutex<TcpStream>>, pid: i32, event: ChildEvent) {
+        let _ = write_line(stream, &event_line(pid, event));
+    }
+
+    fn poll_workers(&mut self, kernel: &mut Kernel) {
+        let pids: Vec<i32> = self.workers.keys().copied().collect();
+        for pid in pids {
+            let mut events: Vec<ChildEvent> = Vec::new();
+            let mut exited = false;
+            if let Some(worker) = self.workers.get_mut(&pid) {
+                let lines = pump_lines(&worker.stream, &mut worker.rx_buf);
+                for line in lines {
+                    if let Some((event_pid, event)) = parse_event_line(&line)
+                        && event_pid == pid
+                    {
+                        events.push(event);
+                    }
+                }
+                match worker.child.try_wait() {
+                    Ok(Some(status)) => {
+                        if events.is_empty() && !worker.reported_exit {
+                            events.push(event_from_os_status(status, worker.expected_signal));
+                        }
+                        exited = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {}
+                }
+            }
+            if events.is_empty() && !exited {
+                continue;
+            }
+            for event in events {
+                let final_event = matches!(
+                    event,
+                    ChildEvent::Exited(_) | ChildEvent::Signaled { .. }
+                );
+                let _ = kernel.report_child_status(pid, event);
+                if final_event
+                    && let Some(worker) = self.workers.get_mut(&pid)
+                {
+                    worker.reported_exit = true;
+                }
+            }
+            if exited
+                && let Some(worker) = self.workers.get_mut(&pid)
+            {
+                worker.exited = true;
+            }
+            let remove = self
+                .workers
+                .get(&pid)
+                .is_some_and(|worker| worker.exited && worker.reported_exit);
+            if remove
+                && let Some(mut worker) = self.workers.remove(&pid)
+            {
+                let _ = worker.child.wait();
+            }
+        }
+    }
+}
+
+fn apply_self_signal(kernel: &mut Kernel, sig: u32) -> Option<ChildEvent> {
+    if !(1..NSIG as u32).contains(&sig) {
+        return None;
+    }
+    if sig == macsandbox_kernel::signals::SIGCONT {
+        kernel.signals.resume_from_stop();
+        let rec = kernel.current_process_mut();
+        rec.state = ProcessState::Runnable;
+        rec.stop_signal = None;
+        rec.continued = true;
+        return Some(ChildEvent::Continued);
+    }
+    let action = kernel.signals.action(sig);
+    if action.is_caught() {
+        kernel
+            .signals
+            .post_process(sig, SigInfo::user(sig, 0, 0));
+        return None;
+    }
+    match default_action(sig) {
+        DefaultAction::Ignore => None,
+        DefaultAction::Terminate => {
+            kernel.finish_current_process(ExitStatus::Signaled {
+                signal: sig,
+                core: false,
+            });
+            Some(ChildEvent::Signaled {
+                signal: sig,
+                core: false,
+            })
+        }
+        DefaultAction::CoreDump => {
+            kernel.finish_current_process(ExitStatus::Signaled { signal: sig, core: true });
+            Some(ChildEvent::Signaled { signal: sig, core: true })
+        }
+        DefaultAction::Stop => {
+            kernel.signals.stopped = true;
+            kernel.signals.stop_signal = Some(sig);
+            Some(ChildEvent::Stopped(sig))
+        }
+        DefaultAction::Continue => None,
+    }
+}
+
+impl ProcessHost for RuntimeProcessHost {
+    fn spawn_child(
+        &mut self,
+        kernel: &mut Kernel,
+        request: SpawnRequest,
+    ) -> Result<SpawnResult, u64> {
+        if request.kind != SpawnKind::PosixSpawn || request.exec.is_none() {
+            return Err(ENOSYS);
+        }
+        let fds = kernel
+            .vfs
+            .as_ref()
+            .map(|vfs| vfs.export_fd_table())
+            .unwrap_or_default();
+        let stdio_redirects = kernel.stdio_redirect_backings();
+        let data_root = kernel
+            .vfs
+            .as_ref()
+            .and_then(|vfs| vfs.data_root().map(|p| p.to_string_lossy().into_owned()));
+        let suspended = request.child.state == ProcessState::Suspended;
+        let launch = WorkerLaunchWire {
+            child: request.child.clone(),
+            file_actions: request.file_actions.clone(),
+            fds,
+            stdio_redirects,
+            data_root,
+            suspended,
+        };
+        let payload = encode_launch(&launch);
+        let (child, stream) = self.spawn_worker_process(request.child_pid, &payload)?;
+        let handle = self.next_handle;
+        self.next_handle += 1;
+        if self.config.trace {
+            eprintln!(
+                "[supervisor] spawned worker pid={} image={} path={}",
+                request.child_pid, request.child.exec_path, request.child_pid
+            );
+        }
+        self.workers.insert(
+            request.child_pid,
+            Worker {
+                child,
+                stream: Arc::new(Mutex::new(stream)),
+                rx_buf: Vec::new(),
+                reported_exit: false,
+                exited: false,
+                expected_signal: None,
+            },
+        );
+        Ok(SpawnResult {
+            handle: Some(handle),
+            suspended,
+        })
+    }
+
+    fn exec_current(&mut self, _kernel: &mut Kernel, _request: &ExecRequest) {
+        // The runtime loop consumes `pending_exec` at the next syscall
+        // boundary and rebuilds the Sandbox in place.
+    }
+
+    fn on_child_event(&mut self, kernel: &mut Kernel, pid: i32, event: ChildEvent) {
+        if self.self_pid != 0 && pid == self.self_pid {
+            self.send_upstream_event(pid, event);
+            return;
+        }
+        if self.self_pid != 0 && matches!(event, ChildEvent::Signaled { .. }) {
+            // Kernel-induced termination of a grandchild: forward explicitly.
+            if let Some(worker) = self.workers.get_mut(&pid) {
+                let signal = match event {
+                    ChildEvent::Signaled { signal, .. } => signal,
+                    _ => 0,
+                };
+                let _ = write_line(&worker.stream, &format!("SIG {signal}"));
+                if signal == macsandbox_kernel::signals::SIGKILL {
+                    worker.expected_signal = Some(signal);
+                    let _ = worker.child.kill();
+                }
+            }
+            return;
+        }
+        match event {
+            ChildEvent::Stopped(sig) => {
+                self.send_worker_line(pid, &format!("SIG {sig}"));
+            }
+            ChildEvent::Continued => {
+                self.send_worker_line(pid, "CONT");
+            }
+            _ => {}
+        }
+        let _ = kernel;
+    }
+
+    fn signal_child(
+        &mut self,
+        _kernel: &mut Kernel,
+        pid: i32,
+        signal: u32,
+        _sender_pid: i32,
+        _sender_uid: u32,
+    ) {
+        let Some(worker) = self.workers.get_mut(&pid) else {
+            return;
+        };
+        let _ = write_line(&worker.stream, &format!("SIG {signal}"));
+        if signal == macsandbox_kernel::signals::SIGKILL {
+            worker.expected_signal = Some(signal);
+            let _ = worker.child.kill();
+        }
+    }
+
+    fn poll(&mut self, kernel: &mut Kernel) {
+        self.poll_upstream(kernel);
+        self.poll_workers(kernel);
+    }
+}
+
+fn event_from_os_status(
+    status: std::process::ExitStatus,
+    expected_signal: Option<u32>,
+) -> ChildEvent {
+    if let Some(signal) = expected_signal {
+        return ChildEvent::Signaled { signal, core: false };
+    }
+    let code = status.code().unwrap_or(1);
+    ChildEvent::Exited(code)
+}
+
+fn event_line(pid: i32, event: ChildEvent) -> String {
+    match event {
+        ChildEvent::Exited(code) => format!("EXIT {pid} E {code} 0"),
+        ChildEvent::Signaled { signal, core } => {
+            format!("EXIT {pid} S {signal} {}", u8::from(core))
+        }
+        ChildEvent::Stopped(sig) => format!("EV {pid} T {sig} 0"),
+        ChildEvent::Continued => format!("EV {pid} C 0 0"),
+    }
+}
+
+fn parse_event_line(line: &str) -> Option<(i32, ChildEvent)> {
+    let mut parts = line.split_whitespace();
+    let tag = parts.next()?;
+    if tag != "EXIT" && tag != "EV" {
+        return None;
+    }
+    let pid = parts.next()?.parse::<i32>().ok()?;
+    let kind = parts.next()?;
+    let a = parts.next()?.parse::<i64>().ok()?;
+    let b = parts.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+    let event = match kind {
+        "E" => ChildEvent::Exited(a as i32),
+        "S" => ChildEvent::Signaled {
+            signal: a as u32,
+            core: b != 0,
+        },
+        "T" => ChildEvent::Stopped(a as u32),
+        "C" => ChildEvent::Continued,
+        _ => return None,
+    };
+    Some((pid, event))
+}
+
+// ---------------------------------------------------------------------------
+// Nonblocking line I/O helpers
+// ---------------------------------------------------------------------------
+
+fn pump_lines(stream: &Arc<Mutex<TcpStream>>, rx_buf: &mut Vec<u8>) -> Vec<String> {
+    let mut guard = match stream.lock() {
+        Ok(g) => g,
+        Err(_) => return Vec::new(),
+    };
+    let mut tmp = [0u8; 4096];
+    loop {
+        match guard.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                rx_buf.extend_from_slice(&tmp[..n]);
+                if rx_buf.len() > 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let mut lines = Vec::new();
+    while let Some(pos) = rx_buf.iter().position(|&b| b == b'\n') {
+        let line: Vec<u8> = rx_buf.drain(..=pos).collect();
+        let text = String::from_utf8_lossy(&line[..line.len().saturating_sub(1)])
+            .trim_end_matches('\r')
+            .to_string();
+        if !text.is_empty() {
+            lines.push(text);
+        }
+    }
+    lines
+}
+
+fn write_line(stream: &Arc<Mutex<TcpStream>>, line: &str) -> bool {
+    let mut data = line.as_bytes().to_vec();
+    data.push(b'\n');
+    let Ok(mut guard) = stream.lock() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut offset = 0usize;
+    while offset < data.len() {
+        match guard.write(&data[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                drop(guard);
+                std::thread::sleep(Duration::from_millis(1));
+                guard = match stream.lock() {
+                    Ok(g) => g,
+                    Err(_) => return false,
+                };
+            }
+            Err(_) => return false,
+        }
+    }
+    let _ = guard.flush();
+    true
+}
+
+fn write_all_blocking(stream: &Arc<Mutex<TcpStream>>, data: &[u8]) -> Result<(), u64> {
+    let mut guard = stream.lock().map_err(|_| EIO)?;
+    guard.write_all(data).map_err(|_| EIO)?;
+    guard.flush().map_err(|_| EIO)
+}
+
+fn read_line_blocking(stream: &TcpStream, timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match (&mut &*stream).read(&mut byte) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    return Some(
+                        String::from_utf8_lossy(&out)
+                            .trim_end_matches('\r')
+                            .to_string(),
+                    );
+                }
+                out.push(byte[0]);
+                if out.len() > 4096 {
+                    return None;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary wire encoding for the launch descriptor
+// ---------------------------------------------------------------------------
+
+struct WireReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        if end > self.data.len() {
+            return None;
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        Some(self.u8()? != 0)
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        Some(i32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn i64(&mut self) -> Option<i64> {
+        Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        let bytes = self.take(len)?;
+        Some(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn opt_string(&mut self) -> Option<Option<String>> {
+        if self.bool()? {
+            Some(Some(self.string()?))
+        } else {
+            Some(None)
+        }
+    }
+
+    fn strings(&mut self) -> Option<Vec<String>> {
+        let count = self.u32()? as usize;
+        if count > 1_000_000 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.string()?);
+        }
+        Some(out)
+    }
+
+    fn opt_i32(&mut self) -> Option<Option<i32>> {
+        if self.bool()? {
+            Some(Some(self.i32()?))
+        } else {
+            Some(None)
+        }
+    }
+
+    fn opt_u64(&mut self) -> Option<Option<u64>> {
+        if self.bool()? {
+            Some(Some(self.u64()?))
+        } else {
+            Some(None)
+        }
+    }
+}
+
+fn put_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_string(out: &mut Vec<u8>, v: &str) {
+    put_u32(out, v.len() as u32);
+    out.extend_from_slice(v.as_bytes());
+}
+
+fn put_opt_string(out: &mut Vec<u8>, v: &Option<String>) {
+    match v {
+        Some(s) => {
+            put_u8(out, 1);
+            put_string(out, s);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn put_strings(out: &mut Vec<u8>, v: &[String]) {
+    put_u32(out, v.len() as u32);
+    for s in v {
+        put_string(out, s);
+    }
+}
+
+fn put_opt_i32(out: &mut Vec<u8>, v: Option<i32>) {
+    match v {
+        Some(x) => {
+            put_u8(out, 1);
+            put_i32(out, x);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        Some(x) => {
+            put_u8(out, 1);
+            put_u64(out, x);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn state_to_u8(state: ProcessState) -> u8 {
+    match state {
+        ProcessState::Runnable => 0,
+        ProcessState::Suspended => 1,
+        ProcessState::Stopped => 2,
+        ProcessState::Zombie => 3,
+    }
+}
+
+fn state_from_u8(v: u8) -> ProcessState {
+    match v {
+        1 => ProcessState::Suspended,
+        2 => ProcessState::Stopped,
+        3 => ProcessState::Zombie,
+        _ => ProcessState::Runnable,
+    }
+}
+
+fn encode_signals(out: &mut Vec<u8>, signals: &SignalState) {
+    for action in signals.actions.iter().take(NSIG) {
+        put_u64(out, action.handler);
+        put_u64(out, action.tramp);
+        put_u32(out, action.mask);
+        put_u32(out, action.flags);
+    }
+    put_u32(out, signals.mask);
+    put_u32(out, signals.process_mask);
+    put_u32(out, signals.pending);
+    put_u32(out, signals.process_pending);
+    put_u8(out, u8::from(signals.stopped));
+    put_opt_i32(out, signals.stop_signal.map(|v| v as i32));
+    put_u8(out, u8::from(signals.no_sigmask));
+}
+
+fn decode_signals(reader: &mut WireReader) -> Option<SignalState> {
+    let mut signals = SignalState::default();
+    for action in signals.actions.iter_mut().take(NSIG) {
+        action.handler = reader.u64()?;
+        action.tramp = reader.u64()?;
+        action.mask = reader.u32()?;
+        action.flags = reader.u32()?;
+    }
+    signals.mask = reader.u32()?;
+    signals.process_mask = reader.u32()?;
+    signals.pending = reader.u32()?;
+    signals.process_pending = reader.u32()?;
+    signals.stopped = reader.bool()?;
+    signals.stop_signal = reader.opt_i32()?.and_then(|v| u32::try_from(v).ok());
+    signals.no_sigmask = reader.bool()?;
+    Some(signals)
+}
+
+fn encode_record(out: &mut Vec<u8>, rec: &ProcessRecord) {
+    put_i32(out, rec.pid);
+    put_i32(out, rec.ppid);
+    put_i32(out, rec.pgid);
+    put_i32(out, rec.sid);
+    put_u32(out, rec.ruid);
+    put_u32(out, rec.euid);
+    put_u32(out, rec.suid);
+    put_u32(out, rec.rgid);
+    put_u32(out, rec.egid);
+    put_u32(out, rec.sgid);
+    put_u32(out, rec.groups.len() as u32);
+    for group in &rec.groups {
+        put_u32(out, *group);
+    }
+    put_u8(out, u8::from(rec.ugid_tainted));
+    for limit in &rec.limits {
+        put_u64(out, limit.cur);
+        put_u64(out, limit.max);
+    }
+    put_u32(out, rec.umask);
+    put_string(out, &rec.cwd);
+    put_string(out, &rec.root);
+    put_string(out, &rec.exec_path);
+    put_string(out, &rec.process_name);
+    put_strings(out, &rec.argv);
+    put_strings(out, &rec.env);
+    put_opt_string(out, &rec.controlling_tty);
+    put_u64(out, rec.start_time_ns);
+    put_opt_u64(out, rec.exec_time_ns);
+    put_u8(out, state_to_u8(rec.state));
+    put_i32(out, rec.nice);
+    put_i32(out, rec.priority);
+    put_u8(out, u8::from(rec.background));
+    put_u64(out, rec.qos_clamp);
+    put_i32(out, rec.darwin_role);
+    for pref in rec.binprefs {
+        put_i32(out, pref);
+    }
+    put_u16(out, rec.spawn_flags);
+    put_u8(out, u8::from(rec.is_init));
+    put_u32(out, rec.audit.auid);
+    put_u32(out, rec.audit.asid);
+    put_u32(out, rec.audit.pidversion);
+    put_u32(out, rec.persona_id);
+    put_u64(out, rec.coalition_id);
+    put_u32(out, rec.task_port);
+    encode_signals(out, &rec.signals);
+    let owner = match rec.fds.owner {
+        FdTableOwner::ConsoleOnly => 0u8,
+        FdTableOwner::KernelVfs => 1,
+        FdTableOwner::SupervisorWorker => 2,
+    };
+    put_u8(out, owner);
+    put_u8(out, u8::from(rec.fds.vfs_attached));
+    put_string(out, &rec.fds.cwd);
+    put_string(out, &rec.fds.root);
+    put_u8(out, u8::from(rec.fds.cloexec_default));
+    put_u8(out, u8::from(rec.fds.clofork_default));
+}
+
+fn decode_record(reader: &mut WireReader) -> Option<ProcessRecord> {
+    let pid = reader.i32()?;
+    let ppid = reader.i32()?;
+    let pgid = reader.i32()?;
+    let sid = reader.i32()?;
+    let ruid = reader.u32()?;
+    let euid = reader.u32()?;
+    let suid = reader.u32()?;
+    let rgid = reader.u32()?;
+    let egid = reader.u32()?;
+    let sgid = reader.u32()?;
+    let group_count = reader.u32()? as usize;
+    if group_count > 1_000_000 {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        groups.push(reader.u32()?);
+    }
+    let ugid_tainted = reader.bool()?;
+    let mut limits = [Rlimit::new(0, 0); macsandbox_kernel::limits::RLIMIT_NLIMITS];
+    for limit in &mut limits {
+        limit.cur = reader.u64()?;
+        limit.max = reader.u64()?;
+    }
+    let umask = reader.u32()?;
+    let cwd = reader.string()?;
+    let root = reader.string()?;
+    let exec_path = reader.string()?;
+    let process_name = reader.string()?;
+    let argv = reader.strings()?;
+    let env = reader.strings()?;
+    let controlling_tty = reader.opt_string()?;
+    let start_time_ns = reader.u64()?;
+    let exec_time_ns = reader.opt_u64()?;
+    let state = state_from_u8(reader.u8()?);
+    let nice = reader.i32()?;
+    let priority = reader.i32()?;
+    let background = reader.bool()?;
+    let qos_clamp = reader.u64()?;
+    let darwin_role = reader.i32()?;
+    let mut binprefs = [0i32; 4];
+    for pref in &mut binprefs {
+        *pref = reader.i32()?;
+    }
+    let spawn_flags = reader.u16()?;
+    let is_init = reader.bool()?;
+    let audit = AuditRef {
+        auid: reader.u32()?,
+        asid: reader.u32()?,
+        pidversion: reader.u32()?,
+    };
+    let persona_id = reader.u32()?;
+    let coalition_id = reader.u64()?;
+    let task_port = reader.u32()?;
+    let signals = decode_signals(reader)?;
+    let owner = match reader.u8()? {
+        0 => FdTableOwner::ConsoleOnly,
+        1 => FdTableOwner::KernelVfs,
+        _ => FdTableOwner::SupervisorWorker,
+    };
+    let vfs_attached = reader.bool()?;
+    let fds_cwd = reader.string()?;
+    let fds_root = reader.string()?;
+    let cloexec_default = reader.bool()?;
+    let clofork_default = reader.bool()?;
+
+    let mut rec = ProcessRecord::new(pid, ppid, exec_path.clone());
+    rec.pgid = pgid;
+    rec.sid = sid;
+    rec.ruid = ruid;
+    rec.euid = euid;
+    rec.suid = suid;
+    rec.rgid = rgid;
+    rec.egid = egid;
+    rec.sgid = sgid;
+    rec.groups = groups;
+    rec.ugid_tainted = ugid_tainted;
+    rec.limits = limits;
+    rec.umask = umask;
+    rec.cwd = cwd;
+    rec.root = root;
+    rec.exec_path = exec_path;
+    rec.process_name = process_name;
+    rec.argv = argv;
+    rec.env = env;
+    rec.controlling_tty = controlling_tty;
+    rec.start_time_ns = start_time_ns;
+    rec.exec_time_ns = exec_time_ns;
+    rec.state = state;
+    rec.nice = nice;
+    rec.priority = priority;
+    rec.background = background;
+    rec.qos_clamp = qos_clamp;
+    rec.darwin_role = darwin_role;
+    rec.binprefs = binprefs;
+    rec.spawn_flags = spawn_flags;
+    rec.is_init = is_init;
+    rec.audit = audit;
+    rec.persona_id = persona_id;
+    rec.coalition_id = coalition_id;
+    rec.task_port = task_port;
+    rec.signals = signals;
+    rec.fds = FdOwnership {
+        owner,
+        vfs_attached,
+        cwd: fds_cwd,
+        root: fds_root,
+        cloexec_default,
+        clofork_default,
+    };
+    Some(rec)
+}
+
+fn encode_file_action(out: &mut Vec<u8>, action: &SpawnFileAction) {
+    match action {
+        SpawnFileAction::Open {
+            fd,
+            oflag,
+            mode,
+            path,
+        } => {
+            put_u8(out, 0);
+            put_i32(out, *fd);
+            put_i32(out, *oflag);
+            put_u16(out, *mode);
+            put_string(out, path);
+        }
+        SpawnFileAction::Close { fd } => {
+            put_u8(out, 1);
+            put_i32(out, *fd);
+        }
+        SpawnFileAction::Dup2 { fd, new_fd } => {
+            put_u8(out, 2);
+            put_i32(out, *fd);
+            put_i32(out, *new_fd);
+        }
+        SpawnFileAction::Inherit { fd } => {
+            put_u8(out, 3);
+            put_i32(out, *fd);
+        }
+        SpawnFileAction::FileportDup2 { port, new_fd } => {
+            put_u8(out, 4);
+            put_u32(out, *port);
+            put_i32(out, *new_fd);
+        }
+        SpawnFileAction::Chdir { path } => {
+            put_u8(out, 5);
+            put_string(out, path);
+        }
+        SpawnFileAction::Fchdir { fd } => {
+            put_u8(out, 6);
+            put_i32(out, *fd);
+        }
+    }
+}
+
+fn decode_file_action(reader: &mut WireReader) -> Option<SpawnFileAction> {
+    match reader.u8()? {
+        0 => Some(SpawnFileAction::Open {
+            fd: reader.i32()?,
+            oflag: reader.i32()?,
+            mode: reader.u16()?,
+            path: reader.string()?,
+        }),
+        1 => Some(SpawnFileAction::Close { fd: reader.i32()? }),
+        2 => Some(SpawnFileAction::Dup2 {
+            fd: reader.i32()?,
+            new_fd: reader.i32()?,
+        }),
+        3 => Some(SpawnFileAction::Inherit { fd: reader.i32()? }),
+        4 => Some(SpawnFileAction::FileportDup2 {
+            port: reader.u32()?,
+            new_fd: reader.i32()?,
+        }),
+        5 => Some(SpawnFileAction::Chdir {
+            path: reader.string()?,
+        }),
+        6 => Some(SpawnFileAction::Fchdir { fd: reader.i32()? }),
+        _ => None,
+    }
+}
+
+/// Encodes a launch descriptor for the worker handshake frame.
+pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_u32(&mut out, 1); // protocol version
+    encode_record(&mut out, &launch.child);
+    put_u32(&mut out, launch.file_actions.len() as u32);
+    for action in &launch.file_actions {
+        encode_file_action(&mut out, action);
+    }
+    put_u32(&mut out, launch.fds.len() as u32);
+    for fd in &launch.fds {
+        put_i32(&mut out, fd.fd);
+        put_u32(&mut out, fd.fd_flags);
+        put_i32(&mut out, fd.flags);
+        put_i64(&mut out, fd.offset);
+        put_string(&mut out, &fd.guest_path);
+        put_u8(&mut out, u8::from(fd.writable));
+    }
+    for slot in launch.stdio_redirects {
+        put_opt_i32(&mut out, slot);
+    }
+    put_opt_string(&mut out, &launch.data_root);
+    put_u8(&mut out, u8::from(launch.suspended));
+    out
+}
+
+/// Decodes a worker launch descriptor (returns `None` on malformed input).
+pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
+    let mut reader = WireReader::new(data);
+    let version = reader.u32()?;
+    if version != 1 {
+        return None;
+    }
+    let child = decode_record(&mut reader)?;
+    let action_count = reader.u32()? as usize;
+    if action_count > 100_000 {
+        return None;
+    }
+    let mut file_actions = Vec::with_capacity(action_count);
+    for _ in 0..action_count {
+        file_actions.push(decode_file_action(&mut reader)?);
+    }
+    let fd_count = reader.u32()? as usize;
+    if fd_count > 100_000 {
+        return None;
+    }
+    let mut fds = Vec::with_capacity(fd_count);
+    for _ in 0..fd_count {
+        fds.push(FdSnapshot {
+            fd: reader.i32()?,
+            fd_flags: reader.u32()?,
+            flags: reader.i32()?,
+            offset: reader.i64()?,
+            guest_path: reader.string()?,
+            writable: reader.bool()?,
+        });
+    }
+    let mut stdio_redirects = [None; 3];
+    for slot in &mut stdio_redirects {
+        *slot = reader.opt_i32()?;
+    }
+    let data_root = reader.opt_string()?;
+    let suspended = reader.bool()?;
+    Some(WorkerLaunchWire {
+        child,
+        file_actions,
+        fds,
+        stdio_redirects,
+        data_root,
+        suspended,
+    })
+}

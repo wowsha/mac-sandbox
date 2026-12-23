@@ -8,6 +8,7 @@ license.workspace = true
 macsandbox-arch = { workspace = true }
 macsandbox-kernel = { workspace = true }
 macsandbox-loader = { workspace = true }
+macsandbox-vfs = { workspace = true }
 
 [dev-dependencies]
 macsandbox-fixture = { workspace = true }
