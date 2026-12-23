@@ -2099,24 +2099,12 @@ fn serve_connection(mut stream: TcpStream, expected_token: String, state: Arc<Mu
         st.create_session()
     };
     let _ = stream.set_read_timeout(None);
-    loop {
-        let req = match read_frame(&mut stream) {
-            Ok(f) => f,
-            Err(e) => {
-                if std::env::var_os("MACSANDBOX_BROKER_DEBUG").is_some() {
-                    eprintln!("[broker-server] read error {e}");
-                }
-                break;
-            }
-        };
+    while let Ok(req) = read_frame(&mut stream) {
         let resp = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             handle_request(&mut st, session, &req)
         };
-        if let Err(e) = write_frame(&mut stream, &resp) {
-            if std::env::var_os("MACSANDBOX_BROKER_DEBUG").is_some() {
-                eprintln!("[broker-server] write error {e}");
-            }
+        if write_frame(&mut stream, &resp).is_err() {
             break;
         }
     }
@@ -2153,32 +2141,8 @@ impl BrokerClient {
 
     fn call(&self, payload: &[u8]) -> Result<Vec<u8>, VfsError> {
         let mut guard = self.stream.lock().map_err(|_| err(EIO))?;
-        let dbg = std::env::var_os("MACSANDBOX_BROKER_DEBUG").is_some();
-        if dbg {
-            eprintln!("[broker-client] send op={:?} len={}", payload.get(..4), payload.len());
-        }
-        if let Err(e) = write_frame(&mut guard, payload) {
-            if dbg {
-                eprintln!("[broker-client] write error {e}");
-            }
-            return Err(err(EIO));
-        }
-        let resp = match read_frame(&mut guard) {
-            Ok(r) => r,
-            Err(e) => {
-                if dbg {
-                    eprintln!("[broker-client] read error {e}");
-                }
-                return Err(err(EIO));
-            }
-        };
-        if std::env::var_os("MACSANDBOX_BROKER_DEBUG").is_some() {
-            eprintln!(
-                "[broker-client] resp len={} bytes={:?}",
-                resp.len(),
-                &resp[..resp.len().min(16)]
-            );
-        }
+        write_frame(&mut guard, payload).map_err(|_| err(EIO))?;
+        let resp = read_frame(&mut guard).map_err(|_| err(EIO))?;
         if resp.len() < 4 {
             return Err(err(EIO));
         }

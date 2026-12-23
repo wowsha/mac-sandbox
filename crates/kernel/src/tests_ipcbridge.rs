@@ -44,7 +44,7 @@ fn fork_captures_child_cpu_state_with_zero_return_and_parent_pid() {
     }));
     let mut state = GuestState {
         pc: 0x1_0000_1234,
-        sp: 0x1_6fd_ff000,
+        sp: 0x0001_6fdf_f000,
         ..Default::default()
     };
     state.x[0] = 0xdead_beef;
@@ -65,7 +65,7 @@ fn fork_captures_child_cpu_state_with_zero_return_and_parent_pid() {
     assert_eq!(child.x[1], 0);
     assert!(!child.carry());
     assert_eq!(child.pc, 0x1_0000_1234, "child resumes after the svc");
-    assert_eq!(child.sp, 0x1_6fd_ff000);
+    assert_eq!(child.sp, 0x0001_6fdf_f000);
     assert_eq!(child.x[29], 0x1111);
     assert_eq!(child.x[30], 0x2222);
 }
@@ -91,6 +91,33 @@ fn fork_memory_snapshot_round_trips_mappings_and_bytes() {
     assert!(child.check_write(base, 8));
     assert!(!child.check_write(base + 0x4000, 8));
     assert!(child.check_read(base + 0x4000, 8));
+}
+
+#[test]
+fn registered_port_stash_gids_round_trip_to_child_kernel() {
+    let mut parent = Kernel::new();
+    parent.ports.set_node_id(5);
+    parent.mach_node_id = 5;
+    let port = parent.ports.allocate();
+    parent.registered_ports = [port, 0, 0];
+    let gids = parent.registered_port_gids();
+    assert_ne!(gids[0], 0);
+    assert_eq!(gids[0] >> 32, 5);
+    assert_eq!(gids[1], 0);
+    assert_eq!(gids[2], 0);
+
+    let mut child = Kernel::new();
+    child.ports.set_node_id(6);
+    child.mach_node_id = 6;
+    child.inherit_registered_port_gids(gids);
+    assert_ne!(child.registered_ports[0], 0);
+    assert_eq!(child.registered_ports[1], 0);
+    assert_eq!(child.registered_ports[2], 0);
+    assert_eq!(
+        child.ports.object_gid(child.registered_ports[0]),
+        Some(gids[0]),
+        "child local stash name names the parent-side global port object"
+    );
 }
 
 #[test]

@@ -483,58 +483,44 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         return ExitCode::FAILURE;
     }
 
-    // Start the supervisor Mach broker only after all fixed guest mappings
-    // are in place, so its host threads cannot collide with them.
-    let _keep_broker = match MachBroker::start() {
-        Ok(broker) => {
-            let broker = Arc::new(broker);
-            let node_id = sandbox.kernel.pid.max(1) as u32;
-            if let Ok(client) =
-                MachBridgeClient::connect(&broker.endpoint(), node_id, sandbox.kernel.pid)
-            {
-                sandbox.kernel.set_mach_bridge(Box::new(client));
-            } else {
-                eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
-            }
-            if let Ok(worker_exe) = std::env::current_exe() {
-                let host_config = ProcessHostConfig {
-                    worker_exe,
-                    worker_args: std::env::args_os().skip(1).collect(),
-                    trace: options.trace,
-                };
-                let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone())
-                    .with_mach_broker(broker.endpoint())
-                    .with_local_broker(Arc::clone(&broker));
-                if let Some(client) = host.broker_client()
-                    && let Some(vfs) = sandbox.kernel.vfs.as_mut()
-                {
-                    vfs.attach_broker(client);
-                }
-                sandbox.kernel.set_process_host(Box::new(host));
-            }
-            Some(broker)
+    // Start (or join) the supervisor Mach broker only after all fixed guest
+    // mappings are in place, so its host threads cannot collide with them.
+    // Top-level invocations sharing a Data root (launchd + separate launchctl)
+    // join the same broker through a discovery file.
+    let (keep_mach_broker, mach_endpoint, mach_endpoint_guard) =
+        start_or_join_mach_broker(data_dir.as_deref());
+    let _keep_mach_broker = keep_mach_broker;
+    let _keep_mach_endpoint_guard = mach_endpoint_guard;
+    if let Some(endpoint) = &mach_endpoint {
+        let node_id = sandbox.kernel.pid.max(1) as u32;
+        if let Ok(client) = MachBridgeClient::connect(endpoint, node_id, sandbox.kernel.pid) {
+            sandbox.kernel.set_mach_bridge(Box::new(client));
+        } else {
+            eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
         }
-        Err(_) => {
-            eprintln!(
-                "macsandbox-run: warning: could not start Mach broker; continuing local-only"
-            );
-            if let Ok(worker_exe) = std::env::current_exe() {
-                let host_config = ProcessHostConfig {
-                    worker_exe,
-                    worker_args: std::env::args_os().skip(1).collect(),
-                    trace: options.trace,
-                };
-                let host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
-                if let Some(client) = host.broker_client()
-                    && let Some(vfs) = sandbox.kernel.vfs.as_mut()
-                {
-                    vfs.attach_broker(client);
-                }
-                sandbox.kernel.set_process_host(Box::new(host));
+    } else {
+        eprintln!("macsandbox-run: warning: could not start Mach broker; continuing local-only");
+    }
+    if let Ok(worker_exe) = std::env::current_exe() {
+        let host_config = ProcessHostConfig {
+            worker_exe,
+            worker_args: std::env::args_os().skip(1).collect(),
+            trace: options.trace,
+        };
+        let mut host = RuntimeProcessHost::new_shared(host_config, data_dir.clone());
+        if let Some(endpoint) = &mach_endpoint {
+            host = host.with_mach_broker(endpoint.clone());
+            if let Some(local) = &_keep_mach_broker {
+                host = host.with_local_broker(Arc::clone(local));
             }
-            None
         }
-    };
+        if let Some(client) = host.broker_client()
+            && let Some(vfs) = sandbox.kernel.vfs.as_mut()
+        {
+            vfs.attach_broker(client);
+        }
+        sandbox.kernel.set_process_host(Box::new(host));
+    }
 
     let mut argv = vec![guest_path.clone()];
     argv.extend(options.positional.iter().skip(1).cloned());
@@ -861,6 +847,9 @@ fn run_worker(
                         .kernel
                         .inherit_task_bootstrap_gid(launch.bootstrap_gid);
                 }
+                sandbox
+                    .kernel
+                    .inherit_registered_port_gids(launch.registered_port_gids);
             }
             Err(_) => {
                 eprintln!("[worker {pid}] warning: Mach broker connect failed");
@@ -975,6 +964,64 @@ fn run_worker(
         }
     };
     ExitCode::from((worker_code & 0xFF) as u8)
+}
+
+struct BrokerEndpointFileGuard(PathBuf);
+
+impl Drop for BrokerEndpointFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn read_mach_endpoint(path: &Path) -> Option<MachBrokerEndpoint> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let addr = lines.next()?.trim().to_string();
+    let token = lines.next()?.trim().to_string();
+    if addr.is_empty() || token.is_empty() {
+        return None;
+    }
+    Some(MachBrokerEndpoint { addr, token })
+}
+
+/// Starts a loopback Mach broker or joins the live broker recorded under the
+/// shared Data root (so a separate `launchctl` process reaches launchd's
+/// bootstrap services and port gids).
+fn start_or_join_mach_broker(
+    data_root: Option<&Path>,
+) -> (
+    Option<Arc<MachBroker>>,
+    Option<MachBrokerEndpoint>,
+    Option<BrokerEndpointFileGuard>,
+) {
+    let file = data_root.map(|root| {
+        let _ = std::fs::create_dir_all(root);
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        root.join(".macsandbox-mach-broker")
+    });
+    if let Some(path) = &file
+        && let Some(endpoint) = read_mach_endpoint(path)
+        && std::net::TcpStream::connect(&endpoint.addr).is_ok()
+    {
+        return (None, Some(endpoint), None);
+    }
+    match MachBroker::start() {
+        Ok(broker) => {
+            let endpoint = broker.endpoint();
+            let guard = file.and_then(|path| {
+                let _ = std::fs::remove_file(&path);
+                let text = format!("{}\n{}\n", endpoint.addr, endpoint.token);
+                if std::fs::write(&path, text).is_ok() {
+                    Some(BrokerEndpointFileGuard(path))
+                } else {
+                    None
+                }
+            });
+            (Some(Arc::new(broker)), Some(endpoint), guard)
+        }
+        Err(_) => (None, None, None),
+    }
 }
 
 fn main() -> ExitCode {

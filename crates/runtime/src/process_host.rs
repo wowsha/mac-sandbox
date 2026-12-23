@@ -117,6 +117,8 @@ pub struct WorkerLaunchWire {
     pub suspended: bool,
     /// Inherited `TASK_BOOTSTRAP_PORT` global id (0 when no bridge).
     pub bootstrap_gid: u64,
+    /// Inherited `mach_ports_register` stash entries as global port gids.
+    pub registered_port_gids: [u64; 3],
 }
 
 /// Worker-side control session returned by [`worker_connect`].
@@ -364,10 +366,15 @@ impl RuntimeProcessHost {
         self.broker.as_ref()
     }
 
-    /// Connects a broker client session for the root supervisor's own VFS.
+    /// Connects a broker client session for the root supervisor's own VFS
+    /// (works both when this host owns the broker and when it joined one
+    /// through the shared Data-root discovery file).
     pub fn broker_client(&self) -> Option<BrokerClient> {
-        let server = self.broker_server.as_ref()?;
-        server.client().ok()
+        if let Some(server) = &self.broker_server {
+            return server.client().ok();
+        }
+        let endpoint = self.broker.as_ref()?;
+        BrokerClient::connect(endpoint).ok()
     }
 
     /// Propagates the shared broker endpoint to a worker host so its own
@@ -723,6 +730,7 @@ impl ProcessHost for RuntimeProcessHost {
         } else {
             0
         };
+        let registered_port_gids = kernel.registered_port_gids();
         let launch = WorkerLaunchWire {
             child: request.child.clone(),
             file_actions: request.file_actions.clone(),
@@ -734,6 +742,7 @@ impl ProcessHost for RuntimeProcessHost {
             data_root,
             suspended,
             bootstrap_gid,
+            registered_port_gids,
         };
         let payload = encode_launch(&launch);
         let (child, stream) = self.spawn_worker_process(request.child_pid, &payload)?;
@@ -1622,8 +1631,11 @@ pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
     }
     // Additive trailing extension: older readers stop before this block.
     put_u32(&mut out, 0x4d41_4348); // "MACH"
-    put_u32(&mut out, 1);
+    put_u32(&mut out, 2);
     put_u64(&mut out, launch.bootstrap_gid);
+    for gid in launch.registered_port_gids {
+        put_u64(&mut out, gid);
+    }
     out
 }
 
@@ -1698,11 +1710,17 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
         });
     }
     let mut bootstrap_gid = 0u64;
+    let mut registered_port_gids = [0u64; 3];
     if reader.remaining() >= 16 {
         let magic = reader.u32()?;
         let version = reader.u32()?;
-        if magic == 0x4d41_4348 && version == 1 {
+        if magic == 0x4d41_4348 && version >= 1 {
             bootstrap_gid = reader.u64()?;
+            if version >= 2 && reader.remaining() >= 24 {
+                for gid in &mut registered_port_gids {
+                    *gid = reader.u64()?;
+                }
+            }
         }
     }
     Some(WorkerLaunchWire {
@@ -1716,5 +1734,6 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
         data_root,
         suspended,
         bootstrap_gid,
+        registered_port_gids,
     })
 }
