@@ -249,6 +249,7 @@ pub struct Workloop {
 pub struct Kqueue {
     pub knotes: Vec<Knote>,
     pub workloop: Option<Workloop>,
+    #[allow(dead_code)]
     pub guard: Option<u64>,
     #[allow(dead_code)]
     pub guard_flags: u32,
@@ -300,10 +301,12 @@ impl KqueueTable {
         self.fds.contains_key(&fd)
     }
 
+    #[allow(dead_code)]
     pub fn kqueue_fd_count(&self) -> usize {
         self.fds.len()
     }
 
+    #[allow(dead_code)]
     pub fn workloop_count(&self) -> usize {
         self.workloops.len()
     }

@@ -1170,11 +1170,11 @@ fn delivery_saves_and_restores_neon_state() {
         panic!("expected handler");
     };
     let f = info.frame_sp; // frame bytes: q0 at +448, fpsr +960, fpcr +964
-    for i in 0..4usize {
+    for (i, expected) in neon.q.iter().enumerate().take(4) {
         let addr = f + 448 + i as u64 * 16;
         let bytes = read_bytes_guest(&kernel, addr, 16);
         let got = u128::from_le_bytes(bytes[..].try_into().unwrap());
-        assert_eq!(got, neon.q[i]);
+        assert_eq!(got, *expected);
     }
     assert_eq!(read_u32_guest(&kernel, f + 960), neon.fpsr);
     assert_eq!(read_u32_guest(&kernel, f + 964), neon.fpcr);

@@ -29,9 +29,6 @@ macsandbox-iokit = { path = "crates/iokit" }
 macsandbox-runtime = { path = "crates/runtime" }
 macsandbox-vfs = { path = "crates/vfs" }
 macsandbox-fixture = { path = "crates/fixture" }
-macsandbox-launcher = { path = "crates/launcher" }
-macsandbox-acquisition = { path = "crates/acquisition" }
-macsandbox-unpack = { path = "crates/unpack" }
 macsandbox-policy = { path = "crates/policy" }
 
 [profile.dev]

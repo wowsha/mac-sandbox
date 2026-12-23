@@ -1011,12 +1011,12 @@ impl SignalState {
     /// `SIG_DFL`, `SIG_IGN` dispositions and the signal mask survive, pending
     /// signals and the alternate stack are cleared.
     pub fn on_exec(&mut self) {
-        for sig in 1..NSIG {
-            if self.actions[sig].is_caught() {
-                self.actions[sig] = SigAction::default();
-            } else if self.actions[sig].is_ignore() {
+        for action in self.actions.iter_mut().skip(1) {
+            if action.is_caught() {
+                *action = SigAction::default();
+            } else if action.is_ignore() {
                 // Keep SIG_IGN, drop any flags (mirrors XNU keeping p_sigignore).
-                self.actions[sig] = SigAction {
+                *action = SigAction {
                     handler: SIG_IGN,
                     ..SigAction::default()
                 };

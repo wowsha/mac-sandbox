@@ -884,13 +884,13 @@ mod tests {
                     assert_eq!(read_c_string(&memory, first), "executable_path=/bin/ls");
                     assert!((apple_null + 8..=apple_null + 8 + 15).contains(&first));
                     // All strings remain readable.
-                    for i in 0..argc {
+                    for (i, arg) in spec.argv.iter().enumerate() {
                         let ptr = memory.read_u64(info.argv_ptr + i as u64 * 8).unwrap();
-                        assert_eq!(read_c_string(&memory, ptr), spec.argv[i]);
+                        assert_eq!(read_c_string(&memory, ptr), *arg);
                     }
-                    for i in 0..envc {
+                    for (i, env) in spec.envp.iter().enumerate() {
                         let ptr = memory.read_u64(info.envp_ptr + i as u64 * 8).unwrap();
-                        assert_eq!(read_c_string(&memory, ptr), spec.envp[i]);
+                        assert_eq!(read_c_string(&memory, ptr), *env);
                     }
                 }
             }

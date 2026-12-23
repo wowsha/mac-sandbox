@@ -126,20 +126,20 @@ impl ExceptionPorts {
         if port != EXCEPTION_PORT_NONE && !valid_exception_behavior(behavior) {
             return Err(KERN_INVALID_ARGUMENT);
         }
-        for exc_type in 1..EXC_TYPES_COUNT {
+        for (exc_type, slot) in self.slots.iter_mut().enumerate().skip(1) {
             let bit = 1u32 << exc_type;
             if mask & bit == 0 {
                 continue;
             }
-            if port == EXCEPTION_PORT_NONE {
-                self.slots[exc_type] = None;
+            *slot = if port == EXCEPTION_PORT_NONE {
+                None
             } else {
-                self.slots[exc_type] = Some(ExceptionPort {
+                Some(ExceptionPort {
                     port,
                     behavior,
                     flavor,
-                });
-            }
+                })
+            };
         }
         Ok(())
     }
@@ -148,13 +148,13 @@ impl ExceptionPorts {
     /// ascending exception-type order. Types without a port are omitted.
     pub fn get(&self, mask: u32) -> Vec<(u32, ExceptionPort)> {
         let mut out = Vec::new();
-        for exc_type in 1..EXC_TYPES_COUNT {
+        for (exc_type, entry) in self.slots.iter().enumerate().skip(1) {
             let bit = 1u32 << exc_type;
             if mask & bit == 0 {
                 continue;
             }
-            if let Some(entry) = self.slots[exc_type] {
-                out.push((bit, entry));
+            if let Some(entry) = entry {
+                out.push((bit, *entry));
             }
         }
         out
@@ -168,8 +168,8 @@ impl ExceptionPorts {
     /// Bitmask of exception types with a registered port.
     pub fn active_mask(&self) -> u32 {
         let mut mask = 0;
-        for exc_type in 1..EXC_TYPES_COUNT {
-            if self.slots[exc_type].is_some() {
+        for (exc_type, slot) in self.slots.iter().enumerate().skip(1) {
+            if slot.is_some() {
                 mask |= 1u32 << exc_type;
             }
         }

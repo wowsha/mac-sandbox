@@ -915,7 +915,7 @@ fn flock_and_lock_lifetime_semantics() {
     let st = call_bsd(&mut kernel, SYS_PIPE, &[]).1;
     assert!(!st.carry());
     let pfd = st.x[0];
-    let st = call_bsd(&mut kernel, SYS_FLOCK, &[pfd as u64, vabi::LOCK_EX as u64]).1;
+    let st = call_bsd(&mut kernel, SYS_FLOCK, &[pfd, vabi::LOCK_EX as u64]).1;
     assert_err(&st, ENOTSUP);
 }
 
@@ -1005,7 +1005,7 @@ fn statfs_family_kernel() {
     let st = call_bsd(&mut kernel, SYS_PIPE, &[]).1;
     assert!(!st.carry());
     let pfd = st.x[0];
-    let st = call_bsd(&mut kernel, SYS_FSTATFS64, &[pfd as u64, buf]).1;
+    let st = call_bsd(&mut kernel, SYS_FSTATFS64, &[pfd, buf]).1;
     assert_err(&st, EINVAL);
 
     // getfsstat(64): count semantics and buffer truncation.
@@ -1212,12 +1212,12 @@ fn xattr_syscall_semantics() {
     let st = call_bsd(&mut kernel, SYS_PIPE, &[]).1;
     assert!(!st.carry());
     let pfd = st.x[0];
-    let st = call_bsd(&mut kernel, SYS_FLISTXATTR, &[pfd as u64, 0, 0, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FLISTXATTR, &[pfd, 0, 0, 0]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(
         &mut kernel,
         SYS_FGETXATTR,
-        &[pfd as u64, name, buf, 16, 0, 0],
+        &[pfd, name, buf, 16, 0, 0],
     )
     .1;
     assert_err(&st, EINVAL);
@@ -1337,7 +1337,7 @@ fn xattr_syscall_semantics() {
     let st = call_bsd(
         &mut kernel,
         SYS_FSETXATTR,
-        &[pfd as u64, name, value, 5, 0, 0],
+        &[pfd, name, value, 5, 0, 0],
     )
     .1;
     assert_err(&st, EINVAL);
@@ -1373,7 +1373,7 @@ fn xattr_syscall_semantics() {
     assert_err(&st, EBADF);
     let st = call_bsd(&mut kernel, SYS_FREMOVEXATTR, &[4, name, 0]).1;
     assert_err(&st, EPERM);
-    let st = call_bsd(&mut kernel, SYS_FREMOVEXATTR, &[pfd as u64, name, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FREMOVEXATTR, &[pfd, name, 0]).1;
     assert_err(&st, EINVAL);
     let _ = (invalid_utf8, resfork);
 }
@@ -1809,7 +1809,7 @@ fn metadata_mutation_syscalls() {
     assert_err(&st, EROFS);
     let st = call_bsd(&mut kernel, SYS_FCHMOD, &[0, 0o644]).1;
     assert_err(&st, EROFS);
-    let st = call_bsd(&mut kernel, SYS_FCHMOD, &[pfd as u64, 0o644]).1;
+    let st = call_bsd(&mut kernel, SYS_FCHMOD, &[pfd, 0o644]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FCHMOD, &[99, 0o644]).1;
     assert_err(&st, EBADF);
@@ -1865,7 +1865,7 @@ fn metadata_mutation_syscalls() {
     assert_err(&st, EROFS);
     let st = call_bsd(&mut kernel, SYS_FCHOWN, &[3, 0, 0]).1;
     assert_err(&st, EPERM);
-    let st = call_bsd(&mut kernel, SYS_FCHOWN, &[pfd as u64, 501, 20]).1;
+    let st = call_bsd(&mut kernel, SYS_FCHOWN, &[pfd, 501, 20]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FCHOWN, &[99, 0, 0]).1;
     assert_err(&st, EBADF);
@@ -1901,7 +1901,7 @@ fn metadata_mutation_syscalls() {
     assert_err(&st, EROFS);
     let st = call_bsd(&mut kernel, SYS_FCHFLAGS, &[3, 0x8000_0000]).1;
     assert_err(&st, EINVAL);
-    let st = call_bsd(&mut kernel, SYS_FCHFLAGS, &[pfd as u64, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FCHFLAGS, &[pfd, 0]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FCHFLAGS, &[99, 0]).1;
     assert_err(&st, EBADF);
@@ -1926,7 +1926,7 @@ fn metadata_mutation_syscalls() {
     assert_err(&st, EROFS);
     let st = call_bsd(&mut kernel, SYS_FUTIMES, &[99, 0]).1;
     assert_err(&st, EBADF);
-    let st = call_bsd(&mut kernel, SYS_FUTIMES, &[pfd as u64, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FUTIMES, &[pfd, 0]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FUTIMES, &[0, 0]).1;
     assert_err(&st, EROFS);
@@ -1946,7 +1946,7 @@ fn metadata_mutation_syscalls() {
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FTRUNCATE, &[3, 0]).1;
     assert_err(&st, EINVAL); // O_RDONLY descriptor
-    let st = call_bsd(&mut kernel, SYS_FTRUNCATE, &[pfd as u64, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FTRUNCATE, &[pfd, 0]).1;
     assert_err(&st, EINVAL);
     let st = call_bsd(&mut kernel, SYS_FTRUNCATE, &[99, 0]).1;
     assert_err(&st, EBADF);
@@ -2123,9 +2123,9 @@ fn access_pathconf_fdatasync_and_setattrlist() {
     assert_ok(&st, 255);
     let st = pc(&mut kernel, SYS_FPATHCONF, 4, vabi::PC_PATH_MAX);
     assert_ok(&st, 1024);
-    let st = pc(&mut kernel, SYS_FPATHCONF, pfd as u64, vabi::PC_PIPE_BUF);
+    let st = pc(&mut kernel, SYS_FPATHCONF, pfd, vabi::PC_PIPE_BUF);
     assert_ok(&st, 512);
-    let st = pc(&mut kernel, SYS_FPATHCONF, pfd as u64, vabi::PC_NAME_MAX);
+    let st = pc(&mut kernel, SYS_FPATHCONF, pfd, vabi::PC_NAME_MAX);
     assert_err(&st, EINVAL);
     let st = pc(&mut kernel, SYS_FPATHCONF, 99, vabi::PC_NAME_MAX);
     assert_err(&st, EBADF);
@@ -2220,7 +2220,7 @@ fn access_pathconf_fdatasync_and_setattrlist() {
     assert_ok(&st, 0);
     let st = call_bsd(&mut kernel, SYS_FSETATTRLIST, &[99, alist, 0, 0, 0]).1;
     assert_err(&st, EBADF);
-    let st = call_bsd(&mut kernel, SYS_FSETATTRLIST, &[pfd as u64, alist, 0, 0, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_FSETATTRLIST, &[pfd, alist, 0, 0, 0]).1;
     assert_err(&st, EINVAL);
     write_attrlist(&mut kernel, alist, 0x0000_8000, 0, 0, 0, 0);
     let st = call_bsd(&mut kernel, SYS_FSETATTRLIST, &[3, alist, abuf, 4, 0]).1;
@@ -2382,7 +2382,7 @@ fn copyfile_clonefile_sendfile_openbyid_and_legacy() {
     let st = call_bsd(
         &mut kernel,
         SYS_FCLONEFILEAT,
-        &[pfd as u64, (-2i64) as u64, newp, 0],
+        &[pfd, (-2i64) as u64, newp, 0],
     )
     .1;
     assert_err(&st, ENOTSUP);
@@ -2391,15 +2391,15 @@ fn copyfile_clonefile_sendfile_openbyid_and_legacy() {
     let nbytes = map_scratch(&mut kernel, 0x4000);
     let st = call_bsd(&mut kernel, SYS_SENDFILE, &[99, 0, 0, nbytes, 0, 0]).1;
     assert_err(&st, EBADF);
-    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[pfd as u64, 0, 0, nbytes, 0, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[pfd, 0, 0, nbytes, 0, 0]).1;
     assert_err(&st, ENOTSUP);
     let st = call_bsd(&mut kernel, SYS_SENDFILE, &[3, 99, 0, nbytes, 0, 0]).1;
     assert_err(&st, EBADF);
-    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[3, pfd as u64, 0, nbytes, 0, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[3, pfd, 0, nbytes, 0, 0]).1;
     assert_err(&st, ENOTSOCK);
     let st = call_bsd(&mut kernel, SYS_SENDFILE, &[3, 1, 0, nbytes, 0, 0]).1;
     assert_err(&st, ENOTSOCK);
-    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[4, pfd as u64, 0, nbytes, 0, 0]).1;
+    let st = call_bsd(&mut kernel, SYS_SENDFILE, &[4, pfd, 0, nbytes, 0, 0]).1;
     assert_err(&st, ENOTSUP); // directory source
 
     // openbyid_np(479).
