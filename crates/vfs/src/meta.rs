@@ -66,6 +66,7 @@ impl Vfs {
             Resolved::Dev { .. } => ObjKind::Dev,
             Resolved::DevDir { .. } => ObjKind::DevDir,
             Resolved::VirtualDir { .. } => ObjKind::Dir,
+            Resolved::Socket { .. } => ObjKind::Other,
         }
     }
 
@@ -164,21 +165,25 @@ impl Vfs {
             if parent_guest == "/" && leaf == "dev" {
                 existing = Some((ObjKind::DevDir, "/dev".to_string()));
             } else {
-                let child_host = host_dir.join(&leaf);
-                match std::fs::symlink_metadata(&child_host) {
-                    Ok(meta) => {
-                        let kind = match crate::host_kind(&meta) {
-                            HostKind::File => ObjKind::File,
-                            HostKind::Dir => ObjKind::Dir,
-                            HostKind::Symlink => ObjKind::Symlink,
-                            HostKind::Other => ObjKind::Other,
-                        };
-                        let guest = crate::join_guest(&parent_guest, &leaf);
-                        existing = Some((kind, guest));
-                    }
-                    Err(e) => {
-                        if e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(crate::io_err(e));
+                let child_guest = crate::join_guest(&parent_guest, &leaf);
+                if self.socket_nodes.borrow().contains_key(&child_guest) {
+                    existing = Some((ObjKind::Other, child_guest));
+                } else {
+                    let child_host = host_dir.join(&leaf);
+                    match std::fs::symlink_metadata(&child_host) {
+                        Ok(meta) => {
+                            let kind = match crate::host_kind(&meta) {
+                                HostKind::File => ObjKind::File,
+                                HostKind::Dir => ObjKind::Dir,
+                                HostKind::Symlink => ObjKind::Symlink,
+                                HostKind::Other => ObjKind::Other,
+                            };
+                            existing = Some((kind, child_guest));
+                        }
+                        Err(e) => {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                return Err(crate::io_err(e));
+                            }
                         }
                     }
                 }
@@ -479,6 +484,9 @@ impl Vfs {
         }
         if path.len() > 1 && path.ends_with('/') {
             return Err(err(ENOTDIR));
+        }
+        if matches!(target, Resolved::Socket { .. }) {
+            return self.unlink(dirfd, path, false);
         }
         if target_overlay {
             return self.unlink(dirfd, path, false);

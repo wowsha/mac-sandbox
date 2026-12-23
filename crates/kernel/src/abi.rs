@@ -417,6 +417,7 @@ pub const EROFS: u64 = 30;
 pub const EMLINK: u64 = 31;
 pub const EPIPE: u64 = 32;
 pub const ENOTSOCK: u64 = 38;
+pub const EDESTADDRREQ: u64 = 39;
 pub const ERANGE: u64 = 34;
 pub const EAGAIN: u64 = 35;
 pub const EINPROGRESS: u64 = 36;
@@ -428,6 +429,9 @@ pub const EPROTONOSUPPORT: u64 = 43;
 pub const ESOCKTNOSUPPORT: u64 = 44;
 pub const ENOTSUP: u64 = 45;
 pub const EAFNOSUPPORT: u64 = 47;
+pub const EADDRINUSE: u64 = 48;
+pub const EADDRNOTAVAIL: u64 = 49;
+pub const ECONNRESET: u64 = 54;
 pub const EISCONN: u64 = 56;
 pub const ENOTCONN: u64 = 57;
 pub const ESHUTDOWN: u64 = 58;
@@ -764,8 +768,21 @@ pub const POLLWRBAND: i16 = 0x0100;
 pub const AF_UNIX: i32 = 1;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_SEQPACKET: i32 = 5;
 
 pub const SOL_SOCKET: i32 = 0xffff;
+pub const SOL_LOCAL: i32 = 0;
+pub const LOCAL_PEERCRED: i32 = 1;
+pub const LOCAL_PEERPID: i32 = 2;
+pub const LOCAL_PEEREPID: i32 = 3;
+pub const SO_ACCEPTCONN: i32 = 0x0002;
+pub const SO_REUSEADDR: i32 = 0x0004;
+pub const SO_KEEPALIVE: i32 = 0x0008;
+/// Compatibility alias for `SO_PASSCRED` (not present in the Darwin SDK).
+pub const SO_PASSCRED: i32 = 0x0010;
+pub const SO_BROADCAST: i32 = 0x0020;
+pub const SO_OOBINLINE: i32 = 0x0100;
+pub const SO_REUSEPORT: i32 = 0x0200;
 pub const SO_SNDBUF: i32 = 0x1001;
 pub const SO_RCVBUF: i32 = 0x1002;
 pub const SO_SNDTIMEO: i32 = 0x1005;
@@ -778,6 +795,22 @@ pub const SO_LINGER: i32 = 0x0080;
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
+
+pub const SOMAXCONN: usize = 128;
+pub const SOCK_MAXADDRLEN: usize = 255;
+
+pub const MSG_OOB: i32 = 0x1;
+pub const MSG_PEEK: i32 = 0x2;
+pub const MSG_DONTROUTE: i32 = 0x4;
+pub const MSG_EOR: i32 = 0x8;
+pub const MSG_TRUNC: i32 = 0x10;
+pub const MSG_CTRUNC: i32 = 0x20;
+pub const MSG_WAITALL: i32 = 0x40;
+pub const MSG_DONTWAIT: i32 = 0x80;
+pub const MSG_NOSIGNAL: i32 = 0x80000;
+
+pub const SCM_RIGHTS: i32 = 0x01;
+pub const SCM_CREDS: i32 = 0x03;
 
 // ---------------------------------------------------------------------------
 // Mach ports / rights

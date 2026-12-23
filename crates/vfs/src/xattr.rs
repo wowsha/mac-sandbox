@@ -27,6 +27,7 @@ impl Vfs {
         let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
         match resolved {
             crate::Resolved::Dev { .. } => Err(err(EPERM)),
+            crate::Resolved::Socket { .. } => Err(err(EPERM)),
             crate::Resolved::Host {
                 guest,
                 overlay: true,
@@ -61,6 +62,7 @@ impl Vfs {
         let resolved = self.resolve(&base, path, follow_final, no_follow_any)?;
         match resolved {
             crate::Resolved::Dev { .. } => Err(err(EPERM)),
+            crate::Resolved::Socket { .. } => Err(err(EPERM)),
             _ => Ok(()),
         }
     }

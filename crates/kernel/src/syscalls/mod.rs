@@ -43,6 +43,7 @@ pub mod statfs;
 pub mod sysctl;
 pub mod thread;
 pub mod time;
+pub mod unixsock;
 pub mod vm;
 pub mod xattr;
 

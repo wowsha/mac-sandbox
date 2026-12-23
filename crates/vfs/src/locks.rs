@@ -34,6 +34,8 @@ pub(crate) struct OfdState {
     pub(crate) id: u64,
     /// `F_SETNOSIGPIPE` state.
     pub(crate) nosigpipe: bool,
+    /// `SO_PASSCRED` compatibility state on sockets.
+    pub(crate) passcred: bool,
     /// `F_SETOWN`/`F_GETOWN` value.
     pub(crate) owner: i32,
     /// `F_RDAHEAD` (true = read ahead enabled, the default).
@@ -51,6 +53,7 @@ impl OfdState {
         Self {
             id,
             nosigpipe: false,
+            passcred: false,
             owner: 0,
             rdahead: true,
             nocache: false,

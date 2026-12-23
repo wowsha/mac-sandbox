@@ -33,6 +33,7 @@ pub mod ipc;
 pub mod locks;
 pub mod meta;
 mod poll;
+mod socket;
 pub mod statfs;
 pub mod xattr;
 
@@ -61,6 +62,7 @@ use macsandbox_policy::Policy;
 use crate::abi::*;
 use crate::data::{DATA_PREFIXES, SIDECAR_MARKER};
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
+use crate::socket::{DgramState, SocketNode};
 
 /// One host folder mounted read-only at `/Volumes/Shared/<name>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,7 +195,8 @@ fn resolved_guest(resolved: &Resolved) -> &str {
         Resolved::Host { guest, .. }
         | Resolved::Dev { guest, .. }
         | Resolved::DevDir { guest }
-        | Resolved::VirtualDir { guest } => guest,
+        | Resolved::VirtualDir { guest }
+        | Resolved::Socket { guest } => guest,
     }
 }
 
@@ -306,6 +309,10 @@ enum Resolved {
     VirtualDir {
         guest: String,
     },
+    /// Filesystem socket entry created by `bind(AF_UNIX)`.
+    Socket {
+        guest: String,
+    },
 }
 
 /// One cached directory entry.
@@ -324,6 +331,13 @@ enum SocketEndpoint {
     },
     Unconnected {
         sock_type: SocketType,
+        /// Set once `bind` allocated a filesystem socket node; also stores
+        /// listener state for bound stream/seqpacket sockets.
+        local: Option<Rc<RefCell<SocketNode>>>,
+    },
+    Datagram {
+        state: Rc<RefCell<DgramState>>,
+        node: Option<Rc<RefCell<SocketNode>>>,
     },
 }
 
@@ -448,6 +462,21 @@ impl Drop for OpenFile {
                     pair.open[slot] = pair.open[slot].saturating_sub(1);
                 }
             }
+            Kind::Socket(SocketEndpoint::Unconnected {
+                local: Some(node),
+                ..
+            }) => {
+                if let Ok(mut n) = node.try_borrow_mut() {
+                    n.close();
+                }
+            }
+            Kind::Socket(SocketEndpoint::Datagram {
+                node: Some(node), ..
+            }) => {
+                if let Ok(mut n) = node.try_borrow_mut() {
+                    n.closed = true;
+                }
+            }
             _ => {}
         }
     }
@@ -490,6 +519,9 @@ pub struct Vfs {
     /// POSIX shared-memory name namespace (`shm_open`/`shm_unlink`).
     shm_objects: BTreeMap<String, Rc<RefCell<ShmObject>>>,
     next_shm_ino: u64,
+    /// Local socket filesystem namespace (`bind(AF_UNIX)`), keyed by the
+    /// canonical guest path.
+    pub(crate) socket_nodes: RefCell<BTreeMap<String, Rc<RefCell<SocketNode>>>>,
     /// Host directory backing the writable Data volume overlay
     /// (`<data>/private/...`); `None` for a strictly read-only mount.
     data_root: Option<PathBuf>,
@@ -610,6 +642,7 @@ impl Vfs {
             rng_state: (seed ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9) | 1,
             shm_objects: BTreeMap::new(),
             next_shm_ino: 0x5348_4d00_0000_0000,
+            socket_nodes: RefCell::new(BTreeMap::new()),
             data_root,
             auto_data: None,
             lock_state: locks::LockState::new(),
@@ -743,7 +776,11 @@ impl Vfs {
             Kind::Socket(SocketEndpoint::Pair { state, index }) => {
                 state.borrow().readable_bytes(*index)
             }
-            Kind::Socket(SocketEndpoint::Unconnected { .. }) => 0,
+            Kind::Socket(SocketEndpoint::Unconnected { local, .. }) => local
+                .as_ref()
+                .map(|n| usize::from(!n.borrow().queue.is_empty()))
+                .unwrap_or(0),
+            Kind::Socket(SocketEndpoint::Datagram { state, .. }) => state.borrow().bytes,
             Kind::Shm { object } => {
                 let len = object.borrow().data.len();
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
@@ -992,6 +1029,16 @@ impl Vfs {
                 }
             }
 
+            // Filesystem socket entries created by `bind(AF_UNIX)` live in a
+            // synthetic namespace layered over host/Data-overlay paths.
+            let cur_guest = guest_string(&cur);
+            if self.socket_nodes.borrow().contains_key(&cur_guest) {
+                if pending.is_empty() {
+                    return Ok(Resolved::Socket { guest: cur_guest });
+                }
+                return Err(err(ENOTDIR));
+            }
+
             let mut chosen = None;
             for (host, overlay) in self.host_candidates_for(&cur) {
                 match fs::symlink_metadata(&host) {
@@ -1124,6 +1171,12 @@ impl Vfs {
             Resolved::DevDir { guest } | Resolved::VirtualDir { guest } => {
                 synthetic_dir_stat(guest)
             }
+            Resolved::Socket { guest } => {
+                let mut st = synthetic_socket_stat(SOCK_STREAM);
+                st.st_mode = S_IFSOCK | 0o755;
+                st.st_ino = inode_of(guest);
+                st
+            }
         }
     }
 
@@ -1225,6 +1278,20 @@ impl Vfs {
                     names.push("Volumes".to_string());
                 }
             }
+            // Include bound socket entries directly under this directory.
+            let socket_prefix = if guest == "/" {
+                "/".to_string()
+            } else {
+                format!("{guest}/")
+            };
+            for path in self.socket_nodes.borrow().keys() {
+                if let Some(rest) = path.strip_prefix(&socket_prefix)
+                    && !rest.contains('/')
+                    && !names.iter().any(|n| n == rest)
+                {
+                    names.push(rest.to_string());
+                }
+            }
             names.sort();
             names.dedup();
             for name in names {
@@ -1241,7 +1308,9 @@ impl Vfs {
                     continue;
                 }
                 let mut dtype = DT_UNKNOWN;
-                if self.overlay_symlink_read(&child_guest).is_some() {
+                if self.socket_nodes.borrow().contains_key(&child_guest) {
+                    dtype = DT_SOCK;
+                } else if self.overlay_symlink_read(&child_guest).is_some() {
                     dtype = DT_LNK;
                 } else {
                     for dir in &dirs {
@@ -1351,8 +1420,18 @@ impl Vfs {
         }
         let fd = self.alloc_fd_from(FIRST_FD)?;
         let ofd = self.next_ofd_id();
+        let endpoint = match kind {
+            SocketType::Datagram => SocketEndpoint::Datagram {
+                state: Rc::new(RefCell::new(DgramState::new())),
+                node: None,
+            },
+            _ => SocketEndpoint::Unconnected {
+                sock_type: kind,
+                local: None,
+            },
+        };
         let of = OpenFile {
-            kind: Kind::Socket(SocketEndpoint::Unconnected { sock_type: kind }),
+            kind: Kind::Socket(endpoint),
             offset: 0,
             flags: O_RDWR,
             guest_path: "socket".to_string(),
@@ -1427,7 +1506,8 @@ impl Vfs {
         let of = file.borrow();
         Ok(match &of.kind {
             Kind::Socket(SocketEndpoint::Pair { state, .. }) => Some(state.borrow().sock_type()),
-            Kind::Socket(SocketEndpoint::Unconnected { sock_type }) => Some(*sock_type),
+            Kind::Socket(SocketEndpoint::Unconnected { sock_type, .. }) => Some(*sock_type),
+            Kind::Socket(SocketEndpoint::Datagram { .. }) => Some(SocketType::Datagram),
             _ => None,
         })
     }
@@ -1436,6 +1516,12 @@ impl Vfs {
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), VfsError> {
         let file = self.file_of(fd)?;
         let of = file.borrow();
+        if !(0..=2).contains(&how) {
+            return match &of.kind {
+                Kind::Socket(_) => Err(err(EINVAL)),
+                _ => Err(err(ENOTSOCK)),
+            };
+        }
         match &of.kind {
             Kind::Socket(SocketEndpoint::Pair { state, index }) => {
                 state.borrow_mut().shutdown(*index, how)
@@ -1446,6 +1532,20 @@ impl Vfs {
                 } else {
                     Err(err(ENOTCONN))
                 }
+            }
+            Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
+                let mut st = state.borrow_mut();
+                if st.peer.is_none() && st.local.is_none() {
+                    return Err(err(ENOTCONN));
+                }
+                if how == SHUT_RD || how == SHUT_RDWR {
+                    st.shutdown_rd = true;
+                }
+                if how == SHUT_WR || how == SHUT_RDWR {
+                    st.shutdown_wr = true;
+                    st.peer = None;
+                }
+                Ok(())
             }
             _ => Err(err(ENOTSOCK)),
         }
@@ -1461,6 +1561,9 @@ impl Vfs {
     ) -> Result<(), VfsError> {
         if self.socket_type(fd)?.is_none() {
             return Err(err(ENOTSOCK));
+        }
+        if level == SOL_LOCAL {
+            return Err(err(ENOPROTOOPT));
         }
         if level != SOL_SOCKET {
             return Err(err(ENOPROTOOPT));
@@ -1478,6 +1581,12 @@ impl Vfs {
                 file.borrow_mut().extra.nosigpipe = v != 0;
                 Ok(())
             }
+            SO_PASSCRED => {
+                let v = int_value()?;
+                let file = self.file_of(fd)?;
+                file.borrow_mut().extra.passcred = v != 0;
+                Ok(())
+            }
             SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE
             | SO_SNDBUF | SO_RCVBUF | SO_SNDTIMEO | SO_RCVTIMEO => {
                 let _ = int_value()?;
@@ -1493,35 +1602,133 @@ impl Vfs {
         }
     }
 
-    /// Minimal `getsockopt` for `SOL_SOCKET` options on local sockets.
+    /// Returns the encoded value for `getsockopt(fd, level, name)` bounded by
+    /// `valsize`.
+    pub fn getsockopt_bytes(
+        &self,
+        fd: i32,
+        level: i32,
+        name: i32,
+        valsize: usize,
+    ) -> Result<Vec<u8>, VfsError> {
+        let Some(kind) = self.socket_type(fd)? else {
+            return Err(err(ENOTSOCK));
+        };
+        if level == SOL_LOCAL {
+            match name {
+                LOCAL_PEERCRED => {
+                    if !self.socket_connected(fd)? {
+                        return Err(err(ENOTCONN));
+                    }
+                    if valsize < 76 {
+                        return Err(err(EINVAL));
+                    }
+                    // struct xucred: cr_version, cr_uid, cr_ngroups, 2 pad,
+                    // cr_groups[16]. The kernel patches identity fields.
+                    let mut out = vec![0u8; 76];
+                    out[8..10].copy_from_slice(&1i16.to_le_bytes());
+                    Ok(out)
+                }
+                LOCAL_PEERPID | LOCAL_PEEREPID => {
+                    if !self.socket_connected(fd)? {
+                        return Err(err(ENOTCONN));
+                    }
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(0i32.to_le_bytes().to_vec())
+                }
+                _ => Err(err(ENOPROTOOPT)),
+            }
+        } else if level != SOL_SOCKET {
+            Err(err(ENOPROTOOPT))
+        } else {
+            match name {
+                SO_TYPE => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(kind.wire().to_le_bytes().to_vec())
+                }
+                SO_ERROR => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(0i32.to_le_bytes().to_vec())
+                }
+                SO_NOSIGPIPE => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    let file = self.file_of(fd)?;
+                    let v = i32::from(file.borrow().extra.nosigpipe);
+                    Ok(v.to_le_bytes().to_vec())
+                }
+                SO_PASSCRED => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    let file = self.file_of(fd)?;
+                    let v = i32::from(file.borrow().extra.passcred);
+                    Ok(v.to_le_bytes().to_vec())
+                }
+                SO_SNDBUF | SO_RCVBUF => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok((ipc::SOCKET_CAPACITY as i32).to_le_bytes().to_vec())
+                }
+                SO_ACCEPTCONN | SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST
+                | SO_OOBINLINE => {
+                    if valsize < 4 {
+                        return Err(err(EINVAL));
+                    }
+                    let value = if name == SO_ACCEPTCONN {
+                        let file = self.file_of(fd)?;
+                        let of = file.borrow();
+                        i32::from(match &of.kind {
+                            Kind::Socket(SocketEndpoint::Unconnected {
+                                local: Some(node),
+                                ..
+                            }) => node.borrow().listening,
+                            _ => false,
+                        })
+                    } else {
+                        0
+                    };
+                    Ok(value.to_le_bytes().to_vec())
+                }
+                SO_SNDTIMEO | SO_RCVTIMEO => {
+                    if valsize < 16 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(vec![0u8; 16])
+                }
+                SO_LINGER => {
+                    if valsize < 8 {
+                        return Err(err(EINVAL));
+                    }
+                    Ok(vec![0u8; 8])
+                }
+                _ => Err(err(ENOPROTOOPT)),
+            }
+        }
+    }
+
+    /// Minimal `getsockopt_i32` for `SOL_SOCKET` options on local sockets.
     /// `valsize` is the caller-supplied option buffer size.
     pub fn getsockopt_i32(
-        &mut self,
+        &self,
         fd: i32,
         level: i32,
         name: i32,
         valsize: usize,
     ) -> Result<i32, VfsError> {
-        let Some(kind) = self.socket_type(fd)? else {
-            return Err(err(ENOTSOCK));
-        };
-        if level != SOL_SOCKET {
-            return Err(err(ENOPROTOOPT));
-        }
-        if valsize < 4 {
+        let bytes = self.getsockopt_bytes(fd, level, name, valsize)?;
+        if bytes.len() < 4 {
             return Err(err(EINVAL));
         }
-        match name {
-            SO_TYPE => Ok(kind.wire()),
-            SO_ERROR => Ok(0),
-            SO_NOSIGPIPE => {
-                let file = self.file_of(fd)?;
-                Ok(i32::from(file.borrow().extra.nosigpipe))
-            }
-            SO_SNDBUF | SO_RCVBUF => Ok(ipc::SOCKET_CAPACITY as i32),
-            SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE | SO_BROADCAST | SO_OOBINLINE => Ok(0),
-            _ => Err(err(ENOPROTOOPT)),
-        }
+        Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     // -- POSIX shared memory ------------------------------------------------
@@ -1673,7 +1880,41 @@ impl Vfs {
                 }
             }
             Kind::Socket(SocketEndpoint::Pair { state, index }) => state.borrow().poll(*index),
-            Kind::Socket(SocketEndpoint::Unconnected { .. }) => FdPoll::default(),
+            Kind::Socket(SocketEndpoint::Unconnected { local, .. }) => match local {
+                Some(node) => {
+                    let n = node.borrow();
+                    let n = &*n;
+                    if n.listening {
+                        FdPoll {
+                            readable: !n.queue.is_empty(),
+                            writable: false,
+                            hup: false,
+                            err: n.closed,
+                        }
+                    } else {
+                        FdPoll::default()
+                    }
+                }
+                None => FdPoll::default(),
+            },
+            Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
+                let st = state.borrow();
+                let wake = st.shutdown_rd || !st.queue.is_empty();
+                let broken = st.shutdown_wr
+                    || st
+                        .peer
+                        .as_ref()
+                        .is_some_and(|p| match self.socket_nodes.borrow().get(p) {
+                            Some(node) => node.borrow().closed,
+                            None => true,
+                        });
+                FdPoll {
+                    readable: wake,
+                    writable: !st.shutdown_wr && !broken,
+                    hup: false,
+                    err: broken,
+                }
+            }
         })
     }
 
@@ -1727,6 +1968,9 @@ impl Vfs {
             }
             // Opening the symlink object itself is not supported.
             return Err(err(ENOTSUP));
+        }
+        if matches!(&resolved, Resolved::Socket { .. }) {
+            return Err(err(ENXIO));
         }
 
         if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -1825,6 +2069,7 @@ impl Vfs {
                 let entries = self.list_dir_items(&comps, &guest)?;
                 (Kind::Dir(entries), guest)
             }
+            Resolved::Socket { .. } => return Err(err(ENXIO)),
         };
 
         let status_flags = flags
@@ -2092,8 +2337,28 @@ impl Vfs {
                     return Err(err(ESPIPE));
                 }
                 match endpoint {
-                    SocketEndpoint::Pair { state, index } => state.borrow_mut().read(index, buf),
+                    SocketEndpoint::Pair { state, index } => {
+                        state.borrow_mut().read(index, buf)
+                    }
                     SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                    SocketEndpoint::Datagram { state, .. } => {
+                        let mut st = state.borrow_mut();
+                        if st.shutdown_rd {
+                            return Ok(0);
+                        }
+                        let Some(front) = st.queue.front() else {
+                            if st.peer.is_none() && st.local.is_none() {
+                                return Err(err(ENOTCONN));
+                            }
+                            return Err(err(EAGAIN));
+                        };
+                        let msg_len = front.data.len();
+                        let n = buf.len().min(msg_len);
+                        buf[..n].copy_from_slice(&front.data[..n]);
+                        st.queue.pop_front();
+                        st.bytes = st.bytes.saturating_sub(msg_len);
+                        Ok(n)
+                    }
                 }
             }
         }
@@ -2190,6 +2455,16 @@ impl Vfs {
             WriteSource::Socket(endpoint) => match endpoint {
                 SocketEndpoint::Pair { state, index } => state.borrow_mut().write(index, data),
                 SocketEndpoint::Unconnected { .. } => Err(err(ENOTCONN)),
+                SocketEndpoint::Datagram { state, .. } => {
+                    if state.borrow().shutdown_wr {
+                        return Err(err(EPIPE));
+                    }
+                    let dest = state.borrow().peer.clone();
+                    let Some(dest) = dest else {
+                        return Err(err(EDESTADDRREQ));
+                    };
+                    self.send_dgram_state(&state, &dest, data)
+                }
             },
         }
     }
@@ -2349,6 +2624,10 @@ impl Vfs {
                 st.st_ino = inode_of(&format!("socket:{fd}"));
             }
             Kind::Socket(SocketEndpoint::Unconnected { .. }) => {
+                st.st_ino = inode_of(&format!("socket:{fd}"));
+            }
+            Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {
+                st.st_size = state.borrow().bytes as i64;
                 st.st_ino = inode_of(&format!("socket:{fd}"));
             }
             Kind::Shm { object } => {
@@ -2558,6 +2837,7 @@ impl Vfs {
             // Host-backed objects live on the read-only tree; only synthetic
             // devices and the writable Data overlay accept writes.
             let writable = matches!(resolved, Resolved::Dev { .. })
+                || matches!(resolved, Resolved::Socket { .. })
                 || matches!(resolved, Resolved::Host { overlay: true, .. });
             if !writable || mode & 0o222 == 0 {
                 return Err(err(EACCES));

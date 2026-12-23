@@ -20,6 +20,7 @@ pub enum FdPollKind {
     Device,
     PipeRead,
     PipeWrite,
+    Socket,
 }
 
 /// Readiness snapshot for one descriptor.
@@ -172,12 +173,55 @@ impl Vfs {
                     ..base
                 })
             }
-            Kind::Socket(_) => Ok(FdPoll {
-                kind: FdPollKind::File,
-                read_bytes: if can_read { 1 } else { 0 },
-                write_bytes: if can_write { 1 } else { 0 },
-                ..base
-            }),
+            Kind::Socket(endpoint) => {
+                let mut out = FdPoll {
+                    kind: FdPollKind::Socket,
+                    readable: can_read,
+                    writable: can_write,
+                    read_bytes: 0,
+                    write_bytes: 0,
+                    read_eof: false,
+                    write_eof: false,
+                    ..base
+                };
+                match endpoint {
+                    SocketEndpoint::Pair { state, index } => {
+                        let st = state.borrow();
+                        let avail = st.readable_bytes(*index);
+                        out.read_bytes = if can_read { avail as i64 } else { 0 };
+                        out.write_bytes = if can_write {
+                            st.writable_bytes(*index) as i64
+                        } else {
+                            0
+                        };
+                        out.read_eof = can_read && avail == 0 && st.read_eof(*index);
+                        out.write_eof = can_write && st.write_eof(*index);
+                    }
+                    SocketEndpoint::Unconnected { local, .. } => {
+                        if let Some(node) = local {
+                            let n = node.borrow();
+                            if n.listening {
+                                out.read_bytes = n.queue.len() as i64;
+                                out.writable = false;
+                            }
+                        } else {
+                            out.writable = false;
+                        }
+                    }
+                    SocketEndpoint::Datagram { state, .. } => {
+                        let st = state.borrow();
+                        out.read_bytes = if can_read { st.bytes as i64 } else { 0 };
+                        out.read_eof = can_read && st.shutdown_rd;
+                        out.write_bytes = if can_write && !st.shutdown_wr {
+                            crate::ipc::SOCKET_CAPACITY as i64
+                        } else {
+                            0
+                        };
+                        out.write_eof = can_write && st.shutdown_wr;
+                    }
+                }
+                Ok(out)
+            }
         }
     }
 }

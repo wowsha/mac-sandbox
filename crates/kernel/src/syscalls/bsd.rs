@@ -293,6 +293,46 @@ impl Kernel {
                 self.sys_socketpair(state, number);
                 SyscallOutcome::Continue
             }
+            SYS_BIND => {
+                self.sys_bind(state);
+                SyscallOutcome::Continue
+            }
+            SYS_CONNECT | SYS_CONNECT_NOCANCEL => {
+                self.sys_connect(state);
+                SyscallOutcome::Continue
+            }
+            SYS_LISTEN => {
+                self.sys_listen(state);
+                SyscallOutcome::Continue
+            }
+            SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => {
+                self.sys_accept(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETSOCKNAME => {
+                self.sys_getsockname(state);
+                SyscallOutcome::Continue
+            }
+            SYS_GETPEERNAME => {
+                self.sys_getpeername(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SENDTO | SYS_SENDTO_NOCANCEL => {
+                self.sys_sendto(state);
+                SyscallOutcome::Continue
+            }
+            SYS_RECVFROM | SYS_RECVFROM_NOCANCEL => {
+                self.sys_recvfrom(state);
+                SyscallOutcome::Continue
+            }
+            SYS_SENDMSG | SYS_SENDMSG_NOCANCEL => {
+                self.sys_sendmsg(state);
+                SyscallOutcome::Continue
+            }
+            SYS_RECVMSG | SYS_RECVMSG_NOCANCEL => {
+                self.sys_recvmsg(state);
+                SyscallOutcome::Continue
+            }
             SYS_SHUTDOWN => {
                 self.sys_shutdown(state);
                 SyscallOutcome::Continue

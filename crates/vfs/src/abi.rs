@@ -619,10 +619,18 @@ pub const GETDIRENTRIES64_EOF: u32 = 1 << 0;
 pub const AF_UNIX: i32 = 1;
 pub const SOCK_STREAM: i32 = 1;
 pub const SOCK_DGRAM: i32 = 2;
+pub const SOCK_SEQPACKET: i32 = 5;
 
 pub const SOL_SOCKET: i32 = 0xffff;
+pub const SOL_LOCAL: i32 = 0;
+pub const LOCAL_PEERCRED: i32 = 1;
+pub const LOCAL_PEERPID: i32 = 2;
+pub const LOCAL_PEEREPID: i32 = 3;
+pub const SO_ACCEPTCONN: i32 = 0x0002;
 pub const SO_REUSEADDR: i32 = 0x0004;
 pub const SO_KEEPALIVE: i32 = 0x0008;
+/// Compatibility alias for `SO_PASSCRED` (not present in the Darwin SDK).
+pub const SO_PASSCRED: i32 = 0x0010;
 pub const SO_BROADCAST: i32 = 0x0020;
 pub const SO_LINGER: i32 = 0x0080;
 pub const SO_OOBINLINE: i32 = 0x0100;
@@ -633,11 +641,30 @@ pub const SO_SNDTIMEO: i32 = 0x1005;
 pub const SO_RCVTIMEO: i32 = 0x1006;
 pub const SO_ERROR: i32 = 0x1007;
 pub const SO_TYPE: i32 = 0x1008;
+pub const SO_LABEL: i32 = 0x1010;
+pub const SO_NREAD: i32 = 0x1020;
 pub const SO_NOSIGPIPE: i32 = 0x1022;
+pub const SO_NWRITE: i32 = 0x1024;
 
 pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
+
+pub const SOMAXCONN: usize = 128;
+pub const SOCK_MAXADDRLEN: usize = 255;
+
+pub const MSG_OOB: i32 = 0x1;
+pub const MSG_PEEK: i32 = 0x2;
+pub const MSG_DONTROUTE: i32 = 0x4;
+pub const MSG_EOR: i32 = 0x8;
+pub const MSG_TRUNC: i32 = 0x10;
+pub const MSG_CTRUNC: i32 = 0x20;
+pub const MSG_WAITALL: i32 = 0x40;
+pub const MSG_DONTWAIT: i32 = 0x80;
+pub const MSG_NOSIGNAL: i32 = 0x80000;
+
+pub const SCM_RIGHTS: i32 = 0x01;
+pub const SCM_CREDS: i32 = 0x03;
 
 // ---------------------------------------------------------------------------
 // Extended attributes (bsd/sys/xattr.h)

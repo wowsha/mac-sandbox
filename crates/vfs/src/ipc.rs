@@ -123,11 +123,13 @@ impl Default for PipeState {
     }
 }
 
-/// Socket type for the local socket pairs (and unconnected `socket()` fds).
+/// Socket type for the local sockets (socket pairs, bound/listening sockets
+/// and datagram endpoints).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketType {
     Stream,
     Datagram,
+    SeqPacket,
 }
 
 impl SocketType {
@@ -135,6 +137,7 @@ impl SocketType {
         match value & 0xff {
             SOCK_STREAM => Some(Self::Stream),
             SOCK_DGRAM => Some(Self::Datagram),
+            SOCK_SEQPACKET => Some(Self::SeqPacket),
             _ => None,
         }
     }
@@ -143,6 +146,7 @@ impl SocketType {
         match self {
             Self::Stream => SOCK_STREAM,
             Self::Datagram => SOCK_DGRAM,
+            Self::SeqPacket => SOCK_SEQPACKET,
         }
     }
 }
@@ -167,6 +171,8 @@ pub struct SocketPairState {
     shutdown_rd: [bool; 2],
     shutdown_wr: [bool; 2],
     capacity: usize,
+    local: [Option<String>; 2],
+    peer: [Option<String>; 2],
 }
 
 impl SocketPairState {
@@ -179,7 +185,30 @@ impl SocketPairState {
             shutdown_rd: [false, false],
             shutdown_wr: [false, false],
             capacity: SOCKET_CAPACITY,
+            local: [None, None],
+            peer: [None, None],
         }
+    }
+
+    /// Sets the bound peer/local addresses reported by getsockname and
+    /// getpeername for side `index`.
+    pub fn set_names(
+        &mut self,
+        index: usize,
+        local: Option<String>,
+        peer: Option<String>,
+    ) {
+        let index = index & 1;
+        self.local[index] = local;
+        self.peer[index] = peer;
+    }
+
+    pub fn local_name(&self, index: usize) -> Option<String> {
+        self.local[index & 1].clone()
+    }
+
+    pub fn peer_name(&self, index: usize) -> Option<String> {
+        self.peer[index & 1].clone()
     }
 
     pub fn sock_type(&self) -> SocketType {
@@ -209,21 +238,54 @@ impl SocketPairState {
         self.shutdown_rd[index] || self.shutdown_wr[peer] || self.open[peer] == 0
     }
 
-    fn read_stream(&mut self, index: usize, out: &mut [u8], eof: bool) -> Result<usize, VfsError> {
+    fn read_stream(
+        &mut self,
+        index: usize,
+        out: &mut [u8],
+        eof: bool,
+        peek: bool,
+    ) -> Result<usize, VfsError> {
         let mut n = 0usize;
-        while n < out.len() && !self.queues[index].is_empty() {
-            let empty;
+        let count = self.queues[index].len();
+        for qi in 0..count {
+            if n >= out.len() {
+                break;
+            }
             let take;
-            {
-                let front = &mut self.queues[index][0];
+            if peek {
+                let front = &self.queues[index][qi];
                 take = (out.len() - n).min(front.len());
                 out[n..n + take].copy_from_slice(&front[..take]);
-                front.drain(..take);
-                empty = front.is_empty();
+                n += take;
+                if take < front.len() {
+                    break;
+                }
+            } else {
+                let empty;
+                {
+                    let front = &mut self.queues[index][qi];
+                    take = (out.len() - n).min(front.len());
+                    out[n..n + take].copy_from_slice(&front[..take]);
+                    front.drain(..take);
+                    empty = front.is_empty();
+                }
+                n += take;
+                self.bytes[index] = self.bytes[index].saturating_sub(take);
+                if !empty {
+                    break;
+                }
             }
-            n += take;
-            self.bytes[index] = self.bytes[index].saturating_sub(take);
-            if empty {
+        }
+        if !peek {
+            let mut removed = 0usize;
+            for q in self.queues[index].iter() {
+                if q.is_empty() {
+                    removed += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..removed {
                 self.queues[index].pop_front();
             }
         }
@@ -234,6 +296,17 @@ impl SocketPairState {
     }
 
     pub fn read(&mut self, index: usize, out: &mut [u8]) -> Result<usize, VfsError> {
+        self.read_flags(index, out, false)
+    }
+
+    /// Reads from side `index`. With `peek` the queued data is left in place
+    /// (used by `MSG_PEEK`).
+    pub fn read_flags(
+        &mut self,
+        index: usize,
+        out: &mut [u8],
+        peek: bool,
+    ) -> Result<usize, VfsError> {
         let index = index & 1;
         if out.is_empty() {
             return Ok(0);
@@ -247,15 +320,19 @@ impl SocketPairState {
                 if self.queues[index].is_empty() {
                     return if eof { Ok(0) } else { Err(err(EAGAIN)) };
                 }
-                self.read_stream(index, out, eof)
+                self.read_stream(index, out, eof, peek)
             }
-            SocketType::Datagram => {
-                let Some(dgram) = self.queues[index].pop_front() else {
+            SocketType::Datagram | SocketType::SeqPacket => {
+                let Some(dgram) = self.queues[index].front() else {
                     return if eof { Ok(0) } else { Err(err(EAGAIN)) };
                 };
-                self.bytes[index] = self.bytes[index].saturating_sub(dgram.len());
-                let n = out.len().min(dgram.len());
+                let msg_len = dgram.len();
+                let n = out.len().min(msg_len);
                 out[..n].copy_from_slice(&dgram[..n]);
+                if !peek {
+                    self.queues[index].pop_front();
+                    self.bytes[index] = self.bytes[index].saturating_sub(msg_len);
+                }
                 Ok(n)
             }
         }
@@ -284,7 +361,7 @@ impl SocketPairState {
                 self.bytes[peer] += n;
                 Ok(n)
             }
-            SocketType::Datagram => {
+            SocketType::Datagram | SocketType::SeqPacket => {
                 if data.len() > self.capacity {
                     return Err(err(EMSGSIZE));
                 }
@@ -302,10 +379,37 @@ impl SocketPairState {
 
     pub fn readable_bytes(&self, index: usize) -> usize {
         let index = index & 1;
-        match self.sock_type {
-            SocketType::Stream => self.bytes[index],
-            SocketType::Datagram => self.bytes[index],
+        self.bytes[index]
+    }
+
+    /// Bytes writable to peer side before a stream write would partially
+    /// fill or a message write would block.
+    pub fn writable_bytes(&self, index: usize) -> usize {
+        let index = index & 1;
+        let peer = Self::peer(index);
+        if self.shutdown_wr[index] || self.shutdown_rd[peer] || self.open[peer] == 0 {
+            return 0;
         }
+        match self.sock_type {
+            SocketType::Stream => self.capacity.saturating_sub(self.bytes[peer]),
+            SocketType::Datagram | SocketType::SeqPacket => {
+                if self.queues[peer].len() >= SOCKET_DGRAM_MAX_QUEUE {
+                    0
+                } else {
+                    self.capacity.saturating_sub(self.bytes[peer])
+                }
+            }
+        }
+    }
+
+    pub fn read_eof(&self, index: usize) -> bool {
+        self.eof(index & 1)
+    }
+
+    pub fn write_eof(&self, index: usize) -> bool {
+        let index = index & 1;
+        let peer = Self::peer(index);
+        self.shutdown_wr[index] || self.shutdown_rd[peer] || self.open[peer] == 0
     }
 
     pub fn poll(&self, index: usize) -> FdPoll {

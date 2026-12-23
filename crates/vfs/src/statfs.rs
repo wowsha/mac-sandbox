@@ -200,7 +200,8 @@ impl Vfs {
             Resolved::Host { guest, .. }
             | Resolved::Dev { guest, .. }
             | Resolved::DevDir { guest }
-            | Resolved::VirtualDir { guest } => guest.as_str(),
+            | Resolved::VirtualDir { guest }
+            | Resolved::Socket { guest } => guest.as_str(),
         };
         Ok(self.mount_for_guest_path(guest, owner))
     }

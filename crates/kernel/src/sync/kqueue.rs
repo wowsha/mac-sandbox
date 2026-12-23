@@ -2050,6 +2050,56 @@ impl Kernel {
                     (EvalResult::Inactive, false)
                 }
             }
+            (EVFILT_READ, FdPollKind::Socket, true, _) => {
+                let avail = poll.read_bytes;
+                if poll.read_eof {
+                    return (
+                        EvalResult::Active(EvalOut {
+                            data: avail,
+                            fflags: 0,
+                            flags: EV_EOF,
+                        }),
+                        false,
+                    );
+                }
+                if ev_poll || (avail >= lowat && avail > 0) {
+                    (
+                        EvalResult::Active(EvalOut {
+                            data: avail,
+                            fflags: 0,
+                            flags: 0,
+                        }),
+                        false,
+                    )
+                } else {
+                    (EvalResult::Inactive, false)
+                }
+            }
+            (EVFILT_WRITE, FdPollKind::Socket, _, true) => {
+                if poll.write_eof {
+                    return (
+                        EvalResult::Active(EvalOut {
+                            data: 0,
+                            fflags: 0,
+                            flags: EV_EOF,
+                        }),
+                        false,
+                    );
+                }
+                let space = poll.write_bytes;
+                if space >= lowat && space > 0 {
+                    (
+                        EvalResult::Active(EvalOut {
+                            data: space,
+                            fflags: 0,
+                            flags: 0,
+                        }),
+                        false,
+                    )
+                } else {
+                    (EvalResult::Inactive, false)
+                }
+            }
             (EVFILT_READ, FdPollKind::Device, true, _) => {
                 if poll.read_eof {
                     (

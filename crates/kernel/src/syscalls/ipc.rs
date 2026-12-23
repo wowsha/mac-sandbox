@@ -411,25 +411,35 @@ impl Kernel {
             return_error(state, EFAULT);
             return;
         };
-        let result = match self.vfs.as_mut() {
-            Some(vfs) => vfs.getsockopt_i32(fd, level, name, valsize as usize),
+        let result = match self.vfs.as_ref() {
+            Some(vfs) => vfs.getsockopt_bytes(fd, level, name, valsize as usize),
             None => {
                 return_error(state, EBADF);
                 return;
             }
         };
-        let val = match result {
+        let mut val = match result {
             Ok(val) => val,
             Err(e) => {
                 return_error(state, e.errno());
                 return;
             }
         };
-        if !self.memory.write_u32(val_ptr, val as u32) {
+        if level == SOL_LOCAL && name == LOCAL_PEERCRED && val.len() >= 76 {
+            val[4..8].copy_from_slice(&self.euid.to_le_bytes());
+            val[8..10].copy_from_slice(&1i16.to_le_bytes());
+            val[12..16].copy_from_slice(&self.egid.to_le_bytes());
+        } else if level == SOL_LOCAL
+            && (name == LOCAL_PEERPID || name == LOCAL_PEEREPID)
+            && val.len() >= 4
+        {
+            val[0..4].copy_from_slice(&self.pid.to_le_bytes());
+        }
+        if !val.is_empty() && !self.memory.write_bytes(val_ptr, &val) {
             return_error(state, EFAULT);
             return;
         }
-        if !self.memory.write_u32(valsize_ptr, 4) {
+        if !self.memory.write_u32(valsize_ptr, val.len() as u32) {
             return_error(state, EFAULT);
             return;
         }

@@ -806,6 +806,15 @@ impl Vfs {
         }
         let base = self.base_from_dirfd(dirfd, path)?;
         let resolved = self.resolve(&base, path, false, false)?;
+        if let Resolved::Socket { guest } = resolved {
+            if remove_dir {
+                return Err(err(ENOTDIR));
+            }
+            if self.unlink_socket_node(&guest) {
+                return Ok(());
+            }
+            return Err(err(ENOENT));
+        }
         let Resolved::Host {
             host,
             guest,
