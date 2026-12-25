@@ -258,6 +258,24 @@ work yet and what to expect when trying real macOS software.
   SecurityServer/keychain, task-events, distnoted or xpcproxy/MachServices
   implementation yet; daemons/tools requiring those services will block, fail
   or spin. Foundation/FeatureFlags plist compatibility gaps also remain.
+  Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
+  `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
+  `securityd`, `opendirectoryd`, `configd` and `mDNSResponder` can start and
+  stay alive, but most block awaiting a bootstrap/XPC server reply: modern
+  libxpc sends `msgh_id 0x40000064` (XPC dictionary beginning `CPX@` with
+  `type=CheckIn`) to the bootstrap port after direct-MIG 439 lookups for
+  `com.apple.system.notification_center`/`com.apple.system.logger`, and no
+  reply is generated yet. `xpcproxy` also requires launchd-provided serialized
+  argv/env and a bootstrap port leading to PID 1 (otherwise it exits 66 or
+  crashes in libxpc on a null `mach_ports_lookup3` slot 0). Missing VFS files
+  commonly probed by daemons include `/etc/localtime`,
+  `/var/db/timezone/zoneinfo/{UTC,posixrules}`, `/etc/asl.conf`,
+  `/etc/asl/.noquota`, `/var/db/os_variant_override`,
+  `/System/Library/Preferences/Logging/Subsystems/*.plist` and
+  `/System/Library/FeatureFlags/{Profiles,Global,Unified/Profiles,Unified/Settings,Domain/Foundation}.plist`;
+  `/var/run/syslog` is only served when a syslogd process is running.
+  `runningboardd`/`configd` expect root credentials (`iopolicysys` low-space
+  policy otherwise fails).
 - **Real-tool gaps:** `/usr/bin/plutil` previously exited 134 after a partial
   plist and may still be affected by pending Foundation/FeatureFlags fixes;
   `/usr/bin/defaults` may report domain-not-found depending on invocation;
@@ -319,6 +337,13 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   `/dev/rdisk3s1s1` but needs APFS filesystem helper resources to proceed.
 - `/bin/launchctl help` — exit 0.
 - `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
+- Standalone daemon harness (`--standalone-bootstrap --uid 0 --gid 0`):
+  `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
+  `securityd`, `opendirectoryd`, `configd`, `mDNSResponder`, `powerd`,
+  `launchservicesd`, `logd`, `aslmanager` and `lsd` start and stay alive
+  (several wait on an XPC bootstrap reply; `xpcproxy` exits 66 because it must
+  be launched by launchd with job argv/env and a bootstrap port leading to
+  PID 1).
 - `codesign -dv --verbose=4 /bin/ls` — loads real embedded signature/XML
   entitlements, passes csrctl/csops/Sandbox/AMFI probes, then blocks waiting
   for a Mach/XPC reply.

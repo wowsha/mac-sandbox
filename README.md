@@ -264,6 +264,10 @@ Notes:
   through `.macsandbox-broker` / `.macsandbox-mach-broker` files there.
 - `--init` configures the process as guest PID 1/root with the launchd-style
   synthetic identity. `--pid`, `--ppid`, `--uid`, `--gid` override identity.
+- `--standalone-bootstrap` (opt-in daemon harness) installs a process-local
+  synthetic task bootstrap port and publishes it as slot 0 of the
+  `mach_ports_lookup3` stash (what launchd sets up before exec). System daemons
+  tested this way generally also need `--uid 0 --gid 0`.
 - `--config <config.toml>` loads the launcher's `[sandbox]` rules (capability
   toggles and shared folders); `--network on|off` overrides the network rule
   for this run. When network is disabled, socket syscalls fail with `EPERM`.
