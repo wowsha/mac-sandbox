@@ -253,11 +253,27 @@ work yet and what to expect when trying real macOS software.
   unimplemented features report 0, and write permission/state semantics are
   simplified. Default guest environment variables and synthetic
   uid/gid/passwd/group entries are provided.
+- **Synthetic logging (`syslog`/`os_log`):** `com.apple.system.logger` /
+  `com.apple.logd` resolve to a broker-shared synthetic logger. `syslog(3)`
+  text firehose rings (256 KiB slots allocated via `mach_make_memory_entry_64`
+  and registered with Mach message id 11600) are scanned on exit and
+  periodically; `/var/run/syslog`/`/var/run/log`/`/dev/log` datagrams and
+  `__os_log_simple_send` packets are decoded into a broker-shared ring with
+  optional host sinks (`MACSANDBOX_LOG_FILE` append and
+  `MACSANDBOX_LOG_STDERR=1`; read by the root broker process at startup). Log
+  history is in-memory per broker lifetime unless a file sink is enabled.
+  Limitations: oversized/multi-slot or non-text os_log payloads, structured
+  subsystem/category metadata, binary data, real ASL query/database APIs, and
+  `/usr/bin/log show/stream` against logd are not implemented; firehose slots
+  can wrap between the 128-syscall/exit scans; synthetic firehose registration
+  does not consume descriptor rights; legacy bootstrap XPC-pipe service
+  discovery (`0x40000324` path) fails fast so clients fall back rather than
+  block.
 - **Bootstrap/system services still missing:** there is no synthetic
-  `com.apple.system.logger` (syslog/os_log), opendirectory/dirhelper,
-  SecurityServer/keychain, task-events, distnoted or xpcproxy/MachServices
-  implementation yet; daemons/tools requiring those services will block, fail
-  or spin. Foundation/FeatureFlags plist compatibility gaps also remain.
+  opendirectory/dirhelper, SecurityServer/keychain, task-events, distnoted,
+  cfprefsd or xpcproxy/MachServices implementation yet; daemons/tools
+  requiring those services will block, fail or spin. Foundation/FeatureFlags
+  plist compatibility gaps also remain.
   Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
   `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
   `securityd`, `opendirectoryd`, `configd` and `mDNSResponder` can start and
@@ -337,6 +353,9 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   `/dev/rdisk3s1s1` but needs APFS filesystem helper resources to proceed.
 - `/bin/launchctl help` — exit 0.
 - `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
+- `/usr/bin/logger hello` with `MACSANDBOX_LOG_FILE` set — record captured in
+  the broker log ring/file (`[os_log] ... hello`); `/usr/bin/log help` exits
+  with usage instead of hanging (`log show/stream` not implemented).
 - Standalone daemon harness (`--standalone-bootstrap --uid 0 --gid 0`):
   `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
   `securityd`, `opendirectoryd`, `configd`, `mDNSResponder`, `powerd`,

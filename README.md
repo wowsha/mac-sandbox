@@ -86,7 +86,12 @@ download the IPSW from Apple with your consent).
   IOMedia surface, IOConnect/RootDomain user-client methods and asynchronous
   interest/matching notifications with on-demand power/clamshell/AC/battery/
   thermal events; synthetic notification center (`notifyd`) for
-  `com.apple.system.notification_center`; synthetic launchd bootstrap registry.
+  `com.apple.system.notification_center`; broker-shared synthetic logging
+  capturing `syslog(3)`/`os_log`/`NSLog`-shim traffic (firehose ring slots,
+  `/var/run/syslog` datagrams and `__os_log_simple` packets) via
+  `com.apple.system.logger`/`com.apple.logd` (optional host sink via
+  `MACSANDBOX_LOG_FILE` or `MACSANDBOX_LOG_STDERR=1`); synthetic launchd
+  bootstrap registry.
 - **Performance:** on Windows, the populated dyld shared cache is created once
   per process tree in a named copy-on-write section and reused by every
   worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces
@@ -279,9 +284,11 @@ Notes:
   the guest root and writes to the base system tree return `EROFS`.
 - `MACSANDBOX_SHARED_CACHE=0` disables Windows COW shared-cache sharing
   (private cache copy per worker). `MACSANDBOX_ENTITLEMENTS=<comma-list>` adds
-  synthetic boolean entitlements. `MACSANDBOX_RELAYOUT_ATTEMPTS=<n>` controls
-  host address-layout restart attempts; `MACSANDBOX_TIMING=1` prints cache
-  map/copy timings.
+  synthetic boolean entitlements. `MACSANDBOX_LOG_FILE=<path>` appends captured
+  guest syslog/os_log records to a host file (read at broker startup);
+  `MACSANDBOX_LOG_STDERR=1` mirrors them to stderr.
+  `MACSANDBOX_RELAYOUT_ATTEMPTS=<n>` controls host address-layout restart
+  attempts; `MACSANDBOX_TIMING=1` prints cache map/copy timings.
 
 ## How it works
 
