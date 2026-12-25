@@ -51,6 +51,13 @@ const TAG_PORT_DIED_EV: u8 = 0x83;
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const IOKIT_WAKE_HANDLE_BASE: u32 = 0x5200_0000;
+/// Cross-worker synthetic IOKit object gid node marker (mirrors
+/// `macsandbox_kernel::ports::IOKIT_GID_NODE`).
+const IOKIT_GID_NODE: u64 = 0x494f_4b49;
+
+fn iokit_gid(port: u32) -> u64 {
+    (IOKIT_GID_NODE << 32) | u64::from(port)
+}
 
 fn gid_node(gid: u64) -> u32 {
     (gid >> 32) as u32
@@ -723,14 +730,98 @@ impl BrokerState {
     }
 
     fn drop_wake_handles_for_node(&mut self, node: u32) {
-        self.wake_handles.retain(|_, gid| gid_node(*gid) != node);
-        self.wake_gid_handles
-            .retain(|gid, _| gid_node(*gid) != node);
+        let handles: Vec<u32> = self
+            .wake_handles
+            .iter()
+            .filter(|(_, gid)| self.owner_of(**gid) == node)
+            .map(|(handle, _)| *handle)
+            .collect();
+        if handles.is_empty() {
+            return;
+        }
+        for handle in &handles {
+            if let Some(gid) = self.wake_handles.remove(handle) {
+                self.wake_gid_handles.remove(&gid);
+            }
+        }
+        self.iokit.release_wake_ports(&handles);
     }
 
     fn forget_wake_port(&mut self, gid: u64) {
         if let Some(handle) = self.wake_gid_handles.remove(&gid) {
             self.wake_handles.remove(&handle);
+            self.iokit.release_wake_port(handle);
+        }
+    }
+
+    /// Pushes every notification queued by the shared IOKit service to the
+    /// owning worker connection as a synthetic Mach message.
+    fn deliver_iokit_notifications(&mut self) {
+        let pending = self.iokit.take_notifications();
+        if pending.is_empty() {
+            return;
+        }
+        let mut frames: Vec<(u32, Vec<u8>)> = Vec::new();
+        for note in pending {
+            let Some(&gid) = self.wake_handles.get(&note.wake_port) else {
+                continue;
+            };
+            let target_node = self.owner_of(gid);
+            if !self.conns.contains_key(&target_node) {
+                continue;
+            }
+            let header_bits = u32::from_le_bytes(
+                note.bytes
+                    .get(0..4)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0; 4]),
+            );
+            let header_id = i32::from_le_bytes(
+                note.bytes
+                    .get(20..24)
+                    .and_then(|b| b.try_into().ok())
+                    .unwrap_or([0; 4]),
+            );
+            let descriptors = note
+                .provider_port
+                .map(|port| {
+                    vec![BridgeDescriptor {
+                        offset: 28,
+                        gid: iokit_gid(port),
+                        disposition: macsandbox_kernel::abi::MACH_MSG_TYPE_MOVE_SEND,
+                        kind: 0,
+                    }]
+                })
+                .unwrap_or_default();
+            let incoming = IncomingMessage {
+                dest_gid: gid,
+                dest_disposition: 0,
+                reply_gid: None,
+                reply_disposition: 0,
+                voucher_gid: None,
+                header_bits,
+                header_id,
+                bytes: note.bytes,
+                descriptors,
+                ool_memory: Vec::new(),
+                ool_ports: Vec::new(),
+                source_pid: 0,
+                source_uid: 0,
+                source_euid: 0,
+                source_audit_token: [0; 8],
+                source_security_token: [0, 1],
+            };
+            let mut out = WireOut::new();
+            out.u8(TAG_DELIVER);
+            out.0.extend_from_slice(&encode_incoming(&incoming));
+            frames.push((target_node, out.0));
+        }
+        for (target_node, frame) in frames {
+            if let Some(conn) = self.conns.get(&target_node)
+                && let Ok(mut writer) = conn.writer.lock()
+            {
+                let _ = write_frame(&mut writer, &frame);
+            }
         }
     }
 }
@@ -785,6 +876,25 @@ impl MachBroker {
                 }
             })
             .map_err(|_| macsandbox_kernel::EIO)?;
+        let tick_state = Arc::downgrade(&state);
+        let started = Instant::now();
+        let _ = std::thread::Builder::new()
+            .name("mach-broker-iokit-tick".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let Some(state) = tick_state.upgrade() else {
+                        break;
+                    };
+                    let now_ns = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
+                    let Ok(mut guard) = state.lock() else {
+                        break;
+                    };
+                    if guard.iokit.tick(now_ns) > 0 {
+                        guard.deliver_iokit_notifications();
+                    }
+                }
+            });
         Ok(Self {
             endpoint: MachBrokerEndpoint { addr, token },
             state,
@@ -793,6 +903,86 @@ impl MachBroker {
 
     pub fn endpoint(&self) -> MachBrokerEndpoint {
         self.endpoint.clone()
+    }
+
+    /// Number of live IOKit notification registrations in the shared broker.
+    pub fn iokit_notification_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.iokit.notification_count())
+            .unwrap_or(0)
+    }
+
+    /// Posts a synthetic IOPMrootDomain power/sleep/wake event to every
+    /// registered client across workers.
+    pub fn iokit_post_power_event(&self, event: macsandbox_iokit::PowerEvent) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.post_power_event(event);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Updates the synthetic clamshell/lid state and notifies clients.
+    pub fn iokit_set_clamshell(&self, closed: bool) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.set_clamshell_state(closed);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Updates synthetic AC adapter connectivity and notifies battery clients.
+    pub fn iokit_set_ac_online(&self, online: bool) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.set_ac_online(online);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Updates synthetic battery capacity/charging state and notifies clients.
+    pub fn iokit_set_battery_state(&self, current: i64, charging: bool, external: bool) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.set_battery_state(current, charging, external);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Updates synthetic SMC temperature sensors and notifies AppleSMC clients.
+    pub fn iokit_set_thermal_level(&self, celsius: i64) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.set_thermal_level(celsius);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Updates synthetic CPU load properties and notifies CPU clients.
+    pub fn iokit_set_cpu_load(&self, permille: u32) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.set_cpu_load(permille);
+        state.deliver_iokit_notifications();
+        queued
+    }
+
+    /// Advances the synthetic IOKit timer clock (test hook) and delivers any
+    /// periodic notification messages.
+    pub fn iokit_tick(&self, now_ns: u64) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        let queued = state.iokit.tick(now_ns);
+        state.deliver_iokit_notifications();
+        queued
     }
 
     /// Notifies the broker that a supervised worker node exited so its ports
@@ -805,9 +995,9 @@ impl MachBroker {
                     .lock()
                     .map(|w| w.shutdown(std::net::Shutdown::Both));
             }
+            state.drop_wake_handles_for_node(node);
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
-            state.drop_wake_handles_for_node(node);
             state.notify.release_node(node);
             let frame = {
                 let mut out = WireOut::new();
@@ -981,6 +1171,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                         .iokit
                         .handle_mig_with_ool(&rewritten, &request.ool_inputs);
                     let ool_blobs = state.iokit.take_ool_blobs();
+                    state.deliver_iokit_notifications();
                     (reply, ool_blobs)
                 };
                 let encoded = encode_iokit_reply(&IokitMigReply { reply, ool_blobs });
@@ -1084,9 +1275,9 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             .is_some_and(|c| Arc::ptr_eq(&c.writer, &writer))
         {
             state.conns.remove(&node);
+            state.drop_wake_handles_for_node(node);
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
-            state.drop_wake_handles_for_node(node);
             state.notify.release_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);

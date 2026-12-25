@@ -468,6 +468,7 @@ impl crate::Kernel {
     /// Drains bridge events (messages, node/port deaths) and applies them to
     /// the local port namespace.
     pub fn poll_mach_bridge(&mut self) {
+        self.poll_local_iokit_events();
         let Some(bridge) = self.mach_bridge.as_mut() else {
             return;
         };

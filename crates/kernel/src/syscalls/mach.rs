@@ -3252,6 +3252,7 @@ impl Kernel {
             let blobs = self.iokit.take_ool_blobs();
             (reply, blobs)
         };
+        self.drain_local_iokit_notifications();
         if self.trace && trace_detail_enabled() {
             let len = reply.len().min(128);
             let head = &reply[..len];

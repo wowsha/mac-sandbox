@@ -280,7 +280,10 @@ impl Kernel {
     /// True when the scheduler should wake periodically to poll an external
     /// event source (the tty backend or an active process supervisor).
     pub fn needs_polling_wakeup(&self) -> bool {
-        self.tty.is_some() || self.process_host_needs_poll()
+        self.tty.is_some()
+            || self.process_host_needs_poll()
+            || self.mach_bridge.is_some()
+            || self.iokit.notification_count() > 0
     }
 
     /// True when the installed process host has workers or an upstream

@@ -551,11 +551,17 @@ impl Registry {
             ("IOService", "IORegistryEntry"),
             ("IOPlatformExpert", "IOService"),
             ("IOPlatformExpertDevice", "IOPlatformExpert"),
+            ("IOPlatformControl", "IOService"),
+            ("IOPlatformDevice", "IOService"),
             ("AppleARMPE", "IOPlatformExpert"),
             ("AppleARMIODevice", "IOService"),
             ("ApplePMGR", "AppleARMIODevice"),
+            ("AppleAOP", "AppleARMIODevice"),
+            ("AppleDART", "IOPlatformDevice"),
+            ("AppleUART", "IOPlatformDevice"),
+            ("IOInterruptController", "IOService"),
             ("IODeviceTree", "IORegistryEntry"),
-            ("AppleARMCPU", "IORegistryEntry"),
+            ("AppleARMCPU", "IOService"),
             ("IOResources", "IOService"),
             ("IOPMrootDomain", "IOService"),
             ("AppleSMC", "IOService"),
@@ -575,8 +581,11 @@ impl Registry {
             ("AppleHIDMouseEventDriver", "IOHIDEventDriver"),
             ("IOPMPowerSource", "IOService"),
             ("AppleSmartBattery", "IOPMPowerSource"),
+            ("AppleACAdapter", "IOService"),
             ("IOMedia", "IOService"),
             ("IOBlockStorageDevice", "IOService"),
+            ("AppleANS3NVMeController", "IOBlockStorageDevice"),
+            ("AppleANS3NVMeBlockDevice", "IOMedia"),
             ("AppleAPFSContainer", "IOMedia"),
             ("AppleAPFSVolume", "IOMedia"),
             ("IONetworkStack", "IOService"),
@@ -628,6 +637,14 @@ impl Registry {
             Value::String("IOPlatformExpertDevice".into()),
         );
         self.set_property(device_tree, "device_type", Value::String("bootrom".into()));
+        self.set_property(
+            device_tree,
+            "IOPlatformExpert",
+            Value::String("AppleARMPE".into()),
+        );
+        self.set_property(device_tree, "battery-present", Value::Bool(true));
+        self.set_property(device_tree, "IOPlatformSleepAction", Value::Integer(0));
+        self.set_property(device_tree, "IOPlatformWakeAction", Value::Integer(0));
 
         let chosen = self.add_entry(
             "chosen",
@@ -648,6 +665,46 @@ impl Registry {
             ]),
         );
         self.link_device_tree(chosen, device_tree);
+
+        let options = self.add_entry(
+            "options",
+            "IODeviceTree",
+            dict(&[
+                ("name", Value::String("options".into())),
+                ("device_type", Value::String("bootbridge".into())),
+                ("boot-args", Value::String(String::new())),
+                ("boot-command", Value::String("boot".into())),
+                (
+                    "IOPlatformUUID",
+                    Value::String(profile.platform_uuid.into()),
+                ),
+                ("flag", Value::Integer(0)),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String("options".into())]),
+                ),
+            ]),
+        );
+        self.link_device_tree(options, device_tree);
+
+        let product = self.add_entry(
+            "product",
+            "IODeviceTree",
+            dict(&[
+                ("name", Value::String("product".into())),
+                ("device_type", Value::String("product".into())),
+                ("model", Value::String(profile.model.into())),
+                ("target-type", Value::String(profile.target_type.into())),
+                ("product-name", Value::String(profile.product_name.into())),
+                ("board-id", Value::String(profile.board_id.into())),
+                ("serial-number", Value::String(profile.serial_number.into())),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String(profile.model.into())]),
+                ),
+            ]),
+        );
+        self.link_device_tree(product, device_tree);
 
         let memory = self.add_entry(
             "memory",
@@ -732,6 +789,8 @@ impl Registry {
                 ("ranges", Value::Data(Vec::new())),
                 ("#address-cells", Value::Integer(2)),
                 ("#size-cells", Value::Integer(2)),
+                ("built-in", Value::Bool(true)),
+                ("apple,preferred-pagesize", Value::Integer(16_384)),
                 (
                     "reg",
                     Value::Data({
@@ -765,29 +824,75 @@ impl Registry {
                     Value::Integer(profile.timebase_frequency_hz as i64),
                 ),
                 ("reg", Value::Data(vec![0; 16])),
+                ("interrupts", Value::Data(vec![0; 8])),
+                ("apple,always-on", Value::Bool(true)),
             ]),
         );
         self.link_device_tree(pmgr_dt, arm_io_dt);
 
-        for (name, compatible, cls) in [
-            ("aop", "apple,aop", "AppleARMIODevice"),
-            ("sep", "apple,sep", "AppleARMIODevice"),
-            ("uart0", "apple,uart", "AppleARMIODevice"),
-            ("smc", "smc", "AppleARMIODevice"),
+        for (name, compatible, cls, dev_type) in [
+            ("aop", "apple,aop", "AppleARMIODevice", "aop"),
+            ("sep", "apple,sep", "AppleARMIODevice", "sep"),
+            ("uart0", "apple,uart", "AppleUART", "serial"),
+            ("smc", "smc", "AppleARMIODevice", "smc"),
         ] {
             let node = self.add_entry(
                 name,
                 cls,
                 dict(&[
                     ("name", Value::String(name.into())),
-                    ("device_type", Value::String(name.into())),
+                    ("device_type", Value::String(dev_type.into())),
                     ("IOClass", Value::String(cls.into())),
                     (
                         "compatible",
                         Value::Array(vec![Value::String(compatible.into())]),
                     ),
                     ("reg", Value::Data(vec![0; 16])),
+                    ("interrupts", Value::Data(vec![0; 8])),
                     ("ranges", Value::Data(Vec::new())),
+                    ("built-in", Value::Bool(true)),
+                ]),
+            );
+            self.link_device_tree(node, arm_io_dt);
+        }
+
+        for (name, compatible, cls, dev_type) in [
+            ("uart1", "apple,uart", "AppleUART", "serial"),
+            ("uart2", "apple,uart", "AppleUART", "serial"),
+            ("i2c0", "apple,i2c", "IOPlatformDevice", "i2c"),
+            ("i2c1", "apple,i2c", "IOPlatformDevice", "i2c"),
+            ("spi0", "apple,spi", "IOPlatformDevice", "spi"),
+            ("spi1", "apple,spi", "IOPlatformDevice", "spi"),
+            ("dart-0", "apple,dart", "AppleDART", "dart"),
+            ("dart-1", "apple,dart", "AppleDART", "dart"),
+            ("ans", "apple,ans3", "AppleARMIODevice", "nvme"),
+            ("display", "apple,dcp", "AppleARMIODevice", "display"),
+            ("dcp", "apple,dcp", "AppleARMIODevice", "dcp"),
+            ("pmp", "apple,pmp", "AppleARMIODevice", "pmp"),
+            ("sart", "apple,sart", "AppleARMIODevice", "sart"),
+            ("wlan", "apple,wlan", "IOPlatformDevice", "wlan"),
+            (
+                "bluetooth",
+                "apple,bluetooth",
+                "IOPlatformDevice",
+                "bluetooth",
+            ),
+            ("pcie", "apple,pcie", "IOPlatformDevice", "pcie"),
+        ] {
+            let node = self.add_entry(
+                name,
+                cls,
+                dict(&[
+                    ("name", Value::String(name.into())),
+                    ("device_type", Value::String(dev_type.into())),
+                    ("IOClass", Value::String(cls.into())),
+                    (
+                        "compatible",
+                        Value::Array(vec![Value::String(compatible.into())]),
+                    ),
+                    ("reg", Value::Data(vec![0; 16])),
+                    ("interrupts", Value::Data(vec![0; 8])),
+                    ("built-in", Value::Bool(true)),
                 ]),
             );
             self.link_device_tree(node, arm_io_dt);
@@ -870,6 +975,104 @@ impl Registry {
         self.link_service(pmgr, arm_io);
         self.set_user_client(pmgr, UserClientKind::Generic);
 
+        let platform_control = self.add_entry(
+            "IOPlatformControl",
+            "IOPlatformControl",
+            dict(&[
+                ("IOClass", Value::String("IOPlatformControl".into())),
+                ("name", Value::String("IOPlatformControl".into())),
+                ("target", Value::String("AppleARMPE".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String("IOPlatformControlUserClient".into()),
+                ),
+                (
+                    "power-states",
+                    Value::Array(vec![
+                        Value::String("OFF".into()),
+                        Value::String("ON".into()),
+                    ]),
+                ),
+            ]),
+        );
+        self.link_service(platform_control, armpe);
+        self.set_user_client(platform_control, UserClientKind::Generic);
+
+        let interrupt_controller = self.add_entry(
+            "AppleARMPLIC",
+            "IOInterruptController",
+            dict(&[
+                ("IOClass", Value::String("IOInterruptController".into())),
+                ("name", Value::String("AppleARMPLIC".into())),
+                ("interrupt-controller", Value::Bool(true)),
+                ("#interrupt-cells", Value::Integer(3)),
+                ("reg", Value::Data(vec![0; 16])),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String("apple,arm-plic".into())]),
+                ),
+            ]),
+        );
+        self.link_service(interrupt_controller, arm_io);
+
+        let aop = self.add_entry(
+            "AppleAOP",
+            "AppleAOP",
+            dict(&[
+                ("IOClass", Value::String("AppleAOP".into())),
+                ("name", Value::String("AppleAOP".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String("AppleAOPUserClient".into()),
+                ),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String("apple,aop".into())]),
+                ),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_service(aop, arm_io);
+        self.set_user_client(aop, UserClientKind::Generic);
+
+        let dart = self.add_entry(
+            "AppleDART",
+            "AppleDART",
+            dict(&[
+                ("IOClass", Value::String("AppleDART".into())),
+                ("name", Value::String("dart-0".into())),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String("apple,dart".into())]),
+                ),
+                ("apple,preferred-pagesize", Value::Integer(16_384)),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_service(dart, arm_io);
+
+        let uart = self.add_entry(
+            "uart0",
+            "AppleUART",
+            dict(&[
+                ("IOClass", Value::String("AppleUART".into())),
+                ("name", Value::String("uart0".into())),
+                ("device_type", Value::String("serial".into())),
+                (
+                    "compatible",
+                    Value::Array(vec![Value::String("apple,uart".into())]),
+                ),
+                ("IOTTYBaseName", Value::String("uart".into())),
+                (
+                    "IOSerialBSDClientType",
+                    Value::String("IORS232SerialStream".into()),
+                ),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_service(uart, arm_io);
+        self.set_user_client(uart, UserClientKind::Generic);
+
         let cpu_service = self.add_entry(
             "cpu0",
             "AppleARMCPU",
@@ -917,6 +1120,17 @@ impl Registry {
                     ]),
                 ),
                 ("smc-key-count", Value::Integer(256)),
+                ("smc-sensor-count", Value::Integer(64)),
+                ("smc-version", Value::String("VirtualSMC-1".into())),
+                (
+                    "smc-key-names",
+                    Value::Array(vec![
+                        Value::String("TC0P".into()),
+                        Value::String("TC0D".into()),
+                        Value::String("TG0P".into()),
+                        Value::String("TB0T".into()),
+                    ]),
+                ),
             ]),
         );
         self.link_service(smc, arm_io);
@@ -1059,6 +1273,18 @@ impl Registry {
                 ("LastSleepTime", Value::Integer(0)),
                 ("LastWakeTime", Value::Integer(0)),
                 ("PowerManagementState", Value::Integer(0)),
+                ("Aggressiveness", Value::Integer(0)),
+                ("UserAssertionLevels", Value::Integer(0)),
+                ("DisplayPowerOn", Value::Bool(true)),
+                ("DisplaySleep", Value::Bool(false)),
+                ("DarkWake", Value::Bool(false)),
+                ("WakeReason", Value::String("Normal".into())),
+                ("SleepReason", Value::String("Idle".into())),
+                ("AcPower", Value::Bool(true)),
+                ("IOPlatformSystemSleepPolicy", Value::Integer(0)),
+                ("SystemSleepPolicy", Value::Integer(0)),
+                ("LastAllowedPowerChange", Value::Integer(0)),
+                ("LastCancelledPowerChange", Value::Integer(0)),
             ]),
         );
         self.link_service(pm_root, resources);
@@ -1146,69 +1372,189 @@ impl Registry {
             "AppleSmartBattery",
             dict(&[
                 ("IOClass", Value::String("AppleSmartBattery".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String("AppleSmartBatteryUserClient".into()),
+                ),
+                ("Name", Value::String("AppleSmartBattery".into())),
+                ("Manufacturer", Value::String("Apple".into())),
+                ("DeviceName", Value::String("bq20z451".into())),
                 ("CurrentCapacity", Value::Integer(100)),
                 ("MaxCapacity", Value::Integer(100)),
                 ("DesignCapacity", Value::Integer(100)),
+                ("AppleRawCurrentCapacity", Value::Integer(100)),
+                ("AppleRawMaxCapacity", Value::Integer(100)),
                 ("IsCharging", Value::Bool(false)),
                 ("IsPresent", Value::Bool(true)),
                 ("BatteryInstalled", Value::Bool(true)),
                 ("ExternalConnected", Value::Bool(true)),
+                ("FullyCharged", Value::Bool(true)),
+                ("AtCriticalLevel", Value::Bool(false)),
                 ("CycleCount", Value::Integer(3)),
+                ("DesignCycleCount9C", Value::Integer(1000)),
                 ("Voltage", Value::Integer(12_000)),
                 ("Amperage", Value::Integer(0)),
+                ("InstantAmperage", Value::Integer(0)),
                 ("Temperature", Value::Integer(300)),
+                ("TimeRemaining", Value::Integer(100)),
+                ("AvgTimeToEmpty", Value::Integer(100)),
+                ("AvgTimeToFull", Value::Integer(0)),
+                ("BatteryHealth", Value::String("Good".into())),
+                ("BatteryHealthCondition", Value::String("Good".into())),
+                ("PermanentFailureStatus", Value::Integer(0)),
+                ("Serial", Value::String("C02VIRTUAL001".into())),
+                ("BatterySerialNumber", Value::String("C02VIRTUAL001".into())),
             ]),
         );
         self.link_service(battery, armpe);
         self.set_user_client(battery, UserClientKind::Generic);
 
-        // Storage: container and APFS volumes (also expose IOMedia via
-        // class conformance above).
-        let container = self.add_entry(
-            "disk3",
-            "AppleAPFSContainer",
+        let ac_adapter = self.add_entry(
+            "AppleACAdapter",
+            "AppleACAdapter",
             dict(&[
-                ("IOClass", Value::String("AppleAPFSContainer".into())),
-                ("BSD Name", Value::String("disk3".into())),
-                ("Whole", Value::Bool(true)),
-                ("Size", Value::Integer(256i64 * 1024 * 1024 * 1024)),
-                ("Content", Value::String("Apple_APFS".into())),
-                ("Content Hint", Value::String("Apple_APFS".into())),
+                ("IOClass", Value::String("AppleACAdapter".into())),
+                ("name", Value::String("AppleACAdapter".into())),
+                ("ExternalConnected", Value::Bool(true)),
+                ("ACPresent", Value::Bool(true)),
+                ("IsCharging", Value::Bool(false)),
+                ("Voltage", Value::Integer(20_000)),
+                ("Amperage", Value::Integer(0)),
+                ("Watts", Value::Integer(0)),
+                ("FamilyCode", Value::Integer(0)),
             ]),
         );
-        self.link_service(container, arm_io);
+        self.link_service(ac_adapter, armpe);
 
-        let root_volume = self.add_entry(
-            "disk3s1",
-            "AppleAPFSVolume",
+        // Storage: every synthetic /dev/disk* node is also an IOMedia service
+        // matching the synthetic diskdevs geometry and volume metadata.
+        let nvme = self.add_entry(
+            "AppleANS3NVMeController",
+            "AppleANS3NVMeController",
             dict(&[
-                ("IOClass", Value::String("AppleAPFSVolume".into())),
-                ("BSD Name", Value::String("disk3s1".into())),
-                ("Whole", Value::Bool(false)),
-                ("Size", Value::Integer(100i64 * 1024 * 1024 * 1024)),
-                ("Content", Value::String("Apple_APFS".into())),
-                ("Volume Name", Value::String("Macintosh HD".into())),
-                ("Mount Point", Value::String("/".into())),
-                ("Role", Value::String("System".into())),
+                ("IOClass", Value::String("AppleANS3NVMeController".into())),
+                ("name", Value::String("AppleANS3NVMeController".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String("AppleANS3NVMeControllerUserClient".into()),
+                ),
+                ("IOBlockStorageDevice", Value::Bool(true)),
+                ("Physical Block Size", Value::Integer(4096)),
+                ("Preferred Block Size", Value::Integer(4096)),
+                ("Content", Value::String("AppleAPFS".into())),
             ]),
         );
-        self.link_service(root_volume, container);
+        self.link_service(nvme, arm_io);
+        self.set_user_client(nvme, UserClientKind::Generic);
 
-        let data_volume = self.add_entry(
-            "disk3s5",
-            "AppleAPFSVolume",
-            dict(&[
-                ("IOClass", Value::String("AppleAPFSVolume".into())),
-                ("BSD Name", Value::String("disk3s5".into())),
-                ("Whole", Value::Bool(false)),
-                ("Size", Value::Integer(150i64 * 1024 * 1024 * 1024)),
-                ("Content", Value::String("Apple_APFS".into())),
-                ("Volume Name", Value::String("Data".into())),
-                ("Mount Point", Value::String("/System/Volumes/Data".into())),
-                ("Role", Value::String("Data".into())),
-            ]),
-        );
-        self.link_service(data_volume, container);
+        let mut disk_entries: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for (name, class, whole, size, minor) in [
+            (
+                "disk0",
+                "AppleANS3NVMeBlockDevice",
+                true,
+                33_554_432i64,
+                0i64,
+            ),
+            ("disk0s1", "AppleAPFSContainer", false, 16_000_000, 1),
+            ("disk0s1s1", "AppleAPFSVolume", false, 16_000_000, 2),
+            ("disk3", "AppleAPFSContainer", true, 32_000_000, 0x10),
+            ("disk3s1", "AppleAPFSVolume", false, 16_000_000, 0x11),
+            ("disk3s1s1", "AppleAPFSVolume", false, 16_000_000, 0x12),
+            ("disk3s5", "AppleAPFSVolume", false, 16_000_000, 0x15),
+        ] {
+            let mut props = dict(&[
+                ("IOClass", Value::String(class.into())),
+                ("BSD Name", Value::String(name.into())),
+                ("Whole", Value::Bool(whole)),
+                ("Size", Value::Integer(size * 4096)),
+                ("Block Size", Value::Integer(4096)),
+                ("Preferred Block Size", Value::Integer(4096)),
+                ("BSD Major", Value::Integer(4)),
+                ("BSD Minor", Value::Integer(minor)),
+                ("Leaf", Value::Bool(!whole && class == "AppleAPFSVolume")),
+                ("Writable", Value::Bool(false)),
+                ("Removable", Value::Bool(false)),
+                ("Ejectable", Value::Bool(false)),
+                ("Solid State", Value::Bool(true)),
+                ("Virtual", Value::Bool(true)),
+            ]);
+            let (content, volume_name, mount_point, role) = match name {
+                "disk0" => ("AppleAPFS", "AppleAPFSMedia", None, None),
+                "disk0s1" => ("Apple_APFS", "Macintosh HD", None, Some("System")),
+                "disk0s1s1" => ("Apple_APFS", "Macintosh HD", None, Some("System")),
+                "disk3" => ("Apple_APFS", "AppleAPFSMedia", None, Some("Container")),
+                "disk3s1" => ("Apple_APFS", "Macintosh HD", None, Some("System")),
+                "disk3s1s1" => ("Apple_APFS", "Macintosh HD", Some("/"), Some("System")),
+                "disk3s5" => (
+                    "Apple_APFS",
+                    "Data",
+                    Some("/System/Volumes/Data"),
+                    Some("Data"),
+                ),
+                _ => ("Apple_APFS", "", None, None),
+            };
+            props.insert("Content".to_string(), Value::String(content.to_string()));
+            props.insert(
+                "Content Hint".to_string(),
+                Value::String(content.to_string()),
+            );
+            if class == "AppleAPFSVolume" || class == "AppleAPFSContainer" {
+                props.insert(
+                    "Volume Name".to_string(),
+                    Value::String(volume_name.to_string()),
+                );
+                props.insert(
+                    "Media Name".to_string(),
+                    Value::String(volume_name.to_string()),
+                );
+            }
+            if let Some(mount) = mount_point {
+                props.insert("Mount Point".to_string(), Value::String(mount.to_string()));
+            }
+            if let Some(role) = role {
+                props.insert("Role".to_string(), Value::String(role.to_string()));
+            }
+            if whole {
+                props.insert(
+                    "IOMediaIcon".to_string(),
+                    Value::Dictionary(dict(&[
+                        (
+                            "IOBundleResourceFile",
+                            Value::String("Internal.icns".into()),
+                        ),
+                        (
+                            "CFBundleIdentifier",
+                            Value::String("com.apple.iokit.IOStorageFamily".into()),
+                        ),
+                    ])),
+                );
+            } else {
+                props.insert(
+                    "Volume UUID".to_string(),
+                    Value::String(match name {
+                        "disk0s1" | "disk0s1s1" => "00000000-0000-4000-8000-000000000001".into(),
+                        "disk3s1" => "00000000-0000-4000-8000-000000000003".into(),
+                        "disk3s1s1" => "00000000-0000-4000-8000-000000000004".into(),
+                        "disk3s5" => "00000000-0000-4000-8000-000000000005".into(),
+                        _ => "00000000-0000-4000-8000-000000000000".into(),
+                    }),
+                );
+            }
+            let entry = self.add_entry(name, class, props);
+            let parent = match name {
+                "disk0" => nvme,
+                "disk0s1" => *disk_entries.get("disk0").unwrap_or(&nvme),
+                "disk0s1s1" => *disk_entries.get("disk0s1").unwrap_or(&nvme),
+                "disk3" => arm_io,
+                "disk3s1" | "disk3s1s1" | "disk3s5" => {
+                    *disk_entries.get("disk3").unwrap_or(&arm_io)
+                }
+                _ => arm_io,
+            };
+            self.link_service(entry, parent);
+            disk_entries.insert(name, entry);
+        }
 
         // Networking: minimal Ethernet and 802.11 interfaces. USB host device
         // is deliberately absent (like a VM without USB passthrough yet).
@@ -1376,7 +1722,7 @@ mod tests {
             "IOProviderClass",
             Value::String("IOMedia".into()),
         )]));
-        assert_eq!(media.len(), 3); // container + 2 volumes
+        assert_eq!(media.len(), 7); // synthetic diskdevs media/container/volumes
 
         let by_name = reg.matching_services(&matching(&[(
             "IONameMatch",
@@ -1449,7 +1795,7 @@ mod tests {
                 Value::String("AppleAPFSContainer".into()),
             )])),
         )]));
-        assert_eq!(by_parent.len(), 2);
+        assert_eq!(by_parent.len(), 4);
 
         let resources = reg.matching_service(&matching(&[(
             "IOResourceMatch",

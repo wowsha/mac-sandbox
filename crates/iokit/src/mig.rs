@@ -22,8 +22,15 @@
 //! `mach_msg_ool_descriptor_t`; call [`Iokit::take_ool_blobs`] after
 //! `handle_mig` to materialise them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
+use crate::events::{
+    KIO_MESSAGE_SERVICE_IS_TERMINATED, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE,
+    KIOSERVICE_MATCHED_NOTIFICATION_TYPE, KIOSERVICE_PUBLISH_NOTIFICATION_TYPE,
+    KIOSERVICE_TERMINATED_NOTIFICATION_TYPE, PERIODIC_NOTIFICATION_INTERVAL_NS,
+    PendingNotification, PowerEvent, build_interest_notification_message,
+    build_matching_notification_message,
+};
 use crate::plist::{self, Dictionary, Value};
 use crate::profile::PlatformIdentity;
 use crate::registry::{IODEVICETREE_PLANE, IOSERVICE_PLANE, Registry, UserClientKind};
@@ -108,6 +115,29 @@ pub mod smc {
     pub const GET_KEY_INFO: u32 = 7;
 }
 
+/// `RootDomainUserClient` external method selectors (`IOPMLibDefs.h`).
+pub mod root_domain {
+    pub const SET_AGGRESSIVENESS: u32 = 0;
+    pub const GET_AGGRESSIVENESS: u32 = 1;
+    pub const SLEEP_SYSTEM: u32 = 2;
+    pub const ALLOW_POWER_CHANGE: u32 = 3;
+    pub const CANCEL_POWER_CHANGE: u32 = 4;
+    pub const SHUTDOWN_SYSTEM: u32 = 5;
+    pub const RESTART_SYSTEM: u32 = 6;
+    pub const SLEEP_SYSTEM_OPTIONS: u32 = 7;
+    pub const SET_MAINTENANCE_WAKE_CALENDAR: u32 = 8;
+    pub const SET_USER_ASSERTION_LEVELS: u32 = 9;
+    pub const ACTIVITY_TICKLE: u32 = 10;
+    pub const GET_SYSTEM_SLEEP_TYPE: u32 = 11;
+    pub const SET_CLAMSHELL_SLEEP_STATE: u32 = 12;
+    pub const SLEEP_WAKE_WATCHDOG_ENABLE: u32 = 13;
+    pub const SLEEP_WAKE_DEBUG_TRIG: u32 = 14;
+    pub const SET_DISPLAY_POWER_ON: u32 = 15;
+    pub const SET_DISPLAY_STATE: u32 = 16;
+    pub const REQUEST_IDLE_SLEEP_REVERT: u32 = 17;
+    pub const SET_LDM_HIBERNATION_DISABLE: u32 = 18;
+}
+
 // ---------------------------------------------------------------------------
 // Objects and state
 // ---------------------------------------------------------------------------
@@ -137,14 +167,33 @@ struct Connection {
     properties: Dictionary,
 }
 
+type InterestTarget = (u64, u32, String, Vec<u64>);
+type MatchingTarget = (
+    u64,
+    u32,
+    String,
+    Vec<u64>,
+    Dictionary,
+    bool,
+    bool,
+);
+
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 struct NotificationState {
     notification_type: String,
     matching: Option<Dictionary>,
     wake_port: u32,
     reference: Vec<u64>,
     service: Option<u64>,
+    /// Matching notification iterator queue (existing/future matches).
+    matches: VecDeque<u64>,
+    /// True once the client has drained the iterator and is waiting for new
+    /// matching notifications.
+    armed: bool,
+    /// True once this matching notification has delivered an initial match.
+    matched_once: bool,
+    /// Set once a termination notification has been delivered.
+    terminated: bool,
 }
 
 /// One synthetic IOSurface object owned by an `IOSurfaceRoot` user client.
@@ -223,6 +272,10 @@ pub struct Iokit {
     next_map_address: u64,
     pending_ool: BTreeMap<u64, Vec<u8>>,
     next_ool_address: u64,
+    pending_notifications: VecDeque<PendingNotification>,
+    smc_overrides: BTreeMap<String, Vec<u8>>,
+    next_periodic_ns: u64,
+    event_sequence: u64,
 }
 
 impl Default for Iokit {
@@ -260,6 +313,10 @@ impl Iokit {
             next_map_address: 0x9000_0000_0000,
             pending_ool: BTreeMap::new(),
             next_ool_address: 0x7000_0000_0000,
+            pending_notifications: VecDeque::new(),
+            smc_overrides: BTreeMap::new(),
+            next_periodic_ns: PERIODIC_NOTIFICATION_INTERVAL_NS,
+            event_sequence: 0,
         }
     }
 
@@ -291,6 +348,269 @@ impl Iokit {
     /// Connection count (diagnostics).
     pub fn connection_count(&self) -> usize {
         self.connections.len()
+    }
+
+    /// Number of live notification registrations (diagnostics).
+    pub fn notification_count(&self) -> usize {
+        self.notifications.len()
+    }
+
+    /// Returns and drains pending synthetic notification messages.
+    pub fn take_notifications(&mut self) -> Vec<PendingNotification> {
+        self.pending_notifications.drain(..).collect()
+    }
+
+    /// Pending notification count without draining (diagnostics).
+    pub fn pending_notification_count(&self) -> usize {
+        self.pending_notifications.len()
+    }
+
+    /// Removes every notification registration bound to `wake_port`.
+    pub fn release_wake_port(&mut self, wake_port: u32) -> usize {
+        if wake_port == 0 {
+            return 0;
+        }
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|_, notif| notif.wake_port != wake_port);
+        before.saturating_sub(self.notifications.len())
+    }
+
+    /// Removes registrations bound to any of `wake_ports`.
+    pub fn release_wake_ports(&mut self, wake_ports: &[u32]) -> usize {
+        let mut removed = 0;
+        for port in wake_ports {
+            removed += self.release_wake_port(*port);
+        }
+        removed
+    }
+
+    /// Drops registrations whose wake port no longer exists locally.
+    pub fn prune_wake_ports(&mut self, alive: impl Fn(u32) -> bool) -> usize {
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|_, notif| notif.wake_port == 0 || alive(notif.wake_port));
+        before.saturating_sub(self.notifications.len())
+    }
+
+    /// Posts a synthetic power/sleep/wake event to IOPMrootDomain clients.
+    pub fn post_power_event(&mut self, event: PowerEvent) -> usize {
+        let Some(root) = self.pm_root_entry() else {
+            return 0;
+        };
+        self.event_sequence = self.event_sequence.wrapping_add(1);
+        let seq = self.event_sequence;
+        match event {
+            PowerEvent::CanSystemSleep => {}
+            PowerEvent::SystemWillSleep => {
+                self.set_entry_property(root, "PowerManagementState", Value::Integer(1));
+                self.set_entry_property(root, "LastSleepTime", Value::Integer(seq as i64));
+                self.set_entry_property(root, "SleepType", Value::String("Normal".into()));
+                let uuid = format!("00000000-0000-0000-0000-{:012x}", seq & 0xffff_ffff_ffff);
+                self.set_entry_property(root, "SleepWakeUUID", Value::String(uuid));
+            }
+            PowerEvent::SystemWillNotSleep => {
+                self.set_entry_property(root, "PowerManagementState", Value::Integer(0));
+            }
+            PowerEvent::SystemWillPowerOff | PowerEvent::SystemWillRestart => {}
+            PowerEvent::SystemWillPowerOn => {
+                self.set_entry_property(root, "PowerManagementState", Value::Integer(2));
+            }
+            PowerEvent::SystemHasPoweredOn => {
+                self.set_entry_property(root, "PowerManagementState", Value::Integer(0));
+                self.set_entry_property(root, "WakeTime", Value::Integer(seq as i64));
+                self.set_entry_property(root, "LastWakeTime", Value::Integer(seq as i64));
+                self.set_entry_property(root, "WakeType", Value::String("Normal".into()));
+            }
+            PowerEvent::DeviceWillPowerOff
+            | PowerEvent::DeviceHasPoweredOn
+            | PowerEvent::DeviceSignaledWakeup
+            | PowerEvent::SystemCapabilityChange => {}
+        }
+        let message_type = event.message_type();
+        self.queue_interest_message(root, message_type, 0, None)
+    }
+
+    /// Posts `kIOMessageServicePropertyChange` to clients of `entry_id`.
+    pub fn post_property_change(&mut self, entry_id: u64, _property: &str) -> usize {
+        self.queue_interest_message(entry_id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None)
+    }
+
+    /// Posts `kIOMessageServiceIsTerminated` to interest and matching clients.
+    pub fn post_service_terminated(&mut self, entry_id: u64) -> usize {
+        let count =
+            self.queue_interest_message(entry_id, KIO_MESSAGE_SERVICE_IS_TERMINATED, 0, None);
+        for notif in self.notifications.values_mut() {
+            if notif.service == Some(entry_id) {
+                notif.terminated = true;
+            }
+        }
+        let delivered =
+            self.queue_matching_event(entry_id, KIOSERVICE_TERMINATED_NOTIFICATION_TYPE, false);
+        count + delivered
+    }
+
+    /// Notifies matching notification clients that `entry_id` was published
+    /// or matched. Uses the existing registry properties for matching.
+    pub fn notify_new_service(&mut self, entry_id: u64) -> usize {
+        self.queue_matching_event(entry_id, KIOSERVICE_PUBLISH_NOTIFICATION_TYPE, true)
+            + self.queue_matching_event(entry_id, KIOSERVICE_MATCHED_NOTIFICATION_TYPE, false)
+    }
+
+    /// Updates the synthetic lid/clamshell state and notifies root domain
+    /// interest clients of the property change.
+    pub fn set_clamshell_state(&mut self, closed: bool) -> usize {
+        let Some(root) = self.pm_root_entry() else {
+            return 0;
+        };
+        self.set_entry_property(root, "AppleClamshellState", Value::Bool(closed));
+        self.set_entry_property(root, "AppleClamshellCausesSleep", Value::Bool(closed));
+        self.post_property_change(root, "AppleClamshellState")
+    }
+
+    /// Updates synthetic AC adapter / battery external power state.
+    pub fn set_ac_online(&mut self, online: bool) -> usize {
+        let mut delivered = 0;
+        let battery_ids = self.entry_ids_by_class("AppleSmartBattery");
+        for id in battery_ids {
+            self.set_entry_property(id, "ExternalConnected", Value::Bool(online));
+            if !online {
+                self.set_entry_property(id, "IsCharging", Value::Bool(false));
+            }
+            self.set_entry_property(
+                id,
+                "FullyCharged",
+                Value::Bool(online && !self.is_charging(id)),
+            );
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        let ac_ids = self.entry_ids_by_class("AppleACAdapter");
+        for id in ac_ids {
+            self.set_entry_property(id, "ExternalConnected", Value::Bool(online));
+            self.set_entry_property(id, "ACPresent", Value::Bool(online));
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
+    }
+
+    /// Updates battery capacity/charging state and posts property changes.
+    pub fn set_battery_state(&mut self, current: i64, charging: bool, external: bool) -> usize {
+        let mut delivered = 0;
+        let battery_ids = self.entry_ids_by_class("AppleSmartBattery");
+        for id in battery_ids {
+            let max = self
+                .registry
+                .entry(id)
+                .and_then(|entry| entry.properties.get("MaxCapacity"))
+                .and_then(Value::as_i64)
+                .unwrap_or(100);
+            let clamped = current.clamp(0, max.max(1));
+            self.set_entry_property(id, "CurrentCapacity", Value::Integer(clamped));
+            self.set_entry_property(id, "IsCharging", Value::Bool(charging && external));
+            self.set_entry_property(id, "ExternalConnected", Value::Bool(external));
+            self.set_entry_property(
+                id,
+                "FullyCharged",
+                Value::Bool(external && !charging && clamped >= max),
+            );
+            self.set_entry_property(id, "AtCriticalLevel", Value::Bool(clamped <= 5));
+            self.set_entry_property(
+                id,
+                "TimeRemaining",
+                Value::Integer(if charging { 60 } else { clamped.max(0) }),
+            );
+            self.set_entry_property(
+                id,
+                "Amperage",
+                Value::Integer(if charging && external { 500 } else { 0 }),
+            );
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        let ac_ids = self.entry_ids_by_class("AppleACAdapter");
+        for id in ac_ids {
+            self.set_entry_property(id, "ExternalConnected", Value::Bool(external));
+            self.set_entry_property(id, "ACPresent", Value::Bool(external));
+            self.set_entry_property(id, "IsCharging", Value::Bool(charging && external));
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
+    }
+
+    /// Updates a synthetic SMC key value and posts a property change on the
+    /// AppleSMC service.
+    pub fn set_smc_key(&mut self, key: &str, value: Vec<u8>) -> usize {
+        self.smc_overrides.insert(key.to_string(), value);
+        let smc_ids = self.entry_ids_by_class("AppleSMC");
+        let mut delivered = 0;
+        for id in smc_ids {
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
+    }
+
+    /// Sets a synthetic temperature reading (degrees Celsius) for common SMC
+    /// temperature keys.
+    pub fn set_thermal_level(&mut self, celsius: i64) -> usize {
+        let clamped = celsius.clamp(-128, 127);
+        let mut temperatures = Vec::new();
+        let mut value = (clamped as i16 as u16).to_le_bytes().to_vec();
+        value.truncate(2);
+        for key in [
+            "TC0P", "TC0D", "TC0E", "TC0F", "TC0H", "TC1P", "TC2P", "TA0P", "TG0P", "TM0P", "Tp0P",
+            "Ts0P", "Ts1P",
+        ] {
+            self.smc_overrides.insert(key.to_string(), value.clone());
+            temperatures.push(key);
+        }
+        let _ = temperatures;
+        let smc_ids = self.entry_ids_by_class("AppleSMC");
+        let mut delivered = 0;
+        for id in smc_ids {
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
+    }
+
+    /// Sets a synthetic CPU load (per-mille) on every CPU service.
+    pub fn set_cpu_load(&mut self, permille: u32) -> usize {
+        let cpu_ids = self.entry_ids_by_class("AppleARMCPU");
+        let mut delivered = 0;
+        for id in cpu_ids {
+            self.set_entry_property(
+                id,
+                "IOReportCPUUsagePermille",
+                Value::Integer(i64::from(permille.min(1000))),
+            );
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
+    }
+
+    /// Advances the synthetic event clock and posts periodic property-change
+    /// events once the interval elapses.
+    pub fn tick(&mut self, now_ns: u64) -> usize {
+        if now_ns < self.next_periodic_ns {
+            return 0;
+        }
+        self.next_periodic_ns = now_ns.saturating_add(PERIODIC_NOTIFICATION_INTERVAL_NS);
+        if self.notifications.is_empty() {
+            return 0;
+        }
+        self.event_sequence = self.event_sequence.wrapping_add(1);
+        let mut delivered = 0;
+        let root_ids = self.entry_ids_by_class("IOPMrootDomain");
+        for id in root_ids {
+            delivered +=
+                self.queue_interest_message(id, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, 0, None);
+        }
+        delivered
     }
 
     fn alloc_port(&mut self, object: Object) -> u32 {
@@ -390,6 +710,191 @@ impl Iokit {
             Object::Connection(id) => Some(*id),
             _ => None,
         }
+    }
+
+    // -- synthetic notification/event helpers --------------------------------
+
+    fn pm_root_entry(&self) -> Option<u64> {
+        self.registry
+            .entries()
+            .iter()
+            .find(|entry| entry.class == "IOPMrootDomain")
+            .map(|entry| entry.id)
+    }
+
+    fn entry_ids_by_class(&self, class: &str) -> Vec<u64> {
+        self.registry
+            .entries()
+            .iter()
+            .filter(|entry| entry.class == class)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    fn set_entry_property(&mut self, entry_id: u64, key: &str, value: Value) {
+        if let Some(entry) = self.registry.entry_mut(entry_id) {
+            entry.properties.insert(key.to_string(), value);
+        }
+    }
+
+    fn is_charging(&self, entry_id: u64) -> bool {
+        self.registry
+            .entry(entry_id)
+            .and_then(|entry| entry.properties.get("IsCharging"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn queue_interest_message(
+        &mut self,
+        service: u64,
+        message_type: u32,
+        argument: u64,
+        _filter: Option<&str>,
+    ) -> usize {
+        let targets: Vec<InterestTarget> = self
+            .notifications
+            .iter()
+            .filter(|(_, notif)| {
+                notif.service == Some(service) && !notif.terminated && notif.wake_port != 0
+            })
+            .map(|(id, notif)| {
+                (
+                    *id,
+                    notif.wake_port,
+                    notif.notification_type.clone(),
+                    notif.reference.clone(),
+                )
+            })
+            .collect();
+        if targets.is_empty() {
+            return 0;
+        }
+        let provider_port = self.service_port(service);
+        let mut delivered = 0;
+        for (notification_id, wake_port, notification_type, reference) in targets {
+            let bytes = build_interest_notification_message(
+                &reference,
+                message_type,
+                argument,
+                provider_port,
+            );
+            self.pending_notifications.push_back(PendingNotification {
+                notification_id,
+                wake_port,
+                notification_type,
+                message_type,
+                message_argument: argument,
+                reference,
+                provider_port: Some(provider_port),
+                bytes,
+            });
+            delivered += 1;
+        }
+        delivered
+    }
+
+    fn matching_notification_accepts(notification_type: &str, event_type: u32) -> bool {
+        match event_type {
+            KIOSERVICE_PUBLISH_NOTIFICATION_TYPE => matches!(
+                notification_type,
+                "IOServicePublish" | "IOFirstPublishNotification" | "IOServiceFirstPublish"
+            ),
+            KIOSERVICE_MATCHED_NOTIFICATION_TYPE => matches!(
+                notification_type,
+                NOTIFICATION_MATCHED | NOTIFICATION_FIRST_MATCH
+            ),
+            KIOSERVICE_TERMINATED_NOTIFICATION_TYPE => matches!(
+                notification_type,
+                NOTIFICATION_TERMINATED | "IOServiceWillTerminate"
+            ),
+            _ => false,
+        }
+    }
+
+    fn queue_matching_event(&mut self, entry_id: u64, event_type: u32, _publish: bool) -> usize {
+        if self.registry.entry(entry_id).is_none() {
+            return 0;
+        }
+        let candidates: Vec<MatchingTarget> = self
+            .notifications
+            .iter()
+            .filter_map(|(id, notif)| {
+                let matching = notif.matching.as_ref()?;
+                if notif.terminated
+                    || !Self::matching_notification_accepts(&notif.notification_type, event_type)
+                {
+                    return None;
+                }
+                Some((
+                    *id,
+                    notif.wake_port,
+                    notif.notification_type.clone(),
+                    notif.reference.clone(),
+                    matching.clone(),
+                    notif.armed,
+                    notif.matched_once,
+                ))
+            })
+            .collect();
+        let mut delivered = 0;
+        for (id, wake_port, notification_type, reference, matching, armed, matched_once) in
+            candidates
+        {
+            if !self.registry.entry_matches(entry_id, &matching) {
+                continue;
+            }
+            if notification_type == NOTIFICATION_FIRST_MATCH && matched_once {
+                continue;
+            }
+            let mut ping = false;
+            if let Some(notif) = self.notifications.get_mut(&id) {
+                notif.matches.push_back(entry_id);
+                notif.matched_once = true;
+                if event_type == KIOSERVICE_TERMINATED_NOTIFICATION_TYPE {
+                    notif.terminated = true;
+                }
+                ping = armed && notif.wake_port != 0;
+            }
+            if ping {
+                let bytes = build_matching_notification_message(event_type, &reference);
+                self.pending_notifications.push_back(PendingNotification {
+                    notification_id: id,
+                    wake_port,
+                    notification_type,
+                    message_type: event_type,
+                    message_argument: 0,
+                    reference,
+                    provider_port: None,
+                    bytes,
+                });
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    fn initial_matching_services(
+        &self,
+        notification_type: &str,
+        matching: &Dictionary,
+    ) -> VecDeque<u64> {
+        let publish = matches!(
+            notification_type,
+            "IOServicePublish" | "IOFirstPublishNotification" | "IOServiceFirstPublish"
+        );
+        let matched = matches!(
+            notification_type,
+            NOTIFICATION_MATCHED | NOTIFICATION_FIRST_MATCH
+        );
+        if !publish && !matched {
+            return VecDeque::new();
+        }
+        let mut ids = self.registry.matching_services(matching);
+        if notification_type == NOTIFICATION_FIRST_MATCH {
+            ids.truncate(1);
+        }
+        ids.into()
     }
 
     // -- MIG entry point ----------------------------------------------------
@@ -538,10 +1043,7 @@ impl Iokit {
     }
 
     fn io_iterator_next(&mut self, id: u32, remote: u32, _req: &Request<'_>) -> Vec<u8> {
-        let Some(iter_id) = self.lookup_iterator(remote) else {
-            return simple_error(id, KIORETURN_BAD_ARGUMENT);
-        };
-        let next = {
+        let next = if let Some(iter_id) = self.lookup_iterator(remote) {
             let Some(iter) = self.iterators.get_mut(&iter_id) else {
                 return simple_error(id, KIORETURN_BAD_ARGUMENT);
             };
@@ -552,6 +1054,19 @@ impl Iokit {
             } else {
                 None
             }
+        } else if let Some(Object::Notification(notif_id)) = self.ports.get(&remote).cloned() {
+            match self.notifications.get_mut(&notif_id) {
+                Some(notif) => match notif.matches.pop_front() {
+                    Some(entry) => Some(entry),
+                    None => {
+                        notif.armed = true;
+                        None
+                    }
+                },
+                None => return simple_error(id, KIORETURN_BAD_ARGUMENT),
+            }
+        } else {
+            return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
         match next {
             Some(entry_id) => {
@@ -563,17 +1078,24 @@ impl Iokit {
     }
 
     fn io_iterator_reset(&mut self, id: u32, remote: u32, _req: &Request<'_>) -> Vec<u8> {
-        let Some(iter_id) = self.lookup_iterator(remote) else {
-            return simple_error(id, KIORETURN_BAD_ARGUMENT);
-        };
-        if let Some(iter) = self.iterators.get_mut(&iter_id) {
-            iter.index = 0;
+        if let Some(iter_id) = self.lookup_iterator(remote) {
+            if let Some(iter) = self.iterators.get_mut(&iter_id) {
+                iter.index = 0;
+            }
+            return simple_ok(id, &[]);
         }
-        simple_ok(id, &[])
+        if let Some(Object::Notification(notif_id)) = self.ports.get(&remote).cloned()
+            && let Some(notif) = self.notifications.get_mut(&notif_id)
+        {
+            notif.armed = false;
+            return simple_ok(id, &[]);
+        }
+        simple_error(id, KIORETURN_BAD_ARGUMENT)
     }
 
     fn io_iterator_is_valid(&mut self, id: u32, remote: u32, _req: &Request<'_>) -> Vec<u8> {
-        let valid = self.lookup_iterator(remote).is_some();
+        let valid = self.lookup_iterator(remote).is_some()
+            || matches!(self.ports.get(&remote), Some(Object::Notification(_)));
         let mut ud = Vec::with_capacity(4);
         put_u32(&mut ud, u32::from(valid));
         simple_ok(id, &ud)
@@ -1065,6 +1587,8 @@ impl Iokit {
             .port_descriptor(0)
             .map(|(name, _disp)| name)
             .unwrap_or(0);
+        let matches = self.initial_matching_services(&notification_type, &matching);
+        let matched_once = !matches.is_empty();
         let notif_id = self.next_notification_id;
         self.next_notification_id += 1;
         self.notifications.insert(
@@ -1075,6 +1599,10 @@ impl Iokit {
                 wake_port,
                 reference,
                 service: None,
+                matches,
+                armed: false,
+                matched_once,
+                terminated: false,
             },
         );
         let port = self.alloc_port(Object::Notification(notif_id));
@@ -1794,10 +2322,14 @@ impl Iokit {
         let Some(call) = parse_method_call(&mut r, !var_output) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+        let Some((kind, service_id)) = self
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.client, c.service_id))
+        else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, &call) {
+        match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => {
                 if var_output {
                     let var = output.var_output.unwrap_or_default();
@@ -1861,10 +2393,14 @@ impl Iokit {
         let Some(call) = parse_method_call(&mut r, true) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+        let Some((kind, service_id)) = self
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.client, c.service_id))
+        else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, &call) {
+        match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => {
                 let inband = clamp_inband(output.inband, call.inband_output_capacity);
                 let scalar = clamp_scalar(output.scalar, call.scalar_output_capacity);
@@ -1932,10 +2468,14 @@ impl Iokit {
             ool_output: 0,
             ool_output_size: 0,
         };
-        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+        let Some((kind, service_id)) = self
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.client, c.service_id))
+        else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, &call) {
+        match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => match variant {
                 0 => {
                     let scalar = clamp_scalar(output.scalar, 16);
@@ -2022,10 +2562,14 @@ impl Iokit {
             ool_output: 0,
             ool_output_size: 0,
         };
-        let Some(kind) = self.connections.get(&conn_id).map(|c| c.client) else {
+        let Some((kind, service_id)) = self
+            .connections
+            .get(&conn_id)
+            .map(|c| (c.client, c.service_id))
+        else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, &call) {
+        match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => match variant {
                 0 => {
                     let scalar = clamp_scalar(output.scalar, 16);
@@ -2099,6 +2643,11 @@ impl Iokit {
             .port_descriptor(0)
             .map(|(name, _disp)| name)
             .unwrap_or(0);
+        let matches = matching
+            .as_ref()
+            .map(|dict| self.initial_matching_services(&notification_type, dict))
+            .unwrap_or_default();
+        let matched_once = !matches.is_empty();
         let notif_id = self.next_notification_id;
         self.next_notification_id += 1;
         self.notifications.insert(
@@ -2109,6 +2658,10 @@ impl Iokit {
                 wake_port,
                 reference,
                 service: None,
+                matches,
+                armed: false,
+                matched_once,
+                terminated: false,
             },
         );
         let port = self.alloc_port(Object::Notification(notif_id));
@@ -2151,6 +2704,10 @@ impl Iokit {
                 wake_port,
                 reference,
                 service,
+                matches: VecDeque::new(),
+                armed: false,
+                matched_once: false,
+                terminated: false,
             },
         );
         let port = self.alloc_port(Object::Notification(notif_id));
@@ -2162,13 +2719,37 @@ impl Iokit {
     fn dispatch_client(
         &mut self,
         kind: UserClientKind,
+        service_id: u64,
         call: &MethodCall,
     ) -> Result<MethodOutput, u32> {
         match kind {
-            UserClientKind::Generic => Ok(MethodOutput {
-                scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
-                ..Default::default()
-            }),
+            UserClientKind::Generic => {
+                let class = self
+                    .registry
+                    .entry(service_id)
+                    .map(|entry| entry.class.clone())
+                    .unwrap_or_default();
+                match class.as_str() {
+                    "IOPMrootDomain" => self.dispatch_root_domain(service_id, call),
+                    "ApplePMGR" => self.dispatch_pmgr(service_id, call),
+                    "AppleSmartBattery" | "IOPMPowerSource" => {
+                        self.dispatch_battery(service_id, call)
+                    }
+                    "AppleARMBacklight" => self.dispatch_backlight(service_id, call),
+                    "AppleARMIODevice"
+                    | "IOPlatformControl"
+                    | "AppleARMCPU"
+                    | "IOInterruptController"
+                    | "AppleSMC" => Ok(MethodOutput {
+                        scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                        ..Default::default()
+                    }),
+                    _ => Ok(MethodOutput {
+                        scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                        ..Default::default()
+                    }),
+                }
+            }
             UserClientKind::AppleKeyStore => Ok(MethodOutput {
                 scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
                 ..Default::default()
@@ -2186,6 +2767,199 @@ impl Iokit {
         }
     }
 
+    fn dispatch_root_domain(
+        &mut self,
+        service_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        match call.selector {
+            root_domain::SET_AGGRESSIVENESS => {
+                let level = call.scalar_input.get(1).copied().unwrap_or(0);
+                self.set_entry_property(service_id, "Aggressiveness", Value::Integer(level as i64));
+                Ok(MethodOutput {
+                    scalar: vec![0],
+                    ..Default::default()
+                })
+            }
+            root_domain::GET_AGGRESSIVENESS => {
+                let level = self
+                    .registry
+                    .entry(service_id)
+                    .and_then(|entry| entry.properties.get("Aggressiveness"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0) as u64;
+                Ok(MethodOutput {
+                    scalar: vec![level],
+                    ..Default::default()
+                })
+            }
+            root_domain::SLEEP_SYSTEM => Ok(MethodOutput {
+                scalar: vec![0],
+                ..Default::default()
+            }),
+            root_domain::ALLOW_POWER_CHANGE | root_domain::CANCEL_POWER_CHANGE => {
+                let token = call.scalar_input.first().copied().unwrap_or(0);
+                let key = if call.selector == root_domain::ALLOW_POWER_CHANGE {
+                    "LastAllowedPowerChange"
+                } else {
+                    "LastCancelledPowerChange"
+                };
+                self.set_entry_property(service_id, key, Value::Integer(token as i64));
+                Ok(MethodOutput::default())
+            }
+            root_domain::SHUTDOWN_SYSTEM | root_domain::RESTART_SYSTEM => {
+                Err(KIORETURN_UNSUPPORTED)
+            }
+            root_domain::SLEEP_SYSTEM_OPTIONS | root_domain::SET_MAINTENANCE_WAKE_CALENDAR => {
+                Ok(MethodOutput {
+                    inband: vec![0; 4],
+                    ..Default::default()
+                })
+            }
+            root_domain::SET_USER_ASSERTION_LEVELS => {
+                let levels = call.scalar_input.first().copied().unwrap_or(0);
+                self.set_entry_property(
+                    service_id,
+                    "UserAssertionLevels",
+                    Value::Integer(levels as i64),
+                );
+                Ok(MethodOutput::default())
+            }
+            root_domain::ACTIVITY_TICKLE => {
+                self.event_sequence = self.event_sequence.wrapping_add(1);
+                let seq = self.event_sequence as i64;
+                self.set_entry_property(service_id, "UserActivityLevel", Value::Integer(seq));
+                self.set_entry_property(
+                    service_id,
+                    "UserActivityLevelForWake",
+                    Value::Integer(seq),
+                );
+                Ok(MethodOutput::default())
+            }
+            root_domain::GET_SYSTEM_SLEEP_TYPE => Ok(MethodOutput {
+                scalar: vec![0, 0],
+                ..Default::default()
+            }),
+            root_domain::SET_CLAMSHELL_SLEEP_STATE => {
+                let closed = call.scalar_input.first().copied().unwrap_or(0) != 0;
+                self.set_entry_property(
+                    service_id,
+                    "AppleClamshellCausesSleep",
+                    Value::Bool(closed),
+                );
+                Ok(MethodOutput::default())
+            }
+            root_domain::SET_DISPLAY_POWER_ON | root_domain::SET_DISPLAY_STATE => {
+                let on = call.scalar_input.first().copied().unwrap_or(1) != 0;
+                self.set_entry_property(service_id, "DisplayPowerOn", Value::Bool(on));
+                Ok(MethodOutput::default())
+            }
+            root_domain::REQUEST_IDLE_SLEEP_REVERT => Ok(MethodOutput {
+                scalar: vec![1],
+                ..Default::default()
+            }),
+            root_domain::SET_LDM_HIBERNATION_DISABLE
+            | root_domain::SLEEP_WAKE_WATCHDOG_ENABLE
+            | root_domain::SLEEP_WAKE_DEBUG_TRIG => Ok(MethodOutput::default()),
+            _ => Err(KIORETURN_BAD_ARGUMENT),
+        }
+    }
+
+    fn dispatch_pmgr(&mut self, service_id: u64, call: &MethodCall) -> Result<MethodOutput, u32> {
+        let clock = self
+            .registry
+            .entry(service_id)
+            .and_then(|entry| entry.properties.get("clock-frequency"))
+            .and_then(Value::as_i64)
+            .unwrap_or(24_000_000) as u64;
+        match call.selector {
+            0 => Ok(MethodOutput {
+                scalar: vec![clock],
+                ..Default::default()
+            }),
+            1 => Ok(MethodOutput {
+                scalar: vec![0],
+                ..Default::default()
+            }),
+            _ => Ok(MethodOutput {
+                scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn dispatch_battery(
+        &mut self,
+        service_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        let capacity = self
+            .registry
+            .entry(service_id)
+            .and_then(|entry| entry.properties.get("CurrentCapacity"))
+            .and_then(Value::as_i64)
+            .unwrap_or(100) as u64;
+        match call.selector {
+            0 => Ok(MethodOutput {
+                scalar: vec![capacity],
+                ..Default::default()
+            }),
+            1 => Ok(MethodOutput {
+                scalar: vec![
+                    self.registry
+                        .entry(service_id)
+                        .and_then(|entry| entry.properties.get("ExternalConnected"))
+                        .and_then(Value::as_bool)
+                        .map(u64::from)
+                        .unwrap_or(1),
+                ],
+                ..Default::default()
+            }),
+            _ => Ok(MethodOutput {
+                scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn dispatch_backlight(
+        &mut self,
+        service_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        match call.selector {
+            0 => {
+                let brightness = self
+                    .registry
+                    .entry(service_id)
+                    .and_then(|entry| entry.properties.get("IODisplayBrightness"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(100) as u64;
+                Ok(MethodOutput {
+                    scalar: vec![brightness],
+                    ..Default::default()
+                })
+            }
+            1 => {
+                let level = call.scalar_input.first().copied().unwrap_or(100);
+                self.set_entry_property(
+                    service_id,
+                    "IODisplayBrightness",
+                    Value::Integer(level.min(100) as i64),
+                );
+                Ok(MethodOutput::default())
+            }
+            _ => Err(KIORETURN_BAD_ARGUMENT),
+        }
+    }
+
+    fn smc_lookup(&self, key: &str) -> Option<Vec<u8>> {
+        if let Some(value) = self.smc_overrides.get(key) {
+            return Some(value.clone());
+        }
+        smc_key_value(key)
+    }
+
     fn dispatch_smc(&mut self, call: &MethodCall) -> Result<MethodOutput, u32> {
         match call.selector {
             smc::OPEN => Ok(MethodOutput {
@@ -2198,7 +2972,7 @@ impl Iokit {
                     return Err(KIORETURN_BAD_ARGUMENT);
                 };
                 let key_str = String::from_utf8_lossy(&key).into_owned();
-                match smc_key_value(&key_str) {
+                match self.smc_lookup(&key_str) {
                     Some(value) => Ok(MethodOutput {
                         scalar: vec![value.len() as u64],
                         inband: value,
@@ -2230,7 +3004,7 @@ impl Iokit {
                     return Err(KIORETURN_BAD_ARGUMENT);
                 };
                 let key_str = String::from_utf8_lossy(&key).into_owned();
-                let Some(value) = smc_key_value(&key_str) else {
+                let Some(value) = self.smc_lookup(&key_str) else {
                     return Err(KIORETURN_NOT_FOUND);
                 };
                 // Synthetic SMCKeyInfoData: dataSize, dataType ('ui8 ', 'flt ', ...),
@@ -2863,8 +3637,12 @@ fn smc_known_keys() -> &'static [&'static str] {
     &[
         "#KEY", "$Num", "REV ", "OSK0", "OSK1", "MSTf", "NTOK", "AC-N", "AC-P", "BEMB", "BNum",
         "BSN#", "DPLM", "Ldwn", "Lsen", "MOAC", "SBF!", "SPHT", "TC0P", "TC0D", "TC0E", "TC0F",
-        "TC0H", "TA0P", "TG0P", "TM0P", "Tp0P", "TB0T", "TB1T", "TB2T", "Ts0P", "Ts1P", "PSTR",
-        "CLKT", "STMP", "MSTr",
+        "TC0H", "TC0C", "TC1P", "TC1D", "TC1E", "TC2P", "TC2D", "TC3P", "TA0P", "TA1P", "TG0P",
+        "TG0D", "TG0H", "TM0P", "Tp0P", "Tp1P", "TH0P", "TN0P", "TB0T", "TB1T", "TB2T", "Ts0P",
+        "Ts1P", "Ts2P", "TW0P", "PSTR", "CLKT", "STMP", "MSTr", "F0Ac", "F0Mn", "F0Mx", "F0ID",
+        "B0AC", "B0FC", "B0St", "B0TF", "B0CT", "B0AV", "B0RM", "B0SN", "B0Qp", "B0IM", "B0VL",
+        "B0CE", "B0CR", "B0Dc", "B0DI", "B0AI", "B0BI", "B0Cl", "B0Fl", "B0Li", "B0St", "B0TF",
+        "ACID", "ACFP", "ACEN", "MPRr", "SP87", "SP5D", "RPlt", "DTTG", "SIT!",
     ]
 }
 
@@ -2895,11 +3673,30 @@ fn smc_key_value(key: &str) -> Option<Vec<u8>> {
         "BSN#" => Some(smc_fixed_key("C02VIRTUAL001", 16, 0)),
         "SBF!" => Some(vec![0x01]),
         "SPHT" => Some(temp_sp78.to_vec()),
-        "TC0P" | "TC0D" | "TC0E" | "TC0F" | "TC0H" | "TA0P" | "TG0P" | "TM0P" | "Tp0P" | "Ts0P"
-        | "Ts1P" => Some(temp_sp78.to_vec()),
+        "TC0P" | "TC0D" | "TC0E" | "TC0F" | "TC0H" | "TC0C" | "TC1P" | "TC1D" | "TC1E" | "TC2P"
+        | "TC2D" | "TC3P" | "TA0P" | "TA1P" | "TG0P" | "TG0D" | "TG0H" | "TM0P" | "Tp0P"
+        | "Tp1P" | "TH0P" | "TN0P" | "TW0P" | "Ts0P" | "Ts1P" | "Ts2P" => Some(temp_sp78.to_vec()),
         "TB0T" | "TB1T" | "TB2T" => Some(vec![0x07, 0xd0]), // 30.0 C
         "CLKT" => Some(24_000_000u32.to_le_bytes().to_vec()),
         "STMP" => Some(0u32.to_le_bytes().to_vec()),
+        "F0Ac" | "F0Mn" | "F0Mx" => Some(1200u16.to_be_bytes().to_vec()),
+        "F0ID" => Some(b"Fan0".to_vec()),
+        "B0AC" | "B0FC" => Some(100u16.to_le_bytes().to_vec()),
+        "B0St" => Some(vec![0x00]),
+        "B0TF" => Some(vec![0x0f, 0xa0]),
+        "B0CT" => Some(3u16.to_le_bytes().to_vec()),
+        "B0AV" => Some(12_000u16.to_le_bytes().to_vec()),
+        "B0RM" => Some(0u16.to_le_bytes().to_vec()),
+        "B0SN" => Some(smc_fixed_key("C02VIRTUAL001", 16, 0)),
+        "B0Qp" => Some(100u16.to_le_bytes().to_vec()),
+        "B0IM" => Some(0u16.to_le_bytes().to_vec()),
+        "B0VL" => Some(12_000u16.to_le_bytes().to_vec()),
+        "ACID" => Some(vec![0x01, 0x00, 0x00, 0x00]),
+        "ACFP" | "ACEN" => Some(vec![0x01]),
+        "MPRr" | "SIT!" | "SP87" | "SP5D" | "RPlt" | "DTTG" => Some(vec![0, 0, 0, 0]),
+        "B0CE" | "B0CR" => Some(100u16.to_le_bytes().to_vec()),
+        "B0Dc" | "B0DI" | "B0AI" | "B0BI" => Some(0u16.to_le_bytes().to_vec()),
+        "B0Cl" | "B0Fl" | "B0Li" => Some(vec![0x00, 0x01]),
         _ => None,
     }
 }
@@ -3201,7 +3998,18 @@ mod tests {
             let entry = io.entry_for_port(port).unwrap();
             names.push(io.registry.entry(entry).unwrap().name.clone());
         }
-        assert_eq!(names, vec!["disk3", "disk3s1", "disk3s5"]);
+        assert_eq!(
+            names,
+            vec![
+                "disk0",
+                "disk0s1",
+                "disk0s1s1",
+                "disk3",
+                "disk3s1",
+                "disk3s1s1",
+                "disk3s5"
+            ]
+        );
 
         let reset = io.handle_mig(&no_arg_request(2803, iter_port));
         assert_eq!(reply_retcode(&reset), 0);
@@ -3212,7 +4020,7 @@ mod tests {
                 .entry(io.entry_for_port(port).unwrap())
                 .unwrap()
                 .name,
-            "disk3"
+            "disk0"
         );
     }
 
@@ -3562,7 +4370,10 @@ mod tests {
                     .clone(),
             );
         }
-        assert_eq!(names, vec!["chosen", "memory", "cpus", "arm-io"]);
+        assert_eq!(
+            names,
+            vec!["chosen", "options", "product", "memory", "cpus", "arm-io"]
+        );
 
         let mut ud = Vec::new();
         push_cstring(&mut ud, "IODeviceTree:/memory");
