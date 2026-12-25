@@ -49,6 +49,10 @@ pub(crate) struct OfdState {
     pub(crate) single_writer: bool,
     /// `F_NODIRECT` state.
     pub(crate) nodirect: bool,
+    /// Target path when this descriptor is a synthetic logging sink
+    /// (`/var/run/syslog` and aliases). The kernel intercepts writes to such
+    /// descriptors and forwards the datagrams to the log broker.
+    pub(crate) log_sink: Option<String>,
 }
 
 impl OfdState {
@@ -64,6 +68,7 @@ impl OfdState {
             nocache: false,
             single_writer: false,
             nodirect: false,
+            log_sink: None,
         }
     }
 }

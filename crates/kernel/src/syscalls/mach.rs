@@ -140,6 +140,7 @@ fn is_kobject_id(id: i32) -> bool {
             | 3418
             | 3613
             | 4811
+            | 4817
             | 4822
             | 8000
             | 8001
@@ -1286,7 +1287,8 @@ impl Kernel {
             .unwrap_or_else(|| crate::ports::gid_node(dest_gid));
         let is_bootstrap = self.task_bootstrap_gid() == Some(dest_gid);
         let is_notify = dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID;
-        if owner == self.mach_node_id as u32 && !is_bootstrap && !is_notify {
+        let is_log = dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID;
+        if owner == self.mach_node_id as u32 && !is_bootstrap && !is_notify && !is_log {
             return None;
         }
         if raw.len() > MAX_MESSAGE_SIZE as usize {
@@ -1319,17 +1321,28 @@ impl Kernel {
         // addressed to the task bootstrap port and answer locally after
         // consulting the broker-backed global name registry.
         let bootstrap_gid = self.task_bootstrap_gid();
-        if bootstrap_gid == Some(dest_gid)
-            && let Some(kr) =
+        if bootstrap_gid == Some(dest_gid) {
+            if let Some(kr) =
                 self.try_synthetic_bootstrap_mig(h, &bytes, &parsed, remote_disp, local_disp)
-        {
-            return Some(kr);
+            {
+                return Some(kr);
+            }
+            // Fail other bootstrap wire protocols (legacy XPC pipe service
+            // discovery) immediately instead of queueing an unanswerable
+            // message on our own bootstrap port, which would wedge the client.
+            return Some(MACH_SEND_INVALID_DEST);
         }
         // Synthetic notification center (`com.apple.system.notification_center`):
         // forward the raw MIG request to the shared broker-hosted notifyd and
         // queue its reply locally.
         if dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID {
             return Some(self.try_synthetic_notify_mig(h, &bytes, &parsed));
+        }
+        // Synthetic system logger (`com.apple.system.logger`): forward the
+        // raw Mach/MIG request to the shared broker-hosted log ring and
+        // acknowledge two-way requests so callers never block.
+        if dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID {
+            return Some(self.try_synthetic_log_mig(h, &bytes));
         }
         let PreparedDescriptors {
             metadata,
@@ -1453,6 +1466,24 @@ impl Kernel {
                 reply[28..32].copy_from_slice(&port.to_le_bytes());
             }
             self.enqueue_synthetic_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
+    /// Handles one raw Mach/MIG request addressed to the synthetic system
+    /// logger service. The broker parses/extracts the payload into the shared
+    /// ring buffer; a generic success reply unblocks reply-waiting clients.
+    fn try_synthetic_log_mig(&mut self, h: &MachMsgHeader, bytes: &[u8]) -> u64 {
+        self.note_firehose_registration(bytes);
+        // The firehose registration message itself is pure port descriptors
+        // and binary metadata; actual log records arrive later in its shared
+        // buffer, so don't record the registration envelope.
+        if h.id != crate::syslog::FIREHOSE_REGISTER_MIG_ID {
+            self.capture_log_mach(bytes);
+        }
+        if h.local != 0 && h.local != MACH_PORT_DEAD {
+            let reply = crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes());
+            self.enqueue_synthetic_system_reply(h.local, reply);
         }
         KERN_SUCCESS
     }
@@ -2182,6 +2213,9 @@ impl Kernel {
                 }
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
+                4817 => {
+                    self.complete_mach_make_memory_entry(data, send_size, rcv_size)
+                }
                 4822 => {
                     self.complete_mach_vm_deferred_reclamation_allocate(data, send_size, rcv_size)
                 }
@@ -3137,6 +3171,47 @@ impl Kernel {
                 reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
             }
         }
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Handles `mach_make_memory_entry_64` (mach_vm subsystem id 4817).
+    /// Returns a synthetic memory-entry send right with the requested size;
+    /// no real memory object backs it (libdispatch's firehose registration
+    /// only needs a valid port to hand to the log daemon).
+    fn complete_mach_make_memory_entry(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 68 || rcv_size < 64 || !self.memory.is_mapped(data, 68) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 68) else {
+            return false;
+        };
+        let size = u64::from_le_bytes(req[48..56].try_into().unwrap());
+        let permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
+        if permission & 7 == 0 {
+            return self.mig_simple_reply(data, rcv_size, 4817, KERN_INVALID_ARGUMENT);
+        }
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[40..48]);
+        let port_name = self.ports.allocate_send_right(PortKind::Generic);
+        let offset = u64::from_le_bytes(req[56..64].try_into().unwrap());
+        self.note_firehose_memory_entry(port_name, offset, size);
+        // Wire layout expected by the generated MIG client stub:
+        // header(24), desc_count(4), port descriptor(12), NDR/padding(8),
+        // inout size u64 at offset 48, total 56 bytes.
+        let mut reply = [0u8; 56];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(4817 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        reply[40..48].copy_from_slice(&ndr);
+        reply[48..56].copy_from_slice(&size.to_le_bytes());
         self.memory.write_bytes(data, &reply)
     }
 

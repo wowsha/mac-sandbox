@@ -147,6 +147,7 @@ impl Kernel {
     /// the parent record if present, and returns the runtime's exit outcome.
     pub(crate) fn sys_exit(&mut self, state: &mut GuestState) -> SyscallOutcome {
         let code = state.x[0] as i32;
+        self.flush_firehose();
         self.finish_current_process(ExitStatus::Exited(code));
         SyscallOutcome::Exit(code)
     }

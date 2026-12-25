@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -24,13 +25,27 @@ use macsandbox_kernel::bootstrap::{
 };
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
-    IncomingMessage, IokitMigReply, IokitMigRequest, MachBridge, NotifyRpcRequest,
-    NotifyRpcResponse, OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid,
+    IncomingMessage, IokitMigReply, IokitMigRequest, LogRpcRequest, LogRpcResponse, MachBridge,
+    NotifyRpcRequest, NotifyRpcResponse, OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage,
+    PortGid,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
     NotifyCenter,
 };
+use macsandbox_kernel::syslog::{
+    self, LOG_KIND_MACH, LogRecord, LogStore, SYSLOG_SYNTHETIC_GID, SYSLOG_SYNTHETIC_NODE,
+};
+
+/// Environment variable naming a host file that receives one line per
+/// captured syslog/os_log record (append mode; read by the broker root).
+pub const LOG_FILE_ENV: &str = "MACSANDBOX_LOG_FILE";
+/// Environment variable (`1`/`true`) mirroring captured log lines to stderr.
+pub const LOG_STDERR_ENV: &str = "MACSANDBOX_LOG_STDERR";
+/// How long a worker waits for the broker to accept one log record before
+/// dropping it (logging must never block the guest; an absent/disconnected
+/// broker fails immediately, this bounds only a wedged broker).
+const LOG_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Environment variable carrying the supervisor broker endpoint address.
 pub const MACH_BROKER_ADDR_ENV: &str = "MACSANDBOX_MACH_BROKER_ADDR";
@@ -43,6 +58,7 @@ const TAG_BOOTSTRAP: u8 = 3;
 const TAG_PORT_DIED_REQ: u8 = 4;
 const TAG_IOKIT: u8 = 5;
 const TAG_NOTIFY: u8 = 6;
+const TAG_LOG: u8 = 7;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -635,6 +651,82 @@ fn decode_notify_response(data: &[u8]) -> Option<NotifyRpcResponse> {
     })
 }
 
+fn encode_log_request(req: &LogRpcRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.i32(req.pid);
+    out.u32(req.uid);
+    out.u32(req.euid);
+    out.u8(req.kind);
+    out.bytes(&req.bytes);
+    out.0
+}
+
+fn decode_log_request(data: &[u8]) -> Option<LogRpcRequest> {
+    let mut inp = WireIn::new(data);
+    let pid = inp.i32()?;
+    let uid = inp.u32()?;
+    let euid = inp.u32()?;
+    let kind = inp.u8()?;
+    let bytes = inp.bytes()?;
+    Some(LogRpcRequest {
+        pid,
+        uid,
+        euid,
+        kind,
+        bytes,
+    })
+}
+
+fn encode_log_response(resp: &LogRpcResponse) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u32(resp.status);
+    out.0
+}
+
+fn decode_log_response(data: &[u8]) -> Option<LogRpcResponse> {
+    let mut inp = WireIn::new(data);
+    Some(LogRpcResponse {
+        status: inp.u32()?,
+    })
+}
+
+/// Records one log RPC in the shared ring and mirrors it to the optional
+/// host file/stderr sinks. Returns the RPC status (0 = accepted).
+fn apply_log(state: &mut BrokerState, sender_node: u32, req: &LogRpcRequest) -> u32 {
+    let record = if req.kind == LOG_KIND_MACH {
+        state.log.record_mach(
+            sender_node,
+            req.pid,
+            req.uid,
+            req.euid,
+            &req.bytes,
+        )
+    } else {
+        state.log.record_datagram(
+            sender_node,
+            req.pid,
+            req.uid,
+            req.euid,
+            &req.bytes,
+        )
+    };
+    if state.log_file.is_some() || state.log_stderr {
+        let line = LogStore::format_record(&record);
+        if let Some(path) = &state.log_file
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+        if state.log_stderr {
+            eprintln!("[syslog] {line}");
+        }
+    }
+    0
+}
+
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
@@ -692,6 +784,10 @@ struct BrokerState {
     next_wake_handle: u32,
     /// Shared synthetic notification center state.
     notify: NotifyCenter,
+    /// Shared synthetic system log ring (`/var/run/syslog` + system.logger).
+    log: LogStore,
+    log_file: Option<PathBuf>,
+    log_stderr: bool,
 }
 
 impl BrokerState {
@@ -848,6 +944,12 @@ impl MachBroker {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         );
+        let log_file = std::env::var_os(LOG_FILE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let log_stderr = std::env::var(LOG_STDERR_ENV)
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
+            .unwrap_or(false);
         let state = Arc::new(Mutex::new(BrokerState {
             token: token.clone(),
             conns: BTreeMap::new(),
@@ -859,6 +961,9 @@ impl MachBroker {
             wake_gid_handles: HashMap::new(),
             next_wake_handle: IOKIT_WAKE_HANDLE_BASE,
             notify: NotifyCenter::new(),
+            log: LogStore::new(),
+            log_file,
+            log_stderr,
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -911,6 +1016,61 @@ impl MachBroker {
             .lock()
             .map(|state| state.iokit.notification_count())
             .unwrap_or(0)
+    }
+
+    /// Snapshot of every captured log record currently in the shared ring.
+    pub fn log_records(&self) -> Vec<LogRecord> {
+        self.state
+            .lock()
+            .map(|state| state.log.records())
+            .unwrap_or_default()
+    }
+
+    /// Captured log records with sequence number greater than `after_seq`.
+    pub fn log_records_since(&self, after_seq: u64) -> Vec<LogRecord> {
+        self.state
+            .lock()
+            .map(|state| state.log.records_since(after_seq))
+            .unwrap_or_default()
+    }
+
+    /// Number of records currently retained in the ring buffer.
+    pub fn log_len(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.log.len())
+            .unwrap_or(0)
+    }
+
+    /// Total records accepted since the broker started (including evicted).
+    pub fn log_total(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.log.total_recorded())
+            .unwrap_or(0)
+    }
+
+    /// Sequence number of the most recently captured record.
+    pub fn log_last_seq(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.log.last_seq())
+            .unwrap_or(0)
+    }
+
+    /// Number of worker nodes still tracked as log contributors.
+    pub fn log_tracked_nodes(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.log.tracked_nodes())
+            .unwrap_or(0)
+    }
+
+    /// Empties the retained log ring (sequence numbers keep increasing).
+    pub fn clear_logs(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.log.clear();
+        }
     }
 
     /// Posts a synthetic IOPMrootDomain power/sleep/wake event to every
@@ -999,6 +1159,7 @@ impl MachBroker {
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
             state.notify.release_node(node);
+            state.log.release_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -1238,6 +1399,21 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 }
                 send_resp(&writer, req_id, 0, &payload.0);
             }
+            TAG_LOG => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let status = match decode_log_request(payload) {
+                    Some(request) => match state.lock() {
+                        Ok(mut guard) => apply_log(&mut guard, sender_node, &request),
+                        Err(_) => break,
+                    },
+                    None => 1,
+                };
+                let encoded = encode_log_response(&LogRpcResponse { status });
+                send_resp(&writer, req_id, 0, &encoded);
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -1279,6 +1455,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             state.owner_overrides.retain(|_, owner| *owner != node);
             state.services.retain(|_, entry| entry.owner_node != node);
             state.notify.release_node(node);
+            state.log.release_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -1327,6 +1504,17 @@ fn handle_bootstrap(
             return Some(ServiceEntry {
                 gid: NOTIFY_SYNTHETIC_GID,
                 owner_node: NOTIFY_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
+        // The synthetic system logger likewise overrides any launchd
+        // placeholder registration so ASL clients always reach the shared
+        // log ring.
+        if syslog::is_service_name(&request.name) {
+            return Some(ServiceEntry {
+                gid: SYSLOG_SYNTHETIC_GID,
+                owner_node: SYSLOG_SYNTHETIC_NODE,
                 pid: 1,
                 checked_in: true,
             });
@@ -1484,6 +1672,15 @@ impl MachBridgeClient {
     }
 
     fn request(&self, tag: u8, body: &[u8]) -> Option<(i64, Vec<u8>)> {
+        self.request_timeout(tag, body, Duration::from_secs(10))
+    }
+
+    fn request_timeout(
+        &self,
+        tag: u8,
+        body: &[u8],
+        timeout: Duration,
+    ) -> Option<(i64, Vec<u8>)> {
         let req_id = self.shared.next_req.fetch_add(1, Ordering::Relaxed);
         let mut frame = WireOut::new();
         frame.u8(tag);
@@ -1494,7 +1691,7 @@ impl MachBridgeClient {
         } else {
             return None;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + timeout;
         let mut pending = self.shared.pending.lock().ok()?;
         loop {
             if let Some(resp) = pending.responses.remove(&req_id) {
@@ -1617,6 +1814,16 @@ impl MachBridge for MachBridgeClient {
         match self.request(TAG_NOTIFY, &body) {
             Some((_, body)) => decode_notify_response(&body).unwrap_or_default(),
             None => NotifyRpcResponse::default(),
+        }
+    }
+
+    fn log_call(&mut self, request: LogRpcRequest) -> LogRpcResponse {
+        let body = encode_log_request(&request);
+        match self.request_timeout(TAG_LOG, &body, LOG_RPC_TIMEOUT) {
+            Some((_, body)) => {
+                decode_log_response(&body).unwrap_or(LogRpcResponse { status: 1 })
+            }
+            None => LogRpcResponse { status: 1 },
         }
     }
 

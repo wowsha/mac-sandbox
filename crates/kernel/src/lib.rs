@@ -51,6 +51,7 @@ pub mod process;
 mod rng;
 pub mod signals;
 pub mod sync;
+pub mod syslog;
 pub mod wait;
 pub mod syscalls;
 #[cfg(test)]
@@ -133,6 +134,8 @@ pub mod tty;
 mod tests_tty;
 #[cfg(test)]
 mod tests_notify;
+#[cfg(test)]
+mod tests_syslog;
 #[cfg(test)]
 mod tests_pty;
 #[cfg(test)]
@@ -308,6 +311,11 @@ pub struct Kernel {
     pub(crate) io_main_port: Option<u32>,
     /// Last `host_set_atm_diagnostic_flag` (id 225) value.
     pub(crate) atm_diagnostic_flag: u32,
+    /// Kernel-local fallback log ring (used when no Mach broker is attached).
+    /// With a broker installed, captures live in the broker's shared store.
+    pub log_store: crate::syslog::LogStore,
+    /// Guest firehose buffers registered through synthetic memory entries.
+    pub(crate) firehose: crate::syslog::FirehoseBuffers,
     /// Synchronisation primitive and kqueue state (ulock, psynch, Mach
     /// semaphores, eventlinks, timers, kqueues).
     pub(crate) sync: sync::SyncState,
@@ -426,6 +434,8 @@ impl Kernel {
             pending_block: None,
             io_main_port: None,
             atm_diagnostic_flag: 0,
+            log_store: crate::syslog::LogStore::new(),
+            firehose: crate::syslog::FirehoseBuffers::default(),
             sync: sync::SyncState::new(),
             net: net::NetStack::new(),
             vfs: None,

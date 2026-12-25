@@ -2202,6 +2202,41 @@ impl Vfs {
         })
     }
 
+    /// True when `fd` is a datagram socket (`AF_UNIX`/broker datagram).
+    pub fn is_datagram_socket(&self, fd: i32) -> bool {
+        matches!(self.socket_type(fd), Ok(Some(SocketType::Datagram)))
+    }
+
+    /// Marks an open socket descriptor as a synthetic logging sink targeting
+    /// `path` (`/var/run/syslog`). The kernel intercepts writes/sends on the
+    /// descriptor and routes the bytes to the shared log service.
+    pub fn mark_log_sink(&mut self, fd: i32, path: &str) -> Result<(), VfsError> {
+        let file = self.file_of(fd)?;
+        let mut of = file.borrow_mut();
+        match &of.kind {
+            Kind::Socket(_) => {
+                of.extra.log_sink = Some(path.to_string());
+                Ok(())
+            }
+            _ => Err(err(ENOTSOCK)),
+        }
+    }
+
+    /// True once `fd` has been marked as a synthetic logging sink.
+    pub fn is_log_sink(&self, fd: i32) -> bool {
+        self.file_of(fd)
+            .ok()
+            .and_then(|file| file.try_borrow().ok().map(|of| of.extra.log_sink.is_some()))
+            .unwrap_or(false)
+    }
+
+    /// Path originally connected for a synthetic log sink descriptor.
+    pub fn log_sink_path(&self, fd: i32) -> Option<String> {
+        self.file_of(fd)
+            .ok()
+            .and_then(|file| file.try_borrow().ok().and_then(|of| of.extra.log_sink.clone()))
+    }
+
     /// `shutdown(fd, how)` on a local socket.
     pub fn shutdown(&mut self, fd: i32, how: i32) -> Result<(), VfsError> {
         let file = self.file_of(fd)?;

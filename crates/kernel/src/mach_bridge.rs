@@ -249,6 +249,24 @@ pub struct NotifyRpcResponse {
     pub status: u32,
 }
 
+/// One log datagram or Mach/MIG request forwarded to the broker-hosted
+/// synthetic system logger. `kind` is [`crate::syslog::LOG_KIND_DATAGRAM`] or
+/// [`crate::syslog::LOG_KIND_MACH`].
+#[derive(Debug, Clone)]
+pub struct LogRpcRequest {
+    pub pid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub kind: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// Reply to a log RPC (`status` 0 = recorded/accepted).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogRpcResponse {
+    pub status: u32,
+}
+
 /// Host transport installed on a [`crate::Kernel`].
 pub trait MachBridge {
     /// Node identity of this worker (nonzero, unique among live workers).
@@ -273,6 +291,13 @@ pub trait MachBridge {
     fn notify_call(&mut self, request: NotifyRpcRequest) -> NotifyRpcResponse {
         let _ = request;
         NotifyRpcResponse::default()
+    }
+
+    /// Synchronous log capture RPC. Implementations without a broker return
+    /// a non-zero status; the kernel then keeps the record in its local ring.
+    fn log_call(&mut self, request: LogRpcRequest) -> LogRpcResponse {
+        let _ = request;
+        LogRpcResponse { status: 1 }
     }
 
     /// Non-blocking drain of incoming events.
@@ -526,6 +551,15 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .map(|bridge| bridge.notify_call(request))
+    }
+
+    pub(crate) fn bridge_log(
+        &mut self,
+        request: crate::mach_bridge::LogRpcRequest,
+    ) -> Option<crate::mach_bridge::LogRpcResponse> {
+        self.mach_bridge
+            .as_mut()
+            .map(|bridge| bridge.log_call(request))
     }
 
     /// Materializes one cross-process message into the local port namespace.

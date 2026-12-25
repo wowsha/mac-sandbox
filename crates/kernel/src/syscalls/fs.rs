@@ -711,6 +711,23 @@ impl Kernel {
             self.net_sys_write(state, fd, buf, len_raw);
             return;
         }
+        if fd >= 3 && self.vfs.as_ref().is_some_and(|vfs| vfs.is_log_sink(fd)) {
+            let Ok(len) = usize::try_from(len_raw) else {
+                return_error(state, EFAULT);
+                return;
+            };
+            let capture_len = len.min(crate::syslog::MAX_LOG_PACKET);
+            if capture_len > 0 {
+                let Some(bytes) = self.memory.read_bytes(buf, capture_len) else {
+                    return_error(state, EFAULT);
+                    return;
+                };
+                let data = bytes.to_vec();
+                self.capture_log_datagram(&data);
+            }
+            return_value(state, len as u64);
+            return;
+        }
         if fd == 1 || fd == 2 {
             let len = usize::try_from(len_raw).unwrap_or(usize::MAX);
             if len == 0 {

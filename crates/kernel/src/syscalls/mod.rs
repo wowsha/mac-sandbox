@@ -423,6 +423,7 @@ impl Kernel {
     fn finish_syscall_outcome(&mut self, outcome: SyscallOutcome) -> SyscallOutcome {
         let now = self.absolute_time_ns();
         self.scan_waits_at(now);
+        self.maybe_flush_firehose();
         if let Some(info) = self.pending_block.take() {
             return SyscallOutcome::Blocked(info);
         }

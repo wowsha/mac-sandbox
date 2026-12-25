@@ -90,6 +90,27 @@ impl Kernel {
                 return;
             }
         };
+        if fd >= 3 && self.vfs.as_ref().is_some_and(|vfs| vfs.is_log_sink(fd as i32)) {
+            let mut total: u64 = 0;
+            let mut combined = Vec::new();
+            for (base, len) in &iovecs {
+                total = total.saturating_add(*len);
+                let remaining = crate::syslog::MAX_LOG_PACKET.saturating_sub(combined.len());
+                let take = (*len as usize).min(remaining);
+                if take > 0 {
+                    let Some(bytes) = self.memory.read_bytes(*base, take) else {
+                        return_error(state, EFAULT);
+                        return;
+                    };
+                    combined.extend_from_slice(bytes);
+                }
+            }
+            if !combined.is_empty() {
+                self.capture_log_datagram(&combined);
+            }
+            return_value(state, total);
+            return;
+        }
         let mut total: u64 = 0;
         for (base, len) in iovecs {
             if len == 0 {

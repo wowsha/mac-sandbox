@@ -656,6 +656,9 @@ impl Vfs {
     pub fn getpeername(&self, fd: i32) -> Result<Option<String>, VfsError> {
         let file = self.file_of(fd)?;
         let of = file.borrow();
+        if let Some(path) = &of.extra.log_sink {
+            return Ok(Some(path.clone()));
+        }
         match &of.kind {
             Kind::Socket(SocketEndpoint::Pair { state, index }) => {
                 Ok(state.borrow().peer_name(*index))
@@ -682,6 +685,9 @@ impl Vfs {
     pub fn socket_connected(&self, fd: i32) -> Result<bool, VfsError> {
         let file = self.file_of(fd)?;
         let of = file.borrow();
+        if of.extra.log_sink.is_some() {
+            return Ok(true);
+        }
         match &of.kind {
             Kind::Socket(SocketEndpoint::Pair { .. }) => Ok(true),
             Kind::Socket(SocketEndpoint::Datagram { state, .. }) => {

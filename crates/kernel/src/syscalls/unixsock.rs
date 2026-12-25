@@ -290,11 +290,16 @@ impl Kernel {
         let result: Result<(), u64> = (|| {
             check_socket_fd(self, fd)?;
             let path = read_sockaddr_un(self, addr_ptr, namelen)?;
-            self.vfs
-                .as_mut()
-                .ok_or(EBADF)?
-                .bind(fd, &path)
-                .map_err(err)
+            let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+            if crate::syslog::is_socket_path(&path) && vfs.is_datagram_socket(fd) {
+                // Synthetic syslogd socket: keep VFS bookkeeping best-effort
+                // (the path may be read-only/absent) and mark the descriptor
+                // as a log sink so writes/sends are captured.
+                let _ = vfs.bind(fd, &path);
+                vfs.mark_log_sink(fd, &path).map_err(err)?;
+                return Ok(());
+            }
+            vfs.bind(fd, &path).map_err(err)
         })();
         match result {
             Ok(()) => return_value(state, 0),
@@ -314,11 +319,15 @@ impl Kernel {
         let result: Result<(), u64> = (|| {
             check_socket_fd(self, fd)?;
             let path = read_sockaddr_un(self, addr_ptr, namelen)?;
-            self.vfs
-                .as_mut()
-                .ok_or(EBADF)?
-                .connect(fd, &path)
-                .map_err(err)
+            let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+            if crate::syslog::is_socket_path(&path) && vfs.is_datagram_socket(fd) {
+                // Connecting to /var/run/syslog succeeds even when no real
+                // syslogd/logd owns the socket; sends are routed to the
+                // synthetic shared log ring instead.
+                vfs.mark_log_sink(fd, &path).map_err(err)?;
+                return Ok(());
+            }
+            vfs.connect(fd, &path).map_err(err)
         })();
         match result {
             Ok(()) => return_value(state, 0),
@@ -473,11 +482,16 @@ impl Kernel {
             } else {
                 None
             };
-            self.vfs
-                .as_mut()
-                .ok_or(EBADF)?
-                .send(fd, &data, flags, dest.as_deref())
-                .map_err(err)
+            let vfs = self.vfs.as_mut().ok_or(EBADF)?;
+            let sink_fd = vfs.is_log_sink(fd);
+            let dest_log = dest
+                .as_deref()
+                .is_some_and(crate::syslog::is_socket_path);
+            if (sink_fd || dest_log) && (sink_fd || vfs.is_datagram_socket(fd)) {
+                self.capture_log_datagram(&data);
+                return Ok(len);
+            }
+            vfs.send(fd, &data, flags, dest.as_deref()).map_err(err)
         })();
         match result {
             Ok(n) => return_value(state, n as u64),
@@ -553,6 +567,25 @@ impl Kernel {
             } else {
                 None
             };
+            let sink_fd = self.vfs.as_ref().is_some_and(|vfs| vfs.is_log_sink(fd));
+            let dest_log = dest
+                .as_deref()
+                .is_some_and(crate::syslog::is_socket_path);
+            if (sink_fd || dest_log)
+                && (sink_fd
+                    || self
+                        .vfs
+                        .as_ref()
+                        .is_some_and(|vfs| vfs.is_datagram_socket(fd)))
+            {
+                if let Some(vfs) = self.vfs.as_mut() {
+                    for ctrl_fd in &ctrl_fds {
+                        let _ = vfs.close(*ctrl_fd);
+                    }
+                }
+                self.capture_log_datagram(&data);
+                return Ok(data.len());
+            }
             self.vfs
                 .as_mut()
                 .ok_or(EBADF)?

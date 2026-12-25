@@ -550,6 +550,10 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         let node_id = sandbox.kernel.pid.max(1) as u32;
         if let Ok(client) = MachBridgeClient::connect(endpoint, node_id, sandbox.kernel.pid) {
             sandbox.kernel.set_mach_bridge(Box::new(client));
+            // Expose the broker-backed synthetic bootstrap namespace through
+            // TASK_BOOTSTRAP_PORT (task_get_special_port flavor 4), which
+            // libsystem_asl/libxpc use for bootstrap_look_up2.
+            sandbox.kernel.ensure_task_bootstrap_port();
         } else {
             eprintln!("macsandbox-run: warning: could not connect root Mach bridge");
         }
