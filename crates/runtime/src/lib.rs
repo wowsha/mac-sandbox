@@ -25,6 +25,9 @@ mod threads;
 #[cfg(test)]
 mod tests_pid1;
 
+#[cfg(test)]
+mod tests_servestack;
+
 pub use codesign::*;
 pub use commpage::*;
 pub use exec::*;

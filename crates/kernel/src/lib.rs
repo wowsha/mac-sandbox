@@ -53,6 +53,8 @@ pub mod signals;
 pub mod sync;
 pub mod syslog;
 pub mod wait;
+pub mod xpc_wire;
+mod xpc_service;
 pub mod syscalls;
 #[cfg(test)]
 mod signal_tests;
@@ -124,6 +126,8 @@ mod tests_appcompat;
 mod tests_daemonprobe;
 #[cfg(test)]
 mod tests_perfexec;
+#[cfg(test)]
+mod tests_servicestack;
 mod thread;
 pub mod timebase;
 mod thread_mig;

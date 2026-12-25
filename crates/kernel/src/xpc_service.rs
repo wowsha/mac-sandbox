@@ -1,0 +1,268 @@
+//! Synthetic bootstrap XPC pipe service stack.
+//!
+//! Modern libxpc sends `CPX@` XPC dictionaries directly to the bootstrap port
+//! after resolving it through the direct-MIG bootstrap lookup (439).  This
+//! module decodes those dictionaries, answers check-in/check-out and service
+//! look-up routines, and keeps service registrations in the shared Mach
+//! broker bootstrap registry so other workers can look them up.
+//!
+//! The routines handled here mirror the modern libxpc bootstrap pipe:
+//!
+//! * `0x64` (`launch_msg("CheckIn")`): acknowledges job check-in with a
+//!   `{"response": {...}}` dictionary.
+//! * `0xce` (`bootstrap_check_in3`): allocates a receive right in the caller's
+//!   namespace, registers `name -> gid` in the broker, and returns
+//!   `{"port": <mach receive right>, "instance": <uuid>}`.
+//! * `0xcf` / `0xd1` (`bootstrap_look_up3` / per-user look-up): looks up the
+//!   service in the broker and returns `{"port": <mach send right>}`.
+//!
+//! Unknown XPC bootstrap routines are left to the caller's existing fallback
+//! so launchd control-plane work (`0x320`/`0x324`/...) is not pre-empted.
+
+use crate::abi::*;
+use crate::bootstrap::{BOOTSTRAP_SUCCESS, BootstrapScope};
+use crate::mach_bridge::{BootstrapOp, BootstrapRequest};
+use crate::xpc_wire::{
+    self, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XpcValue,
+};
+
+fn deterministic_uuid(seed: &[u8]) -> [u8; 16] {
+    // Two independent FNV-1a 64-bit lanes give a stable non-zero UUID without
+    // needing a random source in the kernel.
+    let mut a: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut b: u64 = 0x8422_2325_cbf2_9ce4;
+    for (index, byte) in seed.iter().enumerate() {
+        a ^= u64::from(*byte);
+        a = a.wrapping_mul(0x0000_0100_0000_01b3);
+        b ^= u64::from(*byte).wrapping_add(index as u64);
+        b = b.wrapping_mul(0x0000_0100_0000_01b3) ^ (b >> 29);
+    }
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&a.to_le_bytes());
+    out[8..].copy_from_slice(&b.to_le_bytes());
+    out[6] = (out[6] & 0x0f) | 0x40;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    out
+}
+
+fn request_name(request: &XpcValue) -> Option<String> {
+    let name = request.get("name")?.as_str()?;
+    if name.is_empty() || name.len() >= crate::bootstrap::BOOTSTRAP_MAX_NAME_LEN {
+        return None;
+    }
+    if name.as_bytes().contains(&0) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn request_scope_uid(kernel: &crate::Kernel, request: &XpcValue) -> u32 {
+    if let Some(uid) = request.get("uid").and_then(|v| v.as_u64()) {
+        return uid as u32;
+    }
+    if request.get("type").and_then(|v| v.as_u64()) == Some(2)
+        && let Some(uid) = request.get("handle").and_then(|v| v.as_u64())
+    {
+        return uid as u32;
+    }
+    kernel.bootstrap_scope().uid
+}
+
+fn reply_empty() -> XpcValue {
+    XpcValue::dictionary()
+}
+
+/// Handles a bootstrap-port XPC pipe message.  Returns `None` when the message
+/// id is not one of the XPC bootstrap routines owned by this module (so the
+/// existing MIG/fallback paths can handle or reject it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_synthetic_bootstrap_xpc_message(
+    kernel: &mut crate::Kernel,
+    msg_id: i32,
+    bits: u32,
+    remote: u32,
+    local: u32,
+    bytes: &[u8],
+    remote_disp: u32,
+    local_disp: u32,
+) -> Option<u64> {
+    if !xpc_wire::is_xpc_pipe_message_id(msg_id) {
+        return None;
+    }
+    let routine = xpc_wire::xpc_pipe_routine(msg_id)?;
+    let handled = matches!(
+        routine,
+        XPC_ROUTINE_LAUNCH_MSG_CHECKIN
+            | XPC_ROUTINE_BOOTSTRAP_CHECKIN
+            | XPC_ROUTINE_BOOTSTRAP_LOOKUP
+            | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER
+    );
+    if !handled {
+        return None;
+    }
+    if local == 0 || local == MACH_PORT_DEAD {
+        return Some(MACH_SEND_INVALID_REPLY);
+    }
+    let is_complex = bits & MACH_MSGH_BITS_COMPLEX != 0;
+    let (body, inline_ports) = match xpc_wire::locate_message_body(bytes, is_complex) {
+        Ok(value) => value,
+        Err(_) => {
+            // Well-formed XPC requests come from libxpc; reject malformed
+            // envelopes without blocking the sender.
+            return Some(MACH_SEND_INVALID_HEADER);
+        }
+    };
+    let request = match xpc_wire::decode_message_body_with_ports(body, &inline_ports) {
+        Ok(value) => value,
+        Err(_) => {
+            let reply = build_and_enqueue_reply(kernel, local, &reply_empty());
+            if reply != KERN_SUCCESS {
+                return Some(reply);
+            }
+            consume_request_rights(
+                kernel,
+                remote,
+                local,
+                remote_disp,
+                local_disp,
+                &inline_ports,
+            );
+            return Some(KERN_SUCCESS);
+        }
+    };
+
+    let reply = match routine {
+        XPC_ROUTINE_LAUNCH_MSG_CHECKIN => {
+            // launch_msg("CheckIn") expects reply["response"] to be the job
+            // export dictionary.  The caller's receive buffer is small (108
+            // bytes for the CheckIn request), so keep the response minimal;
+            // callers that need job keys treat missing entries as defaults.
+            let mut reply = XpcValue::dictionary();
+            reply.insert("response", XpcValue::dictionary());
+            reply
+        }
+        XPC_ROUTINE_BOOTSTRAP_CHECKIN => handle_check_in(kernel, &request),
+        XPC_ROUTINE_BOOTSTRAP_LOOKUP | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER => {
+            handle_lookup(kernel, &request)
+        }
+        _ => reply_empty(),
+    };
+
+    let status = build_and_enqueue_reply(kernel, local, &reply);
+    if status != KERN_SUCCESS {
+        return Some(status);
+    }
+    consume_request_rights(
+        kernel,
+        remote,
+        local,
+        remote_disp,
+        local_disp,
+        &inline_ports,
+    );
+    Some(KERN_SUCCESS)
+}
+
+fn build_and_enqueue_reply(kernel: &mut crate::Kernel, reply_port: u32, reply: &XpcValue) -> u64 {
+    let Ok(message) = xpc_wire::build_reply_message(reply) else {
+        return KERN_FAILURE;
+    };
+    kernel.enqueue_synthetic_system_reply(reply_port, message);
+    KERN_SUCCESS
+}
+
+fn consume_request_rights(
+    kernel: &mut crate::Kernel,
+    remote: u32,
+    local: u32,
+    remote_disp: u32,
+    local_disp: u32,
+    inline_ports: &[xpc_wire::XpcInlinePort],
+) {
+    // Consume inline port descriptors carried by a complex request (e.g. the
+    // bootstrap domain-port send right).
+    for port in inline_ports {
+        if port.name != MACH_PORT_NULL && port.name != MACH_PORT_DEAD {
+            let _ = kernel
+                .ports
+                .consume_transfer(port.name, port.disposition, None);
+        }
+    }
+    if matches!(
+        remote_disp,
+        MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+    ) {
+        let _ = kernel.ports.consume_transfer(remote, remote_disp, None);
+    }
+    if local_disp != MACH_MSG_TYPE_MAKE_SEND_ONCE && local_disp != 0 {
+        let _ = kernel.ports.consume_transfer(local, local_disp, None);
+    }
+}
+
+fn handle_check_in(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {
+    let Some(name) = request_name(request) else {
+        return reply_empty();
+    };
+    let port = kernel.ports.allocate();
+    if port == MACH_PORT_NULL {
+        return reply_empty();
+    }
+    if kernel.bootstrap_check_in(&name, port) != BOOTSTRAP_SUCCESS {
+        // Duplicate check-in: drop the freshly allocated receive right.  The
+        // existing registration stays active.
+        let _ = kernel.ports.deallocate(port);
+        return reply_empty();
+    }
+    let gid = kernel.ports.object_gid(port).unwrap_or(0);
+    let mut seed = Vec::new();
+    seed.extend_from_slice(name.as_bytes());
+    seed.extend_from_slice(&gid.to_le_bytes());
+    seed.extend_from_slice(&(kernel.pid as u32).to_le_bytes());
+    let uuid = deterministic_uuid(&seed);
+    let mut reply = XpcValue::dictionary();
+    reply.insert("port", XpcValue::MachRecv(Some(port)));
+    reply.insert("instance", XpcValue::Uuid(uuid));
+    reply
+}
+
+fn handle_lookup(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {
+    let Some(name) = request_name(request) else {
+        return reply_empty();
+    };
+    let scope_uid = request_scope_uid(kernel, request);
+    let flags = request.get("flags").and_then(|v| v.as_u64()).unwrap_or(0);
+    let target_pid = request
+        .get("targetpid")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let port = if kernel.has_mach_bridge() {
+        let request = BootstrapRequest {
+            op: BootstrapOp::LookUp,
+            scope_uid,
+            session_id: 0,
+            name,
+            gid: 0,
+            caller_pid: kernel.pid,
+            target_pid,
+            flags,
+        };
+        let response = kernel.bridge_bootstrap(request).unwrap_or_default();
+        if response.status != BOOTSTRAP_SUCCESS || response.gid == 0 {
+            return reply_empty();
+        }
+        match kernel.ports.allocate_send_right_for_gid(response.gid) {
+            Ok(port) => port,
+            Err(_) => return reply_empty(),
+        }
+    } else {
+        let scope = BootstrapScope::new(scope_uid, 0);
+        match kernel.bootstrap.look_up(scope, &name, &mut kernel.ports) {
+            Ok(port) => port,
+            Err(_) => return reply_empty(),
+        }
+    };
+    let mut reply = XpcValue::dictionary();
+    reply.insert("port", XpcValue::MachSend(Some(port)));
+    reply
+}

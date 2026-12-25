@@ -1322,6 +1322,17 @@ impl Kernel {
         // consulting the broker-backed global name registry.
         let bootstrap_gid = self.task_bootstrap_gid();
         if bootstrap_gid == Some(dest_gid) {
+            if self.trace && trace_detail_enabled() {
+                let n = bytes.len().min(512);
+                let hex: String = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+                trace_detail(format_args!(
+                    "bootstrap send id={:#x} size={} remote={:#x} local={:#x} bytes={hex}",
+                    h.id,
+                    bytes.len(),
+                    h.remote,
+                    h.local
+                ));
+            }
             if let Some(kr) =
                 self.try_synthetic_bootstrap_mig(h, &bytes, &parsed, remote_disp, local_disp)
             {
@@ -1498,6 +1509,20 @@ impl Kernel {
         local_disp: u32,
     ) -> Option<u64> {
         use crate::mach_bridge::{BootstrapOp, BootstrapRequest, bootstrap_op_from_mig_id};
+        // Modern libxpc bootstrap/XPC pipe routines (CheckIn, check-in3,
+        // look_up3, ...) carry CPX@ dictionaries on the same bootstrap port.
+        if let Some(kr) = crate::xpc_service::try_synthetic_bootstrap_xpc_message(
+            self,
+            h.id,
+            h.bits,
+            h.remote,
+            h.local,
+            bytes,
+            remote_disp,
+            local_disp,
+        ) {
+            return Some(kr);
+        }
         // libxpc's direct-MIG bootstrap_look_up2 variant uses routine id 439
         // (`reply = 539`) with the same name_t at offset 32 as bootstrap
         // look_up2, but returns a 56-byte complex reply (MOVE_SEND port
@@ -1784,7 +1809,7 @@ impl Kernel {
 
     /// Enqueues a synthetic reply attributed to the system launchd identity
     /// (audit token euid 0, pid 1), as privileged bootstrap lookups require.
-    fn enqueue_synthetic_system_reply(&mut self, reply_port: u32, bytes: Vec<u8>) {
+    pub(crate) fn enqueue_synthetic_system_reply(&mut self, reply_port: u32, bytes: Vec<u8>) {
         let Ok(sources) = self.ports.receive_sources(reply_port) else {
             return;
         };

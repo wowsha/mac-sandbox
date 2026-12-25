@@ -1,0 +1,841 @@
+//! Tests for the XPC wire codec and synthetic bootstrap XPC service stack.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use macsandbox_arch::GuestState;
+
+use crate::abi::*;
+use crate::bootstrap::{
+    BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS, BOOTSTRAP_UNKNOWN_SERVICE,
+};
+use crate::mach_bridge::{
+    BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeEvent, IncomingMessage, MachBridge,
+    OutgoingMessage, PortGid,
+};
+use crate::ports::PortKind;
+use crate::xpc_wire::{
+    self, XPC_REPLY_MSGH_ID, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+    XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XpcValue, XpcWireError,
+};
+use crate::*;
+
+// Captured `launch_msg("CheckIn")` payload (offset 24..108 of the real
+// syslogd request): CPX@ v5 root dictionary {handle: 0, request: "CheckIn",
+// type: 7}.
+const CHECKIN_BODY_HEX: &str = concat!(
+    "435058400500000000f000004400000003000000",
+    "68616e646c650000004000000000000000000000",
+    "72657175657374000090000008000000436865636b496e00747970650000000000",
+    "4000000700000000000000"
+);
+
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks(2) {
+        let hi = (pair[0] as char).to_digit(16).expect("hex hi");
+        let lo = (pair[1] as char).to_digit(16).expect("hex lo");
+        out.push(((hi << 4) | lo) as u8);
+    }
+    out.to_vec()
+}
+
+fn dict(entries: Vec<(&str, XpcValue)>) -> XpcValue {
+    XpcValue::Dictionary(
+        entries
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+    )
+}
+
+fn map_scratch(kernel: &mut Kernel, size: usize) -> u64 {
+    kernel.memory.map_anon(size, 0).expect("scratch mapping")
+}
+
+fn write(kernel: &mut Kernel, addr: u64, bytes: &[u8]) {
+    assert!(kernel.memory.write_bytes(addr, bytes));
+}
+
+fn read_u32(kernel: &Kernel, addr: u64) -> u32 {
+    kernel.memory.read_u32(addr).expect("mapped u32")
+}
+
+fn call_mach(kernel: &mut Kernel, trap: u32, args: &[u64]) -> GuestState {
+    let mut state = GuestState::default();
+    state.x[16] = (-(trap as i64)) as u64;
+    for (i, arg) in args.iter().enumerate() {
+        state.x[i] = *arg;
+    }
+    assert_eq!(kernel.handle_syscall(&mut state), SyscallOutcome::Continue);
+    state
+}
+
+fn trailer_options(elements: u32) -> u64 {
+    (u64::from(elements) & 0xf) << 24
+}
+
+#[test]
+fn xpc_checkin_fixture_decodes_and_reencodes_exactly() {
+    let fixture = hex_bytes(CHECKIN_BODY_HEX);
+    let value = xpc_wire::decode_message_body(&fixture).expect("decode checkin fixture");
+    let entries = value.as_dictionary().expect("dictionary root");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(value.get("handle").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(
+        value.get("request").and_then(|v| v.as_str()),
+        Some("CheckIn")
+    );
+    assert_eq!(value.get("type").and_then(|v| v.as_u64()), Some(7));
+
+    let rebuilt = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("request", XpcValue::String("CheckIn".to_string())),
+        ("type", XpcValue::Uint64(7)),
+    ]);
+    let (encoded, ports) = xpc_wire::encode_message_body(&rebuilt).expect("encode checkin");
+    assert!(ports.is_empty());
+    assert_eq!(encoded, fixture, "encoder reproduces libxpc CheckIn layout");
+}
+
+#[test]
+fn xpc_codec_roundtrips_supported_object_types() {
+    let uuid = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x47, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        0x01,
+    ];
+    let root = dict(vec![
+        ("null", XpcValue::Null),
+        ("bool_true", XpcValue::Bool(true)),
+        ("bool_false", XpcValue::Bool(false)),
+        ("int", XpcValue::Int64(-42)),
+        ("uint", XpcValue::Uint64(u64::MAX)),
+        ("double", XpcValue::Double(-12.5)),
+        ("pointer", XpcValue::Pointer(0x1234_5678_9abc_def0)),
+        ("date", XpcValue::Date(1_700_000_000_000_000_000)),
+        ("data", XpcValue::Data(vec![1, 2, 3, 4, 5])),
+        ("text", XpcValue::String("hello XPC".to_string())),
+        ("uuid", XpcValue::Uuid(uuid)),
+        (
+            "array",
+            XpcValue::Array(vec![
+                XpcValue::Uint64(1),
+                XpcValue::String("two".to_string()),
+                XpcValue::Dictionary(vec![("nested".to_string(), XpcValue::Bool(true))]),
+            ]),
+        ),
+        ("empty", XpcValue::Dictionary(Vec::new())),
+    ]);
+    let (encoded, ports) = xpc_wire::encode_message_body(&root).expect("encode types");
+    assert!(ports.is_empty());
+    let decoded = xpc_wire::decode_message_body(&encoded).expect("decode types");
+    assert_eq!(decoded, root);
+
+    let (archive, ports) = xpc_wire::encode_serialized(&XpcValue::Array(vec![XpcValue::Uint64(3)]))
+        .expect("encode archive");
+    assert!(ports.is_empty());
+    assert_eq!(
+        &archive[..4],
+        &xpc_wire::XPC_SERIALIZATION_MAGIC.to_le_bytes()
+    );
+    assert_eq!(
+        xpc_wire::decode_serialized(&archive).expect("decode archive"),
+        XpcValue::Array(vec![XpcValue::Uint64(3)])
+    );
+}
+
+#[test]
+fn xpc_complex_body_locates_descriptors_and_resolves_port_values() {
+    // Build a synthetic complex request shaped like notifyd's check-in3
+    // message: header, desc_count=1, port descriptor, CPX payload.
+    let body = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("flags", XpcValue::Uint64(0)),
+        (
+            "name",
+            XpcValue::String("com.apple.system.notification_center".to_string()),
+        ),
+        ("type", XpcValue::Uint64(7)),
+        ("domain-port", XpcValue::MachSend(Some(0x1007))),
+    ]);
+    let (payload, ports) = xpc_wire::encode_message_body(&body).expect("encode complex body");
+    assert_eq!(ports.len(), 1);
+    assert_eq!(ports[0].name, 0x1007);
+    assert_eq!(ports[0].disposition, MACH_MSG_TYPE_MOVE_SEND);
+
+    let mut raw = vec![0u8; 24 + 4 + 12];
+    let total = 24 + 4 + 12 + payload.len();
+    raw[0..4].copy_from_slice(&(MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND).to_le_bytes());
+    raw[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+    raw[20..24].copy_from_slice(&0x4000_00ceu32.to_le_bytes());
+    raw[24..28].copy_from_slice(&1u32.to_le_bytes());
+    raw[28..32].copy_from_slice(&0x1007u32.to_le_bytes());
+    raw[38] = MACH_MSG_TYPE_COPY_SEND as u8; // sender-side descriptor disposition
+    raw[39] = 0; // port descriptor
+    raw.extend_from_slice(&payload);
+
+    let (found_body, inline) =
+        xpc_wire::locate_message_body(&raw, true).expect("locate complex body");
+    assert_eq!(inline.len(), 1);
+    assert_eq!(inline[0].name, 0x1007);
+    assert_eq!(inline[0].disposition, MACH_MSG_TYPE_COPY_SEND);
+    assert_eq!(inline[0].descriptor_kind, 0);
+    let decoded =
+        xpc_wire::decode_message_body_with_ports(found_body, &inline).expect("decode complex");
+    assert_eq!(decoded, body);
+
+    // Non-complex payload starts immediately at offset 24.
+    let mut simple = vec![0u8; 24];
+    simple[0..4].copy_from_slice(&MACH_MSG_TYPE_COPY_SEND.to_le_bytes());
+    simple.extend_from_slice(&payload);
+    let (found, inline) = xpc_wire::locate_message_body(&simple, false).expect("simple body");
+    assert!(inline.is_empty());
+    assert_eq!(found, &payload[..]);
+}
+
+#[test]
+fn xpc_reply_framing_contract_matches_libxpc_receive_checks() {
+    let reply = dict(vec![
+        ("response", XpcValue::dictionary()),
+        ("port", XpcValue::MachSend(Some(0x2000))),
+    ]);
+    let message = xpc_wire::build_reply_message(&reply).expect("reply message");
+    assert_eq!(
+        u32::from_le_bytes(message[0..4].try_into().unwrap()),
+        MACH_MSGH_BITS_COMPLEX | 0x12
+    );
+    assert_eq!(
+        u32::from_le_bytes(message[4..8].try_into().unwrap()) as usize,
+        message.len()
+    );
+    // Received replies must present msgh_remote_port == 0.
+    assert_eq!(u32::from_le_bytes(message[8..12].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(message[12..16].try_into().unwrap()), 0);
+    assert_eq!(
+        i32::from_le_bytes(message[20..24].try_into().unwrap()),
+        XPC_REPLY_MSGH_ID
+    );
+    assert_eq!(u32::from_le_bytes(message[24..28].try_into().unwrap()), 1);
+    assert_eq!(
+        u32::from_le_bytes(message[28..32].try_into().unwrap()),
+        0x2000
+    );
+    assert_eq!(message[38], MACH_MSG_TYPE_MOVE_SEND as u8);
+    assert_eq!(message[39], 0);
+    let (body, inline) = xpc_wire::locate_message_body(&message, true).expect("locate reply");
+    assert_eq!(inline.len(), 1);
+    let decoded = xpc_wire::decode_message_body_with_ports(body, &inline).expect("decode reply");
+    assert_eq!(decoded, reply);
+
+    // A reply without port values stays non-complex and starts its body at 24.
+    let simple = xpc_wire::build_reply_message(&dict(vec![("ok", XpcValue::Bool(true))]))
+        .expect("simple reply");
+    assert_eq!(u32::from_le_bytes(simple[0..4].try_into().unwrap()), 0x12);
+    assert_eq!(simple.len(), 24 + 8 + 24);
+    let decoded = xpc_wire::decode_message_body(&simple[24..]).expect("decode simple reply");
+    assert_eq!(decoded.get("ok").and_then(|v| v.as_bool()), Some(true));
+}
+
+#[test]
+fn xpc_codec_rejects_malformed_and_truncated_inputs() {
+    let valid = hex_bytes(CHECKIN_BODY_HEX);
+    assert!(xpc_wire::decode_message_body(&[]).is_err());
+    assert!(matches!(
+        xpc_wire::decode_message_body(&valid[..7]),
+        Err(XpcWireError::Truncated)
+    ));
+    assert!(matches!(
+        xpc_wire::decode_message_body(&valid[..20]),
+        Err(XpcWireError::Truncated)
+    ));
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0] = 0;
+    assert!(matches!(
+        xpc_wire::decode_message_body(&bad_magic),
+        Err(XpcWireError::BadMagic(_))
+    ));
+
+    let mut bad_version = valid.clone();
+    bad_version[4] = 4;
+    assert!(matches!(
+        xpc_wire::decode_message_body(&bad_version),
+        Err(XpcWireError::BadVersion(4))
+    ));
+
+    let mut non_dict = valid.clone();
+    non_dict[8..12].copy_from_slice(&0x4000u32.to_le_bytes());
+    assert!(matches!(
+        xpc_wire::decode_message_body(&non_dict),
+        Err(XpcWireError::NonDictionaryRoot(0x4000))
+    ));
+
+    let bad_root = dict(vec![("x", XpcValue::Uint64(1))]);
+    let (mut encoded, _) = xpc_wire::encode_serialized(&bad_root).unwrap();
+    encoded[8..12].copy_from_slice(&0x20000u32.to_le_bytes());
+    assert!(matches!(
+        xpc_wire::decode_serialized(&encoded),
+        Err(XpcWireError::UnsupportedWireId(0x20000))
+    ));
+
+    // Truncating at every prefix must fail without panicking.
+    for len in 0..valid.len() {
+        assert!(xpc_wire::decode_message_body(&valid[..len]).is_err());
+    }
+    // Single-byte mutations never panic; they either decode or report a
+    // structured error.
+    for index in 0..valid.len() {
+        let mut mutated = valid.clone();
+        mutated[index] ^= 0x5a;
+        let _ = xpc_wire::decode_message_body(&mutated);
+    }
+
+    // Bad bool value (not 0/1).
+    let (mut bool_body, _) = xpc_wire::encode_serialized(&XpcValue::Bool(true)).unwrap();
+    bool_body[12..16].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        xpc_wire::decode_serialized(&bool_body),
+        Err(XpcWireError::InvalidBool(2))
+    ));
+
+    // Huge collection count is rejected before allocation.
+    let mut huge = vec![0u8; 36];
+    huge[0..4].copy_from_slice(&xpc_wire::XPC_MESSAGE_MAGIC.to_le_bytes());
+    huge[4..8].copy_from_slice(&xpc_wire::XPC_WIRE_VERSION.to_le_bytes());
+    huge[8..12].copy_from_slice(&xpc_wire::XPC_WIRE_DICTIONARY.to_le_bytes());
+    huge[12..16].copy_from_slice(&16u32.to_le_bytes()); // size
+    huge[16..20].copy_from_slice(&0xffff_ffffu32.to_le_bytes()); // count
+    assert!(matches!(
+        xpc_wire::decode_message_body(&huge),
+        Err(XpcWireError::Truncated)
+            | Err(XpcWireError::InvalidLength)
+            | Err(XpcWireError::InvalidCount)
+    ));
+
+    // Missing port descriptor for a mach-send wire value.
+    let port_dict = dict(vec![("p", XpcValue::MachSend(Some(0x1007)))]);
+    let (port_body, _ports) = xpc_wire::encode_message_body(&port_dict).unwrap();
+    assert!(matches!(
+        xpc_wire::decode_message_body(&port_body),
+        Err(XpcWireError::MissingPortDescriptor)
+    ));
+
+    // Trailing bytes are rejected by the codec.
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert!(matches!(
+        xpc_wire::decode_message_body(&trailing),
+        Err(XpcWireError::TrailingBytes)
+    ));
+
+    // Excessive nesting both fails encoding at the limit and decoding of
+    // wire-crafted nesting.
+    let mut deep = XpcValue::Null;
+    for _ in 0..(xpc_wire::XPC_MAX_DEPTH + 2) {
+        deep = XpcValue::Array(vec![deep]);
+    }
+    assert!(matches!(
+        xpc_wire::encode_serialized(&deep),
+        Err(XpcWireError::DepthLimit)
+    ));
+
+    // Craft 40 nested empty arrays: wire header + repeated [0xe000][size=8][count=1].
+    let mut crafted = Vec::new();
+    crafted.extend_from_slice(&xpc_wire::XPC_MESSAGE_MAGIC.to_le_bytes());
+    crafted.extend_from_slice(&xpc_wire::XPC_WIRE_VERSION.to_le_bytes());
+    for _ in 0..40 {
+        crafted.extend_from_slice(&xpc_wire::XPC_WIRE_ARRAY.to_le_bytes());
+        crafted.extend_from_slice(&8u32.to_le_bytes());
+        crafted.extend_from_slice(&1u32.to_le_bytes());
+    }
+    crafted.extend_from_slice(&xpc_wire::XPC_WIRE_NULL.to_le_bytes());
+    assert!(matches!(
+        xpc_wire::decode_object_stream(&crafted, &[]),
+        Err(XpcWireError::DepthLimit)
+    ));
+}
+
+#[derive(Default)]
+struct TestRegistry {
+    services: HashMap<String, (u64, i32)>,
+    events: BTreeMap<u32, Vec<BridgeEvent>>,
+    port_died: Vec<u64>,
+}
+
+impl TestRegistry {
+    fn register(&mut self, name: &str, gid: u64, pid: i32, checkin: bool) -> u64 {
+        if let Some((_, existing_pid)) = self.services.get(name)
+            && checkin
+        {
+            // Mirror the broker: a live checked-in registration wins.
+            if *existing_pid == pid {
+                return BOOTSTRAP_SERVICE_ACTIVE;
+            }
+        }
+        if self.services.contains_key(name) && !checkin {
+            return BOOTSTRAP_NAME_IN_USE;
+        }
+        self.services.insert(name.to_string(), (gid, pid));
+        BOOTSTRAP_SUCCESS
+    }
+}
+
+struct TestBridge {
+    node: u64,
+    registry: Arc<Mutex<TestRegistry>>,
+}
+
+impl MachBridge for TestBridge {
+    fn node_id(&self) -> u64 {
+        self.node
+    }
+
+    fn send_message(&mut self, message: OutgoingMessage) -> Result<(), u64> {
+        let dest_node = (message.dest_gid >> 32) as u32;
+        let incoming = IncomingMessage {
+            dest_gid: message.dest_gid,
+            dest_disposition: message.dest_disposition,
+            reply_gid: message.reply_gid,
+            reply_disposition: message.reply_disposition,
+            voucher_gid: message.voucher_gid,
+            header_bits: message.header_bits,
+            header_id: message.header_id,
+            bytes: message.bytes,
+            descriptors: message.descriptors,
+            ool_memory: message.ool_memory,
+            ool_ports: message.ool_ports,
+            source_pid: message.source_pid,
+            source_uid: message.source_uid,
+            source_euid: message.source_euid,
+            source_audit_token: message.source_audit_token,
+            source_security_token: message.source_security_token,
+        };
+        self.registry
+            .lock()
+            .unwrap()
+            .events
+            .entry(dest_node)
+            .or_default()
+            .push(BridgeEvent::Message(incoming));
+        Ok(())
+    }
+
+    fn bootstrap_call(&mut self, request: BootstrapRequest) -> BootstrapResponse {
+        let mut registry = self.registry.lock().unwrap();
+        match request.op {
+            BootstrapOp::Register => {
+                let status =
+                    registry.register(&request.name, request.gid, request.caller_pid, false);
+                BootstrapResponse {
+                    status,
+                    gid: request.gid,
+                    pid: request.caller_pid,
+                }
+            }
+            BootstrapOp::CheckIn | BootstrapOp::CheckIn2 => {
+                let status =
+                    registry.register(&request.name, request.gid, request.caller_pid, true);
+                BootstrapResponse {
+                    status,
+                    gid: request.gid,
+                    pid: request.caller_pid,
+                }
+            }
+            BootstrapOp::Unregister => {
+                let status = match registry.services.remove(&request.name) {
+                    Some(_) => BOOTSTRAP_SUCCESS,
+                    None => BOOTSTRAP_UNKNOWN_SERVICE,
+                };
+                BootstrapResponse {
+                    status,
+                    ..Default::default()
+                }
+            }
+            BootstrapOp::LookUp | BootstrapOp::LookUp2 | BootstrapOp::GetPpid => {
+                match registry.services.get(&request.name).copied() {
+                    Some((gid, pid)) => BootstrapResponse {
+                        status: BOOTSTRAP_SUCCESS,
+                        gid,
+                        pid,
+                    },
+                    None => BootstrapResponse {
+                        status: BOOTSTRAP_UNKNOWN_SERVICE,
+                        ..Default::default()
+                    },
+                }
+            }
+        }
+    }
+
+    fn poll_events(&mut self) -> Vec<BridgeEvent> {
+        self.registry
+            .lock()
+            .unwrap()
+            .events
+            .remove(&(self.node as u32))
+            .unwrap_or_default()
+    }
+
+    fn port_died(&mut self, gid: PortGid) {
+        let mut registry = self.registry.lock().unwrap();
+        registry.port_died.push(gid);
+        registry
+            .services
+            .retain(|_, (service_gid, _)| *service_gid != gid);
+    }
+}
+
+fn new_test_kernel(node: u64, pid: i32) -> (Kernel, Arc<Mutex<TestRegistry>>) {
+    new_test_kernel_with_registry(node, pid, Arc::new(Mutex::new(TestRegistry::default())))
+}
+
+fn new_test_kernel_with_registry(
+    node: u64,
+    pid: i32,
+    registry: Arc<Mutex<TestRegistry>>,
+) -> (Kernel, Arc<Mutex<TestRegistry>>) {
+    let mut kernel = Kernel::new();
+    kernel.set_process(pid, 1, "/usr/sbin/testd");
+    kernel.set_mach_bridge(Box::new(TestBridge {
+        node,
+        registry: Arc::clone(&registry),
+    }));
+    kernel.install_standalone_bootstrap_ports();
+    let bootstrap = kernel.registered_ports[0];
+    // A receive right doubles as the local send-right target in synthetic
+    // standalone runs; add a send right so COPY_SEND requests validate.
+    let _ = kernel
+        .ports
+        .insert_right(bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
+    (kernel, registry)
+}
+
+fn set_header(buf: &mut [u8], bits: u32, size: u32, remote: u32, local: u32, id: i32) {
+    buf[0..4].copy_from_slice(&bits.to_le_bytes());
+    buf[4..8].copy_from_slice(&size.to_le_bytes());
+    buf[8..12].copy_from_slice(&remote.to_le_bytes());
+    buf[12..16].copy_from_slice(&local.to_le_bytes());
+    buf[16..20].copy_from_slice(&0u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&id.to_le_bytes());
+}
+
+struct SentReply {
+    raw: Vec<u8>,
+    ports: Vec<xpc_wire::XpcInlinePort>,
+    value: XpcValue,
+}
+
+fn send_bootstrap_xpc(kernel: &mut Kernel, msg_id: i32, request: &XpcValue) -> SentReply {
+    let bootstrap = kernel.registered_ports[0];
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let (payload, out_ports) = xpc_wire::encode_message_body(request).expect("encode request");
+    let desc_bytes = if out_ports.is_empty() {
+        0usize
+    } else {
+        4 + out_ports.len() * 12
+    };
+    let send_size = 24 + desc_bytes + payload.len();
+    let bits = MACH_MSG_TYPE_COPY_SEND
+        | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8)
+        | if out_ports.is_empty() {
+            0
+        } else {
+            MACH_MSGH_BITS_COMPLEX
+        };
+    let send_buf = map_scratch(kernel, 8192);
+    let mut outgoing = vec![0u8; send_size];
+    set_header(
+        &mut outgoing,
+        bits,
+        send_size as u32,
+        bootstrap,
+        reply_port,
+        msg_id,
+    );
+    if !out_ports.is_empty() {
+        outgoing[24..28].copy_from_slice(&(out_ports.len() as u32).to_le_bytes());
+        for (index, port) in out_ports.iter().enumerate() {
+            let off = 28 + index * 12;
+            outgoing[off..off + 4].copy_from_slice(&port.name.to_le_bytes());
+            outgoing[off + 10] = port.disposition as u8;
+        }
+    }
+    let body_start = 24 + desc_bytes;
+    outgoing[body_start..].copy_from_slice(&payload);
+    write(kernel, send_buf, &outgoing);
+    let st = call_mach(
+        kernel,
+        MACH_MSG_TRAP,
+        &[send_buf, MACH_SEND_MSG, send_size as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS, "send to bootstrap port");
+
+    let rcv_buf = map_scratch(kernel, 8192);
+    let st = call_mach(
+        kernel,
+        MACH_MSG_TRAP,
+        &[
+            rcv_buf,
+            MACH_RCV_MSG | trailer_options(MACH_RCV_TRAILER_AUDIT),
+            0,
+            4096,
+            reply_port as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS, "receive XPC reply");
+    let size = read_u32(kernel, rcv_buf + 4) as usize;
+    assert!((24..=4096).contains(&size));
+    let raw = kernel
+        .memory
+        .read_bytes(rcv_buf, size)
+        .expect("reply bytes");
+    assert_eq!(
+        i32::from_le_bytes(raw[20..24].try_into().unwrap()),
+        XPC_REPLY_MSGH_ID
+    );
+    let complex = u32::from_le_bytes(raw[0..4].try_into().unwrap()) & MACH_MSGH_BITS_COMPLEX != 0;
+    let (body, ports) = xpc_wire::locate_message_body(raw, complex).expect("reply body");
+    let value = xpc_wire::decode_message_body_with_ports(body, &ports).expect("decode XPC reply");
+    let _ = kernel.ports.deallocate(reply_port);
+    SentReply {
+        raw: raw.to_vec(),
+        ports,
+        value,
+    }
+}
+
+#[test]
+fn xpc_checkin_returns_small_response_dictionary() {
+    let (mut kernel, _registry) = new_test_kernel(7, 1000);
+    let request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("request", XpcValue::String("CheckIn".to_string())),
+        ("type", XpcValue::Uint64(7)),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
+        &request,
+    );
+    assert_eq!(
+        i32::from_le_bytes(reply.raw[20..24].try_into().unwrap()),
+        XPC_REPLY_MSGH_ID
+    );
+    // Real syslogd passes a 108-byte receive buffer; keep the reply within it.
+    assert!(reply.raw.len() <= 108);
+    assert!(reply.ports.is_empty());
+    let response = reply
+        .value
+        .get("response")
+        .and_then(|v| v.as_dictionary())
+        .expect("response dictionary");
+    assert!(response.is_empty());
+}
+
+#[test]
+fn xpc_checkin3_registers_service_and_lookup3_reaches_it_across_workers() {
+    let (mut kernel_a, registry) = new_test_kernel(7, 1000);
+    kernel_a.set_process_credentials(Some(0), Some(0));
+    let checkin_request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("flags", XpcValue::Uint64(0)),
+        ("name", XpcValue::String("com.example.xpcsvc".to_string())),
+        ("type", XpcValue::Uint64(7)),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel_a,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &checkin_request,
+    );
+    assert_eq!(reply.ports.len(), 1);
+    let service_port = reply.ports[0].name;
+    assert_eq!(
+        reply.ports[0].disposition,
+        u32::from(MACH_MSG_TYPE_MOVE_RECEIVE as u8)
+    );
+    assert!(kernel_a.ports.has_receive(service_port));
+    let service_gid = kernel_a
+        .ports
+        .object_gid(service_port)
+        .expect("service gid");
+    assert_eq!(service_gid >> 32, 7);
+    let port_value = reply
+        .value
+        .get("port")
+        .and_then(|v| match v {
+            XpcValue::MachRecv(name) => *name,
+            _ => None,
+        })
+        .expect("mach receive port in reply");
+    assert_eq!(port_value, service_port);
+    assert!(matches!(
+        reply.value.get("instance"),
+        Some(XpcValue::Uuid(_))
+    ));
+    {
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.services.get("com.example.xpcsvc"),
+            Some(&(service_gid, 1000))
+        );
+    }
+
+    // Second worker looks the service up via the XPC bootstrap pipe and
+    // receives a send right for the same global port.
+    let (mut kernel_b, _) = new_test_kernel_with_registry(9, 2000, Arc::clone(&registry));
+    let lookup_request = dict(vec![
+        ("name", XpcValue::String("com.example.xpcsvc".to_string())),
+        ("flags", XpcValue::Uint64(0)),
+    ]);
+    let lookup_reply = send_bootstrap_xpc(
+        &mut kernel_b,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+        &lookup_request,
+    );
+    assert_eq!(
+        lookup_reply.ports.len(),
+        1,
+        "lookup value={:?} raw={:x?}",
+        lookup_reply.value,
+        lookup_reply.raw
+    );
+    let send_name = lookup_reply.ports[0].name;
+    assert_eq!(
+        lookup_reply.ports[0].disposition,
+        u32::from(MACH_MSG_TYPE_MOVE_SEND as u8)
+    );
+    assert!(kernel_b.ports.has_send(send_name));
+    assert_eq!(kernel_b.ports.object_gid(send_name), Some(service_gid));
+    let looked = lookup_reply
+        .value
+        .get("port")
+        .and_then(|v| match v {
+            XpcValue::MachSend(name) => *name,
+            _ => None,
+        })
+        .expect("mach send port in reply");
+    assert_eq!(looked, send_name);
+
+    // A message sent by worker B to the looked-up send right is routed
+    // through the bridge to worker A's registered receive port.
+    let msg_buf = map_scratch(&mut kernel_b, 4096);
+    let mut raw = vec![0u8; 32];
+    set_header(&mut raw, MACH_MSG_TYPE_COPY_SEND, 32, send_name, 0, 0x777);
+    raw[24..32].copy_from_slice(b"delivery");
+    write(&mut kernel_b, msg_buf, &raw);
+    let st = call_mach(
+        &mut kernel_b,
+        MACH_MSG_TRAP,
+        &[msg_buf, MACH_SEND_MSG, 32, 0, 0, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    kernel_a.poll_mach_bridge();
+    let rcv = map_scratch(&mut kernel_a, 4096);
+    let st = call_mach(
+        &mut kernel_a,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, service_port as u64, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32(&kernel_a, rcv + 20) as i32, 0x777);
+    assert_eq!(
+        kernel_a.memory.read_bytes(rcv + 24, 8).unwrap(),
+        b"delivery"
+    );
+
+    // Direct-MIG 439 lookup stays consistent with the XPC-registered service.
+    let mig_reply = send_mig_439(&mut kernel_b, "com.example.xpcsvc");
+    assert_eq!(mig_reply.len(), 56);
+    let looked_via_mig = u32::from_le_bytes(mig_reply[28..32].try_into().unwrap());
+    assert_ne!(looked_via_mig, MACH_PORT_NULL);
+    assert_eq!(kernel_b.ports.object_gid(looked_via_mig), Some(service_gid));
+
+    // Destroying the service receive right reports port death through the
+    // bridge and removes the registration from the shared registry.
+    let _ = kernel_a
+        .ports
+        .mod_refs(service_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    kernel_a.poll_mach_bridge();
+    {
+        let reg = registry.lock().unwrap();
+        assert!(reg.port_died.contains(&service_gid));
+        assert!(!reg.services.contains_key("com.example.xpcsvc"));
+    }
+    let missed = send_bootstrap_xpc(
+        &mut kernel_b,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+        &lookup_request,
+    );
+    assert!(missed.value.get("port").is_none());
+    assert!(missed.ports.is_empty());
+}
+
+#[test]
+fn xpc_checkin3_is_safe_for_duplicate_and_invalid_requests() {
+    let (mut kernel, registry) = new_test_kernel(3, 1000);
+    let request = dict(vec![
+        ("name", XpcValue::String("com.example.dup".to_string())),
+        ("flags", XpcValue::Uint64(0)),
+    ]);
+    let first = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &request,
+    );
+    assert_eq!(first.ports.len(), 1);
+    let duplicate = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &request,
+    );
+    assert!(duplicate.value.get("port").is_none());
+    assert!(duplicate.ports.is_empty());
+    // The duplicate check-in did not leak a receive port on the failed path.
+    let bad = dict(vec![("name", XpcValue::String(String::new()))]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &bad,
+    );
+    assert!(reply.value.get("port").is_none());
+    assert_eq!(registry.lock().unwrap().services.len(), 1);
+}
+
+fn send_mig_439(kernel: &mut Kernel, name: &str) -> Vec<u8> {
+    let bootstrap = kernel.registered_ports[0];
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let send_buf = map_scratch(kernel, 4096);
+    let rcv_buf = map_scratch(kernel, 4096);
+    let mut raw = vec![0u8; 32 + 128];
+    let total = raw.len() as u32;
+    set_header(
+        &mut raw,
+        0x13 | (0x15 << 8),
+        total,
+        bootstrap,
+        reply_port,
+        439,
+    );
+    raw[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+    raw[32..32 + name.len()].copy_from_slice(name.as_bytes());
+    write(kernel, send_buf, &raw);
+    let st = call_mach(
+        kernel,
+        MACH_MSG_TRAP,
+        &[send_buf, MACH_SEND_MSG, total as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    let st = call_mach(
+        kernel,
+        MACH_MSG_TRAP,
+        &[rcv_buf, MACH_RCV_MSG, 0, 256, reply_port as u64, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    let size = read_u32(kernel, rcv_buf + 4) as usize;
+    let out = kernel.memory.read_bytes(rcv_buf, size).expect("mig reply");
+    let _ = kernel.ports.deallocate(reply_port);
+    out.to_vec()
+}
