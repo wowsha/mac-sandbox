@@ -76,6 +76,8 @@ pub const SYS_GETLOGIN: u16 = 49;
 pub const SYS_SETLOGIN: u16 = 50;
 pub const SYS_DUP: u16 = 41;
 pub const SYS_PIPE: u16 = 42;
+/// `__pipe2` (pipe-with-flags syscall used by recent libSystem/libcurl).
+pub const SYS_PIPE2: u16 = 148;
 pub const SYS_GETEGID: u16 = 43;
 pub const SYS_SIGACTION: u16 = 46;
 pub const SYS_GETGID: u16 = 47;

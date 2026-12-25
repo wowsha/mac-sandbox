@@ -76,6 +76,9 @@ pub const XPC_ROUTINE_BOOTSTRAP_CHECKIN: i32 = 0xce;
 pub const XPC_ROUTINE_BOOTSTRAP_LOOKUP: i32 = 0xcf;
 /// Per-user bootstrap look-up fallback routine.
 pub const XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER: i32 = 0xd1;
+/// `__vprocmgr_detach_from_console` (launchd session adoption request:
+/// `type`, `domain-port`, `handle`, `session` -> ordinary reply dictionary).
+pub const XPC_ROUTINE_VPROCMGR_DETACH: i32 = 0x338;
 
 pub const XPC_WIRE_NULL: u32 = 0x1000;
 pub const XPC_WIRE_BOOL: u32 = 0x2000;

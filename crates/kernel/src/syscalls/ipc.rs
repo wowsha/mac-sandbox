@@ -18,6 +18,7 @@
 use std::time::Duration;
 
 use macsandbox_arch::GuestState;
+use macsandbox_vfs::abi::{O_CLOEXEC, O_CLOFORK, O_NONBLOCK};
 use macsandbox_vfs::ipc::FdPoll;
 
 use super::{return_error, return_value, return_value2};
@@ -208,6 +209,51 @@ impl Kernel {
             Some(Err(e)) => return_error(state, e.errno()),
             None => return_error(state, EBADF),
         }
+    }
+
+    /// `__pipe2` (148): `(int *fds, int flags)` as exported by
+    /// libsystem_kernel. The kernel returns the descriptor pair in `x0`/`x1`
+    /// (the libSystem wrapper stores them to `fds`), and `flags` carries
+    /// `O_CLOEXEC`, `O_CLOFORK` and/or `O_NONBLOCK`.
+    pub(crate) fn sys_pipe2(&mut self, state: &mut GuestState) {
+        if self.vfs.is_none() {
+            let _ = self.unimplemented_bsd(SYS_PIPE2, state);
+            return;
+        }
+        let flags = state.x[1] as i32;
+        let allowed = O_CLOEXEC | O_CLOFORK | O_NONBLOCK;
+        if flags & !allowed != 0 {
+            return_error(state, EINVAL);
+            return;
+        }
+        let (rfd, wfd) = match self.vfs.as_mut() {
+            Some(vfs) => match vfs.pipe() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return_error(state, e.errno());
+                    return;
+                }
+            },
+            None => {
+                return_error(state, EBADF);
+                return;
+            }
+        };
+        if let Some(vfs) = self.vfs.as_mut() {
+            if flags & O_CLOEXEC != 0 {
+                let _ = vfs.set_cloexec(rfd, true);
+                let _ = vfs.set_cloexec(wfd, true);
+            }
+            if flags & O_CLOFORK != 0 {
+                let _ = vfs.set_clofork(rfd, true);
+                let _ = vfs.set_clofork(wfd, true);
+            }
+            if flags & O_NONBLOCK != 0 {
+                let _ = vfs.set_nonblock(rfd, true);
+                let _ = vfs.set_nonblock(wfd, true);
+            }
+        }
+        return_value2(state, rfd as u32 as u64, wfd as u32 as u64);
     }
 
     // -- shared memory ------------------------------------------------------

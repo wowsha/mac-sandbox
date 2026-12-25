@@ -798,6 +798,16 @@ impl PortTable {
             .any(|e| e.object == object && (e.receive || e.port_set))
     }
 
+    /// True when `name` denotes a dead-name entry (a destroyed port name
+    /// retained only to report MACH_PORT_DEAD to userspace).
+    pub fn is_dead_name(&self, name: u32) -> bool {
+        name == MACH_PORT_DEAD
+            || self
+                .entries
+                .get(&name)
+                .is_some_and(|entry| entry.object == 0 && entry.dead_name > 0)
+    }
+
     /// Approximate port type bits for `_kernelrpc_mach_port_type_trap`.
     pub fn port_type(&self, name: u32) -> Result<u32, u64> {
         if name == MACH_PORT_NULL {

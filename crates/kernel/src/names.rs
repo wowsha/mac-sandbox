@@ -155,7 +155,7 @@ pub static BSD_SYSCALL_NAMES: &[(u16, &str)] = &[
     (145, "nosys"),
     (146, "nosys"),
     (147, "setsid"),
-    (148, "nosys"),
+    (148, "pipe2"),
     (149, "nosys"),
     (150, "nosys"),
     (151, "getpgid"),

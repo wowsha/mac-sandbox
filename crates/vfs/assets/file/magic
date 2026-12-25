@@ -1,0 +1,57 @@
+# Clean-room minimal magic database supplied by macsandbox for /usr/share/file/magic.
+# Executable and archive formats
+0	string	\177ELF	ELF
+>4	byte	1	32-bit
+>4	byte	2	64-bit
+>5	byte	1	LSB
+>5	byte	2	MSB
+0	string	\317\372\355\376	Mach-O
+>4	belong	0x0100000c	arm64
+>4	belong	0x01000007	x86_64
+0	string	\316\372\355\376	Mach-O 32-bit
+0	string	\376\355\372\316	Mach-O
+0	string	\312\376\272\276	Mach-O universal binary
+0	string	\276\272\376\312	Mach-O universal binary
+0	string	MZ	DOS/Windows executable
+0	string	\041\074arch\076\012	ar archive
+257	string	ustar	POSIX tar archive
+0	string	PK\003\004	Zip archive data
+0	string	PK\005\006	Zip archive data
+0	string	7z\274\257\047\034	7-zip archive data
+0	string	\037\213	gzip compressed data
+0	string	BZh	bzip2 compressed data
+0	string	\3757zXZ\000	XZ compressed data
+0	string	\050\265\057\375	Zstandard compressed data
+# Scripts and markup
+0	string	#!\ /bin/sh	POSIX shell script
+0	string	#!\ /bin/bash	Bourne-Again shell script
+0	string	#!\ /bin/zsh	Z shell script
+0	string	#!/bin/sh	POSIX shell script
+0	string	#!/bin/bash	Bourne-Again shell script
+0	string	#!/bin/zsh	Z shell script
+0	string	#!/usr/bin/perl	Perl script text
+0	string	#!perl	Perl script text
+0	string	#!/usr/bin/awk	awk script text
+0	string	#!/usr/bin/env	script text
+0	string	\074xml	XML document text
+0	string	\074!DOCTYPE\ html	HTML document
+0	string	\074html	HTML document
+0	string	\074!doctype\ html	HTML document
+0	string	%PDF-	PDF document
+# Images and audio/video
+0	string	\211PNG\r\n\032\n	PNG image data
+0	string	\377\330\377	JPEG image data
+0	string	GIF87a	GIF image data
+0	string	GIF89a	GIF image data
+0	string	BM	PC bitmap
+0	string	II*\000	TIFF image data
+0	string	MM\000*	TIFF image data
+0	string	RIFF	RIFF (little-endian) data
+0	string	OggS	Ogg data
+0	string	fLaC	FLAC audio bitstream data
+0	string	ID3	Audio file with ID3
+# Data and documents
+0	string	SQLite\ format\ 3	SQLite 3.x database
+0	string	\357\273\277	Unicode text, UTF-8 (with BOM)
+0	string	\377\376	Unicode text, UTF-16, little-endian
+0	string	\376\377	Unicode text, UTF-16, big-endian

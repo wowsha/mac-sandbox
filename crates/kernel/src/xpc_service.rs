@@ -24,7 +24,8 @@ use crate::bootstrap::{BOOTSTRAP_SUCCESS, BootstrapScope};
 use crate::mach_bridge::{BootstrapOp, BootstrapRequest};
 use crate::xpc_wire::{
     self, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
-    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XpcValue,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
+    XPC_ROUTINE_VPROCMGR_DETACH, XpcValue,
 };
 
 fn deterministic_uuid(seed: &[u8]) -> [u8; 16] {
@@ -97,6 +98,7 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
             | XPC_ROUTINE_BOOTSTRAP_CHECKIN
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER
+            | XPC_ROUTINE_VPROCMGR_DETACH
     );
     if !handled {
         return None;
@@ -145,6 +147,13 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
         XPC_ROUTINE_BOOTSTRAP_CHECKIN => handle_check_in(kernel, &request),
         XPC_ROUTINE_BOOTSTRAP_LOOKUP | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER => {
             handle_lookup(kernel, &request)
+        }
+        XPC_ROUTINE_VPROCMGR_DETACH => {
+            // A successful launchd detach reply is an ordinary dictionary; an
+            // absent optional "exc-port" means the caller is already detached
+            // from the console and `__vprocmgr_detach_from_console` returns
+            // success.  (The request's session string is informational here.)
+            reply_empty()
         }
         _ => reply_empty(),
     };

@@ -655,6 +655,63 @@ fn root_bootstrap_gid_publish_and_task_get_special_port_fallback() {
 }
 
 #[test]
+fn task_get_special_port_rebinds_stale_bootstrap_name_to_root_gid() {
+    let hub = Arc::new(Mutex::new(HubState::default()));
+    let mut launchd = bridged_kernel(7, 1, &hub);
+    let bootstrap = launchd.ports.allocate();
+    let bootstrap_gid = launchd.ports.object_gid(bootstrap).unwrap();
+    hub.lock().unwrap().root_bootstrap_gid = bootstrap_gid;
+
+    let mut client = bridged_kernel(9, 1000, &hub);
+    // Simulate a stale TASK_BOOTSTRAP_PORT name left in the table (the port
+    // right was deallocated before libxpc initializes its bootstrap pipe).
+    let stale = client.ports.allocate_send_right(PortKind::Generic);
+    assert_eq!(client.ports.deallocate(stale), KERN_SUCCESS);
+    client.special_ports.insert(4, stale);
+
+    let req = scratch(&mut client, 0x200);
+    write_u32_guest(&mut client, req + 32, 4);
+    let st = mach2_call(
+        &mut client,
+        req,
+        36,
+        64,
+        MACH_MSG_TYPE_COPY_SEND,
+        TASK_SELF_PORT,
+        3409,
+        0,
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    let name = read_u32_guest(&client, req + 28);
+    assert_ne!(name, MACH_PORT_NULL);
+    assert_ne!(name, stale, "stale dead name must not be returned");
+    assert_eq!(client.ports.object_gid(name), Some(bootstrap_gid));
+    assert!(client.ports.is_valid(name));
+
+    // Without a published root bootstrap port, a stale slot reports null
+    // instead of handing libxpc a dead name that breaks mod_refs.
+    let empty_hub = Arc::new(Mutex::new(HubState::default()));
+    let mut lonely = bridged_kernel(11, 1001, &empty_hub);
+    let stale2 = lonely.ports.allocate_send_right(PortKind::Generic);
+    assert_eq!(lonely.ports.deallocate(stale2), KERN_SUCCESS);
+    lonely.special_ports.insert(4, stale2);
+    let req2 = scratch(&mut lonely, 0x200);
+    write_u32_guest(&mut lonely, req2 + 32, 4);
+    let st = mach2_call(
+        &mut lonely,
+        req2,
+        36,
+        64,
+        MACH_MSG_TYPE_COPY_SEND,
+        TASK_SELF_PORT,
+        3409,
+        0,
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&lonely, req2 + 28), MACH_PORT_NULL);
+}
+
+#[test]
 fn memory_entry_export_map_and_unmap_writeback() {
     let hub = Arc::new(Mutex::new(HubState::default()));
     let mut exporter = bridged_kernel(3, 1000, &hub);

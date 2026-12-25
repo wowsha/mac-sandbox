@@ -175,6 +175,27 @@ fn fcntl(kernel: &mut Kernel, fd: i32, cmd: i32, arg: u64) -> GuestState {
 }
 
 #[test]
+fn pipe2_syscall_returns_pair_and_applies_fd_flags() {
+    let tree = VfsTree::new();
+    let mut kernel = tree.kernel();
+    let fds_ptr = map_scratch(&mut kernel, 0x100);
+    let flags = (vabi::O_CLOEXEC | vabi::O_NONBLOCK) as u64;
+    let st = call_bsd(&mut kernel, SYS_PIPE2, &[fds_ptr, flags]).1;
+    assert!(!st.carry(), "pipe2 failed with errno {}", st.x[0]);
+    let rfd = st.x[0] as i32;
+    let wfd = st.x[1] as i32;
+    assert!(rfd >= 3 && wfd >= 3 && rfd != wfd);
+    let vfs = kernel.vfs.as_ref().expect("vfs");
+    for fd in [rfd, wfd] {
+        assert_ne!(vfs.fd_flags(fd).unwrap() & vabi::FD_CLOEXEC, 0);
+        assert_ne!(vfs.fd_status_flags(fd).unwrap() & vabi::O_NONBLOCK, 0);
+    }
+    // Unsupported flag bits are rejected before allocating descriptors.
+    let st = call_bsd(&mut kernel, SYS_PIPE2, &[fds_ptr, 0x100]).1;
+    assert_err(&st, EINVAL);
+}
+
+#[test]
 fn fcntl_full_command_matrix() {
     let tree = VfsTree::new();
     tree.write("file.txt", b"hello vfs!");

@@ -439,6 +439,62 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
         path: "/private/var/tmp/.keep",
         data: EMPTY_PLACEHOLDER,
     },
+    VirtualFile {
+        path: "/usr/share/file/magic",
+        data: crate::virtual_assets::FILE_MAGIC,
+    },
+    VirtualFile {
+        path: "/usr/share/file/magic.mgc",
+        data: crate::virtual_assets::FILE_MAGIC_MGC,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/61/alacritty",
+        data: crate::virtual_assets::TERMINFO_ALACRITTY,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/61/ansi",
+        data: crate::virtual_assets::TERMINFO_ANSI,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/64/dumb",
+        data: crate::virtual_assets::TERMINFO_DUMB,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/6c/linux",
+        data: crate::virtual_assets::TERMINFO_LINUX,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/73/screen",
+        data: crate::virtual_assets::TERMINFO_SCREEN,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/73/screen-256color",
+        data: crate::virtual_assets::TERMINFO_SCREEN_256COLOR,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/74/tmux",
+        data: crate::virtual_assets::TERMINFO_TMUX,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/74/tmux-256color",
+        data: crate::virtual_assets::TERMINFO_TMUX_256COLOR,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/76/vt100",
+        data: crate::virtual_assets::TERMINFO_VT100,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/76/vt220",
+        data: crate::virtual_assets::TERMINFO_VT220,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/78/xterm",
+        data: crate::virtual_assets::TERMINFO_XTERM,
+    },
+    VirtualFile {
+        path: "/usr/share/terminfo/78/xterm-256color",
+        data: crate::virtual_assets::TERMINFO_XTERM_256COLOR,
+    },
 ];
 
 /// Returns the synthetic file for a canonical guest path, if any.
@@ -543,5 +599,21 @@ mod tests {
         assert!(root.contains(&("private", false)));
         let cs = children_of("/System/Library/CoreServices");
         assert!(cs.contains(&("SystemVersionCompat.plist", true)));
+        let magic = file_at("/usr/share/file/magic").expect("synthetic magic database");
+        assert!(magic.data.starts_with(b"# Clean-room"));
+        let mgc = file_at("/usr/share/file/magic.mgc").expect("compiled magic database");
+        assert!(mgc.data.starts_with(&[0x1c, 0x04, 0x1e]));
+        let xterm = file_at("/usr/share/terminfo/78/xterm").expect("xterm terminfo");
+        assert_eq!(&xterm.data[..2], &[0x1a, 0x01]);
+        assert!(file_at("/usr/share/terminfo/64/dumb").is_some());
+        assert!(is_dir("/usr/share/file"));
+        assert!(is_dir("/usr/share/terminfo"));
+        assert!(is_dir("/usr/share/terminfo/78"));
+        let share = children_of("/usr/share");
+        assert!(share.contains(&("file", false)));
+        assert!(share.contains(&("terminfo", false)));
+        let terms = children_of("/usr/share/terminfo");
+        assert!(terms.contains(&("78", false)));
+        assert!(terms.contains(&("64", false)));
     }
 }

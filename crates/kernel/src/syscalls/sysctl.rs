@@ -1347,8 +1347,10 @@ impl Kernel {
             // -- vm.* --
             [CTL_VM, VM_LOADAVG] => {
                 let mut out = vec![0u8; 24];
-                // ldavg[0..3] = 0, fscale = 2048.
-                out[12..20].copy_from_slice(&2048i64.to_le_bytes());
+                // struct loadavg { fixpt_t ldavg[3]; long fscale; } - on
+                // LP64 arm64 the long is 8-byte aligned at offset 16, so
+                // there are 4 bytes of padding after the three u32 averages.
+                out[16..24].copy_from_slice(&2048i64.to_le_bytes());
                 out
             }
             [CTL_VM, VM_SWAPUSAGE] => {

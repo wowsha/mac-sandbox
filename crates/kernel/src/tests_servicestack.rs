@@ -16,7 +16,7 @@ use crate::mach_bridge::{
 use crate::ports::PortKind;
 use crate::xpc_wire::{
     self, XPC_REPLY_MSGH_ID, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
-    XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XpcValue, XpcWireError,
+    XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XPC_ROUTINE_VPROCMGR_DETACH, XpcValue, XpcWireError,
 };
 use crate::*;
 
@@ -633,6 +633,32 @@ fn xpc_checkin_returns_small_response_dictionary() {
         .get("response")
         .and_then(|v| v.as_dictionary())
         .expect("response dictionary");
+    assert!(response.is_empty());
+}
+
+#[test]
+fn xpc_vprocmgr_detach_returns_empty_success_dictionary() {
+    let (mut kernel, _registry) = new_test_kernel(7, 1000);
+    let request = dict(vec![
+        ("type", XpcValue::Uint64(7)),
+        ("handle", XpcValue::Uint64(0)),
+        ("session", XpcValue::String("Background".to_string())),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_VPROCMGR_DETACH,
+        &request,
+    );
+    assert_eq!(
+        i32::from_le_bytes(reply.raw[20..24].try_into().unwrap()),
+        XPC_REPLY_MSGH_ID
+    );
+    assert!(reply.ports.is_empty());
+    let response = reply
+        .value
+        .as_dictionary()
+        .expect("detach reply dictionary");
+    // An absent optional "exc-port" is success for nohup's detach helper.
     assert!(response.is_empty());
 }
 

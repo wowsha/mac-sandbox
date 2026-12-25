@@ -356,7 +356,7 @@ fn sysctl_identity_profile_and_feature_advertisement() {
     let (loadavg, _) = sysctl_get(&mut kernel, "vm.loadavg").unwrap();
     assert_eq!(loadavg.len(), 24);
     assert_eq!(
-        i64::from_le_bytes(loadavg[12..20].try_into().unwrap()),
+        i64::from_le_bytes(loadavg[16..24].try_into().unwrap()),
         2048
     );
     let (swap, _) = sysctl_get(&mut kernel, "vm.swapusage").unwrap();

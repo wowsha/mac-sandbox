@@ -33,7 +33,7 @@ use macsandbox_runtime::{
     RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
     apply_macho_code_signature, load_guest_macho, map_cache_layout,
     prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
-    resolve_exec_launch, worker_connect,
+    read_guest_image, resolve_exec_launch, worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -422,11 +422,33 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         }
     };
 
-    let data = match std::fs::read(&main_host_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("macsandbox-run: cannot read {main_host}: {e}");
-            return ExitCode::FAILURE;
+    // Resolve `#!` scripts up front so direct CLI runs of /usr/bin/shasum and
+    // similar scripts launch their interpreter with `[interp, script, args...]`.
+    let initial_guest_path = guest_path_for(userland, &main_host_path);
+    let mut initial_argv = vec![initial_guest_path.clone()];
+    initial_argv.extend(options.positional.iter().skip(1).cloned());
+    let (guest_path, resolved_argv) =
+        resolve_exec_launch(userland, &initial_guest_path, &initial_argv);
+    let script_launch = guest_path != initial_guest_path;
+
+    let data = if script_launch {
+        match read_guest_image(userland, &guest_path) {
+            Ok(data) => data,
+            Err(errno) => {
+                eprintln!(
+                    "macsandbox-run: cannot load shebang interpreter {}: errno {errno}",
+                    guest_path
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        match std::fs::read(&main_host_path) {
+            Ok(data) => data,
+            Err(e) => {
+                eprintln!("macsandbox-run: cannot read {main_host}: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let macho = match MachO::parse(data) {
@@ -463,7 +485,6 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
 
-    let guest_path = guest_path_for(userland, &main_host_path);
     if options.identity.init_process {
         sandbox.kernel.configure_init_process(guest_path.clone());
     } else {
@@ -596,8 +617,7 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         sandbox.kernel.set_process_host(Box::new(host));
     }
 
-    let mut argv = vec![guest_path.clone()];
-    argv.extend(options.positional.iter().skip(1).cloned());
+    let argv = resolved_argv;
     let header_addr = macho.preferred_load_address();
     let mut spec = LaunchSpec::new(
         guest_path.clone(),
@@ -939,6 +959,11 @@ fn run_worker(
                 sandbox
                     .kernel
                     .inherit_registered_port_gids(launch.registered_port_gids);
+                // Never leave a spawned child without TASK_BOOTSTRAP_PORT:
+                // reuse the inherited port, else bind launchd's published root
+                // bootstrap port, else create a private one.  A missing port
+                // later makes libxpc's pipe/right setup fail with a BRK.
+                sandbox.kernel.ensure_task_bootstrap_port();
             }
             Err(_) => {
                 eprintln!("[worker {pid}] warning: Mach broker connect failed");

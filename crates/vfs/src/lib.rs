@@ -43,6 +43,7 @@ pub mod net_stack;
 mod poll;
 mod socket;
 pub mod statfs;
+mod virtual_assets;
 mod virtual_files;
 pub mod xattr;
 
@@ -1081,6 +1082,17 @@ impl Vfs {
             entry.fd_flags |= FD_CLOEXEC;
         } else {
             entry.fd_flags &= !FD_CLOEXEC;
+        }
+        Ok(())
+    }
+
+    /// Sets or clears `FD_CLOFORK` on a descriptor.
+    pub fn set_clofork(&mut self, fd: i32, clofork: bool) -> Result<(), VfsError> {
+        let entry = self.fds.get_mut(&fd).ok_or(err(EBADF))?;
+        if clofork {
+            entry.fd_flags |= FD_CLOFORK;
+        } else {
+            entry.fd_flags &= !FD_CLOFORK;
         }
         Ok(())
     }

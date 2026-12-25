@@ -301,6 +301,10 @@ impl Kernel {
                 self.sys_pipe(state);
                 SyscallOutcome::Continue
             }
+            SYS_PIPE2 => {
+                self.sys_pipe2(state);
+                SyscallOutcome::Continue
+            }
             SYS_SHM_OPEN => {
                 self.sys_shm_open(state, number);
                 SyscallOutcome::Continue

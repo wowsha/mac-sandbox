@@ -147,6 +147,22 @@ fn read_file(kernel: &mut Kernel, path: &str, cap: usize) -> Vec<u8> {
 }
 
 #[test]
+fn synthetic_file_magic_and_terminfo_databases_are_readable() {
+    let scratch = Scratch::new();
+    let mut kernel = Kernel::with_vfs(Vfs::new(scratch.root.clone()));
+    let magic = read_file(&mut kernel, "/usr/share/file/magic", 4096);
+    assert!(magic.starts_with(b"# Clean-room"));
+    let mgc = read_file(&mut kernel, "/usr/share/file/magic.mgc", 4096);
+    assert!(mgc.starts_with(&[0x1c, 0x04, 0x1e]));
+    let xterm = read_file(&mut kernel, "/usr/share/terminfo/78/xterm", 4096);
+    assert_eq!(&xterm[..2], &[0x1a, 0x01]);
+    let p = put_cstr(&mut kernel, "/usr/share/terminfo/64/dumb");
+    let stbuf = map_scratch(&mut kernel, vabi::STAT64_SIZE);
+    let (_, state) = call_bsd(&mut kernel, SYS_STAT64, &[p, stbuf]);
+    assert_ok(&state, 0);
+}
+
+#[test]
 fn dev_fd_duplicates_and_redirected_stdout_paths_work_through_kernel() {
     let scratch = Scratch::new();
     scratch.write("data.txt", b"hello world");

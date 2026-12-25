@@ -3466,22 +3466,41 @@ impl Kernel {
             1 => TASK_SELF_PORT,
             2 => HOST_SELF_PORT,
             4 => {
-                // TASK_BOOTSTRAP_PORT: use the launchd-inherited/registered
-                // bootstrap port when present. Without one (standalone run),
-                // report no bootstrap port instead of fabricating an unserved
-                // port: newer libxpc would otherwise use it for XPC-domain
-                // service discovery and wait forever for launchd.
-                if let Some(&name) = self.special_ports.get(&which) {
+                // TASK_BOOTSTRAP_PORT: prefer the launchd-inherited/registered
+                // bootstrap port, but never hand libxpc a stale or dead name
+                // (its pipe setup treats a failed send-right mod_refs as
+                // fatal). Fall back to the published root bootstrap gid, then
+                // to an unset slot.
+                let mut selected = MACH_PORT_NULL;
+                if let Some(&name) = self.special_ports.get(&4)
+                    && self.ports.is_valid(name)
+                    && !self.ports.is_dead_name(name)
+                {
                     if let Some(gid) = self.ports.object_gid(name) {
-                        self.ports
-                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
-                            .unwrap_or(name)
+                        if !self.ports.object_is_dead_by_gid(gid)
+                            && let Ok(candidate) = self
+                                .ports
+                                .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                            && !self.ports.is_dead_name(candidate)
+                        {
+                            selected = candidate;
+                        }
                     } else {
-                        name
+                        selected = name;
                     }
-                } else {
-                    MACH_PORT_NULL
                 }
+                if selected == MACH_PORT_NULL
+                    && let Some(gid) = self.bridge_root_bootstrap_gid()
+                    && !self.ports.object_is_dead_by_gid(gid)
+                    && let Ok(name) = self
+                        .ports
+                        .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                    && !self.ports.is_dead_name(name)
+                {
+                    self.special_ports.insert(4, name);
+                    selected = name;
+                }
+                selected
             }
             _ => {
                 // Unset special ports (for example TASK_DEBUG_CONTROL_PORT,
@@ -3490,23 +3509,17 @@ impl Kernel {
                 // fabricating a send right that accepts an XPC request and
                 // then never answers it.
                 if let Some(&name) = self.special_ports.get(&which) {
-                    if let Some(gid) = self.ports.object_gid(name) {
-                        self.ports
-                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
-                            .unwrap_or(name)
+                    if self.ports.is_valid(name) && !self.ports.is_dead_name(name) {
+                        if let Some(gid) = self.ports.object_gid(name) {
+                            self.ports
+                                .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                                .unwrap_or(MACH_PORT_NULL)
+                        } else {
+                            name
+                        }
                     } else {
-                        name
+                        MACH_PORT_NULL
                     }
-                } else if which == 4
-                    && let Some(gid) = self.bridge_root_bootstrap_gid()
-                    && let Ok(name) =
-                        self.ports
-                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
-                {
-                    // Top-level client bound to launchd's published root
-                    // bootstrap port (TASK_BOOTSTRAP_PORT).
-                    self.special_ports.insert(which, name);
-                    name
                 } else {
                     MACH_PORT_NULL
                 }
