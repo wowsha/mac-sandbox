@@ -2135,9 +2135,10 @@ impl Kernel {
 
         self.exec_path = request.path.clone();
         self.process_name = basename_of(&request.path);
-        let old_registration = self.threads.registration.clone();
+        // XNU's exec path calls proc_resetregister(), clearing P_LREGISTER and
+        // the dispatchqueue/TLS offsets; the new image's libsystem registers
+        // again with its own pthread entry points.
         self.threads = ThreadTable::new(pid);
-        self.threads.registration = old_registration;
         self.thread = crate::thread::ThreadState::default();
         self.workqueue = Workqueue::new();
 

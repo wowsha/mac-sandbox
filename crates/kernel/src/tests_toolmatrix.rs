@@ -415,3 +415,33 @@ fn real_timer_wakes_blocked_sigsuspend_with_eintr() {
     assert!(kernel.signals.is_pending(SIGALRM));
     assert_eq!(kernel.signals.sigsuspend_old_mask, Some(0));
 }
+
+#[test]
+fn exec_resets_pthread_registration_for_new_image() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/bin/sh");
+    kernel.threads.registration.registered = true;
+    kernel.threads.registration.dispatchqueue_offset = 0x40;
+    kernel.thread.pthread_registered = true;
+    kernel.exec_current_process(crate::ExecRequest {
+        pid: 1000,
+        path: "/bin/ls".to_string(),
+        argv: vec!["/bin/ls".to_string()],
+        env: Vec::new(),
+        attrs: crate::SpawnAttributes::default(),
+        file_actions: Vec::new(),
+        replace_current: true,
+    });
+    assert!(!kernel.threads.registration.registered);
+    assert_eq!(kernel.threads.registration.dispatchqueue_offset, 0);
+    assert!(!kernel.thread.pthread_registered);
+    let mut state = GuestState::default();
+    state.x[16] = SYS_BSDTHREAD_REGISTER as u64;
+    state.x[0] = 0x1000_1000;
+    state.x[1] = 0x1000_2000;
+    let outcome = kernel.handle_syscall(&mut state);
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry());
+    assert_eq!(state.x[0], 0);
+    assert!(kernel.threads.registration.registered);
+}

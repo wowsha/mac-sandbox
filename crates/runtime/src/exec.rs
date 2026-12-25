@@ -30,10 +30,63 @@ pub fn guest_host_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Resolves a guest host path, following flattened Windows-extracted symlink
+/// stubs (tiny text files whose content is the relative or absolute target,
+/// e.g. `/usr/bin/tar` containing `bsdtar`).
+fn resolve_host_image_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
+    let root = std::fs::canonicalize(userland).ok()?;
+    let mut path = std::fs::canonicalize(guest_host_path(userland, guest_path)?).ok()?;
+    if !path.starts_with(&root) {
+        return None;
+    }
+    for _ in 0..16 {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 256 {
+            break;
+        }
+        let bytes = std::fs::read(&path).ok()?;
+        if bytes.starts_with(b"#!")
+            || bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
+        {
+            break;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            break;
+        };
+        let target = text.trim_end_matches(['\r', '\n']).trim();
+        if target.is_empty()
+            || target.contains('\0')
+            || target.chars().any(|c| c.is_control() || c == ' ')
+        {
+            break;
+        }
+        let target_path = if target.starts_with('/') {
+            match guest_host_path(userland, target) {
+                Some(p) => p,
+                None => break,
+            }
+        } else {
+            match path.parent() {
+                Some(parent) => parent.join(target),
+                None => break,
+            }
+        };
+        let Ok(resolved) = std::fs::canonicalize(&target_path) else {
+            break;
+        };
+        if !resolved.starts_with(&root) || resolved == path {
+            break;
+        }
+        path = resolved;
+    }
+    Some(path)
+}
+
 /// Reads a guest executable from the userland tree, mapping a missing file to
 /// `ENOENT` and a directory/non-regular entry to `EACCES`.
 pub fn read_guest_image(userland: &Path, guest_path: &str) -> Result<Vec<u8>, u64> {
-    let host = guest_host_path(userland, guest_path).ok_or(ENOENT)?;
+    let host = resolve_host_image_path(userland, guest_path).ok_or(ENOENT)?;
     let meta = std::fs::metadata(&host).map_err(|_| ENOENT)?;
     if !meta.is_file() {
         return Err(EACCES);
@@ -50,7 +103,7 @@ pub fn resolve_shebang(
     argv: &[String],
 ) -> Option<(String, Vec<String>)> {
     use std::io::Read;
-    let host = guest_host_path(userland, guest_path)?;
+    let host = resolve_host_image_path(userland, guest_path)?;
     let mut file = std::fs::File::open(&host).ok()?;
     let mut head = [0u8; 512];
     let n = file.read(&mut head).ok()?;

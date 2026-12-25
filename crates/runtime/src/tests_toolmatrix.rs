@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::exec::{resolve_exec_launch, resolve_shebang};
+use crate::exec::{read_guest_image, resolve_exec_launch, resolve_shebang};
 
 struct Fixture {
     root: PathBuf,
@@ -52,4 +52,21 @@ fn resolve_shebang_builds_interpreter_argv_and_ignores_binaries() {
     let (interp, out) = resolve_shebang(&fx.root, "/plain.sh", &[]).expect("shebang");
     assert_eq!(interp, "/bin/sh");
     assert_eq!(out, vec!["/bin/sh", "-e", "/plain.sh"]);
+}
+
+#[test]
+fn read_guest_image_follows_flattened_symlink_stubs() {
+    let fx = Fixture::new();
+    let mut payload = vec![0xcf, 0xfa, 0xed, 0xfe];
+    payload.resize(512, 0x41);
+    std::fs::write(fx.root.join("bsdtar"), &payload).unwrap();
+    std::fs::write(fx.root.join("tar"), b"bsdtar\n").unwrap();
+    assert_eq!(read_guest_image(&fx.root, "/tar").unwrap(), payload);
+
+    std::fs::create_dir_all(fx.root.join("sub")).unwrap();
+    std::fs::write(fx.root.join("sub").join("real"), &payload).unwrap();
+    std::fs::write(fx.root.join("link2"), b"./sub/real\n").unwrap();
+    assert_eq!(read_guest_image(&fx.root, "/link2").unwrap(), payload);
+    std::fs::write(fx.root.join("linkabs"), b"/sub/real\n").unwrap();
+    assert_eq!(read_guest_image(&fx.root, "/linkabs").unwrap(), payload);
 }
