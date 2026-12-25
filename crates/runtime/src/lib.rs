@@ -350,7 +350,7 @@ impl Sandbox {
     /// in-place `execve`. Used by callers whose cache backing cannot be
     /// refreshed in place; the caller remaps the shared cache afterwards.
     pub(crate) fn reset_for_exec_discarding_cache(&mut self) {
-        self.executor.clear_halt();
+        self.executor.clear_halt_request();
         self.executor.clear_memory_validator();
         self.executor.clear_exclusive_state();
         self.kernel.memory = macsandbox_kernel::GuestMemory::new();
