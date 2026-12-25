@@ -24,10 +24,12 @@ use super::{
     TrapKind, mach_trap_name, return_mach, trace_detail, trace_detail_enabled, write_u32, write_u64,
 };
 use crate::abi::*;
+use crate::memory::PAGE_READ;
+use crate::syscalls::vm::{guest_size_usize, vm_map_alignment};
 use crate::mach_bridge::{
     BRIDGE_GID_DEAD, BRIDGE_GID_NULL, BridgeDescriptor, KERNEL_SECURITY_TOKEN, MessageMetadata,
     OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, ParsedDescriptor, QueuedDescriptor,
-    parse_descriptors,
+    SharedMemoryEntry, parse_descriptors,
 };
 use crate::ports::{HOST_SELF_PORT, PortKind, TASK_SELF_PORT};
 use crate::wait::{MachMsgWaitCtx, WaitContext, WaitKind, WaitWake};
@@ -1163,17 +1165,42 @@ impl Kernel {
                         return Err(MACH_SEND_INVALID_TYPE);
                     }
                     let size = desc.size as usize;
-                    total_ool = total_ool.checked_add(size).ok_or(MACH_SEND_TOO_LARGE)?;
-                    if total_ool > MAX_OOL_TOTAL {
-                        return Err(MACH_SEND_TOO_LARGE);
-                    }
-                    let bytes = if size == 0 {
-                        Vec::new()
+                    let shared_backing = if self.shared_memory_enabled && size > 0 {
+                        self.memory.shared_backing(desc.address, size).filter(|backing| {
+                            backing.offset.is_multiple_of(GUEST_PAGE_SIZE)
+                                && backing.perms & PAGE_READ != 0
+                        })
                     } else {
-                        let Some(src) = self.memory.read_bytes(desc.address, size) else {
-                            return Err(MACH_SEND_INVALID_MEMORY);
+                        None
+                    };
+                    let (bytes, shared) = if let Some(backing) = shared_backing {
+                        // Shared-backed OOL memory maps the same physical
+                        // pages in the receiver: no eager byte copy and no
+                        // 16 MiB eager-copy cap for these descriptors.
+                        (
+                            Vec::new(),
+                            Some(SharedMemoryEntry {
+                                object_id: backing.object_id,
+                                offset: backing.offset,
+                                size: size as u64,
+                                backing_size: backing.backing_size,
+                                permission: (backing.perms & 7) as u32,
+                            }),
+                        )
+                    } else {
+                        total_ool = total_ool.checked_add(size).ok_or(MACH_SEND_TOO_LARGE)?;
+                        if total_ool > MAX_OOL_TOTAL {
+                            return Err(MACH_SEND_TOO_LARGE);
+                        }
+                        let bytes = if size == 0 {
+                            Vec::new()
+                        } else {
+                            let Some(src) = self.memory.read_bytes(desc.address, size) else {
+                                return Err(MACH_SEND_INVALID_MEMORY);
+                            };
+                            src.to_vec()
                         };
-                        src.to_vec()
+                        (bytes, None)
                     };
                     if desc.deallocate && size > 0 {
                         ool_unmap.push((desc.address, size as u64));
@@ -1183,6 +1210,7 @@ impl Kernel {
                         copy: desc.copy as u8,
                         kind: desc.kind as u8,
                         bytes,
+                        shared,
                     });
                 }
                 crate::mach_bridge::MACH_MSG_DESC_OOL_PORTS => {
@@ -2303,6 +2331,51 @@ impl Kernel {
         let mut port_addrs: Vec<Option<u64>> = Vec::with_capacity(message.metadata.ool_ports.len());
         let mut alloc_failed = false;
         for blob in &message.metadata.ool_memory {
+            if let Some(shared) = blob.shared {
+                let Ok(requested_len) = usize::try_from(shared.size) else {
+                    alloc_failed = true;
+                    break;
+                };
+                let Some(alloc_size) = ool_alloc_size(requested_len) else {
+                    alloc_failed = true;
+                    break;
+                };
+                if alloc_size == 0 {
+                    mem_addrs.push(None);
+                    continue;
+                }
+                let Ok(section) = self.open_shared_object(shared.object_id, shared.backing_size)
+                else {
+                    alloc_failed = true;
+                    break;
+                };
+                match self.memory.map_shared_object_anywhere(
+                    alloc_size,
+                    GUEST_PAGE_SIZE,
+                    section.handle(),
+                    shared.offset,
+                    shared.backing_size,
+                    shared.object_id,
+                ) {
+                    Ok(addr) => {
+                        let permission = shared.permission & 7;
+                        if permission != (VM_PROT_READ | VM_PROT_WRITE)
+                            && self.memory.protect(addr, alloc_size, permission).is_err()
+                        {
+                            let _ = self.memory.unmap(addr, alloc_size);
+                            alloc_failed = true;
+                            break;
+                        }
+                        allocated.push((addr, alloc_size));
+                        mem_addrs.push(Some(addr));
+                    }
+                    Err(_) => {
+                        alloc_failed = true;
+                        break;
+                    }
+                }
+                continue;
+            }
             let Some(alloc_size) = ool_alloc_size(blob.bytes.len()) else {
                 alloc_failed = true;
                 break;
@@ -2443,13 +2516,20 @@ impl Kernel {
         for (blob, addr) in metadata.ool_memory.iter().zip(mem_addrs.iter()) {
             let off = blob.offset as usize;
             let mapped = addr.unwrap_or(0);
-            let deallocate = u8::from(blob.copy == MACH_MSG_VIRTUAL_COPY as u8);
+            let blob_len = blob
+                .shared
+                .map_or(blob.bytes.len(), |shared| shared.size as usize);
+            let deallocate = if blob.shared.is_some() {
+                1
+            } else {
+                u8::from(blob.copy == MACH_MSG_VIRTUAL_COPY as u8)
+            };
             out[off..off + 8].copy_from_slice(&mapped.to_le_bytes());
             out[off + 8] = deallocate;
             out[off + 9] = blob.copy;
             out[off + 10] = 0;
             out[off + 11] = blob.kind;
-            out[off + 12..off + 16].copy_from_slice(&(blob.bytes.len() as u32).to_le_bytes());
+            out[off + 12..off + 16].copy_from_slice(&(blob_len as u32).to_le_bytes());
         }
 
         // Out-of-line port arrays: materialize rights and write names into
@@ -3710,9 +3790,33 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// Writes a 36-byte MIG error reply for `mach_make_memory_entry_64`.
+    fn make_memory_entry_error(
+        &mut self,
+        data: u64,
+        ndr: &[u8; 8],
+        code: u64,
+    ) -> bool {
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(4817 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(ndr);
+        reply[32..36].copy_from_slice(&(code as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Handles `mach_make_memory_entry_64` (mach_vm subsystem id 4817),
-    /// returning a send right for a memory-entry port that carries the
-    /// exported guest range and its size.
+    /// returning a send right for a memory-entry port backed by a shared host
+    /// section.
+    ///
+    /// With a shared-memory bridge the exported guest pages are promoted to a
+    /// shared section (copying the initial contents and remapping the source
+    /// range in place, preserving permissions), so writes through the
+    /// original range and every mapped entry are coherent immediately. A range
+    /// that already lies in a shared object reuses that object and records its
+    /// offset. Bridges without shared-memory service keep the historical
+    /// eager-writeback behavior for in-process mock tests.
     fn complete_mach_make_memory_entry_64(
         &mut self,
         data: u64,
@@ -3729,12 +3833,121 @@ impl Kernel {
         let address = u64::from_le_bytes(req[56..64].try_into().unwrap());
         let mut ndr = [0u8; 8];
         ndr.copy_from_slice(&req[40..48]);
-        let permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
-        let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
-        if let Some(gid) = self.ports.object_gid(port_name) {
-            self.shmem_exports.insert(gid, (address, size));
+        let raw_permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
+
+        if !self.shared_memory_enabled {
+            let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
+            if let Some(gid) = self.ports.object_gid(port_name) {
+                self.shmem_exports.insert(gid, (address, size));
+            }
+            if raw_permission & 7 != 0 {
+                self.note_firehose_memory_entry(port_name, address, size);
+            }
+            let mut reply = [0u8; 56];
+            reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+            reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+            reply[20..24].copy_from_slice(&(4817 + 100i32).to_le_bytes());
+            reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+            reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+            reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+            reply[40..48].copy_from_slice(&ndr);
+            reply[48..56].copy_from_slice(&size.to_le_bytes());
+            return self.memory.write_bytes(data, &reply);
         }
-        if permission & 7 != 0 {
+
+        if raw_permission & !7 != 0 {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        let permission = if raw_permission == 0 {
+            VM_PROT_READ | VM_PROT_WRITE
+        } else {
+            raw_permission & 7
+        };
+        if size == 0 {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        let Some(end) = address.checked_add(size) else {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        };
+        let aligned_start = address & !(GUEST_PAGE_SIZE - 1);
+        let Some(aligned_end) = end
+            .checked_add(GUEST_PAGE_SIZE - 1)
+            .map(|v| v & !(GUEST_PAGE_SIZE - 1))
+        else {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        };
+        let entry_size = aligned_end.saturating_sub(aligned_start);
+        if entry_size == 0 {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        let Ok(entry_size_usize) = usize::try_from(entry_size) else {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        };
+        if !self.memory.is_mapped(aligned_start, entry_size_usize) {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ADDRESS);
+        }
+
+        let entry = if let Some(backing) = self.memory.shared_backing(aligned_start, entry_size_usize)
+        {
+            SharedMemoryEntry {
+                object_id: backing.object_id,
+                offset: backing.offset,
+                size: entry_size,
+                backing_size: backing.backing_size,
+                permission,
+            }
+        } else if self.memory.is_sealed_mapping(aligned_start, entry_size_usize) {
+            return self.make_memory_entry_error(data, &ndr, KERN_PROTECTION_FAILURE);
+        } else {
+            let Ok((block_base, block_len)) =
+                self.memory.shared_promotion_block(aligned_start, entry_size_usize)
+            else {
+                return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+            };
+            let (object_id, backing_size) = match self.allocate_shared_object(block_len) {
+                Ok(values) => values,
+                Err(kr) => return self.make_memory_entry_error(data, &ndr, kr),
+            };
+            let section = match self.open_shared_object(object_id, backing_size) {
+                Ok(section) => section,
+                Err(kr) => return self.make_memory_entry_error(data, &ndr, kr),
+            };
+            if let Err(err) = self.memory.promote_block_to_shared(
+                block_base,
+                block_len,
+                backing_size,
+                section.handle(),
+                object_id,
+            ) {
+                return self.make_memory_entry_error(
+                    data,
+                    &ndr,
+                    if matches!(err, crate::MemoryError::HostMappingOccupied { .. }) {
+                        KERN_NO_SPACE
+                    } else {
+                        KERN_INVALID_ARGUMENT
+                    },
+                );
+            }
+            SharedMemoryEntry {
+                object_id,
+                offset: aligned_start - block_base,
+                size: entry_size,
+                backing_size,
+                permission,
+            }
+        };
+
+        let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
+        let Some(gid) = self.ports.object_gid(port_name) else {
+            let _ = self.ports.consume_transfer(port_name, MACH_MSG_TYPE_MOVE_SEND, None);
+            return self.make_memory_entry_error(data, &ndr, KERN_FAILURE);
+        };
+        if !self.register_memory_entry(gid, entry) {
+            let _ = self.ports.consume_transfer(port_name, MACH_MSG_TYPE_MOVE_SEND, None);
+            return self.make_memory_entry_error(data, &ndr, KERN_FAILURE);
+        }
+        if raw_permission & 7 != 0 {
             self.note_firehose_memory_entry(port_name, address, size);
         }
         let mut reply = [0u8; 56];
@@ -3745,8 +3958,92 @@ impl Kernel {
         reply[28..32].copy_from_slice(&port_name.to_le_bytes());
         reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
         reply[40..48].copy_from_slice(&ndr);
-        reply[48..56].copy_from_slice(&size.to_le_bytes());
+        reply[48..56].copy_from_slice(&entry.size.to_le_bytes());
         self.memory.write_bytes(data, &reply)
+    }
+
+    /// Maps a range of a shared memory entry into this worker's guest address
+    /// space, validating entry bounds and VM protections.
+    #[allow(clippy::too_many_arguments)]
+    fn map_vm_memory_entry(
+        &mut self,
+        entry: SharedMemoryEntry,
+        requested: u64,
+        size: u64,
+        mask: u64,
+        flags: u64,
+        object_offset: u64,
+        cur_prot: u32,
+        max_prot: u32,
+    ) -> Result<u64, u64> {
+        if size == 0 {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        let Some(size) = guest_size_usize(size) else {
+            return Err(KERN_INVALID_ARGUMENT);
+        };
+        if !object_offset.is_multiple_of(GUEST_PAGE_SIZE)
+            || object_offset
+                .checked_add(size as u64)
+                .is_none_or(|end| end > entry.size)
+        {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        if cur_prot & !entry.permission != 0 {
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        let effective_max = if max_prot == 0 {
+            entry.permission
+        } else {
+            max_prot
+        };
+        if cur_prot & !effective_max != 0 {
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        let section = self.open_shared_object(entry.object_id, entry.backing_size)?;
+        let Some(abs_offset) = entry.offset.checked_add(object_offset) else {
+            return Err(KERN_INVALID_ARGUMENT);
+        };
+        let mapped = if flags & VM_FLAGS_ANYWHERE != 0 {
+            let Some(alignment) = vm_map_alignment(mask) else {
+                return Err(KERN_INVALID_ARGUMENT);
+            };
+            self.memory
+                .map_shared_object_anywhere(
+                    size,
+                    alignment,
+                    section.handle(),
+                    abs_offset,
+                    entry.backing_size,
+                    entry.object_id,
+                )
+                .map_err(|_| KERN_NO_SPACE)?
+        } else {
+            if requested == 0 || !requested.is_multiple_of(GUEST_PAGE_SIZE) {
+                return Err(KERN_INVALID_ADDRESS);
+            }
+            if flags & VM_FLAGS_OVERWRITE != 0 {
+                let _ = self.memory.unmap(requested, size);
+            }
+            self.memory
+                .map_shared_object_fixed(
+                    requested,
+                    size,
+                    section.handle(),
+                    abs_offset,
+                    entry.backing_size,
+                    entry.object_id,
+                )
+                .map_err(|_| KERN_NO_SPACE)?;
+            requested
+        };
+        if cur_prot != (VM_PROT_READ | VM_PROT_WRITE)
+            && self.memory.protect(mapped, size, cur_prot).is_err()
+        {
+            let _ = self.memory.unmap(mapped, size);
+            return Err(KERN_PROTECTION_FAILURE);
+        }
+        Ok(mapped)
     }
 
     /// Handles the MIG `mach_vm_map` kobject call (mach_vm subsystem id 4811).
@@ -3769,22 +4066,35 @@ impl Kernel {
         // Callers such as libxpc pass VM_PROT_IS_LOCAL alongside the base
         // protection bits; only the base RWX bits affect the synthetic map.
         let cur_prot = word(88) & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
-        let max_prot = word(92);
+        let max_prot = word(92) & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
         let inheritance = word(96);
         let mut ndr = [0u8; 8];
         ndr.copy_from_slice(&req[40..48]);
 
-        let result = if object_offset != 0 {
-            Err(KERN_INVALID_ARGUMENT)
-        } else if object_name != 0 {
-            // Cross-process memory-entry mapping: allocate local pages in
-            // this worker and remember the association so the contents can
-            // be copied back to the owner when this mapping is unmapped.
+        let result = if object_name != 0 {
             let gid = self.ports.object_gid(object_name).unwrap_or(0);
             if gid == 0 {
                 Err(KERN_INVALID_ARGUMENT)
+            } else if let Some(entry) = self.resolve_memory_entry(gid) {
+                self.map_vm_memory_entry(
+                    entry,
+                    address_in,
+                    size,
+                    mask,
+                    flags,
+                    object_offset,
+                    cur_prot,
+                    max_prot,
+                )
+            } else if self.shared_memory_enabled {
+                Err(KERN_INVALID_CAPABILITY)
+            } else if object_offset != 0 {
+                Err(KERN_INVALID_ARGUMENT)
             } else {
-                let _ = (copy, max_prot, inheritance);
+                // Legacy bridge-less memory-entry mapping: allocate local pages
+                // and remember the association so unmaps can copy bytes back to
+                // the owner through the bridge messages (old mock tests only).
+                let _ = (copy, max_prot);
                 match self.map_vm_anonymous(address_in, size, mask, flags, cur_prot) {
                     Ok(mapped) => {
                         self.shmem_mappings.push((gid, mapped, size));
@@ -3793,6 +4103,8 @@ impl Kernel {
                     Err(kr) => Err(kr),
                 }
             }
+        } else if object_offset != 0 {
+            Err(KERN_INVALID_ARGUMENT)
         } else {
             let _ = (copy, max_prot, inheritance);
             self.map_vm_anonymous(address_in, size, mask, flags, cur_prot)
@@ -3925,6 +4237,7 @@ impl Kernel {
         } else {
             let reply = self.iokit.handle_mig_with_ool(&request, &ool_inputs);
             let blobs = self.iokit.take_ool_blobs();
+            self.ensure_local_iokit_surface_backings();
             (reply, blobs)
         };
         self.drain_local_iokit_notifications();

@@ -37,7 +37,7 @@ fn guest_align_up(size: u64) -> Option<u64> {
 }
 
 /// Rounds `size` up to the guest page and returns it as `usize`.
-fn guest_size_usize(size: u64) -> Option<usize> {
+pub(crate) fn guest_size_usize(size: u64) -> Option<usize> {
     let aligned = guest_align_up(size)?;
     usize::try_from(aligned).ok()
 }
@@ -48,7 +48,7 @@ fn valid_prot(prot: u32) -> bool {
 
 /// Converts `mach_vm_map`'s alignment mask (a power of two minus one) into a
 /// guest-page-aligned power of two. `mask == 0` keeps the 16 KiB guest page.
-fn vm_map_alignment(mask: u64) -> Option<u64> {
+pub(crate) fn vm_map_alignment(mask: u64) -> Option<u64> {
     if mask == 0 {
         return Some(GUEST_PAGE_SIZE);
     }

@@ -86,6 +86,19 @@ pub const NOTIFICATION_GENERAL: &str = "IOGeneralInterest";
 pub const NOTIFICATION_BUSY: &str = "IOBusyInterest";
 
 /// IOSurface user-client methods (selector values).
+///
+/// Supported synthetic surface state: `CREATE`, `LOOKUP`, `LOCK`, `UNLOCK`,
+/// `SET_VALUE`, `GET_VALUE`, `INCREMENT_USE_COUNT`, `DECREMENT_USE_COUNT`,
+/// `GET_INFO`, plus the synthetic extension `GET_MEMORY_ENTRY` (returns a
+/// Mach memory-entry port descriptor backed by the surface's shared host
+/// section; not a stock macOS selector).
+///
+/// Unsupported IOSurfaceRootUserClient methods (compressed surfaces, plane
+/// helpers, purgeable/volatile controls, lookup-by-name, bulk property
+/// dictionary setters) return `kIOReturnUnsupported`. Surface geometry is
+/// fixed at creation; `SET_VALUE`/`GET_VALUE` maintain arbitrary per-surface
+/// value bytes and are shared across workers through the broker-hosted IOKit
+/// instance.
 pub mod iosurface {
     pub const CREATE: u32 = 0;
     pub const LOOKUP: u32 = 1;
@@ -96,11 +109,20 @@ pub mod iosurface {
     pub const INCREMENT_USE_COUNT: u32 = 6;
     pub const DECREMENT_USE_COUNT: u32 = 7;
     pub const GET_INFO: u32 = 8;
+    /// Synthetic extension: allocate/reuse the surface's shared-memory
+    /// backing and return a Mach memory-entry port for it. Input scalar 0 is
+    /// the surface id; optional scalar 1 is the VM protection mask (default
+    /// `READ | WRITE`).
+    pub const GET_MEMORY_ENTRY: u32 = 9;
+    /// Alias documenting the same operation as creating a surface Mach port.
+    pub const CREATE_MACH_PORT: u32 = GET_MEMORY_ENTRY;
 
     /// Pixel format used when the caller does not supply one ('BGRA').
     pub const DEFAULT_PIXEL_FORMAT: u32 = 0x4247_5241;
     /// Size of the little-endian surface info blob returned by `GET_INFO`.
     pub const INFO_SIZE: usize = 48;
+    /// Page alignment used when sizing the surface backing object.
+    pub const BACKING_ALIGN: u64 = 0x4000;
 }
 
 /// AppleSMC user-client selectors.
@@ -149,6 +171,8 @@ enum Object {
     Connection(u64),
     Notification(u64),
     Semaphore,
+    /// Synthetic memory-entry port exposing a surface's shared backing.
+    SurfaceMemoryEntry { surface_id: u64, permission: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +234,13 @@ pub struct Surface {
     pub lock_count: u32,
     pub use_count: u32,
     pub values: BTreeMap<u64, Vec<u8>>,
+    /// Shared host object id backing the pixel/datum pages (0 until assigned
+    /// by the broker/kernel shared-memory allocator).
+    pub shm_id: u64,
+    /// Logical page-rounded size exposed through memory-entry mappings.
+    pub shm_size: u64,
+    /// Host backing section size (extra allocation-granularity padding).
+    pub shm_backing_size: u64,
 }
 
 impl Surface {
@@ -229,6 +260,28 @@ impl Surface {
         debug_assert_eq!(out.len(), iosurface::INFO_SIZE);
         out
     }
+
+    /// Logical shared-backing size rounded up to the guest page granularity.
+    pub fn backing_request_size(&self) -> u64 {
+        let align = iosurface::BACKING_ALIGN;
+        self.alloc_size
+            .max(1)
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .unwrap_or(!(align - 1))
+    }
+}
+
+/// One synthetic surface memory-entry port handed to the shared-memory broker
+/// or kernel so it can register the port gid's object mapping metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceMemoryEntry {
+    pub port: u32,
+    pub object_id: u64,
+    pub offset: u64,
+    pub size: u64,
+    pub backing_size: u64,
+    pub permission: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -236,6 +289,8 @@ struct MethodOutput {
     scalar: Vec<u64>,
     inband: Vec<u8>,
     var_output: Option<Vec<u8>>,
+    /// Synthetic Mach port rights returned in a complex reply.
+    ports: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -272,6 +327,7 @@ pub struct Iokit {
     next_map_address: u64,
     pending_ool: BTreeMap<u64, Vec<u8>>,
     next_ool_address: u64,
+    pending_surface_memory_entries: Vec<SurfaceMemoryEntry>,
     pending_notifications: VecDeque<PendingNotification>,
     smc_overrides: BTreeMap<String, Vec<u8>>,
     next_periodic_ns: u64,
@@ -313,6 +369,7 @@ impl Iokit {
             next_map_address: 0x9000_0000_0000,
             pending_ool: BTreeMap::new(),
             next_ool_address: 0x7000_0000_0000,
+            pending_surface_memory_entries: Vec::new(),
             pending_notifications: VecDeque::new(),
             smc_overrides: BTreeMap::new(),
             next_periodic_ns: PERIODIC_NOTIFICATION_INTERVAL_NS,
@@ -343,6 +400,47 @@ impl Iokit {
     /// Surface table (for tests/diagnostics).
     pub fn surfaces(&self) -> &BTreeMap<u64, Surface> {
         &self.surfaces
+    }
+
+    /// Surfaces whose backing object id has not been assigned yet, paired with
+    /// their page-rounded logical backing size. The broker/kernel allocates a
+    /// shared object for each and calls [`Self::set_surface_backing`].
+    pub fn surfaces_needing_backing(&self) -> Vec<(u64, u64)> {
+        self.surfaces
+            .values()
+            .filter(|surface| surface.shm_id == 0)
+            .map(|surface| (surface.id, surface.backing_request_size()))
+            .collect()
+    }
+
+    /// Attaches a shared host object id and backing size to a surface.
+    pub fn set_surface_backing(
+        &mut self,
+        surface_id: u64,
+        shm_id: u64,
+        logical_size: u64,
+        backing_size: u64,
+    ) -> bool {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return false;
+        };
+        surface.shm_id = shm_id;
+        surface.shm_size = logical_size;
+        surface.shm_backing_size = backing_size;
+        true
+    }
+
+    /// Drains synthetic surface memory-entry ports created by
+    /// `GET_MEMORY_ENTRY` so the caller can register their object metadata.
+    pub fn take_surface_memory_entries(&mut self) -> Vec<SurfaceMemoryEntry> {
+        std::mem::take(&mut self.pending_surface_memory_entries)
+    }
+
+    /// Drops all synthetic surfaces and pending entry records (used when the
+    /// owning broker/test tears down shared state).
+    pub fn clear_surfaces(&mut self) {
+        self.surfaces.clear();
+        self.pending_surface_memory_entries.clear();
     }
 
     /// Connection count (diagnostics).
@@ -675,6 +773,7 @@ impl Iokit {
             }
             Object::Notification(_) => Some("IONotifier".to_string()),
             Object::Semaphore => Some("IOSemaphore".to_string()),
+            Object::SurfaceMemoryEntry { .. } => Some("IOSurfaceMemoryEntry".to_string()),
         }
     }
 
@@ -687,7 +786,8 @@ impl Iokit {
             Object::Iterator(_)
             | Object::Connection(_)
             | Object::Notification(_)
-            | Object::Semaphore => Some(1),
+            | Object::Semaphore
+            | Object::SurfaceMemoryEntry { .. } => Some(1),
         }
     }
 
@@ -2331,6 +2431,11 @@ impl Iokit {
         };
         match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => {
+                let ports: Vec<OutDesc> = output
+                    .ports
+                    .iter()
+                    .map(|name| OutDesc::Port { name: *name })
+                    .collect();
                 if var_output {
                     let var = output.var_output.unwrap_or_default();
                     let inband = clamp_inband(output.inband, call.inband_output_capacity);
@@ -2345,14 +2450,28 @@ impl Iokit {
                         put_u64(&mut ud, value);
                     }
                     put_u32(&mut ud, var_len);
-                    complex_ok(
-                        id,
-                        &[OutDesc::Ool {
-                            address,
-                            size: var_len,
-                        }],
-                        Some(&ud),
-                    )
+                    let mut descs = ports;
+                    descs.push(OutDesc::Ool {
+                        address,
+                        size: var_len,
+                    });
+                    complex_ok(id, &descs, Some(&ud))
+                } else if !ports.is_empty() {
+                    let inband = clamp_inband(output.inband, call.inband_output_capacity);
+                    let scalar = clamp_scalar(output.scalar, call.scalar_output_capacity);
+                    if inband.is_empty() && scalar.is_empty() {
+                        complex_ok(id, &ports, None)
+                    } else {
+                        let mut ud = Vec::new();
+                        put_u32(&mut ud, inband.len() as u32);
+                        push_padded(&mut ud, &inband);
+                        put_u32(&mut ud, scalar.len() as u32);
+                        for value in scalar {
+                            put_u64(&mut ud, value);
+                        }
+                        put_u64(&mut ud, 0);
+                        complex_ok(id, &ports, Some(&ud))
+                    }
                 } else {
                     let inband = clamp_inband(output.inband, call.inband_output_capacity);
                     let scalar = clamp_scalar(output.scalar, call.scalar_output_capacity);
@@ -2402,6 +2521,11 @@ impl Iokit {
         };
         match self.dispatch_client(kind, service_id, &call) {
             Ok(output) => {
+                let ports: Vec<OutDesc> = output
+                    .ports
+                    .iter()
+                    .map(|name| OutDesc::Port { name: *name })
+                    .collect();
                 let inband = clamp_inband(output.inband, call.inband_output_capacity);
                 let scalar = clamp_scalar(output.scalar, call.scalar_output_capacity);
                 let mut ud = Vec::new();
@@ -2412,7 +2536,13 @@ impl Iokit {
                     put_u64(&mut ud, value);
                 }
                 put_u64(&mut ud, 0);
-                simple_ok(id, &ud)
+                if ports.is_empty() {
+                    simple_ok(id, &ud)
+                } else if ud.len() == 16 {
+                    complex_ok(id, &ports, None)
+                } else {
+                    complex_ok(id, &ports, Some(&ud))
+                }
             }
             Err(err) => simple_error(id, err),
         }
@@ -2476,6 +2606,14 @@ impl Iokit {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
         match self.dispatch_client(kind, service_id, &call) {
+            Ok(output) if !output.ports.is_empty() => {
+                let ports: Vec<OutDesc> = output
+                    .ports
+                    .iter()
+                    .map(|name| OutDesc::Port { name: *name })
+                    .collect();
+                complex_ok(id, &ports, None)
+            }
             Ok(output) => match variant {
                 0 => {
                     let scalar = clamp_scalar(output.scalar, 16);
@@ -3119,6 +3257,40 @@ impl Iokit {
                     ..Default::default()
                 })
             }
+            iosurface::GET_MEMORY_ENTRY => {
+                let id = call.scalar_input.first().copied().unwrap_or(0);
+                let requested = call.scalar_input.get(1).copied().unwrap_or(0) as u32;
+                if requested & !7 != 0 {
+                    return Err(KIORETURN_BAD_ARGUMENT);
+                }
+                let permission = if requested == 0 { 3 } else { requested };
+                let Some(surface) = self.surfaces.get(&id) else {
+                    return Err(KIORETURN_NOT_FOUND);
+                };
+                if surface.shm_id == 0 || surface.shm_size == 0 || surface.shm_backing_size == 0 {
+                    return Err(KIORETURN_NOT_READY);
+                }
+                let object_id = surface.shm_id;
+                let size = surface.shm_size;
+                let backing_size = surface.shm_backing_size;
+                let port = self.alloc_port(Object::SurfaceMemoryEntry {
+                    surface_id: id,
+                    permission,
+                });
+                self.pending_surface_memory_entries.push(SurfaceMemoryEntry {
+                    port,
+                    object_id,
+                    offset: 0,
+                    size,
+                    backing_size,
+                    // VM_PROT bits match shared-memory entry permission bits.
+                    permission,
+                });
+                Ok(MethodOutput {
+                    ports: vec![port],
+                    ..Default::default()
+                })
+            }
             _ => Err(KIORETURN_UNSUPPORTED),
         }
     }
@@ -3181,11 +3353,11 @@ impl Iokit {
         if height == 0 {
             height = 64;
         }
-        if bpe == 0 {
-            bpe = 4;
-        }
         if pixel_format == 0 {
             pixel_format = iosurface::DEFAULT_PIXEL_FORMAT;
+        }
+        if bpe == 0 {
+            bpe = pixel_format_bytes_per_element(pixel_format);
         }
         if bpr == 0 {
             bpr = width.saturating_mul(bpe);
@@ -3209,6 +3381,9 @@ impl Iokit {
             lock_count: 0,
             use_count: 1,
             values,
+            shm_id: 0,
+            shm_size: 0,
+            shm_backing_size: 0,
         }
     }
 }
@@ -3698,6 +3873,19 @@ fn smc_key_value(key: &str) -> Option<Vec<u8>> {
         "B0Dc" | "B0DI" | "B0AI" | "B0BI" => Some(0u16.to_le_bytes().to_vec()),
         "B0Cl" | "B0Fl" | "B0Li" => Some(vec![0x00, 0x01]),
         _ => None,
+    }
+}
+
+/// Default bytes-per-pixel for common IOSurface fourcc formats when the
+/// caller does not supply `IOSurfaceBytesPerElement`.
+fn pixel_format_bytes_per_element(format: u32) -> u32 {
+    match format.to_be_bytes() {
+        [b'L', b'0', b'0', b'8']
+        | [b'l', b'0', b'0', b'8']
+        | [b'G', b'R', b'A', b'Y']
+        | [b'R', b'8', b' ', b' '] => 1,
+        [b'5', b'6', b'5', b' '] | [b'4', b'4', b'4', b'4'] => 2,
+        _ => 4,
     }
 }
 
@@ -4268,6 +4456,94 @@ mod tests {
         // lookup on missing surface -> kIOReturnNotFound.
         let reply = connect_call(&mut io, conn, 2865, iosurface::LOOKUP, &[999], &[], 0, 1);
         assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+    }
+
+    #[test]
+    fn iosurface_backing_request_and_memory_entry_port() {
+        let mut io = Iokit::new();
+        let dict = matching_bin(&[("IOProviderClass", Value::String("IOSurfaceRoot".into()))]);
+        let service = match_service(&mut io, &dict);
+        let conn = open_service(&mut io, service);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::CREATE,
+            &[64, 32, 256, u64::from(iosurface::DEFAULT_PIXEL_FORMAT), 4, 0],
+            &[],
+            0,
+            1,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        let surface_id = scalars[0];
+        let surface = io.surfaces().get(&surface_id).unwrap();
+        assert_eq!(surface.alloc_size, 256 * 32);
+        assert_eq!(surface.backing_request_size(), 0x4000);
+        assert!(io.surfaces_needing_backing().contains(&(surface_id, 0x4000)));
+
+        // Assign fake broker backing (the broker owns the host section).
+        assert!(io.set_surface_backing(surface_id, 0x1122_3344, 0x4000, 0x1_0000));
+        assert!(io.surfaces_needing_backing().is_empty());
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::GET_MEMORY_ENTRY,
+            &[surface_id],
+            &[],
+            0,
+            1,
+        );
+        let port = decode_single_port_reply(&reply);
+        assert!(port >= IOKIT_PORT_BASE);
+        let entries = io.take_surface_memory_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].port, port);
+        assert_eq!(entries[0].object_id, 0x1122_3344);
+        assert_eq!(entries[0].offset, 0);
+        assert_eq!(entries[0].size, 0x4000);
+        assert_eq!(entries[0].backing_size, 0x1_0000);
+        assert_eq!(entries[0].permission, 3);
+        assert!(io.take_surface_memory_entries().is_empty());
+
+        // Invalid protection bits fail cleanly.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::GET_MEMORY_ENTRY,
+            &[surface_id, 0x10],
+            &[],
+            0,
+            1,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_BAD_ARGUMENT);
+        // A surface without assigned backing reports not-ready.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::CREATE,
+            &[16, 16, 64, u64::from(iosurface::DEFAULT_PIXEL_FORMAT), 4, 0],
+            &[],
+            0,
+            1,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        let second = scalars[0];
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::GET_MEMORY_ENTRY,
+            &[second],
+            &[],
+            0,
+            1,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_READY);
     }
 
     #[test]

@@ -45,7 +45,12 @@ pub struct OolMemoryBlob {
     pub copy: u8,
     /// Descriptor type (1 = OOL, 3 = OOL volatile).
     pub kind: u8,
+    /// Eagerly copied bytes for non-shared sources. Empty when `shared` is set.
     pub bytes: Vec<u8>,
+    /// Zero-copy mapping reference when the descriptor source lies in a
+    /// shared-memory-backed guest range. Receivers map the same host section
+    /// instead of allocating/copying a private buffer.
+    pub shared: Option<SharedMemoryEntry>,
 }
 
 /// Resolved out-of-line port array carried with a message.
@@ -64,10 +69,87 @@ pub struct OolPortsArray {
 
 /// Shared-memory bytes captured when a mapped memory-entry range is unmapped
 /// and delivered back to the owning worker.
+///
+/// Legacy fallback only: workers whose bridge advertises shared-memory service
+/// map the same host section pages directly and never emit writeback blobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShmemWrite {
     pub gid: u64,
     pub bytes: Vec<u8>,
+}
+
+/// Metadata describing one mapping range of a cross-process shared-memory
+/// object (memory entry or IOSurface backing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedMemoryEntry {
+    /// Broker-assigned shared object id.
+    pub object_id: u64,
+    /// Byte offset of this entry inside the object.
+    pub offset: u64,
+    /// Logical length of the entry in bytes.
+    pub size: u64,
+    /// Total backing section size allocated for the object.
+    pub backing_size: u64,
+    /// Allowed guest VM protection bits (VM_PROT_READ/WRITE/EXECUTE).
+    pub permission: u32,
+}
+
+/// Shared-memory broker operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedMemoryOp {
+    /// Allocates a new unique object of `size` logical bytes.
+    Allocate { size: u64 },
+    /// Validates/open-checks an existing object id.
+    Open { object_id: u64 },
+    /// Associates a memory-entry port gid with object metadata.
+    RegisterEntry { gid: u64, entry: SharedMemoryEntry },
+    /// Resolves a memory-entry port gid (local or transferred).
+    LookupEntry { gid: u64 },
+}
+
+/// Request to the broker-hosted shared-memory object registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedMemoryRequest {
+    pub op: SharedMemoryOp,
+}
+
+/// Reply from the broker-hosted shared-memory object registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SharedMemoryResponse {
+    /// `KERN_SUCCESS` or a Mach error code.
+    pub status: u64,
+    /// Allocated/validated object id.
+    pub object_id: u64,
+    /// Backing section size for `object_id`.
+    pub backing_size: u64,
+    /// Resolved entry metadata for `LookupEntry`.
+    pub entry: Option<SharedMemoryEntry>,
+}
+
+impl SharedMemoryRequest {
+    pub fn allocate(size: u64) -> Self {
+        Self {
+            op: SharedMemoryOp::Allocate { size },
+        }
+    }
+
+    pub fn open(object_id: u64) -> Self {
+        Self {
+            op: SharedMemoryOp::Open { object_id },
+        }
+    }
+
+    pub fn register_entry(gid: u64, entry: SharedMemoryEntry) -> Self {
+        Self {
+            op: SharedMemoryOp::RegisterEntry { gid, entry },
+        }
+    }
+
+    pub fn lookup_entry(gid: u64) -> Self {
+        Self {
+            op: SharedMemoryOp::LookupEntry { gid },
+        }
+    }
 }
 
 /// Resolved inline port descriptor (port or guarded port).
@@ -367,6 +449,24 @@ pub trait MachBridge {
     /// (`MACH_SEND_INVALID_DEST`, ...) or `KERN_SUCCESS`.
     fn send_message(&mut self, message: OutgoingMessage) -> Result<(), u64>;
 
+    /// Whether the bridge implements the broker-hosted shared-memory registry
+    /// ([`MachBridge::shared_memory_call`]). Bridges without it keep the
+    /// legacy copy/writeback memory-entry behavior for compatibility.
+    fn supports_shared_memory(&self) -> bool {
+        false
+    }
+
+    /// Synchronous shared-memory object registry RPC.
+    fn shared_memory_call(&mut self, request: SharedMemoryRequest) -> SharedMemoryResponse {
+        let _ = request;
+        SharedMemoryResponse {
+            status: 1,
+            object_id: 0,
+            backing_size: 0,
+            entry: None,
+        }
+    }
+
     /// Synchronous bootstrap name-service operation.
     fn bootstrap_call(&mut self, request: BootstrapRequest) -> BootstrapResponse;
 
@@ -613,8 +713,20 @@ impl crate::Kernel {
     pub fn set_mach_bridge(&mut self, bridge: Box<dyn MachBridge>) {
         let node = bridge.node_id();
         self.mach_node_id = node;
+        self.shared_memory_enabled = bridge.supports_shared_memory();
         self.ports.set_node_id(node);
         self.mach_bridge = Some(bridge);
+    }
+
+    /// True when the installed bridge serves the shared-memory registry and
+    /// memory-entry ports map real cross-process section pages.
+    pub fn shared_memory_enabled(&self) -> bool {
+        self.shared_memory_enabled
+    }
+
+    /// Number of local-fallback shared objects owned by this kernel.
+    pub fn local_shared_object_count(&self) -> usize {
+        self.local_shared_objects.len()
     }
 
     pub fn has_mach_bridge(&self) -> bool {
@@ -736,6 +848,127 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .and_then(|bridge| bridge.security_service_call(request))
+    }
+
+    /// Sends one shared-memory registry RPC to the bridge.
+    pub(crate) fn bridge_shared_memory(
+        &mut self,
+        request: SharedMemoryRequest,
+    ) -> Option<SharedMemoryResponse> {
+        self.mach_bridge
+            .as_mut()
+            .map(|bridge| bridge.shared_memory_call(request))
+    }
+
+    /// Allocates a shared backing object of `size` logical bytes and returns
+    /// `(object_id, backing_size)`. Broker-managed objects are owned by the
+    /// broker's canonical section handle; local fallback objects keep their
+    /// canonical handle in this kernel.
+    pub(crate) fn allocate_shared_object(&mut self, size: u64) -> Result<(u64, u64), u64> {
+        let backing_size = crate::sharedmem::section_size(size)
+            .filter(|v| *v <= crate::sharedmem::MAX_SHARED_OBJECT_SIZE)
+            .ok_or(KERN_INVALID_ARGUMENT)?;
+        if self.shared_memory_enabled {
+            let response = self
+                .bridge_shared_memory(SharedMemoryRequest::allocate(size))
+                .ok_or(KERN_FAILURE)?;
+            if response.status != KERN_SUCCESS || response.object_id == 0 {
+                return Err(if response.status != 0 {
+                    response.status
+                } else {
+                    KERN_RESOURCE_SHORTAGE
+                });
+            }
+            return Ok((response.object_id, response.backing_size));
+        }
+        let id = crate::sharedmem::allocate_local_id();
+        let section = crate::sharedmem::SharedSection::create(id, backing_size)
+            .map_err(|_| KERN_RESOURCE_SHORTAGE)?;
+        self.local_shared_objects.insert(id, section);
+        Ok((id, backing_size))
+    }
+
+    /// Opens (a duplicate handle to) an existing shared backing object.
+    pub(crate) fn open_shared_object(
+        &mut self,
+        object_id: u64,
+        expected_backing: u64,
+    ) -> Result<crate::sharedmem::SharedSection, u64> {
+        if self.shared_memory_enabled {
+            let response = self
+                .bridge_shared_memory(SharedMemoryRequest::open(object_id))
+                .unwrap_or_default();
+            if response.status != KERN_SUCCESS {
+                return Err(KERN_INVALID_CAPABILITY);
+            }
+            if expected_backing != 0 && response.backing_size != expected_backing {
+                return Err(KERN_INVALID_ARGUMENT);
+            }
+        } else if !self.local_shared_objects.contains_key(&object_id) {
+            return Err(KERN_INVALID_CAPABILITY);
+        }
+        crate::sharedmem::SharedSection::open(object_id).map_err(|_| KERN_INVALID_CAPABILITY)
+    }
+
+    /// Resolves shared-memory entry metadata for a memory-entry port gid.
+    pub(crate) fn resolve_memory_entry(&mut self, gid: u64) -> Option<SharedMemoryEntry> {
+        if let Some(entry) = self.local_memory_entries.get(&gid).copied() {
+            return Some(entry);
+        }
+        if self.shared_memory_enabled {
+            let response = self
+                .bridge_shared_memory(SharedMemoryRequest::lookup_entry(gid))
+                .unwrap_or_default();
+            if response.status == KERN_SUCCESS {
+                return response.entry;
+            }
+        }
+        None
+    }
+
+    /// Registers memory-entry metadata for a port gid locally and (when
+    /// enabled) with the shared broker.
+    pub(crate) fn register_memory_entry(&mut self, gid: u64, entry: SharedMemoryEntry) -> bool {
+        if self.shared_memory_enabled {
+            let response = self
+                .bridge_shared_memory(SharedMemoryRequest::register_entry(gid, entry))
+                .unwrap_or_default();
+            if response.status != KERN_SUCCESS {
+                return false;
+            }
+        }
+        self.local_memory_entries.insert(gid, entry);
+        true
+    }
+
+    /// Allocates shared backing for surfaces created in the kernel-local IOKit
+    /// instance (no broker IOKit forwarding) and registers synthetic surface
+    /// memory-entry ports locally.
+    pub(crate) fn ensure_local_iokit_surface_backings(&mut self) {
+        let missing = self.iokit.surfaces_needing_backing();
+        for (surface_id, logical) in missing {
+            let logical = logical.max(1);
+            let Ok((object_id, backing_size)) = self.allocate_shared_object(logical) else {
+                continue;
+            };
+            let _ = self
+                .iokit
+                .set_surface_backing(surface_id, object_id, logical, backing_size);
+        }
+        let entries = self.iokit.take_surface_memory_entries();
+        for entry in entries {
+            let gid = crate::ports::iokit_gid(entry.port);
+            let _ = self.register_memory_entry(
+                gid,
+                SharedMemoryEntry {
+                    object_id: entry.object_id,
+                    offset: entry.offset,
+                    size: entry.size,
+                    backing_size: entry.backing_size,
+                    permission: entry.permission,
+                },
+            );
+        }
     }
 
     /// Applies shared-memory writeback bytes to local exported regions.

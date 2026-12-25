@@ -53,6 +53,7 @@ pub mod process;
 mod rng;
 pub mod security_server;
 pub mod signals;
+pub mod sharedmem;
 pub mod sync;
 pub mod syslog;
 pub mod wait;
@@ -160,6 +161,8 @@ mod tests_pty;
 mod tests_jobctrl;
 #[cfg(test)]
 mod tests_securitystack;
+#[cfg(test)]
+mod tests_shared_memory;
 mod workqueue;
 
 use std::collections::BTreeMap;
@@ -390,12 +393,23 @@ pub struct Kernel {
     registered_ports: [u32; 3],
     /// Address of the task's deferred-reclamation ring buffer, if allocated.
     deferred_reclamation_buffer: Option<u64>,
-    /// Local shared-memory regions exported through memory-entry ports.
+    /// Local shared-memory regions exported through memory-entry ports in
+    /// legacy bridge-less fallback mode.
     shmem_exports: BTreeMap<u64, (u64, u64)>,
-    /// Remote memory-entry mappings: `(gid, guest address, size)`.
+    /// Legacy remote memory-entry mappings: `(gid, guest address, size)`.
     shmem_mappings: Vec<(u64, u64, u64)>,
-    /// Captured shared-memory bytes waiting for the next outgoing message.
+    /// Captured shared-memory bytes waiting for the next outgoing message
+    /// (legacy bridge-less fallback only).
     shmem_pending_writes: Vec<crate::mach_bridge::ShmemWrite>,
+    /// Whether the installed Mach bridge provides the broker-hosted
+    /// shared-memory object registry (true shared mappings; no writeback).
+    shared_memory_enabled: bool,
+    /// Shared-memory entries resolvable without a broker (local fallback
+    /// objects such as synthetic IOSurface memory-entry ports in unit tests).
+    local_memory_entries: BTreeMap<u64, crate::mach_bridge::SharedMemoryEntry>,
+    /// Canonical section handles owned by this kernel for local fallback
+    /// objects (kept alive while the kernel lives).
+    local_shared_objects: BTreeMap<u64, crate::sharedmem::SharedSection>,
     /// Kernel-to-runtime thread lifecycle notifications (create/exit).
     pending_thread_events: Vec<crate::threads::ThreadEvent>,
 
@@ -485,6 +499,9 @@ impl Kernel {
             shmem_exports: BTreeMap::new(),
             shmem_mappings: Vec::new(),
             shmem_pending_writes: Vec::new(),
+            shared_memory_enabled: false,
+            local_memory_entries: BTreeMap::new(),
+            local_shared_objects: BTreeMap::new(),
             pending_thread_events: Vec::new(),
             clock: ClockState::new(),
             bsd_syscall_count: 0,

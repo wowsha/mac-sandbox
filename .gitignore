@@ -1,6 +1,6 @@
 /target
 /storage
 /docs
+/tmp/
 **/*.rs.bk
 *.macho
-/tmp/

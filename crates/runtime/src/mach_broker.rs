@@ -7,18 +7,22 @@
 //!
 //! Wire framing: little-endian `u32 length` followed by one tagged frame.
 //! Client -> broker tags: `1` hello, `2` send, `3` bootstrap RPC, `4` port
-//! died. Broker -> client tags: `0x80` RPC reply, `0x81` message delivery,
-//! `0x82` node died, `0x83` port died.
+//! died, `5` IOKit MIG, `6` notify, `7` log, `8` cfprefs, `9` root bootstrap,
+//! `10` OpenDirectory, `11` SecurityServer, `12` shared memory registry.
+//! Broker -> client tags: `0x80` RPC reply, `0x81` message delivery, `0x82`
+//! node died, `0x83` port died.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use macsandbox_kernel::abi::{KERN_SUCCESS, MACH_SEND_INVALID_DEST};
+use macsandbox_kernel::abi::{
+    KERN_INVALID_ARGUMENT, KERN_SUCCESS, MACH_SEND_INVALID_DEST,
+};
 use macsandbox_kernel::bootstrap::{
     BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS,
     BOOTSTRAP_UNKNOWN_SERVICE,
@@ -28,7 +32,11 @@ use macsandbox_kernel::mach_bridge::{
     CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
     LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest, NotifyRpcResponse,
     OolMemoryBlob, OolPortRef, OolPortsArray, OpenDirectoryRpcRequest, OpenDirectoryRpcResponse,
-    OutgoingMessage, PortGid, SecurityServiceRpcRequest, SecurityServiceRpcResponse, ShmemWrite,
+    OutgoingMessage, PortGid, SecurityServiceRpcRequest, SecurityServiceRpcResponse,
+    SharedMemoryEntry, SharedMemoryOp, SharedMemoryRequest, SharedMemoryResponse, ShmemWrite,
+};
+use macsandbox_kernel::sharedmem::{
+    MAX_SHARED_OBJECT_SIZE, SharedMemError, SharedSection, section_size,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
@@ -64,6 +72,7 @@ const TAG_CFPREFS: u8 = 8;
 const TAG_ROOT_BOOTSTRAP: u8 = 9;
 const TAG_OPENDIRECTORY: u8 = 10;
 const TAG_SECURITYSERVICE: u8 = 11;
+const TAG_SHMEM: u8 = 12;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -203,7 +212,20 @@ fn encode_ool_memory(out: &mut WireOut, blobs: &[OolMemoryBlob]) {
         out.u32(blob.offset);
         out.u8(blob.copy);
         out.u8(blob.kind);
-        out.bytes(&blob.bytes);
+        match blob.shared {
+            None => {
+                out.u8(0);
+                out.bytes(&blob.bytes);
+            }
+            Some(shared) => {
+                out.u8(1);
+                out.u64(shared.object_id);
+                out.u64(shared.offset);
+                out.u64(shared.size);
+                out.u64(shared.backing_size);
+                out.u32(shared.permission);
+            }
+        }
     }
 }
 
@@ -214,14 +236,128 @@ fn decode_ool_memory(inp: &mut WireIn) -> Option<Vec<OolMemoryBlob>> {
     }
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
+        let offset = inp.u32()?;
+        let copy = inp.u8()?;
+        let kind = inp.u8()?;
+        let shared = match inp.u8()? {
+            0 => None,
+            1 => Some(SharedMemoryEntry {
+                object_id: inp.u64()?,
+                offset: inp.u64()?,
+                size: inp.u64()?,
+                backing_size: inp.u64()?,
+                permission: inp.u32()?,
+            }),
+            _ => return None,
+        };
+        let bytes = if shared.is_some() { Vec::new() } else { inp.bytes()? };
         out.push(OolMemoryBlob {
-            offset: inp.u32()?,
-            copy: inp.u8()?,
-            kind: inp.u8()?,
-            bytes: inp.bytes()?,
+            offset,
+            copy,
+            kind,
+            bytes,
+            shared,
         });
     }
     Some(out)
+}
+
+fn encode_shared_memory_request(req: &SharedMemoryRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    match req.op {
+        SharedMemoryOp::Allocate { size } => {
+            out.u8(0);
+            out.u64(size);
+        }
+        SharedMemoryOp::Open { object_id } => {
+            out.u8(1);
+            out.u64(object_id);
+        }
+        SharedMemoryOp::RegisterEntry { gid, entry } => {
+            out.u8(2);
+            out.u64(gid);
+            out.u64(entry.object_id);
+            out.u64(entry.offset);
+            out.u64(entry.size);
+            out.u64(entry.backing_size);
+            out.u32(entry.permission);
+        }
+        SharedMemoryOp::LookupEntry { gid } => {
+            out.u8(3);
+            out.u64(gid);
+        }
+    }
+    out.0
+}
+
+fn decode_shared_memory_request(data: &[u8]) -> Option<SharedMemoryRequest> {
+    let mut inp = WireIn::new(data);
+    let op = match inp.u8()? {
+        0 => SharedMemoryOp::Allocate {
+            size: inp.u64()?,
+        },
+        1 => SharedMemoryOp::Open {
+            object_id: inp.u64()?,
+        },
+        2 => SharedMemoryOp::RegisterEntry {
+            gid: inp.u64()?,
+            entry: SharedMemoryEntry {
+                object_id: inp.u64()?,
+                offset: inp.u64()?,
+                size: inp.u64()?,
+                backing_size: inp.u64()?,
+                permission: inp.u32()?,
+            },
+        },
+        3 => SharedMemoryOp::LookupEntry {
+            gid: inp.u64()?,
+        },
+        _ => return None,
+    };
+    Some(SharedMemoryRequest { op })
+}
+
+fn encode_shared_memory_response(resp: &SharedMemoryResponse) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u64(resp.status);
+    out.u64(resp.object_id);
+    out.u64(resp.backing_size);
+    match resp.entry {
+        None => out.u8(0),
+        Some(entry) => {
+            out.u8(1);
+            out.u64(entry.object_id);
+            out.u64(entry.offset);
+            out.u64(entry.size);
+            out.u64(entry.backing_size);
+            out.u32(entry.permission);
+        }
+    }
+    out.0
+}
+
+fn decode_shared_memory_response(data: &[u8]) -> Option<SharedMemoryResponse> {
+    let mut inp = WireIn::new(data);
+    let status = inp.u64()?;
+    let object_id = inp.u64()?;
+    let backing_size = inp.u64()?;
+    let entry = match inp.u8()? {
+        0 => None,
+        1 => Some(SharedMemoryEntry {
+            object_id: inp.u64()?,
+            offset: inp.u64()?,
+            size: inp.u64()?,
+            backing_size: inp.u64()?,
+            permission: inp.u32()?,
+        }),
+        _ => return None,
+    };
+    Some(SharedMemoryResponse {
+        status,
+        object_id,
+        backing_size,
+        entry,
+    })
 }
 
 fn encode_ool_ports(out: &mut WireOut, arrays: &[OolPortsArray]) {
@@ -996,6 +1132,195 @@ struct ServiceEntry {
     checked_in: bool,
 }
 
+#[derive(Debug)]
+struct SharedObjectRecord {
+    /// Canonical host handle kept by the broker so the named section lives as
+    /// long as the object is registered (even if a worker unmaps its source).
+    _section: SharedSection,
+    size: u64,
+    owner_node: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SharedEntryRecord {
+    entry: SharedMemoryEntry,
+    owner_node: u32,
+}
+
+/// Broker-hosted shared-memory object/entry registry. Object ids are unique
+/// 64-bit session tokens; each maps to a Windows named section (or the host
+/// backend's equivalent) whose name derives from the id.
+struct SharedMemoryBroker {
+    next_id: u64,
+    objects: BTreeMap<u64, SharedObjectRecord>,
+    entries: BTreeMap<u64, SharedEntryRecord>,
+}
+
+impl SharedMemoryBroker {
+    fn new() -> Self {
+        static BROKER_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = u64::from(std::process::id());
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let sequence = BROKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seed = (pid.rotate_left(32)
+            ^ nanos.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ sequence.wrapping_mul(0x517c_c1b7_2722_0a95)
+            ^ 0x7368_6d2d_6272_6b72)
+            | 1;
+        Self {
+            next_id: seed.max(1),
+            objects: BTreeMap::new(),
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn allocate(&mut self, size: u64, owner_node: u32) -> Result<(u64, u64), u64> {
+        let backing_size = section_size(size)
+            .filter(|v| *v <= MAX_SHARED_OBJECT_SIZE)
+            .ok_or(KERN_INVALID_ARGUMENT)?;
+        for _ in 0..4096 {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(2).max(1);
+            if id == 0 || self.objects.contains_key(&id) {
+                continue;
+            }
+            match SharedSection::create(id, backing_size) {
+                Ok(section) => {
+                    self.objects.insert(
+                        id,
+                        SharedObjectRecord {
+                            _section: section,
+                            size: backing_size,
+                            owner_node,
+                        },
+                    );
+                    return Ok((id, backing_size));
+                }
+                Err(SharedMemError::AlreadyExists(_)) => continue,
+                Err(_) => return Err(KERN_INVALID_ARGUMENT),
+            }
+        }
+        Err(KERN_INVALID_ARGUMENT)
+    }
+
+    fn open(&self, object_id: u64) -> Option<u64> {
+        self.objects.get(&object_id).map(|record| record.size)
+    }
+
+    fn register_entry(&mut self, gid: u64, entry: SharedMemoryEntry, owner_node: u32) -> bool {
+        let Some(object) = self.objects.get(&entry.object_id) else {
+            return false;
+        };
+        let Some(end) = entry.offset.checked_add(entry.size) else {
+            return false;
+        };
+        if entry.object_id == 0
+            || entry.size == 0
+            || entry.backing_size != object.size
+            || end > object.size
+        {
+            return false;
+        }
+        self.entries.insert(
+            gid,
+            SharedEntryRecord {
+                entry,
+                owner_node,
+            },
+        );
+        true
+    }
+
+    fn lookup_entry(&self, gid: u64) -> Option<SharedMemoryEntry> {
+        self.entries.get(&gid).map(|record| record.entry)
+    }
+
+    fn handle(&mut self, sender_node: u32, request: SharedMemoryRequest) -> SharedMemoryResponse {
+        match request.op {
+            SharedMemoryOp::Allocate { size } => match self.allocate(size, sender_node) {
+                Ok((object_id, backing_size)) => SharedMemoryResponse {
+                    status: KERN_SUCCESS,
+                    object_id,
+                    backing_size,
+                    entry: None,
+                },
+                Err(status) => SharedMemoryResponse {
+                    status,
+                    ..Default::default()
+                },
+            },
+            SharedMemoryOp::Open { object_id } => match self.open(object_id) {
+                Some(backing_size) => SharedMemoryResponse {
+                    status: KERN_SUCCESS,
+                    object_id,
+                    backing_size,
+                    entry: None,
+                },
+                None => SharedMemoryResponse {
+                    status: KERN_INVALID_ARGUMENT,
+                    ..Default::default()
+                },
+            },
+            SharedMemoryOp::RegisterEntry { gid, entry } => {
+                let status = if self.register_entry(gid, entry, sender_node) {
+                    KERN_SUCCESS
+                } else {
+                    KERN_INVALID_ARGUMENT
+                };
+                SharedMemoryResponse {
+                    status,
+                    ..Default::default()
+                }
+            }
+            SharedMemoryOp::LookupEntry { gid } => {
+                let entry = self.lookup_entry(gid);
+                SharedMemoryResponse {
+                    status: if entry.is_some() {
+                        KERN_SUCCESS
+                    } else {
+                        KERN_INVALID_ARGUMENT
+                    },
+                    entry,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    /// Removes a dead worker's entry metadata and any object it owned that is
+    /// no longer referenced by another entry or a live IOSurface.
+    fn release_node(&mut self, node: u32, surface_uses: impl Fn(u64) -> bool) {
+        self.entries.retain(|_, record| record.owner_node != node);
+        let mut remove = Vec::new();
+        for (id, record) in &self.objects {
+            if record.owner_node != node {
+                continue;
+            }
+            let referenced_by_entry = self
+                .entries
+                .values()
+                .any(|entry| entry.entry.object_id == *id);
+            if !referenced_by_entry && !surface_uses(*id) {
+                remove.push(*id);
+            }
+        }
+        for id in remove {
+            self.objects.remove(&id);
+        }
+    }
+
+    fn object_count(&self) -> usize {
+        self.objects.len()
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct BrokerConn {
     writer: Arc<Mutex<TcpStream>>,
 }
@@ -1028,6 +1353,8 @@ struct BrokerState {
     opendirectory: crate::opendirectory::OpenDirectoryService,
     /// Shared synthetic SecurityServer/securityd service.
     security: crate::security_server::SecurityService,
+    /// Broker-hosted cross-process shared memory objects and entry metadata.
+    shared_memory: SharedMemoryBroker,
 }
 
 impl BrokerState {
@@ -1088,6 +1415,57 @@ impl BrokerState {
             self.wake_handles.remove(&handle);
             self.iokit.release_wake_port(handle);
         }
+    }
+
+    /// Allocates host backing for surfaces created by the shared IOKit state
+    /// and registers any synthetic surface memory-entry ports returned by the
+    /// last IOKit call.
+    fn ensure_iokit_shared_state(&mut self, owner_node: u32) {
+        let missing = self.iokit.surfaces_needing_backing();
+        for (surface_id, logical_size) in missing {
+            let logical_size = logical_size.max(1);
+            let Ok((object_id, backing_size)) = self.shared_memory.allocate(logical_size, owner_node)
+            else {
+                continue;
+            };
+            let _ = self.iokit.set_surface_backing(
+                surface_id,
+                object_id,
+                logical_size,
+                backing_size,
+            );
+        }
+        let entries = self.iokit.take_surface_memory_entries();
+        for entry in entries {
+            let gid = iokit_gid(entry.port);
+            let _ = self.shared_memory.register_entry(
+                gid,
+                SharedMemoryEntry {
+                    object_id: entry.object_id,
+                    offset: entry.offset,
+                    size: entry.size,
+                    backing_size: entry.backing_size,
+                    permission: entry.permission,
+                },
+                // Surface objects/entries are shared IOKit namespace objects;
+                // they outlive an individual creator worker while the surface
+                // itself remains in the shared registry.
+                0,
+            );
+        }
+    }
+
+    /// Releases shared-memory metadata owned by a dead worker.
+    fn release_shared_for_node(&mut self, node: u32) {
+        let surface_ids: Vec<u64> = self
+            .iokit
+            .surfaces()
+            .values()
+            .filter(|surface| surface.shm_id != 0)
+            .map(|surface| surface.shm_id)
+            .collect();
+        self.shared_memory
+            .release_node(node, |id| surface_ids.contains(&id));
     }
 
     /// Pushes every notification queued by the shared IOKit service to the
@@ -1215,6 +1593,7 @@ impl MachBroker {
             root_bootstrap_gid: 0,
             opendirectory: crate::opendirectory::OpenDirectoryService::new(),
             security: crate::security_server::SecurityService::new(),
+            shared_memory: SharedMemoryBroker::new(),
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -1306,6 +1685,22 @@ impl MachBroker {
         self.state
             .lock()
             .map(|state| state.log.last_seq())
+            .unwrap_or(0)
+    }
+
+    /// Number of shared-memory objects currently registered in the broker.
+    pub fn shared_object_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.shared_memory.object_count())
+            .unwrap_or(0)
+    }
+
+    /// Number of memory-entry port mappings registered in the broker.
+    pub fn shared_entry_count(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.shared_memory.entry_count())
             .unwrap_or(0)
     }
 
@@ -1513,6 +1908,7 @@ impl MachBroker {
             }
             state.opendirectory.release_node(node);
             state.security.release_node(node);
+            state.release_shared_for_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -1666,9 +2062,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 send_resp(&writer, req_id, 0, &encoded);
             }
             TAG_IOKIT => {
-                if node.is_none() {
-                    break;
-                }
+                let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
                 let Some(req_id) = inp.u32() else { break };
                 let payload = &inp.data[inp.pos..];
@@ -1686,6 +2080,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                         .iokit
                         .handle_mig_with_ool(&rewritten, &request.ool_inputs);
                     let ool_blobs = state.iokit.take_ool_blobs();
+                    state.ensure_iokit_shared_state(sender_node);
                     state.deliver_iokit_notifications();
                     (reply, ool_blobs)
                 };
@@ -1892,6 +2287,25 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     None => send_resp(&writer, req_id, 1, &[]),
                 }
             }
+            TAG_SHMEM => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(request) = decode_shared_memory_request(payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let response = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    state.shared_memory.handle(sender_node, request)
+                };
+                let encoded = encode_shared_memory_response(&response);
+                send_resp(&writer, req_id, 0, &encoded);
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -1943,6 +2357,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             }
             state.opendirectory.release_node(node);
             state.security.release_node(node);
+            state.release_shared_for_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -2321,6 +2736,26 @@ impl MachBridge for MachBridgeClient {
         match self.request(TAG_BOOTSTRAP, &body) {
             Some((_, body)) => decode_bootstrap_response(&body).unwrap_or_default(),
             None => BootstrapResponse::default(),
+        }
+    }
+
+    fn supports_shared_memory(&self) -> bool {
+        true
+    }
+
+    fn shared_memory_call(&mut self, request: SharedMemoryRequest) -> SharedMemoryResponse {
+        let body = encode_shared_memory_request(&request);
+        match self.request(TAG_SHMEM, &body) {
+            Some((0, payload)) => {
+                decode_shared_memory_response(&payload).unwrap_or(SharedMemoryResponse {
+                    status: 1,
+                    ..Default::default()
+                })
+            }
+            _ => SharedMemoryResponse {
+                status: 1,
+                ..Default::default()
+            },
         }
     }
 
