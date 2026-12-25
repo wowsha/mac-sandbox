@@ -9,10 +9,13 @@ There is no XNU, no hypervisor and no Apple code in this repository: macOS
 binaries, shared caches, and disk images are supplied by you (the launcher can
 download the IPSW from Apple with your consent).
 
-> **Status: early work in progress.** Real dyld boots from the shared cache and
-> basic command-line tools run (`/bin/ls`, `/bin/date`, `zsh -c ...`), but this
-> is not yet a usable macOS desktop. See [Known issues](#known-issues) and
-> [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the current gaps.
+> **Status: early work in progress.** Real dyld boots from the shared cache;
+> command-line tools, an interactive zsh (TTY/ZLE), real guest threads,
+> fork/vfork/execve/posix_spawn, cross-process IPC brokers, a shared loopback
+> network stack, synthetic IOKit/notifyd/codesign services and launchd PID 1
+> bring-up are implemented, but this is not yet a usable macOS desktop and
+> full launchd/LaunchDaemon boot is still being completed. See
+> [Known issues](#known-issues) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 >
 > **Security model:** guest memory is enforced by a sandbox-owned 4 KiB page
 > table with read/write/execute permissions. JIT loads, stores, exclusive
@@ -27,33 +30,88 @@ download the IPSW from Apple with your consent).
 
 ## What works today
 
-- Arm64 Mach-O loader: fat/arm64e slices, segments, chained fixups, export
-  trie, symbol table.
-- Dyld shared cache support: pre-mapped unslid cache, commpage, synthetic
-  `KernelArgs`/`apple[]` startup frame, `executable_file=` identity.
-- Our own kernel layer: Mach ports/rights/messages/vouchers, BSD file and
-  process syscalls, `getattrlist`/`getattrlistbulk`, `fsgetpath`, `proc_info`,
-  sysctl/identity/code-signing surface, extended fcntl/locks/statfs/xattr
-  validation, pipes/AF_UNIX socketpairs/shm/select/poll/file-backed mmap,
+- **Loader / dyld cache:** arm64 Mach-O and fat/arm64e slices, segments,
+  chained fixups, export trie, symbol table; pre-mapped unslid dyld shared
+  cache, commpage, synthetic `KernelArgs`/`apple[]` startup frame,
+  `executable_file=` identity; embedded code-signature blobs are parsed for
+  cdhash, identifier/team-id, CodeDirectory flags/platform and XML
+  entitlements.
+- **Guest execution:** real multi-threaded guest runtime with per-thread
+  executors and shared exclusive monitors; fork/vfork snapshots; in-place
+  `execve` image replacement; pthread/workqueue/workloop workers
+  (`_pthread_wqthread` ABI); scheduler-parked blocking waits for semaphores,
+  `__semwait_signal[_nocancel]`, `sigsuspend`/`sigwait`, Mach messages and
+  semaphores, kqueue/kevent timers, poll/select, TTY reads, pipe/broker-fd
+  reads and workqueue returns.
+- **Processes and IPC:** supervisor-hosted host worker processes with
+  fork/vfork/execve/posix_spawn/wait, cross-worker VFS/process broker
+  (AF_UNIX sockets and path namespace, pipes, socketpairs, POSIX shm,
+  `SCM_RIGHTS` for broker-backed fds, inherited descriptors, process records,
+  signals and job control), and a cross-worker Mach IPC broker (global port
+  gids, rights/dispositions/port sets/dead names, bootstrap registry,
+  receive trailers with sender audit tokens, OOL memory and OOL port arrays,
+  reply ports, synthetic bootstrap MIG and libxpc direct-bootstrap path).
+- **TTY/PTY:** kernel TTY with termios/line discipline, `/dev/console`,
+  `/dev/tty`, `/dev/ptmx` and `/dev/pts/N`/`/dev/ttysNNN`, master/slave PTY
+  pairs, job-control signal generation, and a Windows console backend (attached
+  only when both stdin and stdout are real consoles; redirected runs keep a
+  synthetic non-tty console).
+- **Networking:** loopback-only IPv4/IPv6 TCP and UDP stack shared across
+  host workers through the VFS broker, plus synthetic ICMP/ICMPv6 ping
+  sockets (`SOCK_DGRAM`/`SOCK_RAW`), raw loopback sockets, `ifconfig`-style
+  interface ioctls, `NET_RT_IFLIST*` and `net.inet.{tcp,udp}.pcblist*`
+  sysctls, and read-only `/etc/{hosts,services,protocols}` fallbacks. No
+  external/host network interfaces are exposed. The sandbox `network` policy
+  gate still applies.
+- **Kernel layer:** Mach ports/rights/messages/vouchers/trailers/audit
+  tokens/OOL descriptors, BSD file/process/credential syscalls,
+  `getattrlist`/`getattrlistbulk`, `fsgetpath`, `proc_info`, sysctl/identity,
+  code-signing/AMFI/audit compatibility (`csops`, `csrctl`, `task_for_pid`,
+  `getauid`/`setauid`, audit records, entitlement parsing),
   threads/workqueue + ulock/psynch/semaphores/kqueue/kevent/timer and signal
-  state machines, IOKit registry + MIG services, and sandbox policy primitives.
-- VFS: read-only OS tree with writable scratch `/tmp` and `/private/var/tmp`
-  overlays, synthetic `/dev`, optional read-only `/Volumes/Shared/<name>`.
-- AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host `LOCK`
-  operations + `cmpxchg16b`), pointer authentication, ordered loads/stores and
-  other optional instructions; 24 MHz counter/timebase reporting.
-- Launcher GUI (setup wizard, storage/cache/CPU settings, **Sandbox rules**
-  tab with capability toggles and shared folders), Apple catalog acquisition
-  (IPSW download/verification) and DMG/APFS extraction tools.
-- Verified on the current merged kernel with an extracted macOS 27.3 arm64
-  system image and dyld cache: `/bin/ls -l /`, `/bin/date`, and
-  `zsh -f -c 'echo hi'` all exit 0.
+  state machines, IOKit registry/MIG services, and sandbox policy primitives.
+- **VFS:** read-only OS tree plus persistent writable Data-root overlay with
+  metadata sidecars (mode/owner/flags/times/xattrs including
+  `com.apple.FinderInfo`), `setattrlist` mutations, `utimensat`/`futimens`,
+  `copyfile`/`clonefile` copy semantics, `fchflagsat`, permission/access
+  checks, relative `AT_RESOLVE_BENEATH`, synthetic `/dev` including
+  console/tty/ptmx/pts, `/dev/fd`, `/dev/stdin|out|err` and read-only block
+  `disk*`/raw `rdisk*` nodes with `DKIOC*` metadata ioctls, synthetic APFS
+  root + `/System/Volumes/Data` + devfs `statfs`, and fixed-table
+  `mount`/`unmount` syscalls. Optional read-only
+  `/Volumes/Shared/<name>` shared folders are validated by policy.
+- **Synthetic services:** cross-worker shared IOKit broker with platform
+  profiles (`VirtualMac2,1` default; `MacBookAir10,1` alternate), expanded
+  IOPlatformExpertDevice/IODeviceTree/PMGR/AppleSMC/IOPMrootDomain/AppleARMCPU/
+  IOMedia surface, IOConnect/RootDomain user-client methods and asynchronous
+  interest/matching notifications with on-demand power/clamshell/AC/battery/
+  thermal events; synthetic notification center (`notifyd`) for
+  `com.apple.system.notification_center`; synthetic launchd bootstrap registry.
+- **Performance:** on Windows, the populated dyld shared cache is created once
+  per process tree in a named copy-on-write section and reused by every
+  worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces
+  private copies); in-place `execve` preserves the sealed cache mapping and
+  refreshes COW views instead of remapping the cache.
+- **JIT:** AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host
+  `LOCK` operations + `cmpxchg16b`), pointer authentication, ordered
+  loads/stores and other optional instructions; 24 MHz counter/timebase
+  reporting.
+- **Launcher/tools:** egui launcher (setup wizard, storage/cache/CPU settings,
+  **Sandbox rules** tab with capability toggles and shared folders), Apple
+  catalog acquisition (IPSW download/verification) and DMG/APFS extraction
+  tools.
+- **Launchers/CLI:** `macsandbox-run` supports `--userland`, `--cache-dir`,
+  `--data-dir`, `--network on|off`, `--config`, `--init`/`--pid`/`--ppid`/
+  `--uid`/`--gid`, `--trace`, and automatic host-address relayout retries.
 
-The kernel-side thread, workqueue, kqueue/ulock/psynch and signal primitives
-are implemented and tested, but the runtime still executes **one guest thread
-in one guest process**: it does not yet schedule guest threads/workers, wire the
-signal-delivery loop, or implement `fork`/`exec`/`posix_spawn`. See
-[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+Verified on the current merged kernel with an extracted macOS 27.3 arm64
+system image and dyld cache: `/bin/ls -l /`, `/bin/date`,
+`zsh -f -c 'echo hi'`, interactive `zsh -f -i` with ZLE, real
+fork+exec of external commands, `/usr/bin/sw_vers`, `id`/`groups`/`whoami`,
+`env`, `ps -ax`, `df -h`, real `/sbin/mount` listing, `notifyutil` state/post,
+`launchctl help`, and basic `launchd --init` PID 1 startup/event-loop
+bring-up. Full launchd boot/LaunchDaemon spawning and `launchctl` XPC control
+remain in progress — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Requirements
 
@@ -126,9 +184,8 @@ Binaries land in `target/release/`:
 | `macsandbox-unpack` | inspect/extract APFS volumes from decrypted DMG/raw images |
 | `macsandbox-acquire` | download and verify an IPSW from Apple's catalog |
 
-Run the test suite with `cargo test` (the runtime tests include Atomically
-ordered LSE stress tests, a JIT `LDXR`/`STXR` mixing test, and a two-process
-shared-memory atomics test).
+Run the test suite with `cargo test` (kernel/VFS/runtime suites plus CLI
+fork/worker/broker smoke tests).
 
 ## Getting a macOS userland
 
@@ -185,6 +242,11 @@ macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\ls -l /
 # Other verified examples
 macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\date
 macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\zsh -f -c "echo hi"
+macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\zsh -f -i
+macsandbox-run --userland <os-root> --cache-dir <dyld-dir> <os-root>\bin\launchctl help
+
+# PID 1 launchd bring-up (see KNOWN_ISSUES.md)
+macsandbox-run --init --userland <os-root> --cache-dir <dyld-dir> <os-root>\sbin\launchd
 
 # Standalone Mach-O (hello fixture)
 cargo run -p macsandbox-fixture --bin mkfixture -- target/hello.macho
@@ -195,35 +257,54 @@ Notes:
 
 - `<os-root>` and `<dyld-dir>` are host directories. `<main>` is the host path
   to the Mach-O to run; the guest path is derived relative to `--userland`.
+- Guest arguments after `<main>` are never parsed as runner options.
+- `--data-dir <dir>` selects the persistent guest Data root (scratch `/tmp`,
+  `/private/var`, `/private/etc` overlays, etc.). Separate top-level
+  invocations sharing a Data root discover and join the same VFS/Mach brokers
+  through `.macsandbox-broker` / `.macsandbox-mach-broker` files there.
+- `--init` configures the process as guest PID 1/root with the launchd-style
+  synthetic identity. `--pid`, `--ppid`, `--uid`, `--gid` override identity.
 - `--config <config.toml>` loads the launcher's `[sandbox]` rules (capability
   toggles and shared folders); `--network on|off` overrides the network rule
   for this run. When network is disabled, socket syscalls fail with `EPERM`.
-- `--trace` prints syscalls and Mach traps the guest makes, which is useful
-  when a binary exits early or looks stuck.
-- Guest paths are resolved inside `<os-root>` (plus scratch `/tmp` and
-  shared-folder mounts) only; `..` traversal is clamped at the guest root and
-  writes to the system tree return `EROFS`.
+- `--trace` prints syscalls and Mach traps the guest makes. Diagnostics can be
+  widened with `MACSANDBOX_TRACE_DETAIL=1` and capped with
+  `MACSANDBOX_TRACE_MAX=<lines>`; avoid piping `--trace` into a slow reader.
+- Guest paths are resolved inside `<os-root>` plus the Data root overlay,
+  synthetic files and shared-folder mounts only; `..` traversal is clamped at
+  the guest root and writes to the base system tree return `EROFS`.
+- `MACSANDBOX_SHARED_CACHE=0` disables Windows COW shared-cache sharing
+  (private cache copy per worker). `MACSANDBOX_ENTITLEMENTS=<comma-list>` adds
+  synthetic boolean entitlements. `MACSANDBOX_RELAYOUT_ATTEMPTS=<n>` controls
+  host address-layout restart attempts; `MACSANDBOX_TIMING=1` prints cache
+  map/copy timings.
 
 ## How it works
 
 | Crate | Role |
 | --- | --- |
-| `crates/arch` | `GuestState`/`Executor` wrapping the Eden Dynarmic A64 JIT via a C ABI shim (`cpp/`); host-atomic exclusive-store callbacks |
-| `crates/runtime` | maps images and the dyld shared cache, sets up the commpage/startup stack, runs the JIT loop, emulates fallback instructions (LSE atomics, PAC/BTI) |
-| `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing |
-| `crates/kernel` | our Darwin-compatible kernel layer: Mach ports/messages/vouchers, BSD syscalls, process/thread/workqueue/sync/signal state, IOKit wiring, boot policy gates, timers, memory |
-| `crates/vfs` | sandboxed guest filesystem built over host directories (read-only OS tree, writable scratch `/tmp`, synthetic `/dev`, shared folders) |
-| `crates/iokit` | registry, MIG service dispatch, plist parser and platform-identity profiles |
+| `crates/arch` | `GuestState`/`Executor` wrapping the Eden Dynarmic A64 JIT via a C ABI shim (`cpp/`); shared exclusive monitor and cross-thread cache/halt control |
+| `crates/runtime` | image/cache mapping (including Windows shared COW cache section), startup/commpage, multi-thread scheduler, fork-state restore, in-process exec rebuild, cross-worker VFS/process/Mach brokers and workqueue workers |
+| `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing, embedded code-signature parsing |
+| `crates/kernel` | Darwin-compatible kernel layer: Mach ports/messages/vouchers/trailers/OOL, BSD syscalls, process/thread/workqueue/sync/signal state, wait engine, TTY/PTY, IOKit wiring, code-signing/audit, sandbox policy gates, timers, memory |
+| `crates/vfs` | sandboxed guest filesystem over host directories: read-only OS tree, Data-root overlay metadata, virtual system files, synthetic `/dev` and disk/volume/mount layer, shared folders, cross-worker VFS broker |
+| `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/async notification state |
 | `crates/policy` | sandbox capability rules, shared-folder validation, denial log |
-| `crates/cli` | `macsandbox-run` CLI (`--config`, `--network`, `--trace`, ...) |
+| `crates/cli` | `macsandbox-run` CLI (`--config`, `--data-dir`, `--network`, `--init`, `--trace`, ...) |
 | `crates/launcher` | egui launcher, settings wizard and Sandbox rules tab |
 | `crates/acquisition` | Apple catalog client + resumable IPSW downloader/verifier |
 | `crates/unpack` | UDIF/APFS inspector and extractor |
-| `crates/fixture` | builds a tiny arm64 Mach-O hello fixture for tests |
+| `crates/fixture` | builds tiny arm64 Mach-O fixtures for tests |
 
 Guest addresses are mapped identity-style (`guest address == host address`)
-above 4 GiB; the dyld shared cache is mapped unslid; guest atomics are executed
-as native host atomics directly on guest memory.
+above 4 GiB; the dyld shared cache is mapped unslid; guest atomics execute as
+native host atomics directly on guest memory. Multiple guest processes are
+host worker processes supervised by `macsandbox-run`; top-level workers
+coordinate through loopback TCP brokers (VFS/process broker and Mach broker)
+with discovery files under the Data root. On Windows the populated cache is
+stored in a named pagefile-backed section and mapped as COW views by workers;
+in-place `execve` preserves the sealed mapping and rebuilds only the image,
+stack, commpage and bootstrap state.
 
 ## Known issues
 
@@ -231,19 +312,27 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the full list and current
 limitations. Highlights:
 
 - Windows x86-64 host only; no Linux/macOS host support yet.
-- Single guest process and a single guest execution context: `fork`, `exec`,
-  `posix_spawn`, `wait4`, real guest thread scheduling, workqueue workers and
-  asynchronous signal delivery are not wired into the runtime yet.
-- Bootstrap/XPC service lookups time out, so libdispatch-dependent tools can
-  stall or exit early; there is no launchd/WindowServer boot yet.
-- Networking is not implemented (sockets beyond basic AF_UNIX socketpairs;
-  sandbox policy gate is in place), and IOKit is a registry/MIG stub with no
-  real device drivers or GPU/Metal sidecar.
-- Filesystem mutations outside the writable `/tmp` + `/private/var/tmp`
-  scratch overlays return `EROFS`; there is no persistent `/private/var`/Data
-  volume yet. Many advanced fcntl/xattr/statfs calls are validated stubs.
+- Full launchd boot/LaunchDaemon scanning/spawning and the `launchctl` XPC
+  control plane are still in progress; launchd can start as PID 1 and enter its
+  workloop, but daemon activation/MachServices/root bootstrap services
+  (`syslog`, directory, security) are incomplete.
+- Bootstrap/XPC services are synthetic and only partially implemented; many
+  tools/daemons that require Apple system services or Foundation feature-flag
+  data can block or crash.
+- Networking is loopback-only (shared across workers via the broker); there
+  is no host/external network, DNS resolver service, routing/NECP/control
+  sockets or real interface hardware.
+- IOKit/GPU: synthetic registry/platform/power services only — no real
+  drivers, framebuffers, HID, IOSurface, WindowServer or GPU/Metal sidecar.
+- Filesystem: the base OS tree is read-only, the Data overlay has partial
+  metadata/xattr/ACL semantics, mounts/disks are synthetic (no real APFS
+  volume content), and many advanced VFS operations are copies or validation
+  stubs.
+- Code signing/AMFI/audit and sandbox policy are synthetic/permissive; no
+  enforcement, trust cache or signing-key state.
 - Guest memory isolation is still being hardened/audited (see security warning
-  above): full page-table R/W/X enforcement is not yet complete.
+  above). Windows COW shared-cache views share physical pages but still charge
+  a per-view commit reservation; many concurrent workers can exhaust commit.
 - CPU feature reporting matches what the JIT/runtime fallback executes
   (LSE/LSE2, PAuth, AES/SHA/CRC32/DotProd/FlagM/LRCPC2/... report 1;
   unimplemented extensions report 0), and the guest clock uses Apple
@@ -257,8 +346,19 @@ limitations. Highlights:
 - **Dynarmic link/build errors:** verify `target/work/dynarmic-eden-build`
   contains `dynarmic.lib` plus `externals/*/*.lib`, Boost headers are at the
   configured path, and `DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT=OFF`.
-- **`ls` exits early or stalls:** run with `--trace` to see the last syscall or
-  Mach trap; tools needing bootstrap/XPC or unsupported syscalls will stop there.
+- **`ls` exits early or stalls:** run with `--trace` (to a file, with
+  `MACSANDBOX_TRACE_MAX`) to see the last syscall or Mach trap; tools needing
+  bootstrap/XPC or unsupported syscalls will stop there. `ls -l` is known to
+  work; `launchctl list`/`codesign -dv` may block on launchd/XPC replies while
+  that work is incomplete.
+- **`zsh` reports missing `zsh/zle`:** the userland extraction must include
+  `/usr/lib/zsh/5.9/zsh/*.so` (the arch modules, especially `zle.so`); the base
+  OS tree extraction may omit `/usr/lib`.
+- **External commands are slow under load:** every worker maps a large shared
+  cache COW view; many concurrent workers can approach Windows commit limits
+  even though physical cache pages are shared. Set
+  `MACSANDBOX_SHARED_CACHE=0` only to compare against the old private-copy
+  behavior.
 - **Windows Defender / long builds:** JIT code cache allocation is 128 MiB per
   JIT; builds under `target/` need several GB of disk space.
 

@@ -29,8 +29,9 @@ work yet and what to expect when trying real macOS software.
 
 ## Platform and host
 
-- **Windows x86-64 only** for now. The JIT backend and host atomics target
-  x86-64; Linux is planned next.
+- **Windows x86-64 only** for now. The JIT backend, shared-cache COW section
+  and host atomics target Windows/x86-64; Linux is planned next and currently
+  falls back to private per-worker cache mappings.
 - Guest memory is mapped one-to-one with host memory (guest address == host
   address). There is no host fault handling or ASLR/slide yet; the dyld shared
   cache is pre-mapped unslid at a fixed address.
@@ -38,91 +39,251 @@ work yet and what to expect when trying real macOS software.
   stacks/heap can occasionally land on an address the guest needs (main image
   at 4 GiB, the shared cache at 6 GiB, or libmalloc's pointer-range arena at
   `0x7180000000`). `GuestMemory` reports that as a host address-space collision
-  and the CLI transparently restarts itself in a fresh host layout (up to 32
-  attempts); a run may therefore take one extra startup when the host ASLR
-  layout collides.
-- Every JIT instance allocates a 128 MiB code cache and its own
-  single-processor exclusive monitor. Multi-threaded guest execution still
-  needs shared monitors with per-thread processor IDs and coordinated code
-  caches/invalidation.
-- JIT construction is slow under heavy machine load.
+  and the CLI transparently restarts itself in a fresh host layout
+  (`MACSANDBOX_RELAYOUT_ATTEMPTS`, default 16); a run may therefore take one
+  extra startup when the host ASLR layout collides.
+- **Shared-cache COW commit charge (Windows):** workers share physical clean
+  cache pages through a named copy-on-write pagefile-backed section populated
+  once per top-level process tree, so workers copy zero cache bytes. Windows
+  still charges a view-size commit reservation for each COW view (~7.2 GiB for
+  the current macOS 27.3 cache); many concurrent workers can still approach
+  the host commit limit even though physical RAM is shared. The first top-level
+  process in a tree still reads/populates the cache files once.
+  `MACSANDBOX_SHARED_CACHE=0` restores private per-worker cache copies.
+  Writable sealed cache runs (~220 MiB in this cache) are still carried in fork
+  snapshots.
+- Every JIT instance allocates a 128 MiB code cache; each guest thread creates
+  its own executor (and the main executor is reused across in-place exec).
+  Multi-threaded guests share one exclusive monitor and cross-invalidate code
+  caches on page-table generation changes. JIT construction/cache mapping is
+  slow under heavy host load.
 
 ## Runtime and process model
 
-- **Single guest process and single guest execution context.** There is no
-  `fork`/`vfork`/`execve`/`posix_spawn`/`wait4`, no child process reaping, no
-  supervisor-per-process isolation yet. `launchd` also requires running as
-  guest PID 1/root (the default synthetic process is pid 1000/uid 501), which
-  is not set up in the CLI yet.
-- **No real guest multi-threading yet.** The kernel implements thread records,
-  `bsdthread_*`, workqueue state machines, thread Mach ports and Mach thread
-  MIG services, `ulock`, `psynch_*`, semaphores/eventlink/`mk_timer`,
-  `kqueue`/`kevent`/workloops, signals (actions/masks/frames/sigreturn),
-  SIGPIPE/EPIPE and minimal exception-port storage. However the runtime still
-  runs one guest thread and does not switch guest threads, park/wake workers,
-  block syscalls, or deliver asynchronous signals into guest state.
-- In this single-threaded runtime, blocking primitives never truly block:
-  ulock/psynch return `EAGAIN`/`EINTR`/`ETIMEDOUT`, Mach semaphores/eventlink
-  return `KERN_OPERATION_TIMED_OUT`/`KERN_ABORTED`, `kevent` rechecks readiness
-  and returns immediately, and `sigsuspend`/`sigwait` return `EINTR`/`EAGAIN`.
-  Real blocking/parking semantics arrive with the runtime scheduler.
-- **Bootstrap/XPC:** a bootstrap name registry module exists, but nothing runs
-  a bootstrap server yet. Task special-port lookups from libdispatch/libSystem
-  time out, so tools that depend on XPC/bootstrap can stall or exit early.
-  `launchd` itself is not bootable yet (also needs `fork`/`exec`/`posix_spawn`,
-  writable `/private/var`, and the runtime multithread/signal work).
-- **Networking:** no TCP/IP stack, no sockets beyond AF_UNIX socketpairs and
-  pipes; no bind/listen/accept/connect, DNS/resolver, NECP, routing sockets or
-  `PF_SYSTEM` control sockets. The sandbox `network` gate exists in the policy
-  layer and denies socket syscalls with `EPERM` when disabled.
-- **IOKit:** registry, MIG service/user-client dispatch, plist parser and
-  platform identity profiles (`VirtualMac2,1` default; `MacBookAir10,1`
-  alternate) exist and are tested, but there are no real hardware drivers,
-  framebuffers, HID, IOSurface, power management or GPU sidecar. Queries return
-  stub data.
-- **Code signing / AMFI / policy:** `csops` flavours (status, hashes, blobs,
-  entitlements plist, superblob, identity/team id) are permissive synthetic
-  implementations; audit/persona/coalition/memorystatus tables are minimal.
-  `__mac_syscall` implements the known AMFI operations used by
-  dyld/libsystem_trace (90/91 policy flags → 0, 95 trust-cache lookup → not
-  found, 96 bootarg state, 97–105 validation/stubs; invalid pointers →
-  `EFAULT`), while unknown AMFI calls and other policy names return
-  `ENOPOLICY`; Sandbox/Quarantine are permissive. `csops` exposes XML
-  entitlements, cdhash, identity/team and superblob data, but
-  `CS_OPS_DER_ENTITLEMENTS_BLOB` reports no blob (zero header) because
-  advertising one sends macOS 27 startup into an XPC/dyld-introspection loop
-  when no bootstrap server is running. There is no real AMFI enforcement,
-  trust cache or signing-key state.
-- **Sysctls / identity:** most macOS sysctls used by libSystem/Foundation and
-  launchd are implemented (including 24 MHz timebase fields, launchd boot
-  strings, `kern.initproc_spawned`, `kern.roots_installed`,
-  `hw.mempath`, userspace reboot state). Some names are absent (for example
-  `hw.jetsam_properties_product_type`), unimplemented features report 0, and
-  write permission/state semantics are simplified.
-- **Timers/events:** `mk_timer` expiry is lazy-polled; workloop/kqueue timeouts
-  do not sleep; no background watchdog runs outside syscall entry.
+- **Guest threads and waits:** the runtime schedules real guest threads with
+  per-thread executors and parks blocked threads on a condvar/epoch scheduler
+  that polls kernel wait deadlines, process-host events, TTY input and IOKit
+  events. Supported blocking waits include semaphores,
+  `__semwait_signal[_nocancel]`, `sigsuspend`/`sigwait`, Mach messages and
+  semaphores, kqueue/kevent timers, poll/select, TTY reads, pipe/broker-fd
+  reads and workqueue returns. Blocking waits are enabled by the runtime
+  scheduler; direct single-threaded kernel tests keep the historical
+  non-blocking behavior.
+- Workloop `NOTE_WL_THREAD_REQUEST` spawns real libpthread `_pthread_wqthread`
+  workers using the register/stack/event-list ABI, with worker returns parked
+  in `WorkqPark`. Workloop requests are fulfilled per request and do not yet
+  coalesce against an already-running servicer; some libdispatch/kevent_qos
+  paths (for example after dispatch port setup) still fail or spin.
+- External event polling while all guest threads are blocked uses a short
+  polling interval (5 ms) for TTY/process-host events; TTY host input on
+  Windows is only attached when stdin/stdout are real consoles.
+- **Fork/exec:** `fork`/`vfork` spawn a separate host worker initialized from a
+  full guest CPU/memory/object snapshot. There is no copy-on-write guest memory
+  and snapshots are capped (1 GiB); `vfork` currently behaves as `fork` without
+  suspending the parent. The child starts at the post-fork return point with
+  `x0=0`; memory is isolated from the parent.
+- Fork snapshots preserve small sealed read-only cache runtime pages (for
+  example dyld's per-process `__TPRO_CONST` state), writable sealed cache data,
+  VFS/broker handles, broker-backed pipes/sockets/shm, Mach bootstrap and the
+  launchd registered-port stash gids. Arbitrary Mach port rights created
+  before fork are not snapshotted into the child, and `SCM_RIGHTS` applies only
+  to broker-backed descriptors. Cross-worker directory listing/metadata does
+  not merge remote socket bindings.
+- `posix_spawn` file actions/attributes, in-place `execve`, `SETEXEC`, broker
+  fd inheritance, CLOEXEC handling and environment/argv transfer work for the
+  tested paths. Real launchd job activation may require additional spawn
+  attributes/`xpcproxy` behavior (still in progress).
+- `wait4`/`waitid` remain non-blocking: with no ready event they return
+  `0` (or `ECHILD` when no matching children) and callers such as zsh poll;
+  stop/continue/WUNTRACED/WCONTINUED statuses are reported when events are
+  present. Remote orphans reparent to PID 1 in their own/published records, but
+  PID 1's local `wait4` cannot reap remote orphans it did not spawn.
+- Kernel job control models sessions/process groups and cross-worker
+  `kill`/`killpg`/signal routing through the VFS broker, TTY/PTY-generated
+  signals, stop/continue transitions and parent control-channel EOF handling.
+  TTY/PTY objects themselves are per-worker (a child cannot operate the
+  parent's parent-created PTY object), and remote signal delivery covers
+  published process records with permission checks.
+- **Bootstrap/XPC:** a synthetic cross-worker bootstrap name registry and
+  notification center exist, and a guarded macOS 27.3 libxpc patch routes
+  direct bootstrap lookups to synthetic MIG handling. The launchd/launchctl XPC
+  control plane is not complete: `launchctl list`/queries still time out or
+  fail awaiting launchd replies, `codesign -dv` gets through its security/csops
+  probes and then blocks waiting on a Mach/XPC reply, and real XPC service
+  activation/MachServices handoff is not implemented yet. XPC-domain wire
+  messages without synthetic handlers fail cleanly/queue-bounded.
+- **Mach IPC:** cross-worker messages support inline/guarded port descriptors,
+  receive trailers (sender seqno/security/context/MAC + canonical audit
+  tokens), send/receive dispositions, port sets/dead names, OOL memory (eager
+  copy, 16 MiB cap, receiver-side mapping, `MACH_RCV_LARGE` requeue) and OOL
+  port arrays across workers, plus reply ports and node death cleanup.
+  `MACH_SEND_TRAILER` is accepted but ignored; sender security tokens are the
+  synthetic constant `{0,1}` (audit tokens carry synthetic pid/uid/audit
+  state); OOL payloads are copied into broker metadata (no zero-copy), and
+  scatter/vector auxiliary payloads are not implemented. Broker frames are
+  capped at 64 MiB and OOL payloads at 16 MiB.
+- **launchd:** `launchd --init` starts as guest PID 1/root, sets up its
+  workloop, and can stay alive/idle at near-zero CPU, but full boot is still
+  in progress. The probe root needs `/sbin/fsck` (and APFS boot resources such
+  as `/sbin/fsck_apfs` / `/System/Library/Filesystems/apfs.fs/Contents/Resources`
+  for real fsck semantics); with a missing fsck launchd logs
+  `required boot task not present` and exits. Some configurations also hit the
+  guest breakpoint `objc_bp_assist_cfg_np: 1` (`JIT exception kind 8`), and
+  `kobject_mig#414`, `proc_info(callnum=5)`, `record_system_event` and spawn
+  file-action `ENOENT` gaps were observed during boot-task bring-up.
+  LaunchDaemon plist scanning/spawning, `launchctl` control plane and early
+  daemon service activation are not complete.
+- **Networking:** loopback `127.0.0.1`/`::1` TCP and UDP are implemented and
+  shared across host workers through the VFS broker (top-level invocations
+  sharing a Data root join the same broker). Synthetic ICMP/ICMPv6 ping and
+  raw loopback sockets, interface ioctls, `NET_RT_IFLIST*` and
+  `net.inet.{tcp,udp}.pcblist*` sysctls are present. There is no host/external
+  network, DNS resolver/daemon, NECP, routing sockets, `PF_SYSTEM` control
+  sockets or real interface hardware. The synthetic TCP stack is simplified
+  (in-memory flow control/EOF/half-close; no sequence numbers, retransmission
+  or TIME_WAIT); broker-attached sockets use synchronous broker RPC and
+  `net.inet.{tcp,udp}.pcblist_n` returns an empty valid snapshot. Blocking
+  socket servers (`accept`/blocking `recv`) rely on the scheduler wait engine.
+- **TTY/PTY:** kernel TTY/termios/line discipline and multi-PTY (`/dev/ptmx`,
+  `/dev/pts/N`, `/dev/ttysNNN`, master/slave queues, job-control signals,
+  TIOCPKT basic packet mode, Windows console backend) work for interactive zsh
+  and tests, but PTY state is per-worker (not a broker object), `/dev/pts`
+  enumeration is static rather than dynamic, and packet-mode/termios coverage
+  is not exhaustive.
+- **Timers/events:** `mk_timer` expiry and some scheduler waits are poll-driven;
+  the runtime poll loop caps sleep at 5 ms while external event sources need
+  polling. Workqueue/kqueue behavior covers tested paths but not every
+  libdispatch QoS/coalescing edge case.
 
 ## Filesystem
 
-- The OS tree is read-only: namespace and metadata mutations on it return
-  `EROFS`. Writable scratch overlays exist for `/tmp`, `/private/tmp` and
-  `/private/var/tmp` only (removed when the sandbox drops); there is no
-  persistent `/private/var`, `/private/etc`, Data volume or firmlink layer yet.
-  `launchd` needs those (plists, databases, logs, sockets) plus `/dev/console`.
+- **Base tree vs Data overlay:** the supplied OS tree is read-only (mutations
+  return `EROFS`). A persistent writable Data-root overlay (selected with
+  `--data-dir`/config) stores guest scratch/system paths under a host Data
+  directory with metadata sidecars for mode/owner/flags/atime/mtime/ctime/birth
+  time and xattrs (including `com.apple.FinderInfo`). Without a Data root the
+  scratch overlay is ephemeral.
+- Virtual files provide `/System/Library/CoreServices/SystemVersion.plist`,
+  `SystemVersionCompat.plist`, `/System/Library/xpc/WorkloadProperties.plist`,
+  `/etc/sysctl.conf`, read-only `/etc/{passwd,group,hosts,services,protocols}`
+  fallbacks (base-tree files shadow them), placeholder `.keep` entries for
+  `/private/tmp`, `/private/var/{tmp,empty,root}` and `/tmp` aliases, plus
+  `/dev/fd`, `/dev/stdin|out|err`, `/dev/console`, `/dev/tty` and PTY nodes.
+- **Metadata/xattrs:** `getattrlist`/`getattrlistbulk` cover common
+  `ATTR_CMN_*`/`ATTR_DIR_*`/`ATTR_FILE_*` fields; `setattrlist` mutations cover
+  access mask, owner/group, flags, timestamps and FinderInfo; xattrs support
+  get/set/list/remove from the overlay. Hard links copy metadata/xattrs to the
+  new name instead of sharing live metadata; ACL/UUID/BKUPTIME/ADDEDTIME/
+  script/data-protect attrs are validated/ignored on overlay;
+  `fchmod_extended` returns `ENOSYS`; base-tree mutations stay `EROFS`;
+  `realpath /tmp` resolves lexically rather than through a synthetic symlink;
+  `AT_RESOLVE_BENEATH` is implemented only for relative `dirfd` paths.
+- `copyfile`/`clonefile`/`fclonefileat` use copy semantics (not APFS COW) and
+  copy data/mode/owner/flags/times/xattrs with overwrite/ignore-mode/nofollow
+  handling. `sendfile` and file-backed `MAP_SHARED` mmap have limited support.
+- **Disks/volumes/mounts:** `/dev` provides synthetic read-only block `disk*`
+  nodes and raw character `rdisk*` aliases (`disk0`, `disk0s1`, `disk0s1s1`,
+  `disk3`, `disk3s1`, `disk3s1s1`, `disk3s5`) with zero-filled reads, `EROFS`
+  writes, and `DKIOC*` metadata ioctls. `statfs`/`df` expose APFS root plus
+  `devfs`, with `/System/Volumes/Data` exposed separately; `getfsstat` by
+  default lists root and devfs. `mount`/`unmount`/`funmount` are fixed-table
+  no-ops with sane errno handling; there is no dynamic mount table or real
+  APFS content (synthetic block media is empty, so real `fsck_apfs` would see
+  invalid media). Real `/sbin/mount` runs and prints the synthetic table;
+  `mount -P 1`/fsck boot helpers need the APFS filesystem bundle resources
+  (`apfs_boot_util`, `fsck_apfs`) present in the userland tree. Some probe
+  roots ship a tiny `/sbin/mount` bootstrap stub that faults before `_start`;
+  use a real extracted binary for mount testing.
 - Extended `fcntl` commands, POSIX/OFD/flock locks, `statfs`/`fstatfs`/
-  `getfsstat64`, statfs on synthetic APFS/devfs mounts, xattr validation,
-  renameatx flags (`RENAME_SWAP/EXCL/NOFOLLOW_ANY`) and Darwin errno ordering
-  are implemented or validated on the kernel side, but many are stubs on the
-  read-only tree (mutations `EROFS`; xattr storage not persisted; synthetic
-  space figures). `openbyid_np`/clonefile/copyfile/sendfile are mostly
-  validation or limited copies (`MAP_SHARED` file mmap is unsupported).
-- `/dev` is synthetic: `null`, `zero`, `random`, console/tty handling are
-  minimal; `/dev/fd`, ptys, `fsevents`, block devices and `/dev/console` for
-  launchd are not implemented.
-- Guest paths are resolved inside the configured userland root and sandbox
-  scratch/shared-folder mounts only; `..` traversal is clamped and host paths
-  outside those directories are not exposed (subject to the memory-isolation
-  audit above).
+  `getfsstat64`, rename flags and Darwin errno ordering are implemented or
+  validated; many features remain limited stubs on the read-only tree.
+- Guest paths resolve inside `<os-root>` + Data root + synthetic/shared mounts
+  only; `..` traversal is clamped and host paths are never exposed.
+
+## Services and synthetic subsystems
+
+- **Notification center (`notifyd`):** synthetic cross-worker state machine
+  for `com.apple.system.notification_center` handles register
+  (plain/check/signal/file/Mach-port/dispatch), check, post, set/get state,
+  suspend/resume, cancel and handshake/introspection aliases with per-client
+  token namespaces and node cleanup. `notify_register_check` uses the
+  non-shared-memory fallback (`shm_size = -1`); signal/file registrations are
+  tracked but Mach-port/dispatch notifications are the delivered transport.
+  Real `notifyutil -1`/`-M` dispatch-wait modes can still hit libdispatch/
+  kevent_qos limitations; protocol/delivery is covered by kernel/broker tests.
+- **IOKit:** shared broker hosts registry/MIG state across workers with
+  platform profiles (`VirtualMac2,1` default; `MacBookAir10,1` alternate).
+  Expanded synthetic IOPlatformExpertDevice/IODeviceTree/arm-io nodes
+  (pmgr/sep/aop/smc/uart/etc), ApplePMGR, AppleSMC keys/sensors, AppleARMCPU,
+  IOPMrootDomain, IOMedia entries mirroring `/dev/disk*`, battery/AC/backlight,
+  IOPlatformControl/IOInterruptController and RootDomain user-client selectors
+  are present. Async interest/matching notifications now deliver real
+  `kOSNotificationMessageID` Mach messages across workers with provider port
+  descriptors and cleanup; power/clamshell/AC/battery/thermal/CPU-load events
+  are synthetic on-demand broker APIs plus a 30-second periodic root-domain
+  tick. No real hardware drivers, framebuffers, HID, IOSurface, real power
+  source, or GPU/Metal sidecar; power-change allow/cancel requests do not gate
+  a real sleep transition; async IOConnect notification ports do not yet
+  receive separate async completion messages; registry is static unless
+  `notify_new_service` is called.
+- **Code signing / AMFI / policy:** Mach-O embedded signatures are parsed
+  (CodeDirectory/alternates, hash type, identifier, team id, flags/platform,
+  XML entitlements, raw blobs; DER entitlements parsed/stored but not
+  advertised). `csops`/`csops_audittoken` expose status, cdhash types,
+  identity/team id, XML entitlements merged with synthetic keys
+  (`MACSANDBOX_ENTITLEMENTS`) and raw signature blob; `task_for_pid` honors
+  `get-task-allow` plus debug toggles; `csrctl` uses a configurable synthetic
+  active CSR configuration; `__mac_syscall` AMFI/Sandbox/Quarantine handling is
+  permissive. `CS_OPS_DER_ENTITLEMENTS_BLOB` intentionally reports no blob
+  (zero header) to avoid a macOS 27 startup XPC/dyld-introspection loop when no
+  launchd server exists. No real AMFI enforcement, trust cache, signing keys
+  or DER advertisement; unsigned images use deterministic synthetic platform
+  metadata; fork workers without an exec keep synthetic defaults until their
+  exec reloads metadata.
+- **Audit/credentials:** `getauid`/`setauid`, `audit`/`auditon`/`getaudit`/
+  `setaudit` (legacy 24-byte records accepted permissively), and
+  `getaudit_addr`/`setaudit_addr` (`AU_ASSIGN_ASID` writeback, non-root mask
+  hiding) are implemented. Persona/coalition/memorystatus tables and
+  `csrctl`/AMFI policy are simplified synthetic state.
+- **Sysctls/identity:** most sysctls used by libSystem/Foundation/launchd are
+  implemented (timebase fields, boot strings, `kern.initproc_spawned`,
+  `kern.roots_installed`, `kern.safeboot`, `kern.dyld_flags` for PID1,
+  `kern.minimalboot`, `hw.mempath`, userspace reboot state, `kern.proc.*`).
+  Some names are absent (for example `hw.jetsam_properties_product_type`),
+  unimplemented features report 0, and write permission/state semantics are
+  simplified. Default guest environment variables and synthetic
+  uid/gid/passwd/group entries are provided.
+- **Bootstrap/system services still missing:** there is no synthetic
+  `com.apple.system.logger` (syslog/os_log), opendirectory/dirhelper,
+  SecurityServer/keychain, task-events, distnoted or xpcproxy/MachServices
+  implementation yet; daemons/tools requiring those services will block, fail
+  or spin. Foundation/FeatureFlags plist compatibility gaps also remain.
+- **Real-tool gaps:** `/usr/bin/plutil` previously exited 134 after a partial
+  plist and may still be affected by pending Foundation/FeatureFlags fixes;
+  `/usr/bin/defaults` may report domain-not-found depending on invocation;
+  `/usr/bin/csrutil status` can crash in Foundation FeatureFlags plist lookup;
+  `/usr/bin/file` lacks a magic database in a minimal probe root; `otool`/`nm`/
+  `strings` require Xcode developer tools; `pgrep`/tools using libdispatch
+  Mach semaphores/XPC can fail or hang; `sysctl`/`lsof` binaries may be absent
+  from a minimal probe root.
+
+## TTY, job control and tools
+
+- Interactive `zsh -f -i` works with ZLE on Windows when both stdin and stdout
+  are attached consoles; redirected/piped invocations use the synthetic
+  non-tty console (`isatty` false). `/dev/console`, `/dev/tty`, `/dev/ptmx`,
+  `/dev/pts/N` and `/dev/ttysNNN` are synthetic and per-worker.
+- External commands in zsh now fork/exec correctly (including pipelines and
+  `$(...)`), with blocking pipe reads, sealed-cache TPRO preservation and JIT
+  halt clearing on exec. Under heavy host load or many concurrent workers,
+  cache-view commit/startup overhead still makes external commands slow.
+- Background jobs/pipelines with complex libSystem `fork` paths are covered by
+  fork fixtures and basic zsh/job-control tests; full interactive shell job
+  control (`fg`/`bg`, stop/continue TTY pgrp handoff across workers) is still
+  limited by per-worker PTY state and non-blocking `wait4`/shell polling.
+- `launchctl help` works. `launchctl list`/queries depend on the launchd XPC
+  control plane (in progress); `notifyutil` state/post works, dispatch-wait
+  modes partially work.
 
 ## Sandbox rules and launcher
 
@@ -130,35 +291,56 @@ work yet and what to expect when trying real macOS software.
   validates shared folders (rejects drive roots, system dirs, home dir,
   credential dirs, overlap, invalid names) and the VFS mounts them read-only at
   `/Volumes/Shared/<name>`. Writable shared folders, clipboard, audio, USB,
-  camera, notifications and GPU sharing are settings flags only — no host
-  bridges are implemented; the policy gate currently covers network syscall
-  denial.
+  camera, notifications, network bridge and GPU sharing are settings flags
+  only — no host bridges are implemented; the policy gate currently covers
+  network syscall denial and read-only shared folders.
 - Shared folders are always mounted read-only in this milestone.
 - Config lives at `%APPDATA%\macsandbox\config.toml`; unknown/newer fields in
   the `[sandbox]` section use defaults.
 
 ## Real-binary status
 
-Verified on the current merged kernel (macOS 27.3 arm64 userland + dyld cache):
+Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
 
 - `/bin/ls -l /` — exit 0, full root listing.
 - `/bin/date` — exit 0.
 - `zsh -f -c 'echo hi'` — exit 0, prints `hi`.
+- Interactive `zsh -f -i` — ZLE loads and prompt/line editing work once
+  `/usr/lib/zsh/5.9/zsh/*.so` is present.
+- `zsh -f -c '/bin/echo child-ok; echo after'` — real fork+exec prints both
+  lines; `bash -c 'exec /usr/bin/uname -a'` restarts image correctly.
+- `/usr/bin/uname -a`, `/usr/bin/sw_vers`, `/usr/bin/id`, `/usr/bin/groups`,
+  `/usr/bin/whoami`, `/usr/bin/env`, `/bin/pwd`, `/bin/ps -ax` — exit 0 with
+  synthetic identity/environment and process listing.
+- `/bin/wc`, `/bin/head`, `/bin/tail`, `/bin/sort`, `/usr/bin/grep`,
+  `/usr/bin/sed`, `/usr/bin/awk` — validated individually with quoted args.
+- `/bin/df -h` — synthetic APFS root/devfs table; real `/sbin/mount` prints
+  the mounting table; `/sbin/fsck -n` locates `/dev/disk3s1s1` and
+  `/dev/rdisk3s1s1` but needs APFS filesystem helper resources to proceed.
+- `/bin/launchctl help` — exit 0.
+- `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
+- `codesign -dv --verbose=4 /bin/ls` — loads real embedded signature/XML
+  entitlements, passes csrctl/csops/Sandbox/AMFI probes, then blocks waiting
+  for a Mach/XPC reply.
+- `csrutil status` — loads real signature and executes security probes, then
+  currently faults in guest Foundation/FeatureFlags plist lookup.
+- `launchd --init` — starts as PID 1, reaches workloop/boot startup and can
+  idle at near-zero CPU; full boot tasks, LaunchDaemon scanning/spawning and
+  `launchctl` IPC remain in progress (see Runtime section above).
 
-Note: `CS_OPS_DER_ENTITLEMENTS_BLOB` intentionally reports no attached blob.
-Advertising the minimal DER entitlements blob instead makes macOS 27 startup
-enter an XPC/dyld introspection path that spins without a bootstrap server,
-although XML entitlements remain available via `CS_OPS_ENTITLEMENTS_BLOB`.
+Longer-term gaps:
 
-Longer-term gaps seen during development:
-
-- Tools needing bootstrap/XPC services (`ls -l` works, but XPC activation and
-  launchd services do not) stall waiting for replies.
-- `zsh` redirection needs a persistent writable filesystem plus console fd
-  handling; shell pipelines need `fork`/`exec`, real pipes and `SIGPIPE`
-  delivery.
-- `ps`, `top`, `ioreg`, `launchctl`, and other system tools need process/fork,
-  IOKit device drivers, sockets and launchd services.
+- LaunchDaemon job activation, `xpcproxy`/extended spawn attributes,
+  MachServices check-in/lookup/handoff, KeepAlive/on-demand lifecycle and
+  `launchctl load/print/list` replies.
+- System service stack: syslog/os_log logger, opendirectory/dirhelper, security
+  server/keychain, task-events/power notifications, distributed notifications,
+  mDNSResponder/diskarbitration as needed by early daemons.
+- Real daemon binaries are not included in the repository; a minimal probe root
+  may omit many `/sbin`/`/usr/libexec` helpers and plist-referenced resources.
+- GUI/desktop stack (WindowServer, CoreGraphics/CoreAnimation, Metal/GPU) and
+  host integration bridges (clipboard, audio, USB, camera, shared folders
+  write) are far future work.
 
 ## Build and Dynarmic
 
@@ -172,7 +354,9 @@ Longer-term gaps seen during development:
   use a complete toolset (14.44 tested).
 - Rust 1.100 is what CI runs; `Cargo.lock` is checked with `--locked`.
 - The JIT code cache is 128 MiB per instance; running many tests in parallel
-  can be memory-hungry.
+  can be memory-hungry. Each guest worker also creates a large shared-cache COW
+  commit view; heavy parallel guest tests can exhaust host commit even with
+  physical pages shared.
 - Some instructions are handled by our runtime fallback because Dynarmic's
   decoder does not cover them (LSE atomics, PAC/BTI/LDRAA, LDAPR/LDAPUR/STLUR,
   SETF8/16, SB, DC CVADP, CNTVCT_EL0). Unsupported instructions stop the guest
