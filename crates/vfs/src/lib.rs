@@ -34,6 +34,7 @@
 pub mod abi;
 mod data;
 pub mod broker;
+pub mod disk;
 pub mod ipc;
 pub mod locks;
 pub mod meta;
@@ -47,6 +48,7 @@ pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
 pub use data::{CreationMeta, MetaPatch};
+pub use disk::{DiskDevice, DiskInfo};
 pub use net::{NetAddr, NetPoll, NetSocketOps};
 
 #[cfg(test)]
@@ -71,6 +73,8 @@ mod tests_jobctrl;
 mod tests_net_broker;
 #[cfg(test)]
 mod tests_net_tools;
+#[cfg(test)]
+mod tests_diskdevs;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -294,16 +298,35 @@ enum DevKind {
     Console,
     Tty,
     Ptmx,
+    /// Synthetic block device (`/dev/disk*`).
+    Disk(DiskDevice),
+    /// Raw character-device alias (`/dev/rdisk*`) sharing the disk geometry
+    /// and ioctls with its block counterpart.
+    RawDisk(DiskDevice),
 }
 
 impl DevKind {
     /// Devices in sorted name order.
-    const SORTED: [DevKind; 8] = [
+    const SORTED: [DevKind; 22] = [
         DevKind::Console,
+        DevKind::Disk(DiskDevice::Disk0),
+        DevKind::Disk(DiskDevice::Disk0s1),
+        DevKind::Disk(DiskDevice::Disk0s1s1),
+        DevKind::Disk(DiskDevice::Disk3),
+        DevKind::Disk(DiskDevice::Disk3s1),
+        DevKind::Disk(DiskDevice::Disk3s1s1),
+        DevKind::Disk(DiskDevice::Disk3s5),
         DevKind::Full,
         DevKind::Null,
         DevKind::Ptmx,
         DevKind::Random,
+        DevKind::RawDisk(DiskDevice::Disk0),
+        DevKind::RawDisk(DiskDevice::Disk0s1),
+        DevKind::RawDisk(DiskDevice::Disk0s1s1),
+        DevKind::RawDisk(DiskDevice::Disk3),
+        DevKind::RawDisk(DiskDevice::Disk3s1),
+        DevKind::RawDisk(DiskDevice::Disk3s1s1),
+        DevKind::RawDisk(DiskDevice::Disk3s5),
         DevKind::Tty,
         DevKind::Urandom,
         DevKind::Zero,
@@ -319,7 +342,12 @@ impl DevKind {
             "console" => Some(Self::Console),
             "tty" => Some(Self::Tty),
             "ptmx" => Some(Self::Ptmx),
-            _ => None,
+            other => DiskDevice::from_name(other).map(Self::Disk).or_else(|| {
+                other
+                    .strip_prefix('r')
+                    .and_then(DiskDevice::from_name)
+                    .map(Self::RawDisk)
+            }),
         }
     }
 
@@ -333,6 +361,8 @@ impl DevKind {
             Self::Console => "console",
             Self::Tty => "tty",
             Self::Ptmx => "ptmx",
+            Self::Disk(dev) => dev.name(),
+            Self::RawDisk(dev) => dev.raw_name(),
         }
     }
 
@@ -346,11 +376,30 @@ impl DevKind {
             Self::Console => 0x0300_0007,
             Self::Tty => 0x0300_0008,
             Self::Ptmx => 0x1100_0000,
+            Self::Disk(dev) | Self::RawDisk(dev) => dev.rdev(),
         }
     }
 
     fn is_tty_like(self) -> bool {
         matches!(self, Self::Console | Self::Tty | Self::Ptmx)
+    }
+
+    /// True for synthetic block devices (`S_IFBLK`).
+    fn is_block(self) -> bool {
+        matches!(self, Self::Disk(_))
+    }
+
+    /// True for raw disk character aliases (`/dev/rdisk*`).
+    fn is_raw_disk(self) -> bool {
+        matches!(self, Self::RawDisk(_))
+    }
+
+    /// Static metadata for a synthetic disk device, if this is one.
+    fn disk_info(self) -> Option<DiskInfo> {
+        match self {
+            Self::Disk(dev) | Self::RawDisk(dev) => Some(dev.info()),
+            _ => None,
+        }
     }
 }
 
@@ -1006,6 +1055,17 @@ impl Vfs {
         Ok(self.file_of(fd)?.borrow().flags)
     }
 
+    /// Static block-device metadata when `fd` is a synthetic `/dev/disk*`
+    /// descriptor, or `None` for every other descriptor kind.
+    pub fn block_device_info(&self, fd: i32) -> Result<Option<DiskInfo>, VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        Ok(match &of.kind {
+            Kind::Dev(dev) => dev.disk_info(),
+            _ => None,
+        })
+    }
+
     /// Descriptor-level flags (`F_GETFD`).
     pub fn fd_flags(&self, fd: i32) -> Result<u32, VfsError> {
         self.fds
@@ -1079,6 +1139,10 @@ impl Vfs {
                 let off = usize::try_from(of.offset.max(0)).unwrap_or(usize::MAX);
                 data.len().saturating_sub(off)
             }
+            Kind::Dev(dev) if let Some(info) = dev.disk_info() => {
+                let off = u64::try_from(of.offset.max(0)).unwrap_or(u64::MAX);
+                usize::try_from(info.size_bytes().saturating_sub(off)).unwrap_or(usize::MAX)
+            }
             Kind::Stdio(_) => 0,
             Kind::File(_) | Kind::Dir(_) | Kind::Dev(_) => {
                 let off = of.offset.max(0);
@@ -1106,6 +1170,17 @@ impl Vfs {
             Kind::Dev(DevKind::Zero | DevKind::Null) => {
                 out.fill(0);
                 Ok(out.len())
+            }
+            Kind::Dev(dev) if let Some(info) = dev.disk_info() => {
+                let size = info.size_bytes();
+                if offset >= size {
+                    return Ok(0);
+                }
+                let n = usize::try_from(size - offset)
+                    .unwrap_or(usize::MAX)
+                    .min(out.len());
+                out[..n].fill(0);
+                Ok(n)
             }
             Kind::Dev(_) | Kind::Stdio(_) => Err(err(ENODEV)),
             Kind::Virtual(data) => {
@@ -1551,7 +1626,13 @@ impl Vfs {
             } => self.host_stat(guest, meta, *kind, *overlay),
             Resolved::Dev { kind, guest } => Stat64 {
                 st_dev: ROOT_DEV,
-                st_mode: S_IFCHR | 0o666,
+                st_mode: if kind.is_block() {
+                    S_IFBLK | 0o660
+                } else if kind.is_raw_disk() {
+                    S_IFCHR | 0o660
+                } else {
+                    S_IFCHR | 0o666
+                },
                 st_nlink: 1,
                 st_ino: inode_of(guest),
                 st_rdev: kind.rdev(),
@@ -1615,7 +1696,10 @@ impl Vfs {
         if guest == "/dev" {
             let mut names: Vec<(String, u8)> = DevKind::SORTED
                 .iter()
-                .map(|dev| (dev.name().to_string(), DT_CHR))
+                .map(|dev| {
+                    let dtype = if dev.is_block() { DT_BLK } else { DT_CHR };
+                    (dev.name().to_string(), dtype)
+                })
                 .collect();
             names.push(("fd".to_string(), DT_DIR));
             names.push(("pts".to_string(), DT_DIR));
@@ -3277,6 +3361,7 @@ impl Vfs {
                 }
             }
             DevKind::Console | DevKind::Tty | DevKind::Ptmx => return Err(err(EAGAIN)),
+            DevKind::Disk(_) | DevKind::RawDisk(_) => buf.fill(0),
         }
         Ok(())
     }
@@ -3315,6 +3400,23 @@ impl Vfs {
                 Ok(n)
             }
             ReadSource::Dev(dev) => {
+                if let Some(info) = dev.disk_info() {
+                    // Synthetic block media: zero-filled reads up to capacity,
+                    // with a real seekable offset shared by dup()/fork().
+                    let size = info.size_bytes();
+                    let start = u64::try_from(offset.max(0)).unwrap_or(u64::MAX);
+                    if buf.is_empty() || start >= size {
+                        return Ok(0);
+                    }
+                    let n = usize::try_from(size - start)
+                        .unwrap_or(usize::MAX)
+                        .min(buf.len());
+                    buf[..n].fill(0);
+                    if advance {
+                        of.offset = offset.saturating_add(n as i64);
+                    }
+                    return Ok(n);
+                }
                 drop(of);
                 if buf.is_empty() || dev == DevKind::Null {
                     return Ok(0);
@@ -3483,6 +3585,7 @@ impl Vfs {
         match source {
             WriteSource::Dev(dev) => match dev {
                 DevKind::Full => Err(err(ENOSPC)),
+                DevKind::Disk(_) | DevKind::RawDisk(_) => Err(err(EROFS)),
                 _ => Ok(data.len()),
             },
             WriteSource::Dir => Err(err(EISDIR)),
@@ -3615,6 +3718,25 @@ impl Vfs {
         let mut of = file.borrow_mut();
         if let Kind::Pipe { .. } | Kind::BrokerPipe { .. } | Kind::Socket(_) = &of.kind {
             return Err(err(ESPIPE));
+        }
+        if let Kind::Dev(dev) = &of.kind
+            && let Some(info) = dev.disk_info()
+        {
+            // Block devices are seekable over their synthetic capacity;
+            // character devices keep the legacy no-op lseek returning 0.
+            let size = i64::try_from(info.size_bytes()).unwrap_or(i64::MAX);
+            let cur = of.offset;
+            let new = match whence {
+                SEEK_SET => offset,
+                SEEK_CUR => cur.checked_add(offset).ok_or(err(EINVAL))?,
+                SEEK_END => size.checked_add(offset).ok_or(err(EINVAL))?,
+                _ => return Err(err(EINVAL)),
+            };
+            if new < 0 {
+                return Err(err(EINVAL));
+            }
+            of.offset = new;
+            return Ok(new);
         }
         let size = match &of.kind {
             Kind::Dir(entries) => entries.len() as i64,

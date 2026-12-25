@@ -111,6 +111,8 @@ mod tests_datafs;
 #[cfg(test)]
 mod tests_vfs_tools;
 #[cfg(test)]
+mod tests_diskdevs;
+#[cfg(test)]
 mod tests_pid1;
 #[cfg(test)]
 mod tests_appcompat;

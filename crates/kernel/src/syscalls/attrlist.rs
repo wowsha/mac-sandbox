@@ -642,11 +642,19 @@ fn pack_volume(
 ) {
     pack_common(p, al.common, obj, actual, report_full, pack_invalid);
     let vol = al.vol;
-    const BLOCK_SIZE: u64 = 4096;
-    const BLOCKS: u64 = 16_000_000;
-    const FREE_BLOCKS: u64 = 8_000_000;
-    const FILES: u64 = 1_000_000;
-    const FREE_FILES: u64 = 500_000;
+    let devfs = obj.guest_path == "/dev" || obj.guest_path.starts_with("/dev/");
+    let (block_size, blocks, free_blocks, files, free_files, dir_count) = if devfs {
+        (4096u64, 0u64, 0u64, 1024u64, 1024u64, 16u32)
+    } else {
+        (
+            4096u64,
+            16_000_000u64,
+            8_000_000u64,
+            1_000_000u64,
+            500_000u64,
+            100_000u32,
+        )
+    };
     if vol & ATTR_VOL_FSTYPE != 0 {
         p.push4(0x1a);
         actual.vol |= ATTR_VOL_FSTYPE;
@@ -656,63 +664,67 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_SIGNATURE;
     }
     if vol & ATTR_VOL_SIZE != 0 {
-        p.push8(BLOCK_SIZE * BLOCKS);
+        p.push8(block_size * blocks);
         actual.vol |= ATTR_VOL_SIZE;
     }
     if vol & ATTR_VOL_SPACEFREE != 0 {
-        p.push8(BLOCK_SIZE * FREE_BLOCKS);
+        p.push8(block_size * free_blocks);
         actual.vol |= ATTR_VOL_SPACEFREE;
     }
     if vol & ATTR_VOL_SPACEAVAIL != 0 {
-        p.push8(BLOCK_SIZE * FREE_BLOCKS);
+        p.push8(block_size * free_blocks);
         actual.vol |= ATTR_VOL_SPACEAVAIL;
     }
     if vol & ATTR_VOL_SPACEUSED != 0 {
-        p.push8(BLOCK_SIZE * (BLOCKS - FREE_BLOCKS));
+        p.push8(block_size * (blocks - free_blocks));
         actual.vol |= ATTR_VOL_SPACEUSED;
     }
     if vol & ATTR_VOL_MINALLOCATION != 0 {
-        p.push8(BLOCK_SIZE);
+        p.push8(block_size);
         actual.vol |= ATTR_VOL_MINALLOCATION;
     }
     if vol & ATTR_VOL_ALLOCATIONCLUMP != 0 {
-        p.push8(BLOCK_SIZE);
+        p.push8(block_size);
         actual.vol |= ATTR_VOL_ALLOCATIONCLUMP;
     }
     if vol & ATTR_VOL_IOBLOCKSIZE != 0 {
-        p.push4(BLOCK_SIZE as u32);
+        p.push4(block_size as u32);
         actual.vol |= ATTR_VOL_IOBLOCKSIZE;
     }
     if vol & ATTR_VOL_OBJCOUNT != 0 {
-        p.push4(FILES as u32);
+        p.push4(files as u32);
         actual.vol |= ATTR_VOL_OBJCOUNT;
     }
     if vol & ATTR_VOL_FILECOUNT != 0 {
-        p.push4((FILES - FREE_FILES) as u32);
+        p.push4((files - free_files) as u32);
         actual.vol |= ATTR_VOL_FILECOUNT;
     }
     if vol & ATTR_VOL_DIRCOUNT != 0 {
-        p.push4(100_000);
+        p.push4(dir_count);
         actual.vol |= ATTR_VOL_DIRCOUNT;
     }
     if vol & ATTR_VOL_MAXOBJCOUNT != 0 {
-        p.push4(FILES as u32);
+        p.push4(files as u32);
         actual.vol |= ATTR_VOL_MAXOBJCOUNT;
     }
     if vol & ATTR_VOL_MOUNTPOINT != 0 {
-        p.push_string("/");
+        p.push_string(if devfs { "/dev" } else { "/" });
         actual.vol |= ATTR_VOL_MOUNTPOINT;
     }
     if vol & ATTR_VOL_NAME != 0 {
-        p.push_string("Macintosh HD");
+        p.push_string(if devfs { "dev" } else { "Macintosh HD" });
         actual.vol |= ATTR_VOL_NAME;
     }
     if vol & ATTR_VOL_MOUNTFLAGS != 0 {
-        p.push4(vabi::ROOT_MOUNT_FLAGS);
+        p.push4(if devfs {
+            vabi::DEVFS_MOUNT_FLAGS
+        } else {
+            vabi::ROOT_MOUNT_FLAGS
+        });
         actual.vol |= ATTR_VOL_MOUNTFLAGS;
     }
     if vol & ATTR_VOL_MOUNTEDDEVICE != 0 {
-        p.push_string("/dev/disk3s1s1");
+        p.push_string(if devfs { "devfs" } else { "/dev/disk3s1s1" });
         actual.vol |= ATTR_VOL_MOUNTEDDEVICE;
     }
     if vol & ATTR_VOL_ENCODINGSUSED != 0 {
@@ -757,10 +769,17 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_CAPABILITIES;
     }
     if vol & ATTR_VOL_UUID != 0 {
-        p.push16([
-            0x4d, 0x61, 0x63, 0x73, 0x61, 0x6e, 0x64, 0x62, 0x6f, 0x78, 0x56, 0x6f, 0x6c, 0x55,
-            0x49, 0x44,
-        ]);
+        if devfs {
+            p.push16([
+                0x4d, 0x61, 0x63, 0x73, 0x61, 0x6e, 0x64, 0x62, 0x6f, 0x78, 0x44, 0x65, 0x76, 0x66,
+                0x73, 0x21,
+            ]);
+        } else {
+            p.push16([
+                0x4d, 0x61, 0x63, 0x73, 0x61, 0x6e, 0x64, 0x62, 0x6f, 0x78, 0x56, 0x6f, 0x6c, 0x55,
+                0x49, 0x44,
+            ]);
+        }
         actual.vol |= ATTR_VOL_UUID;
     }
     if vol & ATTR_VOL_MOUNTEXTFLAGS != 0 {
@@ -788,7 +807,7 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_ATTRIBUTES;
     }
     if vol & ATTR_VOL_FSTYPENAME != 0 {
-        p.push_string("apfs");
+        p.push_string(if devfs { "devfs" } else { "apfs" });
         actual.vol |= ATTR_VOL_FSTYPENAME;
     }
     if vol & ATTR_VOL_FSSUBTYPE != 0 {
@@ -947,13 +966,7 @@ impl Kernel {
         let follow = options & FSOPT_NOFOLLOW == 0;
         let no_follow_any = options & FSOPT_NOFOLLOW_ANY != 0;
         let result = match self.vfs.as_ref() {
-            Some(vfs) => {
-                if al.vol != 0 {
-                    vfs.stat_with_path("/", true)
-                } else {
-                    vfs.stat_at_with_path(dirfd, &path, follow, no_follow_any)
-                }
-            }
+            Some(vfs) => vfs.stat_at_with_path(dirfd, &path, follow, no_follow_any),
             None => {
                 return_error(state, ENOENT);
                 return;

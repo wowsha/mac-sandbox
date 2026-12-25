@@ -1020,15 +1020,42 @@ fn synthetic_devices() {
     let mut vfs = tree.vfs();
 
     let devdir = vfs.open("/dev", O_RDONLY | O_DIRECTORY).expect("open /dev");
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; 4096];
     let de = vfs.getdirentries64(devdir, &mut buf).unwrap();
     let entries = parse_dirents(&buf[..de.bytes]);
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(
         names,
         vec![
-            ".", "..", "console", "fd", "full", "null", "ptmx", "pts", "random", "stderr", "stdin",
-            "stdout", "tty", "urandom", "zero"
+            ".",
+            "..",
+            "console",
+            "disk0",
+            "disk0s1",
+            "disk0s1s1",
+            "disk3",
+            "disk3s1",
+            "disk3s1s1",
+            "disk3s5",
+            "fd",
+            "full",
+            "null",
+            "ptmx",
+            "pts",
+            "random",
+            "rdisk0",
+            "rdisk0s1",
+            "rdisk0s1s1",
+            "rdisk3",
+            "rdisk3s1",
+            "rdisk3s1s1",
+            "rdisk3s5",
+            "stderr",
+            "stdin",
+            "stdout",
+            "tty",
+            "urandom",
+            "zero"
         ]
     );
     for e in &entries {
@@ -1036,6 +1063,7 @@ fn synthetic_devices() {
             let expected_dtype = match e.name.as_str() {
                 "fd" | "pts" => DT_DIR,
                 "stdin" | "stdout" | "stderr" => DT_LNK,
+                n if n.starts_with("disk") => DT_BLK,
                 _ => DT_CHR,
             };
             assert_eq!(e.dtype, expected_dtype, "dtype for {}", e.name);

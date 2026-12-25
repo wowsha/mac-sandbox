@@ -1444,7 +1444,11 @@ impl Kernel {
                     Err(e) => return_error(state, e.errno()),
                 }
             }
-            _ => return_error(state, ENOTTY),
+            _ => {
+                if !self.sys_disk_ioctl(fd, req, arg, state) {
+                    return_error(state, ENOTTY);
+                }
+            }
         }
     }
 
@@ -1607,7 +1611,7 @@ impl Kernel {
         };
         let fsid0 =
             i32::from_le_bytes([fsid_bytes[0], fsid_bytes[1], fsid_bytes[2], fsid_bytes[3]]);
-        if fsid0 != ROOT_DEV {
+        if fsid0 != ROOT_DEV && fsid0 != ROOT_DEV + 1 && fsid0 != ROOT_DEV + 2 {
             return_error(state, ENOENT);
             return;
         }

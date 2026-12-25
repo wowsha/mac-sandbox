@@ -151,6 +151,24 @@ impl Vfs {
                 ..base
             }),
             Kind::Dev(dev) => {
+                if let Some(info) = dev.disk_info() {
+                    let size = info.size_bytes();
+                    let off = u64::try_from(of.offset.max(0)).unwrap_or(u64::MAX);
+                    let remaining = size.saturating_sub(off);
+                    return Ok(FdPoll {
+                        kind: FdPollKind::Device,
+                        readable: can_read && remaining > 0,
+                        writable: false,
+                        read_bytes: if can_read {
+                            remaining.min(i64::MAX as u64) as i64
+                        } else {
+                            0
+                        },
+                        write_bytes: 0,
+                        read_eof: can_read && remaining == 0,
+                        ..base
+                    });
+                }
                 let infinite = *dev != DevKind::Null;
                 let read_bytes = if can_read && infinite { 1 } else { 0 };
                 Ok(FdPoll {

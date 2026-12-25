@@ -119,6 +119,18 @@ impl Kernel {
                 self.sys_getfsstat(state);
                 Some(SyscallOutcome::Continue)
             }
+            SYS_MOUNT => {
+                self.sys_mount(state);
+                Some(SyscallOutcome::Continue)
+            }
+            SYS_UNMOUNT => {
+                self.sys_unmount(state);
+                Some(SyscallOutcome::Continue)
+            }
+            SYS_FUNMOUNT => {
+                self.sys_funmount(state);
+                Some(SyscallOutcome::Continue)
+            }
             SYS_GETXATTR => {
                 self.sys_getxattr(state, false);
                 Some(SyscallOutcome::Continue)
@@ -1881,7 +1893,7 @@ impl Kernel {
             }
         };
         let fsid0 = get_i32(&fsid, 0);
-        if fsid0 != ROOT_DEV && fsid0 != ROOT_DEV + 1 {
+        if fsid0 != ROOT_DEV && fsid0 != ROOT_DEV + 1 && fsid0 != ROOT_DEV + 2 {
             return_error(state, ENOENT);
             return;
         }

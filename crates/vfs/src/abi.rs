@@ -815,8 +815,11 @@ pub const MNT_LOCAL: u32 = 0x0000_1000;
 pub const MNT_QUOTA: u32 = 0x0000_2000;
 pub const MNT_ROOTFS: u32 = 0x0000_4000;
 pub const MNT_DOVOLFS: u32 = 0x0000_8000;
+pub const MNT_UPDATE: u32 = 0x0001_0000;
+pub const MNT_FORCE: u32 = 0x0008_0000;
 pub const MNT_DONTBROWSE: u32 = 0x0010_0000;
 pub const MNT_JOURNALED: u32 = 0x0080_0000;
+pub const MNT_NOATIME: u32 = 0x1000_0000;
 
 /// Flags reported for the synthetic read-only APFS root volume.
 pub const ROOT_MOUNT_FLAGS: u32 =
@@ -825,7 +828,93 @@ pub const ROOT_MOUNT_FLAGS: u32 =
 /// Flags reported for the synthetic devfs mount at `/dev`.
 pub const DEVFS_MOUNT_FLAGS: u32 = MNT_RDONLY | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS;
 
+/// Flags reported for the synthetic Data volume at `/System/Volumes/Data`.
+pub const DATA_MOUNT_FLAGS: u32 = MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS | MNT_JOURNALED;
+
 pub const STATFS64_SIZE: usize = 2168;
+
+// ---------------------------------------------------------------------------
+// Block-device ioctls (bsd/sys/disk.h + IOMediaBSDClient.h, Darwin encoding)
+// ---------------------------------------------------------------------------
+
+/// `_IO('d', 21)`: eject media (synthetic media is fixed: `EPERM`).
+pub const DKIOCEJECT: u32 = 0x2000_6415;
+/// `_IOW('d', 22, dk_synchronize_t)`: synchronize media cache.
+pub const DKIOCSYNCHRONIZE: u32 = 0x8018_6416;
+/// `_IO('d', 22)`: flush media cache.
+pub const DKIOCSYNCHRONIZECACHE: u32 = 0x2000_6416;
+/// `_IOR('d', 23, uint32_t)`: media formatted flag.
+pub const DKIOCISFORMATTED: u32 = 0x4004_6417;
+/// `_IOR('d', 24, uint32_t)`: logical block size.
+pub const DKIOCGETBLOCKSIZE: u32 = 0x4004_6418;
+/// `_IOW('d', 24, uint32_t)`: set logical block size.
+pub const DKIOCSETBLOCKSIZE: u32 = 0x8004_6418;
+/// `_IOR('d', 25, uint64_t)`: logical block count.
+pub const DKIOCGETBLOCKCOUNT: u32 = 0x4008_6419;
+/// `_IOWR('d', 26, dk_format_capacities_t)`: formattable capacities.
+pub const DKIOCGETFORMATCAPACITIES: u32 = 0xc010_641a;
+/// `_IOW('d', 26, dk_format_capacity_t)`: format media.
+pub const DKIOCFORMAT: u32 = 0x8010_641a;
+/// `_IOR('d', 27, uint32_t)`: BSD unit number.
+pub const DKIOCGETBSDUNIT: u32 = 0x4004_641b;
+/// `_IOR('d', 28, dk_firmware_path_t)`: firmware path (128 bytes).
+pub const DKIOCGETFIRMWAREPATH: u32 = 0x4080_641c;
+/// `_IOR('d', 29, uint32_t)`: media writable flag.
+pub const DKIOCISWRITABLE: u32 = 0x4004_641d;
+/// `_IO('d', 30)`: request idle.
+pub const DKIOCREQUESTIDLE: u32 = 0x2000_641e;
+/// `_IOW('d', 31, dk_unmap_t)`: unmap extents.
+pub const DKIOCUNMAP: u32 = 0x8010_641f;
+/// `_IOR('d', 33, uint64_t)`: physical device location.
+pub const DKIOCGETLOCATION: u32 = 0x4008_6421;
+/// `_IOR('d', 64, uint64_t)`: maximum read block count.
+pub const DKIOCGETMAXBLOCKCOUNTREAD: u32 = 0x4008_6440;
+/// `_IOR('d', 65, uint64_t)`: maximum write block count.
+pub const DKIOCGETMAXBLOCKCOUNTWRITE: u32 = 0x4008_6441;
+/// `_IOR('d', 66, uint64_t)`: maximum read segment count.
+pub const DKIOCGETMAXSEGMENTCOUNTREAD: u32 = 0x4008_6442;
+/// `_IOR('d', 67, uint64_t)`: maximum write segment count.
+pub const DKIOCGETMAXSEGMENTCOUNTWRITE: u32 = 0x4008_6443;
+/// `_IOR('d', 68, uint64_t)`: maximum read segment byte count.
+pub const DKIOCGETMAXSEGMENTBYTECOUNTREAD: u32 = 0x4008_6444;
+/// `_IOR('d', 69, uint64_t)`: maximum write segment byte count.
+pub const DKIOCGETMAXSEGMENTBYTECOUNTWRITE: u32 = 0x4008_6445;
+/// `_IOR('d', 70, uint64_t)`: maximum read byte count.
+pub const DKIOCGETMAXBYTECOUNTREAD: u32 = 0x4008_6446;
+/// `_IOR('d', 71, uint64_t)`: maximum write byte count.
+pub const DKIOCGETMAXBYTECOUNTWRITE: u32 = 0x4008_6447;
+/// `_IOR('d', 72, uint32_t)`: virtual device flag.
+pub const DKIOCISVIRTUAL: u32 = 0x4004_6448;
+/// `_IOR('d', 73, uint64_t)`: partition base offset.
+pub const DKIOCGETBASE: u32 = 0x4008_6449;
+/// `_IOR('d', 74, uint64_t)`: minimum segment alignment in bytes.
+pub const DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT: u32 = 0x4008_644a;
+/// `_IOR('d', 75, uint64_t)`: maximum segment addressable bit count.
+pub const DKIOCGETMAXSEGMENTADDRESSABLEBITCOUNT: u32 = 0x4008_644b;
+/// `_IOR('d', 76, uint32_t)`: device feature set.
+pub const DKIOCGETFEATURES: u32 = 0x4004_644c;
+/// `_IOR('d', 77, uint32_t)`: physical block size.
+pub const DKIOCGETPHYSICALBLOCKSIZE: u32 = 0x4004_644d;
+/// `_IOR('d', 78, uint32_t)`: command queue depth.
+pub const DKIOCGETCOMMANDPOOLSIZE: u32 = 0x4004_644e;
+/// `_IOR('d', 79, uint32_t)`: solid-state media flag.
+pub const DKIOCISSOLIDSTATE: u32 = 0x4004_644f;
+/// `_IOWR('d', 79, dk_provision_status_t)`: provision status.
+pub const DKIOCGETPROVISIONSTATUS: u32 = 0xc028_644f;
+/// `_IOR('d', 80, dk_error_description_t)`: last error description.
+pub const DKIOCGETERRORDESCRIPTION: u32 = 0x4020_6450;
+/// `_IOR('d', 80, uint64_t)`: throttle mask.
+pub const DKIOCGETTHROTTLEMASK: u32 = 0x4008_6450;
+/// `_IOR('d', 86, uint32_t)`: encryption type.
+pub const DKIOCGETENCRYPTIONTYPE: u32 = 0x4004_6456;
+/// `_IOR('d', 87, uint32_t)`: low power mode flag.
+pub const DKIOCISLOWPOWERMODE: u32 = 0x4004_6457;
+/// `_IOR('d', 88, uint32_t)`: minimum I/O saturation byte count.
+pub const DKIOCGETIOMINSATURATIONBYTECOUNT: u32 = 0x4004_6458;
+
+/// Synthetic volume-name query (not an XNU `disk.h` ioctl): fills a
+/// 128-byte NUL-terminated UTF-8 name.  `_IOR('d', 100, char[128])`.
+pub const DKIOCGETVOLUMENAME: u32 = 0x4080_6464;
 
 // ---------------------------------------------------------------------------
 // chflags(2) flags (bsd/sys/stat.h)

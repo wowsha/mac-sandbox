@@ -1,8 +1,10 @@
-//! Synthetic `statfs` records for the VFS mounts.
+//! Synthetic `statfs` records and mount operations for the VFS mounts.
 //!
 //! The sandbox serves one read-only APFS volume at `/` backed by the host
-//! system tree and one synthetic devfs mount at `/dev`.  Space figures are
-//! fixed guest figures and never query the host file system.
+//! system tree, a synthetic writable Data volume exposed at
+//! `/System/Volumes/Data` (normalized to the Data-root overlay root), and one
+//! synthetic devfs mount at `/dev`.  Space figures are fixed guest figures and
+//! never query the host file system.
 
 use crate::abi::*;
 use crate::{Resolved, Vfs, VfsError};
@@ -93,6 +95,26 @@ impl Statfs64 {
         put_cstr(&mut s.f_fstypename, "apfs");
         put_cstr(&mut s.f_mntonname, "/");
         put_cstr(&mut s.f_mntfromname, "/dev/disk3s1s1");
+        s
+    }
+
+    /// Synthetic APFS Data volume at `/System/Volumes/Data`.
+    pub fn data(owner: u32) -> Self {
+        let mut s = Self {
+            f_blocks: 16_000_000,
+            f_bfree: 8_000_000,
+            f_bavail: 8_000_000,
+            f_files: 1_000_000,
+            f_ffree: 500_000,
+            f_fsid: [crate::ROOT_DEV as u32 + 2, 0],
+            f_owner: owner,
+            f_type: 0x1a,
+            f_flags: DATA_MOUNT_FLAGS,
+            ..Default::default()
+        };
+        put_cstr(&mut s.f_fstypename, "apfs");
+        put_cstr(&mut s.f_mntonname, "/System/Volumes/Data");
+        put_cstr(&mut s.f_mntfromname, "/dev/disk3s5");
         s
     }
 
@@ -192,8 +214,20 @@ impl Vfs {
         }
     }
 
+    /// True when `path` names the synthetic Data volume mount point or a path
+    /// below it.  Matched before alias normalization strips the prefix.
+    fn is_data_mount_path(path: &str) -> bool {
+        let trimmed = if path == "/" {
+            "/"
+        } else {
+            path.trim_end_matches('/')
+        };
+        trimmed == "/System/Volumes/Data" || trimmed.starts_with("/System/Volumes/Data/")
+    }
+
     /// `statfs(path)`: synthetic mount record for the resolved path.
     pub fn statfs_for_path(&self, path: &str, owner: u32) -> Result<Statfs64, VfsError> {
+        let data_mount = Self::is_data_mount_path(path);
         let base = Self::split_guest(&self.cwd);
         let resolved = self.resolve(&base, path, true, false)?;
         let guest = match &resolved {
@@ -209,6 +243,9 @@ impl Vfs {
             | Resolved::VirtualDir { guest }
             | Resolved::Socket { guest } => guest.as_str(),
         };
+        if data_mount {
+            return Ok(Statfs64::data(owner));
+        }
         Ok(self.mount_for_guest_path(guest, owner))
     }
 
@@ -225,5 +262,73 @@ impl Vfs {
     /// All mounted synthetic file systems, in mount order (`/` then `/dev`).
     pub fn mounts(&self, owner: u32) -> Vec<Statfs64> {
         vec![Statfs64::root(owner), Statfs64::devfs(owner)]
+    }
+
+    /// All synthetic mounts including the Data volume (`/`, `/System/Volumes/Data`,
+    /// `/dev`).
+    pub fn mounts_with_data(&self, owner: u32) -> Vec<Statfs64> {
+        vec![
+            Statfs64::root(owner),
+            Statfs64::data(owner),
+            Statfs64::devfs(owner),
+        ]
+    }
+
+    /// `mount(type, dir, flags, data)` for the fixed synthetic mount table.
+    ///
+    /// Mounting the already-present synthetic filesystems is an idempotent
+    /// no-op (remount/update requests return success).  Unknown filesystem
+    /// types report `ENODEV`; known types at a different mount point cannot
+    /// alter the read-only synthetic namespace and report `EROFS`.
+    pub fn mount_synthetic(
+        &self,
+        fs_type: &str,
+        dir: &str,
+        _flags: i32,
+    ) -> Result<(), VfsError> {
+        let target = self.stat_with_path(dir, true)?;
+        if target.stat.st_mode & S_IFMT != S_IFDIR {
+            return Err(err(ENOTDIR));
+        }
+        let point = if Self::is_data_mount_path(dir) {
+            "/System/Volumes/Data"
+        } else {
+            target.guest_path.as_str()
+        };
+        match (point, fs_type) {
+            ("/", "apfs") | ("/dev", "devfs") | ("/System/Volumes/Data", "apfs") => Ok(()),
+            (_, "apfs" | "devfs") => Err(err(EROFS)),
+            _ => Err(err(ENODEV)),
+        }
+    }
+
+    /// `unmount(dir, flags)` for the fixed synthetic mount table.
+    ///
+    /// The synthetic root, Data, and devfs mounts are permanent and report
+    /// `EBUSY`; an existing directory that is not a mount point reports
+    /// `EINVAL`, matching Darwin.
+    pub fn unmount_synthetic(&self, dir: &str, _flags: i32) -> Result<(), VfsError> {
+        let target = self.stat_with_path(dir, true)?;
+        if target.stat.st_mode & S_IFMT != S_IFDIR {
+            return Err(err(ENOTDIR));
+        }
+        let point = if Self::is_data_mount_path(dir) {
+            "/System/Volumes/Data"
+        } else {
+            target.guest_path.as_str()
+        };
+        match point {
+            "/" | "/dev" | "/System/Volumes/Data" => Err(err(EBUSY)),
+            _ => Err(err(EINVAL)),
+        }
+    }
+
+    /// `funmount(fd, flags)`: unmount by open mount-point descriptor.
+    pub fn funmount_synthetic(&self, fd: i32, _flags: i32) -> Result<(), VfsError> {
+        let target = self.fstat_with_path(fd)?;
+        match target.guest_path.as_str() {
+            "/" | "/dev" | "/System/Volumes/Data" => Err(err(EBUSY)),
+            _ => Err(err(EINVAL)),
+        }
     }
 }

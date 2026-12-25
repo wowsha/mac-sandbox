@@ -27,6 +27,7 @@ pub mod appcompat;
 pub mod attrlist;
 pub mod bsd;
 pub mod codesign;
+pub mod disk;
 pub mod ext_abi;
 pub mod fcntl;
 pub mod fs;
