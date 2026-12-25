@@ -36,7 +36,7 @@ use macsandbox_runtime::{
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] [--standalone-bootstrap] <path-to-main> [args...]";
 
 /// Environment marker used while retrying in a fresh host address-space layout.
 const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
@@ -156,6 +156,7 @@ impl IdentityOptions {
 
 struct Options {
     trace: bool,
+    standalone_bootstrap: bool,
     userland: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     arch: String,
@@ -175,6 +176,7 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut trace = false;
+    let mut standalone_bootstrap = false;
     let mut userland = None;
     let mut cache_dir = None;
     let mut arch = "arm64e".to_string();
@@ -192,6 +194,7 @@ where
         }
         match arg.as_str() {
             "--trace" => trace = true,
+            "--standalone-bootstrap" => standalone_bootstrap = true,
             "--userland" => {
                 let value = args
                     .next()
@@ -290,6 +293,7 @@ where
     }
     Ok(Options {
         trace,
+        standalone_bootstrap,
         userland,
         cache_dir,
         arch,
@@ -458,6 +462,12 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
         sandbox
             .kernel
             .set_process_credentials(options.identity.uid, options.identity.gid);
+    }
+    if options.standalone_bootstrap {
+        let port = sandbox.kernel.install_standalone_bootstrap_ports();
+        if options.trace {
+            eprintln!("[bootstrap] installed standalone bootstrap port {port:#x}");
+        }
     }
     // Install the main binary's embedded code signature before dyld runs so
     // csops/SecTask queries observe its real cdhash, identifier, team id,

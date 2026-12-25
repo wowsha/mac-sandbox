@@ -466,6 +466,26 @@ impl crate::Kernel {
         name
     }
 
+    /// Installs a standalone process-local bootstrap port and publishes it as
+    /// the first slot of the task port stash returned by `mach_ports_lookup3`
+    /// (MIG 3404). Real launchd does this with `mach_ports_register` before
+    /// exec so `xpcproxy`/libxpc jobs find their bootstrap port; standalone
+    /// daemon runs need the same shape to reach the synthetic bootstrap MIG
+    /// service and the broker-backed name registry. Returns the local
+    /// bootstrap port name (never `MACH_PORT_NULL` when allocation succeeds).
+    pub fn install_standalone_bootstrap_ports(&mut self) -> u32 {
+        self.ensure_task_bootstrap_port();
+        let port = self
+            .special_ports
+            .get(&4)
+            .copied()
+            .unwrap_or(MACH_PORT_NULL);
+        if port != MACH_PORT_NULL {
+            self.registered_ports[0] = port;
+        }
+        port
+    }
+
     /// Exports the three `mach_ports_register` stash entries as global port
     /// gids (0 for empty/invalid slots) for a child worker launch descriptor.
     pub fn registered_port_gids(&self) -> [u64; 3] {

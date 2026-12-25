@@ -120,6 +120,8 @@ mod tests_pid1;
 #[cfg(test)]
 mod tests_appcompat;
 #[cfg(test)]
+mod tests_daemonprobe;
+#[cfg(test)]
 mod tests_perfexec;
 mod thread;
 pub mod timebase;
