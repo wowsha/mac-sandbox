@@ -407,7 +407,7 @@ fn read_uuid_at(data: &[u8], offset: usize) -> Option<Uuid> {
 /// field; page sizes come from the slide info (`page_size`) and the
 /// per-mapping region sizes. Prewarming data uses a fixed 16 KB page size
 /// ([`DYLD_CACHE_PREWARMING_DATA_PAGE_SIZE`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DyldCacheHeader {
     /// Raw 16-byte magic, e.g. `b"dyld_v1  arm64e\0"`.
     pub magic: [u8; 16],
@@ -2658,7 +2658,7 @@ pub struct CacheLayoutFile {
 /// Metadata for mapping a dyld shared cache without reading all of its bytes
 /// into memory: file paths plus the unified mapping table (same indices as
 /// [`DyldCache::mappings`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CacheLayout {
     /// Header of the main cache file.
     pub header: DyldCacheHeader,

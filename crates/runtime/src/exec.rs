@@ -64,14 +64,30 @@ pub fn prepare_exec_sandbox(
     let bytes = read_guest_image(userland, &request.path)
         .map_err(|errno| RunError::Executor(format!("cannot load {}: errno {errno}", request.path)))?;
     let macho = MachO::parse(bytes)?;
-    sandbox.reset_for_exec();
-    let fresh = map_cache_layout(&mut sandbox.kernel.memory, layout).map_err(|e| {
-        if sandbox.kernel.memory.host_collision() {
-            RunError::HostAddressCollision
-        } else {
-            map_error(e)
-        }
-    })?;
+    let keep_cache = if mapped.shared {
+        sandbox.reset_for_exec();
+        sandbox
+            .kernel
+            .memory
+            .is_sealed_mapping(mapped.base, mapped.size as usize)
+    } else {
+        sandbox.reset_for_exec_discarding_cache();
+        false
+    };
+    let fresh = if keep_cache {
+        // The sealed shared-cache view survived the reset and was reloaded
+        // from its pristine shared section; only the image/stack/commpage are
+        // rebuilt below.
+        *mapped
+    } else {
+        map_cache_layout(&mut sandbox.kernel.memory, layout).map_err(|e| {
+            if sandbox.kernel.memory.host_collision() {
+                RunError::HostAddressCollision
+            } else {
+                map_error(e)
+            }
+        })?
+    };
     sandbox.kernel.shared_region_base = Some(fresh.base);
     sandbox.kernel.shared_region_size = Some(fresh.size);
     if let Err(e) = sandbox.kernel.map_image(&macho) {

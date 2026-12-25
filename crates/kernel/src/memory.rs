@@ -116,6 +116,16 @@ struct PageRun {
     perms: u8,
 }
 
+/// How a host allocation is backed, which also determines how it must be
+/// released. Private allocations come from `VirtualAlloc`/`mmap`; shared views
+/// are copy-on-write (or staging writable) views of a cross-process host
+/// section and keep their own duplicated section handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MappingKind {
+    Private,
+    SharedView { handle: usize },
+}
+
 /// A host allocation owned by [`GuestMemory`].
 ///
 /// Host allocations are tracked separately from guest page permissions so
@@ -132,11 +142,16 @@ struct HostAlloc {
     /// system mapping in real macOS, and dyld's old-dyld unmap loop walks a
     /// header that overlaps it.
     sealed: bool,
+    kind: MappingKind,
 }
 
 impl HostAlloc {
     fn end(self) -> u64 {
         self.start + self.len
+    }
+
+    fn is_shared_view(self) -> bool {
+        matches!(self.kind, MappingKind::SharedView { .. })
     }
 }
 
@@ -382,12 +397,14 @@ impl GuestMemory {
     /// while keeping sealed system mappings such as the pre-mapped shared
     /// cache. Used to rebuild guest memory in place for `execve`.
     pub fn reset_preserving_sealed(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
         let mut kept = Vec::new();
         for alloc in self.allocs.drain(..) {
             if alloc.sealed {
                 kept.push(alloc);
             } else {
-                platform::unmap(alloc.start, alloc.len as usize);
+                platform::unmap(alloc.start, alloc.len as usize, alloc.kind);
             }
         }
         self.allocs = kept;
@@ -398,6 +415,117 @@ impl GuestMemory {
         });
         self.generation = self.generation.wrapping_add(1);
         self.host_collision = false;
+        self.shared.replace_snapshot(&self.runs);
+    }
+
+    /// Reloads every sealed shared-section view at its existing guest address
+    /// from the section's canonical contents, dropping private copy-on-write
+    /// modifications while reusing the section's shared physical pages.
+    ///
+    /// Used across in-place `execve`: the cache's read-only pages stay backed
+    /// by the same shared pages, while writable cache data and dyld's
+    /// per-process writes (`__TPRO_CONST`, mprotected subranges) return to
+    /// their pristine state for the new image. Returns how many shared views
+    /// were refreshed.
+    pub fn refresh_shared_sealed_views(&mut self) -> Result<usize, MemoryError> {
+        let shared = Arc::clone(&self.shared);
+        let _writer = shared.begin_write();
+        let shared_views: Vec<HostAlloc> = self
+            .allocs
+            .iter()
+            .copied()
+            .filter(|alloc| alloc.sealed && alloc.is_shared_view())
+            .collect();
+        let mut refreshed = 0;
+        for alloc in shared_views {
+            let MappingKind::SharedView { handle } = alloc.kind else {
+                continue;
+            };
+            platform::refresh_shared_view(alloc.start, alloc.len as usize, handle)?;
+            self.set_runs(alloc.start, alloc.end(), PAGE_READ | PAGE_WRITE);
+            refreshed += 1;
+        }
+        Ok(refreshed)
+    }
+
+    /// True when `[addr, addr + size)` lies inside a sealed guest allocation.
+    pub fn is_sealed_mapping(&self, addr: u64, size: usize) -> bool {
+        let Some(end) = addr.checked_add(size as u64) else {
+            return false;
+        };
+        self.allocs
+            .iter()
+            .any(|a| a.sealed && a.start <= addr && end <= a.end())
+    }
+
+    /// Number of sealed shared-section views currently mapped.
+    pub fn shared_sealed_view_count(&self) -> usize {
+        self.allocs
+            .iter()
+            .filter(|a| a.sealed && a.is_shared_view())
+            .count()
+    }
+
+    /// Maps a view of a host shared section at exactly `addr`. `section_handle`
+    /// is a platform section handle ([`Self::map_shared_view`] duplicates it).
+    /// A copy-on-write view (`writable == false`) shares clean host pages with
+    /// other processes and keeps writes private; a writable view is used by
+    /// the section creator to populate it once.
+    ///
+    /// Only Windows currently provides cross-process section views; other
+    /// hosts report a fixed-mapping failure and callers fall back to private
+    /// mappings.
+    pub fn map_shared_view(
+        &mut self,
+        addr: u64,
+        size: usize,
+        section_handle: usize,
+        writable: bool,
+    ) -> Result<(), MemoryError> {
+        let Some(page_size) = page_align(size) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if page_size == 0 || !is_page_aligned(addr) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        let Some(end) = addr.checked_add(page_size as u64) else {
+            return Err(MemoryError::InvalidRange { addr, size });
+        };
+        if self.overlaps_allocs(addr, end) {
+            return Err(MemoryError::InvalidRange { addr, size });
+        }
+        #[cfg(windows)]
+        {
+            let shared = Arc::clone(&self.shared);
+            let _writer = shared.begin_write();
+            let size = page_size;
+            let handle = match platform::map_shared_view(addr, size, section_handle, writable) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    if matches!(err, MemoryError::HostMappingOccupied { .. }) {
+                        self.host_collision = true;
+                    }
+                    return Err(err);
+                }
+            };
+            self.insert_alloc(HostAlloc {
+                start: addr,
+                len: size as u64,
+                sealed: false,
+                kind: MappingKind::SharedView { handle },
+            });
+            self.set_runs(addr, addr + size as u64, PAGE_READ | PAGE_WRITE);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (section_handle, writable);
+            Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "shared host sections are only implemented on Windows".to_string(),
+            })
+        }
     }
 
     /// True if a fixed guest mapping failed because the host already had
@@ -484,13 +612,23 @@ impl GuestMemory {
         self.reset_preserving_sealed();
         // Rebuild sealed runs from the snapshot (permissions and writable data).
         for alloc in snapshot.allocs.iter().filter(|a| a.sealed) {
+            let shared_view = self
+                .allocs
+                .iter()
+                .find(|a| a.sealed && a.start == alloc.start && a.len == alloc.len)
+                .is_some_and(|a| a.is_shared_view());
             for run in snapshot.runs.iter().filter(|r| {
                 r.start >= alloc.start && r.end <= alloc.start + alloc.len && r.end > r.start
             }) {
                 let len = (run.end - run.start) as usize;
                 if let Some(data) = &run.data {
                     if run.perms != 0 && run.perms & PAGE_WRITE == 0 {
-                        platform::protect(run.start, len, (PAGE_READ | PAGE_WRITE) as u32)?;
+                        platform::protect(
+                            run.start,
+                            len,
+                            (PAGE_READ | PAGE_WRITE) as u32,
+                            shared_view,
+                        )?;
                     }
                     // SAFETY: sealed allocation is owned by this GuestMemory
                     // and protected writable for a snapshot run that carries
@@ -504,7 +642,7 @@ impl GuestMemory {
                     }
                 }
                 if run.perms != 0 {
-                    platform::protect(run.start, len, run.perms as u32)?;
+                    platform::protect(run.start, len, run.perms as u32, shared_view)?;
                 }
                 self.set_runs(run.start, run.end, run.perms);
             }
@@ -670,14 +808,15 @@ impl GuestMemory {
         } else {
             PAGE_READ
         };
-        if !writable && let Err(err) = platform::protect(addr, size, final_perms as u32) {
-            platform::unmap(addr, size);
+        if !writable && let Err(err) = platform::protect(addr, size, final_perms as u32, false) {
+            platform::unmap(addr, size, MappingKind::Private);
             return Err(err);
         }
         self.insert_alloc(HostAlloc {
             start: addr,
             len: end - addr,
             sealed: false,
+            kind: MappingKind::Private,
         });
         self.set_runs(addr, end, final_perms);
         Ok(())
@@ -695,9 +834,10 @@ impl GuestMemory {
         let _writer = shared.begin_write();
         let size = (end - addr) as usize;
         debug_assert!(alloc.start <= addr && end <= alloc.end());
+        let shared_view = alloc.is_shared_view();
         // Make the range host-writable (committing reserved Windows pages if
         // needed) before zeroing and copying data through our own allocation.
-        platform::protect(addr, size, (PAGE_READ | PAGE_WRITE) as u32)?;
+        platform::protect(addr, size, (PAGE_READ | PAGE_WRITE) as u32, shared_view)?;
         // SAFETY: [addr, end) lies inside a host allocation owned by this
         // GuestMemory and has just been made host-writable.
         unsafe {
@@ -712,7 +852,7 @@ impl GuestMemory {
             PAGE_READ
         };
         if !writable {
-            platform::protect(addr, size, final_perms as u32)?;
+            platform::protect(addr, size, final_perms as u32, shared_view)?;
         }
         self.set_runs(addr, end, final_perms);
         Ok(())
@@ -750,6 +890,7 @@ impl GuestMemory {
             start: addr,
             len: size as u64,
             sealed: false,
+            kind: MappingKind::Private,
         });
         self.set_runs(addr, end, 0);
         Ok(())
@@ -770,13 +911,14 @@ impl GuestMemory {
         let _writer = shared.begin_write();
         let (addr, _ptr) = platform::map_anon(size, hint, &self.allocs)?;
         let Some(end) = addr.checked_add(size as u64) else {
-            platform::unmap(addr, size);
+            platform::unmap(addr, size, MappingKind::Private);
             return Err(MemoryError::InvalidRange { addr, size });
         };
         self.insert_alloc(HostAlloc {
             start: addr,
             len: size as u64,
             sealed: false,
+            kind: MappingKind::Private,
         });
         self.set_runs(addr, end, PAGE_READ | PAGE_WRITE);
         Ok(addr)
@@ -814,7 +956,7 @@ impl GuestMemory {
                 .any(|r| r.start < alloc.end() && r.end > alloc.start);
             if !used {
                 self.allocs.remove(index);
-                platform::unmap(alloc.start, alloc.len as usize);
+                platform::unmap(alloc.start, alloc.len as usize, alloc.kind);
             } else {
                 let inter_start = addr.max(alloc.start);
                 let inter_end = end.min(alloc.end());
@@ -822,7 +964,7 @@ impl GuestMemory {
                     // Make the removed pages inaccessible at the host level as
                     // well, but only inside an allocation we own.
                     let len = (inter_end - inter_start) as usize;
-                    let _ = platform::protect(inter_start, len, 0);
+                    let _ = platform::protect(inter_start, len, 0, alloc.is_shared_view());
                 }
                 index += 1;
             }
@@ -851,7 +993,11 @@ impl GuestMemory {
         }
         let shared = Arc::clone(&self.shared);
         let _writer = shared.begin_write();
-        platform::protect(addr, size, prot)?;
+        let shared_view = self
+            .allocs
+            .iter()
+            .any(|a| a.is_shared_view() && a.start <= addr && end <= a.end());
+        platform::protect(addr, size, prot, shared_view)?;
         self.set_runs(addr, end, prot as u8);
         Ok(())
     }
@@ -1179,7 +1325,7 @@ impl GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         for alloc in self.allocs.drain(..) {
-            platform::unmap(alloc.start, alloc.len as usize);
+            platform::unmap(alloc.start, alloc.len as usize, alloc.kind);
         }
     }
 }
@@ -1276,8 +1422,12 @@ mod platform {
     const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_WRITECOPY: u32 = 0x08;
     const PAGE_EXECUTE_READ: u32 = 0x20;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    const FILE_MAP_COPY: u32 = 0x0001;
+    const FILE_MAP_WRITE: u32 = 0x0002;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1294,6 +1444,26 @@ mod platform {
             old_protect: *mut u32,
         ) -> i32;
         fn VirtualFree(lp_address: *mut c_void, size: usize, free_type: u32) -> i32;
+        fn DuplicateHandle(
+            source_process: *mut c_void,
+            source_handle: *mut c_void,
+            target_process: *mut c_void,
+            target_handle: *mut *mut c_void,
+            desired_access: u32,
+            inherit_handle: i32,
+            options: u32,
+        ) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn MapViewOfFileEx(
+            file_mapping: *mut c_void,
+            desired_access: u32,
+            file_offset_high: u32,
+            file_offset_low: u32,
+            number_of_bytes_to_map: usize,
+            base_address: *mut c_void,
+        ) -> *mut c_void;
+        fn UnmapViewOfFile(base_address: *const c_void) -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
     }
 
     fn host_page_prot(prot: u32) -> u32 {
@@ -1425,9 +1595,130 @@ mod platform {
         }
     }
 
-    pub(super) fn unmap(addr: u64, _size: usize) {
+    /// Maps a view of `section_handle` at exactly `addr` and returns a
+    /// duplicated section handle owned by the `GuestMemory` allocation.
+    pub(super) fn map_shared_view(
+        addr: u64,
+        size: usize,
+        section_handle: usize,
+        writable: bool,
+    ) -> Result<usize, MemoryError> {
+        if addr & 0xFFFF != 0 {
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: "address is not aligned to the Windows allocation granularity".to_string(),
+            });
+        }
+        let process = unsafe { GetCurrentProcess() };
+        let mut dup = std::ptr::null_mut();
+        let duplicated = unsafe {
+            DuplicateHandle(
+                process,
+                section_handle as *mut c_void,
+                process,
+                &mut dup,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if duplicated == 0 {
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: format!(
+                    "could not duplicate section handle: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        let access = if writable { FILE_MAP_WRITE } else { FILE_MAP_COPY };
+        let view = unsafe {
+            MapViewOfFileEx(
+                dup,
+                access,
+                0,
+                0,
+                size,
+                addr as *mut c_void,
+            )
+        };
+        if view.is_null() {
+            unsafe {
+                CloseHandle(dup);
+            }
+            return Err(MemoryError::HostMappingOccupied {
+                addr,
+                size,
+                detail: format!(
+                    "MapViewOfFileEx failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        if view as u64 != addr {
+            unsafe {
+                UnmapViewOfFile(view);
+                CloseHandle(dup);
+            }
+            return Err(MemoryError::HostMappingOccupied {
+                addr,
+                size,
+                detail: format!("MapViewOfFileEx landed at {:#x}", view as u64),
+            });
+        }
+        Ok(dup as usize)
+    }
+
+    /// Replaces a copy-on-write shared view at the same address with a fresh
+    /// view of the section, discarding private COW pages without copying the
+    /// shared backing bytes.
+    pub(super) fn refresh_shared_view(
+        addr: u64,
+        size: usize,
+        handle: usize,
+    ) -> Result<(), MemoryError> {
         unsafe {
-            VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+            UnmapViewOfFile(addr as *const c_void);
+        }
+        let view = unsafe {
+            MapViewOfFileEx(
+                handle as *mut c_void,
+                FILE_MAP_COPY,
+                0,
+                0,
+                size,
+                addr as *mut c_void,
+            )
+        };
+        if view.is_null() || view as u64 != addr {
+            if !view.is_null() {
+                unsafe {
+                    UnmapViewOfFile(view);
+                }
+            }
+            return Err(MemoryError::FixedMappingUnavailable {
+                addr,
+                size,
+                detail: format!(
+                    "could not refresh shared view: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn unmap(addr: u64, _size: usize, kind: MappingKind) {
+        match kind {
+            MappingKind::Private => unsafe {
+                VirtualFree(addr as *mut c_void, 0, MEM_RELEASE);
+            },
+            MappingKind::SharedView { handle } => unsafe {
+                UnmapViewOfFile(addr as *const c_void);
+                CloseHandle(handle as *mut c_void);
+            },
         }
     }
 
@@ -1465,10 +1756,40 @@ mod platform {
         unsafe { VirtualProtect(addr as *mut c_void, size, page_prot, &mut old) != 0 }
     }
 
-    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
-        let page_prot = host_page_prot(prot);
+    fn shared_host_page_prot(prot: u32) -> u32 {
+        if prot & 7 == 0 {
+            return PAGE_NOACCESS;
+        }
+        // A section copy-on-write view only accepts NOACCESS, READONLY and
+        // WRITECOPY transitions; guest execute permission is enforced by the
+        // sandbox page table and the JIT reads code as data.
+        if prot & 2 != 0 {
+            PAGE_WRITECOPY
+        } else {
+            PAGE_READONLY
+        }
+    }
+
+    pub(super) fn protect(
+        addr: u64,
+        size: usize,
+        prot: u32,
+        shared_view: bool,
+    ) -> Result<(), MemoryError> {
+        let page_prot = if shared_view {
+            shared_host_page_prot(prot)
+        } else {
+            host_page_prot(prot)
+        };
         if virtual_protect(addr, size, page_prot) {
             return Ok(());
+        }
+        if shared_view {
+            return Err(MemoryError::ProtectFailed {
+                addr,
+                size,
+                detail: std::io::Error::last_os_error().to_string(),
+            });
         }
         // A page inside a reservation created with MEM_RESERVE only (for
         // example libsystem_malloc's PROT_NONE pointer-range arena) is not
@@ -1643,13 +1964,18 @@ mod platform {
         Ok((aligned, aligned as *mut u8))
     }
 
-    pub(super) fn unmap(addr: u64, size: usize) {
+    pub(super) fn unmap(addr: u64, size: usize, _kind: MappingKind) {
         unsafe {
             munmap(addr as *mut c_void, size);
         }
     }
 
-    pub(super) fn protect(addr: u64, size: usize, prot: u32) -> Result<(), MemoryError> {
+    pub(super) fn protect(
+        addr: u64,
+        size: usize,
+        prot: u32,
+        _shared_view: bool,
+    ) -> Result<(), MemoryError> {
         let mut p = PROT_NONE;
         if prot & 7 == 0 {
             // Inaccessible.
@@ -1674,6 +2000,18 @@ mod platform {
             });
         }
         Ok(())
+    }
+
+    pub(super) fn refresh_shared_view(
+        addr: u64,
+        size: usize,
+        _handle: usize,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::FixedMappingUnavailable {
+            addr,
+            size,
+            detail: "shared host sections are only implemented on Windows".to_string(),
+        })
     }
 }
 

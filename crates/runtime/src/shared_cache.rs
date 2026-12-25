@@ -38,6 +38,13 @@ pub struct MappedSharedCache {
     pub dyld_entry: u64,
     /// Total number of mapped cache mappings.
     pub mapping_count: usize,
+    /// True when the region is a copy-on-write view of a cross-process shared
+    /// section, so other workers can map the same physical cache pages without
+    /// reading the cache files again.
+    pub shared: bool,
+    /// Number of cache bytes read from the backing files into the mapping
+    /// (zero when an already-populated shared section was reused).
+    pub bytes_copied: u64,
 }
 
 /// Why pre-mapping the shared cache failed.
@@ -66,6 +73,17 @@ impl fmt::Display for SharedCacheMapError {
 }
 
 impl std::error::Error for SharedCacheMapError {}
+
+impl SharedCacheMapError {
+    /// True when the fixed cache address collided with host memory, so the
+    /// CLI should retry in a fresh host address-space layout.
+    pub fn is_host_collision(&self) -> bool {
+        matches!(
+            self,
+            SharedCacheMapError::Memory(MemoryError::HostMappingOccupied { .. })
+        )
+    }
+}
 
 impl From<MemoryError> for SharedCacheMapError {
     fn from(e: MemoryError) -> Self {
@@ -142,9 +160,31 @@ pub fn map_cache_layout(
     }
 
     let timing = std::env::var_os("MACSANDBOX_TIMING").is_some();
-    let started = std::time::Instant::now();
     let size_usize = usize::try_from(size)
         .map_err(|_| SharedCacheMapError::InvalidLayout("shared region is too large".into()))?;
+    let dyld_mach_header = layout.header.dyld_in_cache_mh.unwrap_or(0);
+    let dyld_entry = layout.header.dyld_in_cache_entry.unwrap_or(0);
+
+    #[cfg(windows)]
+    if shared_cache_sharing_enabled()
+        && let Some(mapped) = try_map_shared_cache_region(
+            memory,
+            layout,
+            base,
+            size,
+            size_usize,
+            dyld_mach_header,
+            dyld_entry,
+            mapping_count,
+            timing,
+        )?
+    {
+        return Ok(mapped);
+    }
+    #[cfg(not(windows))]
+    let _ = (timing, dyld_mach_header, dyld_entry);
+
+    let started = std::time::Instant::now();
     memory.map_fixed(base, size_usize, &[], true)?;
     // The shared cache is system-owned like on macOS: guest munmap cannot
     // remove parts of it (dyld's old-dyld cleanup loop walks a header that
@@ -156,6 +196,26 @@ pub fn map_cache_layout(
             started.elapsed()
         );
     }
+    let bytes_copied = fill_cache_region(memory, layout, timing)?;
+    Ok(MappedSharedCache {
+        base,
+        size,
+        dyld_mach_header,
+        dyld_entry,
+        mapping_count,
+        shared: false,
+        bytes_copied,
+    })
+}
+
+/// Streams the cache files into an already-mapped writable region, applies
+/// slide-info rebases, and fills the dynamic-config page. Returns the number
+/// of cache bytes copied from the backing files.
+fn fill_cache_region(
+    memory: &mut GuestMemory,
+    layout: &CacheLayout,
+    timing: bool,
+) -> Result<u64, SharedCacheMapError> {
     let copy_start = std::time::Instant::now();
     let mut copied = 0u64;
 
@@ -228,16 +288,336 @@ pub fn map_cache_layout(
             slide_start.elapsed()
         );
     }
+    Ok(copied)
+}
 
-    let dyld_mach_header = layout.header.dyld_in_cache_mh.unwrap_or(0);
-    let dyld_entry = layout.header.dyld_in_cache_entry.unwrap_or(0);
-    Ok(MappedSharedCache {
+/// Windows named section helpers for the cross-worker shared cache.
+#[cfg(windows)]
+mod shared_section {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    type Handle = *mut c_void;
+
+    const PAGE_READWRITE: u32 = 0x04;
+    const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const EVENT_ALL_ACCESS: u32 = 0x001F_0003;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x80;
+    const LOCK_TIMEOUT_MS: u32 = 120_000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn ReleaseMutex(h_mutex: Handle) -> i32;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn SetEvent(h_event: Handle) -> i32;
+        fn CreateFileMappingW(
+            h_file: Handle,
+            lp_file_mapping_attributes: *mut c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn OpenFileMappingW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn CloseHandle(h_object: Handle) -> i32;
+    }
+
+    fn wide(name: &str) -> Vec<u16> {
+        name.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn keepalive() -> &'static Mutex<HashMap<String, (usize, usize)>> {
+        static KEEPALIVE: OnceLock<Mutex<HashMap<String, (usize, usize)>>> = OnceLock::new();
+        KEEPALIVE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn keepalive_get(name: &str) -> Option<(usize, usize)> {
+        let guard = keepalive().lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(name).copied()
+    }
+
+    fn keepalive_insert(name: &str, section: usize, event: usize) {
+        let mut guard = keepalive().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(name.to_string(), (section, event));
+    }
+
+    fn release_mutex(mutex: usize) {
+        unsafe {
+            ReleaseMutex(mutex as Handle);
+            CloseHandle(mutex as Handle);
+        }
+    }
+
+    /// A section handle plus, when this process created it, the init lock and
+    /// readiness event to release after populating.
+    pub(super) struct SectionAccess {
+        name: String,
+        handle: usize,
+        created: bool,
+        ready: bool,
+        mutex: Option<usize>,
+        event: Option<usize>,
+    }
+
+    impl SectionAccess {
+        pub(super) fn handle(&self) -> usize {
+            self.handle
+        }
+
+        pub(super) fn is_created(&self) -> bool {
+            self.created
+        }
+
+        /// Publishes a newly populated section to other workers.
+        pub(super) fn mark_ready(mut self) {
+            if let Some(event) = self.event.take() {
+                keepalive_insert(&self.name, self.handle, event);
+                unsafe {
+                    SetEvent(event as Handle);
+                }
+            }
+            if let Some(mutex) = self.mutex.take() {
+                release_mutex(mutex);
+            }
+            self.ready = true;
+        }
+    }
+
+    impl Drop for SectionAccess {
+        fn drop(&mut self) {
+            if self.ready {
+                return;
+            }
+            if let Some(event) = self.event.take() {
+                unsafe {
+                    CloseHandle(event as Handle);
+                }
+            }
+            if self.created && self.handle != 0 {
+                unsafe {
+                    CloseHandle(self.handle as Handle);
+                }
+            }
+            if let Some(mutex) = self.mutex.take() {
+                release_mutex(mutex);
+            }
+        }
+    }
+
+    /// Opens an already-ready shared section or creates a fresh one under a
+    /// cross-process lock. Returns `None` when shared backing is unavailable
+    /// (the caller then maps a private cache copy).
+    pub(super) fn acquire(name: &str, size: usize) -> Option<SectionAccess> {
+        if let Some((handle, _)) = keepalive_get(name) {
+            return Some(SectionAccess {
+                name: name.to_string(),
+                handle,
+                created: false,
+                ready: true,
+                mutex: None,
+                event: None,
+            });
+        }
+        let lock_name = format!("{name}-lock");
+        let lock_wide = wide(&lock_name);
+        let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, lock_wide.as_ptr()) };
+        if mutex.is_null() {
+            return None;
+        }
+        let wait = unsafe { WaitForSingleObject(mutex, LOCK_TIMEOUT_MS) };
+        if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+            unsafe {
+                CloseHandle(mutex);
+            }
+            return None;
+        }
+        if let Some((handle, _)) = keepalive_get(name) {
+            release_mutex(mutex as usize);
+            return Some(SectionAccess {
+                name: name.to_string(),
+                handle,
+                created: false,
+                ready: true,
+                mutex: None,
+                event: None,
+            });
+        }
+        let name_wide = wide(name);
+        let opened = unsafe { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name_wide.as_ptr()) };
+        if !opened.is_null() {
+            let event_name = format!("{name}-ready");
+            let event_wide = wide(&event_name);
+            let event = unsafe { OpenEventW(EVENT_ALL_ACCESS, 0, event_wide.as_ptr()) };
+            let ready = !event.is_null() && unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0;
+            if ready {
+                keepalive_insert(name, opened as usize, event as usize);
+                let handle = keepalive_get(name).map_or(opened as usize, |(h, _)| h);
+                release_mutex(mutex as usize);
+                return Some(SectionAccess {
+                    name: name.to_string(),
+                    handle,
+                    created: false,
+                    ready: true,
+                    mutex: None,
+                    event: None,
+                });
+            }
+            unsafe {
+                if !event.is_null() {
+                    CloseHandle(event);
+                }
+                CloseHandle(opened);
+            }
+            release_mutex(mutex as usize);
+            // A stale/partially initialized section exists; do not touch it.
+            return None;
+        }
+        let size_high = (size as u64 >> 32) as u32;
+        let size_low = size as u32;
+        let section = unsafe {
+            CreateFileMappingW(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                size_high,
+                size_low,
+                name_wide.as_ptr(),
+            )
+        };
+        if section.is_null() {
+            release_mutex(mutex as usize);
+            return None;
+        }
+        let event_name = format!("{name}-ready");
+        let event_wide = wide(&event_name);
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, event_wide.as_ptr()) };
+        if event.is_null() {
+            unsafe {
+                CloseHandle(section);
+            }
+            release_mutex(mutex as usize);
+            return None;
+        }
+        Some(SectionAccess {
+            name: name.to_string(),
+            handle: section as usize,
+            created: true,
+            ready: false,
+            mutex: Some(mutex as usize),
+            event: Some(event as usize),
+        })
+    }
+}
+
+/// Cross-worker shared cache views can be disabled with
+/// `MACSANDBOX_SHARED_CACHE=0` for hosts where section sharing is undesirable;
+/// every worker then falls back to a private cache copy.
+#[cfg(windows)]
+fn shared_cache_sharing_enabled() -> bool {
+    !matches!(
+        std::env::var("MACSANDBOX_SHARED_CACHE").ok().as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Hash of the cache layout that identifies the canonical shared section.
+#[cfg(windows)]
+pub(super) fn shared_cache_section_name(layout: &CacheLayout, base: u64, size: u64) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "macsandbox-shared-cache-v1".hash(&mut hasher);
+    layout.header.uuid.hash(&mut hasher);
+    layout.header.dyld_in_cache_mh.hash(&mut hasher);
+    layout.header.dyld_in_cache_entry.hash(&mut hasher);
+    base.hash(&mut hasher);
+    size.hash(&mut hasher);
+    layout.mappings.len().hash(&mut hasher);
+    for file in &layout.files {
+        file.size.hash(&mut hasher);
+    }
+    for mapping in &layout.mappings {
+        mapping.address.hash(&mut hasher);
+        mapping.size.hash(&mut hasher);
+        mapping.file_index.hash(&mut hasher);
+        mapping.file_offset.hash(&mut hasher);
+        mapping.init_prot.hash(&mut hasher);
+    }
+    format!("Local\\macsandbox-cache-v1-{:016x}", hasher.finish())
+}
+
+/// Maps the shared cache from a cross-process section when possible. The
+/// section is populated once from the cache files and then shared clean;
+/// each worker gets a copy-on-write view so writable cache data (and dyld's
+/// per-process writes) stay private while the multi-gigabyte read-only pages
+/// are shared physical memory.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn try_map_shared_cache_region(
+    memory: &mut GuestMemory,
+    layout: &CacheLayout,
+    base: u64,
+    size: u64,
+    size_usize: usize,
+    dyld_mach_header: u64,
+    dyld_entry: u64,
+    mapping_count: usize,
+    timing: bool,
+) -> Result<Option<MappedSharedCache>, SharedCacheMapError> {
+    let name = shared_cache_section_name(layout, base, size);
+    let Some(access) = shared_section::acquire(&name, size_usize) else {
+        return Ok(None);
+    };
+    let handle = access.handle();
+    let mut bytes_copied = 0u64;
+    if access.is_created() {
+        let mut staging = GuestMemory::new();
+        let started = std::time::Instant::now();
+        staging.map_shared_view(base, size_usize, handle, true)?;
+        if timing {
+            eprintln!(
+                "[cache] reserved shared section {size:#x} bytes in {:.2?}",
+                started.elapsed()
+            );
+        }
+        bytes_copied = fill_cache_region(&mut staging, layout, timing)?;
+        drop(staging);
+        access.mark_ready();
+    } else if timing {
+        eprintln!("[cache] reusing populated shared cache section");
+    }
+    memory.map_shared_view(base, size_usize, handle, false)?;
+    memory.seal_mapping(base, size_usize)?;
+    Ok(Some(MappedSharedCache {
         base,
         size,
         dyld_mach_header,
         dyld_entry,
         mapping_count,
-    })
+        shared: true,
+        bytes_copied,
+    }))
 }
 
 /// Applies each shared-cache mapping's initial VM protection from the cache

@@ -318,14 +318,40 @@ impl Sandbox {
         self.run_state_outcome(state)
     }
 
-    /// Drops all guest mappings for an in-place `execve` (image, stack, heap
-    /// and the mutable shared-cache image), creates a fresh guest address
-    /// space, and re-installs the commpage. The supervisor/kernel state
-    /// (process record, VFS, credentials, descriptors, host hook) stays
-    /// intact; the caller remaps the shared cache and new image.
+    /// Drops all non-sealed guest mappings for an in-place `execve` (image,
+    /// stack, heap and commpage), keeps sealed shared-cache mappings, and
+    /// re-installs the commpage. Shared copy-on-write cache views are reloaded
+    /// from their section's pristine contents so the new image starts with a
+    /// clean cache without copying or remapping multi-gigabyte cache bytes.
+    /// The supervisor/kernel state (process record, VFS, credentials,
+    /// descriptors, host hook) stays intact; the caller maps the new image.
     pub fn reset_for_exec(&mut self) {
         self.executor.clear_memory_validator();
         self.executor.clear_halt_request();
+        self.executor.clear_exclusive_state();
+        if let Err(err) = self.kernel.memory.refresh_shared_sealed_views() {
+            eprintln!("[runtime] warning: could not refresh shared cache view: {err}");
+            self.kernel.memory = macsandbox_kernel::GuestMemory::new();
+        } else {
+            self.kernel.memory.reset_preserving_sealed();
+        }
+        self.commpage = CommPageMapping::Unavailable;
+        self.executor.clear_cache();
+        let mapping = self.install_commpage();
+        if !mapping.is_mapped() {
+            eprintln!(
+                "[runtime] warning: guest commpage could not be mapped after exec at {:#x}",
+                COMMPAGE_DATA_ADDR
+            );
+        }
+    }
+
+    /// Drops every guest mapping (including the sealed shared cache) for an
+    /// in-place `execve`. Used by callers whose cache backing cannot be
+    /// refreshed in place; the caller remaps the shared cache afterwards.
+    pub(crate) fn reset_for_exec_discarding_cache(&mut self) {
+        self.executor.clear_halt();
+        self.executor.clear_memory_validator();
         self.executor.clear_exclusive_state();
         self.kernel.memory = macsandbox_kernel::GuestMemory::new();
         self.commpage = CommPageMapping::Unavailable;

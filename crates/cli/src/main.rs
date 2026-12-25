@@ -469,7 +469,7 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
         Err(e) => {
-            if sandbox.kernel.memory.host_collision() {
+            if sandbox.kernel.memory.host_collision() || e.is_host_collision() {
                 request_relayout();
             } else {
                 eprintln!("macsandbox-run: {e}");
@@ -481,10 +481,12 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     sandbox.kernel.shared_region_size = Some(mapped.size);
     if options.trace {
         eprintln!(
-            "[dyldboot] mapped shared cache at {:#x}+{:#x} ({} mappings); dyld mh={:#x} entry={:#x}; main {} at {:#x}",
+            "[dyldboot] mapped shared cache at {:#x}+{:#x} ({} mappings, shared={}, copied={:#x}); dyld mh={:#x} entry={:#x}; main {} at {:#x}",
             mapped.base,
             mapped.size,
             mapped.mapping_count,
+            mapped.shared,
+            mapped.bytes_copied,
             mapped.dyld_mach_header,
             mapped.dyld_entry,
             guest_path,
@@ -835,7 +837,7 @@ fn run_worker(
     let mapped = match map_cache_layout(&mut sandbox.kernel.memory, &layout) {
         Ok(mapped) => mapped,
         Err(e) => {
-            if sandbox.kernel.memory.host_collision() {
+            if sandbox.kernel.memory.host_collision() || e.is_host_collision() {
                 session.send_retry();
             } else {
                 eprintln!("[worker {pid}] map shared cache: {e}");
