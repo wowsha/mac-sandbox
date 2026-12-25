@@ -268,9 +268,11 @@ fn dup2_redirects_and_restores_console_slots() {
     // Closing a redirected slot releases the hidden VFS duplicate.
     let state = call_bsd(&mut kernel, SYS_CLOSE, &[1]);
     assert_ok(&state, 0);
-    // Console -> console dup2 remains rejected.
+    // Console -> console dup2 succeeds (shells use e.g. `2>&1`), installing
+    // a hidden console-stream backing for the target slot.
     let state = call_bsd(&mut kernel, SYS_DUP2, &[0, 2]);
-    assert_err(&state, EBADF);
+    assert_ok(&state, 2);
+    assert!(kernel.stdio_redirect_backings()[2].is_some());
 }
 
 #[test]

@@ -80,7 +80,7 @@ fn console_stat(fd: i32) -> Stat64 {
 impl Kernel {
     /// Maps a redirected console slot (0/1/2) to the hidden VFS descriptor
     /// backing it, leaving all other descriptors unchanged.
-    fn resolve_stdio_fd(&self, fd: i32) -> i32 {
+    pub(crate) fn resolve_stdio_fd(&self, fd: i32) -> i32 {
         if (0..3).contains(&fd)
             && let Some(backing) = self.stdio_redirect[fd as usize]
         {
@@ -463,8 +463,19 @@ impl Kernel {
             }
             return;
         }
-        if fd < 3 {
+        if fd < 0 {
             return_error(state, EBADF);
+            return;
+        }
+        if fd < 3 {
+            let Some(vfs) = self.vfs.as_mut() else {
+                return_error(state, EBADF);
+                return;
+            };
+            match vfs.dup_stdio(fd, 3, false) {
+                Ok(newfd) => return_value(state, newfd as u64),
+                Err(e) => return_error(state, errno_from_vfs(e)),
+            }
             return;
         }
         if let Some(res) = self.dup_kqueue_fd(fd) {
@@ -526,9 +537,24 @@ impl Kernel {
         if to < 3 {
             // Duplicate a VFS descriptor onto stdin/stdout/stderr. The
             // original descriptor remains open; a hidden duplicate backs the
-            // console slot until it is closed or replaced.
+            // console slot until it is closed or replaced. Duplicating one
+            // unredirected console slot onto another installs a hidden
+            // console-stream backing for the target slot.
             if source < 3 {
-                return_error(state, EBADF);
+                let backing = match self.vfs.as_mut() {
+                    Some(vfs) => vfs.dup_stdio(source, 3, false),
+                    None => Err(VfsError::new(EBADF)),
+                };
+                match backing {
+                    Ok(backing) => {
+                        self.clear_stdio_redirect(to);
+                        self.stdio_redirect[to as usize] = Some(backing);
+                        self.signals.copy_fd_flags(from, to);
+                        self.sync_ptys();
+                        return_value(state, to as u64);
+                    }
+                    Err(e) => return_error(state, errno_from_vfs(e)),
+                }
                 return;
             }
             let source_open = self.vfs.as_ref().is_some_and(|vfs| vfs.is_open(source));
@@ -552,9 +578,20 @@ impl Kernel {
             }
             return;
         }
-        // Re-targeting the console descriptors 0/1/2 is not supported.
+        // Duplicating an unredirected console slot onto a VFS descriptor
+        // installs a synthetic console-stream duplicate at `to`.
         if source < 3 {
-            return_error(state, EBADF);
+            let Some(vfs) = self.vfs.as_mut() else {
+                return_error(state, EBADF);
+                return;
+            };
+            match vfs.dup_stdio_at(source, to) {
+                Ok(newfd) => {
+                    self.signals.copy_fd_flags(from, to);
+                    return_value(state, newfd as u64);
+                }
+                Err(e) => return_error(state, errno_from_vfs(e)),
+            }
             return;
         }
         let Some(vfs) = self.vfs.as_mut() else {
@@ -1536,6 +1573,16 @@ impl Kernel {
                 } else {
                     vabi::O_WRONLY
                 }) as u64),
+                vabi::F_DUPFD | vabi::F_DUPFD_CLOEXEC => match i32::try_from(arg) {
+                    Ok(min) if min >= 0 => match self.vfs.as_mut() {
+                        Some(vfs) => vfs
+                            .dup_stdio(fd, min, cmd == vabi::F_DUPFD_CLOEXEC)
+                            .map(|newfd| newfd as u64)
+                            .map_err(errno_from_vfs),
+                        None => Err(EBADF),
+                    },
+                    _ => Err(EINVAL),
+                },
                 vabi::F_GETNOSIGPIPE => Ok(if self.signals.nosigpipe(fd) { 1 } else { 0 }),
                 vabi::F_GETPATH | vabi::F_GETPATH_NOFIRMLINK => {
                     if self.memory.write_bytes(arg, b"/dev/console\0") {

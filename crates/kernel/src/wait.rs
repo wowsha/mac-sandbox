@@ -347,6 +347,12 @@ impl Kernel {
         if !self.blocking_enabled {
             return false;
         }
+        self.check_itimers();
+        let deadline_ns = match (deadline_ns, self.itimers.next_deadline_ns()) {
+            (Some(wait), Some(timer)) => Some(wait.min(timer)),
+            (None, Some(timer)) => Some(timer),
+            (wait, None) => wait,
+        };
         let tid = self.thread.thread_id;
         let info = WaitInfo {
             tid,
@@ -779,7 +785,11 @@ impl Kernel {
         tid: u64,
         state: &mut GuestState,
     ) -> Option<SyscallOutcome> {
-        let wake = self.waits.get(tid)?.wake?;
+        let timer_signal = self.check_itimers();
+        let mut wake = self.waits.get(tid)?.wake?;
+        if timer_signal && wake == WaitWake::Timeout {
+            wake = WaitWake::Interrupted;
+        }
         if self.threads.current_tid() != tid {
             let _ = self.switch_current_thread(tid);
         }

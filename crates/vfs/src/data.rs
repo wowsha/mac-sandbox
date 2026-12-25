@@ -912,6 +912,14 @@ impl Vfs {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, path)?;
+        // Any existing path reports EEXIST before write-protection checks, so
+        // `mkdir -p /tmp/...` can proceed past existing Data-root directories
+        // (`/private`, `/private/tmp`, `/tmp`, ...) just like real macOS.
+        match self.resolve(&base, path, false, false) {
+            Ok(_) => return Err(err(EEXIST)),
+            Err(e) if e.errno() == ENOENT => {}
+            Err(e) => return Err(e),
+        }
         let Some(target) = self.data_target_for_base(&base, path)? else {
             return Err(err(EROFS));
         };
@@ -920,11 +928,6 @@ impl Vfs {
         }
         if let Some(name) = target.comps.last() {
             Self::validate_component(name)?;
-        }
-        match self.resolve(&base, path, false, false) {
-            Ok(_) => return Err(err(EEXIST)),
-            Err(e) if e.errno() == ENOENT => {}
-            Err(e) => return Err(e),
         }
         self.ensure_data_parent_of_target(&target)?;
         match fs::symlink_metadata(&target.host) {

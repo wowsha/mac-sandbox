@@ -3144,6 +3144,57 @@ impl Vfs {
         Ok(newfd)
     }
 
+    /// Installs a synthetic `Kind::Stdio(slot)` descriptor at `fd`, replacing
+    /// any existing descriptor there. Used to duplicate unredirected console
+    /// slots (`dup`, `dup2`, `fcntl(F_DUPFD*)` on fds 0..2) into the VFS
+    /// descriptor table.
+    fn install_stdio_at(&mut self, fd: i32, slot: i32, fd_flags: u32) {
+        let guest = format!("/dev/fd/{slot}");
+        let flags = if slot == 0 { O_RDONLY } else { O_WRONLY };
+        let stat = self.dev_fd_stat(slot, &guest);
+        let ofd_id = self.next_ofd_id();
+        let entry = FdEntry {
+            file: Rc::new(RefCell::new(OpenFile {
+                kind: Kind::Stdio(slot),
+                offset: 0,
+                flags,
+                guest_path: guest,
+                stat,
+                writable: false,
+                extra: locks::OfdState::new(ofd_id),
+            })),
+            fd_flags,
+        };
+        if let Some(old) = self.fds.insert(fd, entry) {
+            self.release_closed_fd(&old);
+        }
+    }
+
+    /// `dup(2)`/`fcntl(F_DUPFD*)` on a console slot `0..=2`: allocates the
+    /// lowest free descriptor `>= min`, referring to the same console stream.
+    pub fn dup_stdio(&mut self, slot: i32, min: i32, cloexec: bool) -> Result<i32, VfsError> {
+        if !(0..3).contains(&slot) {
+            return Err(err(EBADF));
+        }
+        if !(0..MAX_OPEN_FDS).contains(&min) {
+            return Err(err(EINVAL));
+        }
+        let fd = self.alloc_fd_from(min.max(FIRST_FD))?;
+        self.install_stdio_at(fd, slot, if cloexec { FD_CLOEXEC } else { 0 });
+        Ok(fd)
+    }
+
+    /// `dup2(console_slot, target)` for `target >= 3`: installs a console
+    /// duplicate at `target`, closing any previous occupant and clearing
+    /// `FD_CLOEXEC` on the new descriptor (POSIX `dup2` semantics).
+    pub fn dup_stdio_at(&mut self, slot: i32, target: i32) -> Result<i32, VfsError> {
+        if !(0..3).contains(&slot) || !(FIRST_FD..MAX_OPEN_FDS).contains(&target) {
+            return Err(err(EBADF));
+        }
+        self.install_stdio_at(target, slot, 0);
+        Ok(target)
+    }
+
     /// `dup2(from, to)`: duplicates `from` onto descriptor `to` (>= 3),
     /// closing any previous occupant. `FD_CLOEXEC` is cleared on `to`.
     pub fn dup2(&mut self, from: i32, to: i32) -> Result<i32, VfsError> {

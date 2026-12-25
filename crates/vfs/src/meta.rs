@@ -451,6 +451,14 @@ impl Vfs {
             return Err(err(ENOENT));
         }
         let base = self.base_from_dirfd(dirfd, path)?;
+        // Existing paths (including Data-root directories such as `/private`,
+        // `/tmp`, `/var`) report EEXIST before the read-only/new-target checks
+        // so `mkdir -p` can walk through them.
+        match self.resolve(&base, path, false, false) {
+            Ok(_) => return Err(err(EEXIST)),
+            Err(e) if e.errno() == ENOENT => {}
+            Err(e) => return Err(e),
+        }
         if self.data_target_for_base(&base, path)?.is_some() {
             return match creation {
                 Some(c) => self.mkdir_with_create(dirfd, path, c),

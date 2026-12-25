@@ -3,14 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
-use macsandbox_kernel::abi::{ENOENT, EACCES};
 use macsandbox_kernel::ExecRequest;
-use macsandbox_loader::dyld_cache::CacheLayout;
+use macsandbox_kernel::abi::{EACCES, ENOENT};
 use macsandbox_loader::MachO;
+use macsandbox_loader::dyld_cache::CacheLayout;
 
 use crate::shared_cache::{
-    MappedSharedCache, SharedCacheMapError, map_cache_layout,
-    prepare_direct_in_cache_bootstrap, protect_cache_layout,
+    MappedSharedCache, SharedCacheMapError, map_cache_layout, prepare_direct_in_cache_bootstrap,
+    protect_cache_layout,
 };
 use crate::{LaunchSpec, RunError, Sandbox};
 
@@ -41,6 +41,57 @@ pub fn read_guest_image(userland: &Path, guest_path: &str) -> Result<Vec<u8>, u6
     std::fs::read(&host).map_err(|_| ENOENT)
 }
 
+/// Resolves a `#!` script in the userland tree into its interpreter path and
+/// argv (`[interpreter, optional-arg, script-path, original argv[1..]]`).
+/// Returns `None` for non-scripts (or unreadable/empty shebang lines).
+pub fn resolve_shebang(
+    userland: &Path,
+    guest_path: &str,
+    argv: &[String],
+) -> Option<(String, Vec<String>)> {
+    use std::io::Read;
+    let host = guest_host_path(userland, guest_path)?;
+    let mut file = std::fs::File::open(&host).ok()?;
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).ok()?;
+    if n < 2 || head[0] != b'#' || head[1] != b'!' {
+        return None;
+    }
+    let rest = &head[2..n];
+    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let line = String::from_utf8_lossy(&rest[..end]);
+    let line = line.trim_end_matches('\r').trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let interpreter = parts.next()?.to_string();
+    let optional_arg = parts.next().map(str::to_string);
+    let mut out = Vec::with_capacity(argv.len() + 2);
+    out.push(interpreter.clone());
+    if let Some(arg) = optional_arg {
+        out.push(arg);
+    }
+    out.push(guest_path.to_string());
+    if argv.len() > 1 {
+        out.extend(argv[1..].iter().cloned());
+    }
+    Some((interpreter, out))
+}
+
+/// Returns the actual executable image path and argv for `guest_path`,
+/// applying `#!` interpreter resolution when present.
+pub fn resolve_exec_launch(
+    userland: &Path,
+    guest_path: &str,
+    argv: &[String],
+) -> (String, Vec<String>) {
+    match resolve_shebang(userland, guest_path, argv) {
+        Some(resolved) => resolved,
+        None => (guest_path.to_string(), argv.to_vec()),
+    }
+}
+
 fn map_error(error: SharedCacheMapError) -> RunError {
     match error {
         SharedCacheMapError::Memory(_) => RunError::HostAddressCollision,
@@ -61,8 +112,10 @@ pub fn prepare_exec_sandbox(
     userland: &Path,
 ) -> Result<LaunchSpec, RunError> {
     let _ = mapped;
-    let bytes = read_guest_image(userland, &request.path)
-        .map_err(|errno| RunError::Executor(format!("cannot load {}: errno {errno}", request.path)))?;
+    let (image_path, image_argv) = resolve_exec_launch(userland, &request.path, &request.argv);
+    let bytes = read_guest_image(userland, &image_path).map_err(|errno| {
+        RunError::Executor(format!("cannot load {}: errno {errno}", request.path))
+    })?;
     let macho = MachO::parse(bytes)?;
     let keep_cache = if mapped.shared {
         sandbox.reset_for_exec();
@@ -100,18 +153,18 @@ pub fn prepare_exec_sandbox(
     prepare_direct_in_cache_bootstrap(&mut sandbox.kernel.memory, fresh.dyld_mach_header)
         .map_err(map_error)?;
     protect_cache_layout(&mut sandbox.kernel.memory, layout).map_err(map_error)?;
-    let mut argv = request.argv.clone();
+    let mut argv = image_argv;
     if argv.is_empty() {
-        argv.push(request.path.clone());
+        argv.push(image_path.clone());
     }
     let mut spec = LaunchSpec::new(
-        request.path.clone(),
+        image_path.clone(),
         argv,
         request.env.clone(),
         macho.preferred_load_address(),
     )
     .with_ptrauth_disabled(!macho.is_arm64e());
-    let inode = macsandbox_vfs::inode_of(&request.path);
+    let inode = macsandbox_vfs::inode_of(&image_path);
     spec.executable_file = Some((macsandbox_vfs::ROOT_DEV as u64, inode));
     Ok(spec)
 }
@@ -119,6 +172,7 @@ pub fn prepare_exec_sandbox(
 /// Loads a guest image from the userland tree and parses it (used by worker
 /// setup). Returns a kernel errno on host file failures.
 pub fn load_guest_macho(userland: &Path, guest_path: &str) -> Result<MachO, u64> {
-    let bytes = read_guest_image(userland, guest_path)?;
+    let (image_path, _) = resolve_exec_launch(userland, guest_path, &[]);
+    let bytes = read_guest_image(userland, &image_path)?;
     MachO::parse(bytes).map_err(|_| 8)
 }

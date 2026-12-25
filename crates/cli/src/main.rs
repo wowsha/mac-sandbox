@@ -32,7 +32,8 @@ use macsandbox_runtime::{
     LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig, RunError,
     RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
     apply_macho_code_signature, load_guest_macho, map_cache_layout,
-    prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout, worker_connect,
+    prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
+    resolve_exec_launch, worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -773,10 +774,11 @@ fn run_worker(
         }
     };
     let path = launch.child.exec_path.clone();
+    let (image_path, image_argv) = resolve_exec_launch(&userland, &path, &launch.child.argv);
     let macho = if launch.fork.is_some() {
         None
     } else {
-        match load_guest_macho(&userland, &path) {
+        match load_guest_macho(&userland, &image_path) {
             Ok(macho) => Some(macho),
             Err(errno) => {
                 eprintln!("[worker {pid}] cannot load guest image {path}: errno {errno}");
@@ -981,18 +983,18 @@ fn run_worker(
         .as_ref()
         .map(|fork| (fork.state.clone(), fork.cthread_self));
     let mut spec = if let Some(m) = &macho {
-        let mut argv = launch.child.argv.clone();
+        let mut argv = image_argv.clone();
         if argv.is_empty() {
-            argv.push(path.clone());
+            argv.push(image_path.clone());
         }
         let mut spec = LaunchSpec::new(
-            path.clone(),
+            image_path.clone(),
             argv,
             launch.child.env.clone(),
             m.preferred_load_address(),
         )
         .with_ptrauth_disabled(!m.is_arm64e());
-        spec.executable_file = Some((ROOT_DEV as u64, inode_of(&path)));
+        spec.executable_file = Some((ROOT_DEV as u64, inode_of(&image_path)));
         Some(spec)
     } else {
         None

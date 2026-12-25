@@ -84,6 +84,16 @@ impl Kernel {
             } else {
                 vabi::O_WRONLY as u64
             }),
+            vabi::F_DUPFD | vabi::F_DUPFD_CLOEXEC => match i32::try_from(arg) {
+                Ok(min) if min >= 0 => match self.vfs.as_mut() {
+                    Some(vfs) => vfs
+                        .dup_stdio(fd, min, cmd == vabi::F_DUPFD_CLOEXEC)
+                        .map(|newfd| newfd as u64)
+                        .map_err(Self::vfs_errno),
+                    None => Err(EBADF),
+                },
+                _ => Err(EINVAL),
+            },
             vabi::F_SETFL
             | vabi::F_GETOWN
             | vabi::F_SETOWN
@@ -123,7 +133,7 @@ impl Kernel {
 
     /// `fcntl(92)` / `fcntl_nocancel(406)`.
     pub(crate) fn sys_fcntl_full(&mut self, state: &mut GuestState) {
-        let fd = state.x[0] as i32;
+        let fd = self.resolve_stdio_fd(state.x[0] as i32);
         let cmd = state.x[1] as i32;
         let arg = state.x[2];
         if fd < 0 {

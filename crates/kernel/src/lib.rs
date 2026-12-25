@@ -102,6 +102,8 @@ mod tests_ipcbridge;
 #[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]
+mod tests_toolmatrix;
+#[cfg(test)]
 mod tests_launchdpolish;
 #[cfg(test)]
 mod tests_launchdprobe;
@@ -133,6 +135,7 @@ mod tests_daemonprobe;
 mod tests_perfexec;
 #[cfg(test)]
 mod tests_servicestack;
+mod itimer;
 mod thread;
 pub mod timebase;
 mod thread_mig;
@@ -287,6 +290,8 @@ pub struct Kernel {
     pub(crate) iopolicy: crate::syscalls::iopolicy::IoPolicyState,
     /// Signal actions, blocked mask, pending bits, alternate stack.
     pub signals: SignalState,
+    /// POSIX interval timers (`setitimer`/`getitimer`).
+    pub itimers: crate::itimer::ItimerState,
     /// Synthetic Mach port names handed out to the guest.
     pub ports: PortTable,
     /// Mach bootstrap name-service registry (bootstrap_register/look_up/
@@ -435,6 +440,7 @@ impl Kernel {
             workqueue: Workqueue::new(),
             iopolicy: crate::syscalls::iopolicy::IoPolicyState::default(),
             signals: SignalState::default(),
+            itimers: crate::itimer::ItimerState::default(),
             ports: PortTable::new(),
             bootstrap: BootstrapRegistry::new(),
             mach_bridge: None,

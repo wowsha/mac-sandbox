@@ -26,10 +26,14 @@ mod threads;
 #[cfg(test)]
 mod tests_pid1;
 #[cfg(test)]
+#[cfg(test)]
 mod tests_cfprefs;
 
 #[cfg(test)]
 mod tests_servestack;
+
+#[cfg(test)]
+mod tests_toolmatrix;
 
 pub use codesign::*;
 pub use commpage::*;

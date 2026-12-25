@@ -98,6 +98,9 @@ impl Kernel {
         number: u16,
         state: &mut GuestState,
     ) -> Option<SyscallOutcome> {
+        if let Some(outcome) = self.dispatch_itimer(number, state) {
+            return Some(outcome);
+        }
         match number {
             SYS_FCNTL | SYS_FCNTL_NOCANCEL => {
                 self.sys_fcntl_full(state);
