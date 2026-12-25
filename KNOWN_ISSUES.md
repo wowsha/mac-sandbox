@@ -184,10 +184,13 @@ work yet and what to expect when trying real macOS software.
   (base-tree files shadow them), placeholder `.keep` entries for
   `/private/tmp`, `/private/var/{tmp,empty,root}`, the root per-user temp
   directory `/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/{,T,C}`,
-  and `/tmp` aliases, plus `/dev/fd`, `/dev/stdin|out|err`, `/dev/console`,
-  `/dev/tty` and PTY nodes. `statfs`/`getattrlist` report Data-overlay paths
-  under `/private/{var,etc,tmp}` on the writable `/System/Volumes/Data`
-  volume (`/dev/disk3s5`) rather than the read-only root.
+  and `/tmp` aliases, clean-room virtual `/usr/share/file/magic` +
+  `magic.mgc` and `/usr/share/terminfo/*` entries (generated from the repo's
+  original clean-room sources), plus `/dev/fd`, `/dev/stdin|out|err`,
+  `/dev/console`, `/dev/tty` and PTY nodes. `statfs`/`getattrlist` report
+  Data-overlay paths under `/private/{var,etc,tmp}` on the writable
+  `/System/Volumes/Data` volume (`/dev/disk3s5`) rather than the read-only
+  root.
 - **Metadata/xattrs:** `getattrlist`/`getattrlistbulk` cover common
   `ATTR_CMN_*`/`ATTR_DIR_*`/`ATTR_FILE_*` fields; `setattrlist` mutations cover
   access mask, owner/group, flags, timestamps and FinderInfo; xattrs support
@@ -349,15 +352,20 @@ work yet and what to expect when trying real macOS software.
   and the Data-volume/statfs compatibility needed by `defaults`/`csrutil` are
   now in place, but some Foundation/plist edge cases remain.
 - **Real-tool gaps:** `/usr/bin/plutil -lint`/`-p`/`-convert`, `csrutil status`,
-  `defaults write/read` (root with `--data-dir`), `id`/`groups`/`whoami` and
-  `dscacheutil -q user/group` work on the current tree. Remaining gaps include
-  `/usr/bin/security` faulting during guest initialization, `dscl` stalling in
-  OpenDirectory/com.apple.system.opendirectoryd.api initialization, `/usr/bin/file`
-  lacking a magic database in a minimal probe root, `otool`/`nm`/`strings`
-  requiring Xcode developer tools, `shasum` missing libperl, `nohup` needing
-  vproc, DNS/BIND gaps, and `curl`/`w` hitting libdispatch BRK; `pgrep`/tools
-  using Mach semaphores/XPC can still fail or hang and `sysctl`/`lsof` may be
-  absent from a minimal probe root.
+  `defaults write/read` (root with `--data-dir`), `id`/`groups`/`whoami`,
+  `dscacheutil -q user/group`, `file`/`file --version`, `clear`/`tput`/`infocmp`
+  with the virtual terminfo database, `nohup` (via synthetic XPC routine
+  `0x338` vprocmgr detach), direct `#!` scripts and `w` load averages work on
+  the current tree; `pipe2` supports CLOEXEC/CLOFORK/NONBLOCK and `curl` now
+  reaches the connect path instead of failing resolver-thread startup. Remaining
+  gaps include `/usr/bin/security` faulting during guest initialization, `dscl`
+  stalling in OpenDirectory/com.apple.system.opendirectoryd.api initialization,
+  `otool`/`nm`/`strings` requiring Xcode developer tools, `shasum` missing the
+  absent libperl runtime, DNS/BIND and external hostname resolution, and
+  occasional libdispatch/libxpc BRK faults (stale bootstrap-port handling was
+  hardened; capture a trace if it recurs); `pgrep`/tools using Mach semaphores/
+  XPC can still fail or hang and `sysctl`/`lsof` may be absent from a minimal
+  probe root.
 
 ## TTY, job control and tools
 
@@ -377,7 +385,8 @@ work yet and what to expect when trying real macOS software.
   `launchd --init` sharing a `--data-dir`; service-specific `print`/`kickstart`
   paths can still fail with broken pipe, and full daemon activation depends on
   remaining launchd/early-service contracts. `notifyutil` state/post works;
-  dispatch-wait modes partially work.
+  dispatch-wait modes partially work. `nohup` works via the synthetic vproc
+  detach routine; `clear`/`tput` work with the virtual terminfo entries.
 
 ## Sandbox rules and launcher
 
@@ -422,6 +431,11 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
 - `dscacheutil -q user` / `-q group`, `id`, `groups`, `whoami` - exit 0 with
   synthetic OpenDirectory/libinfo records (`root`/`daemon`/`nobody`/`user` and
   seeded groups).
+- `file /etc/hosts /usr/bin/curl` - `ASCII text`/`Mach-O universal binary`;
+  `clear`/`tput cols`/`infocmp` with virtual terminfo - exit 0; `nohup
+  /bin/echo hi` - prints `hi`, exit 0; `w` reports `0.00` load averages;
+  `curl -sS -m 5 http://1.2.3.4/` reaches the connect path (no resolver-thread
+  pipe2 failure).
 - `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
 - `/usr/bin/logger hello` with `MACSANDBOX_LOG_FILE` set — record captured in
   the broker log ring/file (`[os_log] ... hello`); `/usr/bin/log help` exits
