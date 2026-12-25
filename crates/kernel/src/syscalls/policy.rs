@@ -420,7 +420,9 @@ impl Kernel {
             return Err(KERN_FAILURE);
         }
         let same_uid = true; // single synthetic process
-        let allowed = same_uid && self.identity.debug_entitled && !self.identity.task_for_pid_deny;
+        let allowed = same_uid
+            && self.identity.has_get_task_allow()
+            && !self.identity.task_for_pid_deny;
         if !allowed {
             return Err(KERN_FAILURE);
         }
@@ -497,7 +499,12 @@ impl Kernel {
             return_error(state, EINVAL);
             return;
         }
-        let bytes = self.identity.auditinfo_addr_bytes();
+        let mut bytes = self.identity.auditinfo_addr_bytes();
+        // XNU hides the real audit mask from non-superusers.
+        if self.euid != 0 {
+            bytes[4..8].fill(0xff);
+            bytes[8..12].fill(0xff);
+        }
         let n = bytes.len().min(len as usize);
         if !self.memory.write_bytes(addr, &bytes[..n]) {
             return_error(state, EFAULT);
@@ -544,9 +551,9 @@ impl Kernel {
             return;
         }
         let auid = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let asid = i32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
-        let new_asid = if asid == AU_ASSIGN_ASID || asid == 0 {
-            if asid == AU_ASSIGN_ASID {
+        let asid_arg = i32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+        let new_asid = if asid_arg == AU_ASSIGN_ASID || asid_arg == 0 {
+            if asid_arg == AU_ASSIGN_ASID {
                 let mut next = self.identity.audit_asid.wrapping_add(1);
                 if next == 0 || next == DEFAULT_AUDIT_SESSION_ID {
                     next = DEFAULT_AUDIT_SESSION_ID + 1;
@@ -556,7 +563,7 @@ impl Kernel {
                 DEFAULT_AUDIT_SESSION_ID
             }
         } else {
-            asid as u32
+            asid_arg as u32
         };
         let flags = if n >= 48 {
             let mut f = [0u8; 8];
@@ -566,6 +573,16 @@ impl Kernel {
             0
         };
         self.identity.update_audit_session(auid, new_asid, flags);
+        // XNU copies the assigned auditinfo_addr back to the caller when an
+        // ASID was requested via AU_ASSIGN_ASID.
+        if asid_arg == AU_ASSIGN_ASID {
+            let updated = self.identity.auditinfo_addr_bytes();
+            let out_len = n.min(updated.len());
+            if !self.memory.write_bytes(addr, &updated[..out_len]) {
+                return_error(state, EFAULT);
+                return;
+            }
+        }
         return_value(state, 0);
     }
 

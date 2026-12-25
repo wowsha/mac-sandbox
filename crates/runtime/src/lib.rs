@@ -10,6 +10,7 @@ use macsandbox_arch::{ExecError, Executor, GuestState, SharedMonitor};
 use macsandbox_kernel::{ExecRequest, Kernel, KernelError};
 use macsandbox_loader::{LoaderError, MachO};
 
+pub mod codesign;
 pub mod commpage;
 mod counter;
 pub mod exec;
@@ -24,6 +25,7 @@ mod threads;
 #[cfg(test)]
 mod tests_pid1;
 
+pub use codesign::*;
 pub use commpage::*;
 pub use exec::*;
 pub use mach_broker::*;

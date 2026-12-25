@@ -841,6 +841,22 @@ impl Kernel {
                 self.sys_audit(state);
                 SyscallOutcome::Continue
             }
+            eabi::SYS_GETAUID => {
+                self.sys_getauid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SETAUID => {
+                self.sys_setauid(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_GETAUDIT => {
+                self.sys_getaudit_legacy(state);
+                SyscallOutcome::Continue
+            }
+            eabi::SYS_SETAUDIT => {
+                self.sys_setaudit_legacy(state);
+                SyscallOutcome::Continue
+            }
             eabi::SYS_AUDITON => {
                 self.sys_auditon(state);
                 SyscallOutcome::Continue

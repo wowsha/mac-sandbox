@@ -83,6 +83,8 @@ mod tests_process_host;
 #[cfg(test)]
 mod tests_sysctlcs;
 #[cfg(test)]
+mod tests_codesignsec;
+#[cfg(test)]
 mod tests_thread_runtime;
 #[cfg(test)]
 mod tests_threads;

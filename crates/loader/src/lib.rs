@@ -22,6 +22,8 @@ pub mod symtab;
 mod util;
 #[cfg(test)]
 mod tests_pid1;
+#[cfg(test)]
+mod tests_codesignsec;
 
 pub use exports::{Export, ExportKind};
 pub use fat::{
@@ -781,17 +783,29 @@ impl MachO {
         self.exports.iter().find(|export| export.name == name)
     }
 
+    /// Raw embedded code-signature bytes from `LC_CODE_SIGNATURE`.
+    pub fn code_signature_bytes(&self) -> &[u8] {
+        match self.code_signature {
+            Some(payload) => self.linkedit_bytes(&payload),
+            None => &[],
+        }
+    }
+
+    /// Parsed code-signing metadata (cdhash, identifier, team id, flags,
+    /// platform byte and XML/DER entitlements) from the embedded signature.
+    pub fn code_signature_info(&self) -> Option<codesign::CodeSignatureInfo> {
+        let payload = self.code_signature?;
+        codesign::parse_code_signature(self.linkedit_bytes(&payload))
+    }
+
     /// Derived 20-byte code-directory hash for `apple[]` `executable_cdhash=`.
     ///
     /// Uses the primary (or first valid alternate) CodeDirectory from the
     /// embedded signature when present and parseable, otherwise a
     /// deterministic SHA-256 truncation of the selected Mach-O image bytes.
     pub fn executable_cdhash(&self) -> [u8; codesign::CDHASH_LEN] {
-        self.code_signature
-            .and_then(|payload| {
-                let signature = self.linkedit_bytes(&payload);
-                codesign::cdhash_from_code_signature(signature)
-            })
+        self.code_signature_info()
+            .map(|info| info.cdhash)
             .unwrap_or_else(|| codesign::fallback_cdhash(&self.data))
     }
 

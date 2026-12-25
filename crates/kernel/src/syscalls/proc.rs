@@ -302,42 +302,12 @@ impl Kernel {
 
     /// `csrctl(483)`: `(uint32_t op, void *useraddr, size_t usersize)`.
     ///
-    /// The sandbox reports an empty active configuration (all SIP features
-    /// enforced): `CSR_SYSCALL_CHECK` succeeds only for a zero mask and
-    /// `CSR_SYSCALL_GET_ACTIVE_CONFIG` writes zero. Unknown ops return
-    /// `ENOSYS`, matching XNU.
+    /// Implemented in [`super::security`]: reports an empty active
+    /// configuration (all SIP features enforced) by default and supports
+    /// `CSR_SYSCALL_CHECK` / `CSR_SYSCALL_GET_ACTIVE_CONFIG`; unknown ops
+    /// return `ENOSYS`, matching XNU.
     pub(crate) fn sys_csrctl(&mut self, state: &mut GuestState) {
-        const CSR_SYSCALL_CHECK: u32 = 0;
-        const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
-        let op = state.x[0] as u32;
-        let useraddr = state.x[1];
-        let usersize = state.x[2];
-        if useraddr == 0 || usersize != 4 {
-            return_error(state, EINVAL);
-            return;
-        }
-        match op {
-            CSR_SYSCALL_CHECK => {
-                let Some(bytes) = self.memory.read_bytes(useraddr, 4) else {
-                    return_error(state, EFAULT);
-                    return;
-                };
-                let mask = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                if mask == 0 {
-                    return_value(state, 0);
-                } else {
-                    return_error(state, EPERM);
-                }
-            }
-            CSR_SYSCALL_GET_ACTIVE_CONFIG => {
-                if !self.memory.write_u32(useraddr, 0) {
-                    return_error(state, EFAULT);
-                    return;
-                }
-                return_value(state, 0);
-            }
-            _ => return_error(state, ENOSYS),
-        }
+        self.csrctl_dispatch(state);
     }
 
     /// Deterministic synthetic executable UUID derived from pid and path.

@@ -15,6 +15,12 @@ pub const SYS_SETTID_WITH_PID: u16 = 311;
 pub const SYS_PROCESS_POLICY: u16 = 323;
 pub const SYS_AUDIT: u16 = 350;
 pub const SYS_AUDITON: u16 = 351;
+pub const SYS_GETAUID: u16 = 353;
+pub const SYS_SETAUID: u16 = 354;
+/// Legacy `getaudit`/`setaudit` slots (modern XNU reports nosys; the sandbox
+/// accepts the legacy 24-byte auditinfo shape for older clients).
+pub const SYS_GETAUDIT: u16 = 355;
+pub const SYS_SETAUDIT: u16 = 356;
 pub const SYS_GETAUDIT_ADDR: u16 = 357;
 pub const SYS_SETAUDIT_ADDR: u16 = 358;
 pub const SYS_AUDITCTL: u16 = 359;
@@ -77,13 +83,46 @@ pub const CS_INSTALLER: u32 = 0x0000_0008;
 pub const CS_FORCED_LV: u32 = 0x0000_0010;
 pub const CS_HARD: u32 = 0x0000_0100;
 pub const CS_KILL: u32 = 0x0000_0200;
+pub const CS_CHECK_EXPIRATION: u32 = 0x0000_0400;
 pub const CS_RESTRICT: u32 = 0x0000_0800;
 pub const CS_ENFORCEMENT: u32 = 0x0000_1000;
 pub const CS_REQUIRE_LV: u32 = 0x0000_2000;
-pub const CS_RUNTIME: u32 = 0x0001_0000;
+pub const CS_ENTITLEMENTS_VALIDATED: u32 = 0x0000_4000;
+pub const CS_NVRAM_UNRESTRICTED: u32 = 0x0000_8000;
+pub const CS_LINKER_SIGNED: u32 = 0x0002_0000;
 pub const CS_PLATFORM_PATH: u32 = 0x0800_0000;
 pub const CS_DEBUGGED: u32 = 0x1000_0000;
 pub const CS_KILLED: u32 = 0x0100_0000;
+
+/// `csrctl` (483) operations and `csr_config_t` bits (`bsd/sys/csr.h`).
+pub const CSR_SYSCALL_CHECK: u32 = 0;
+pub const CSR_SYSCALL_GET_ACTIVE_CONFIG: u32 = 1;
+pub const CSR_ALLOW_UNTRUSTED_KEXTS: u32 = 1 << 0;
+pub const CSR_ALLOW_UNRESTRICTED_FS: u32 = 1 << 1;
+pub const CSR_ALLOW_TASK_FOR_PID: u32 = 1 << 2;
+pub const CSR_ALLOW_KERNEL_DEBUGGER: u32 = 1 << 3;
+pub const CSR_ALLOW_APPLE_INTERNAL: u32 = 1 << 4;
+pub const CSR_ALLOW_UNRESTRICTED_DTRACE: u32 = 1 << 5;
+pub const CSR_ALLOW_UNRESTRICTED_NVRAM: u32 = 1 << 6;
+pub const CSR_ALLOW_DEVICE_CONFIGURATION: u32 = 1 << 7;
+pub const CSR_ALLOW_ANY_RECOVERY_OS: u32 = 1 << 8;
+pub const CSR_ALLOW_UNAPPROVED_KEXTS: u32 = 1 << 9;
+pub const CSR_ALLOW_EXECUTABLE_POLICY_OVERRIDE: u32 = 1 << 10;
+pub const CSR_ALLOW_UNAUTHENTICATED_ROOT: u32 = 1 << 11;
+pub const CSR_ALLOW_RESEARCH_GUESTS: u32 = 1 << 12;
+pub const CSR_VALID_FLAGS: u32 = CSR_ALLOW_UNTRUSTED_KEXTS
+    | CSR_ALLOW_UNRESTRICTED_FS
+    | CSR_ALLOW_TASK_FOR_PID
+    | CSR_ALLOW_KERNEL_DEBUGGER
+    | CSR_ALLOW_APPLE_INTERNAL
+    | CSR_ALLOW_UNRESTRICTED_DTRACE
+    | CSR_ALLOW_UNRESTRICTED_NVRAM
+    | CSR_ALLOW_DEVICE_CONFIGURATION
+    | CSR_ALLOW_ANY_RECOVERY_OS
+    | CSR_ALLOW_UNAPPROVED_KEXTS
+    | CSR_ALLOW_EXECUTABLE_POLICY_OVERRIDE
+    | CSR_ALLOW_UNAUTHENTICATED_ROOT
+    | CSR_ALLOW_RESEARCH_GUESTS;
 
 // `proc_rlimit_control` flavors / flags
 pub const RLIMIT_WAKEUPS_MONITOR: u64 = 0x1;

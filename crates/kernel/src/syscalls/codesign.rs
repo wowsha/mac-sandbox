@@ -59,6 +59,9 @@ impl Kernel {
         let result: Result<(), u64> = match ops {
             CS_OPS_STATUS => {
                 let mut flags = self.cs_flags;
+                if self.identity.has_get_task_allow() {
+                    flags |= CS_GET_TASK_ALLOW;
+                }
                 if self.identity.is_debug_entitled() {
                     flags |= CS_GET_TASK_ALLOW | CS_DEBUGGED;
                 }
@@ -167,7 +170,10 @@ impl Kernel {
                 } else if useraddr == 0 {
                     Err(EFAULT)
                 } else {
-                    let digest = self.synthetic_cdhash();
+                    let digest = self
+                        .identity
+                        .stored_cdhash()
+                        .unwrap_or_else(|| self.synthetic_cdhash());
                     if self.memory.write_bytes(useraddr, &digest) {
                         Ok(())
                     } else {
@@ -181,11 +187,15 @@ impl Kernel {
                 } else if useraddr == 0 {
                     Err(EFAULT)
                 } else {
-                    let digest = self.synthetic_cdhash();
+                    let digest = self
+                        .identity
+                        .stored_cdhash()
+                        .unwrap_or_else(|| self.synthetic_cdhash());
                     let mut out = [0u8; CS_CDHASH_LEN + 1];
                     out[..CS_CDHASH_LEN].copy_from_slice(&digest);
-                    // Last byte: hash type 0 (SHA-1) in csops_cdhash_t.
-                    out[CS_CDHASH_LEN] = 0;
+                    // Raw CodeDirectory hash type (1 SHA-1, 2 SHA-256,
+                    // 3 truncated SHA-256); synthetic fallback reports 0.
+                    out[CS_CDHASH_LEN] = self.identity.stored_cdhash_type();
                     if self.memory.write_bytes(useraddr, &out) {
                         Ok(())
                     } else {
@@ -209,14 +219,14 @@ impl Kernel {
                 let blob = self.identity.code_signature_blob();
                 copy_blob_out(self, useraddr, usersize, Some(&blob))
             }
-            CS_OPS_IDENTITY => {
-                let identity = self.identity.signing_id.clone();
-                copy_identity_out(self, useraddr, usersize, &identity)
-            }
-            CS_OPS_TEAMID => {
-                let team = self.identity.team_id.clone();
-                copy_identity_out(self, useraddr, usersize, &team)
-            }
+            CS_OPS_IDENTITY => match self.identity.signing_identifier() {
+                Some(identity) => copy_identity_out(self, useraddr, usersize, &identity),
+                None => Err(ENOENT),
+            },
+            CS_OPS_TEAMID => match self.identity.team_identifier() {
+                Some(team) => copy_identity_out(self, useraddr, usersize, &team),
+                None => Err(ENOENT),
+            },
             CS_OPS_VALIDATION_CATEGORY => {
                 if useraddr == 0
                     || !self

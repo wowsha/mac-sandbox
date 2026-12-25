@@ -41,6 +41,7 @@ pub mod mach;
 pub mod policy;
 pub mod proc;
 pub mod process;
+pub mod security;
 pub mod signal;
 pub mod statfs;
 pub mod sysctl;

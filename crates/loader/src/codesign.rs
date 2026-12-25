@@ -17,12 +17,51 @@ pub const BOOTHASH_LEN: usize = 20;
 
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
+const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
 const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CSSLOT_ENTITLEMENTS: u32 = 5;
+const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
 const CSSLOT_ALTERNATE_FIRST: u32 = 0x1000;
-const CSSLOT_ALTERNATE_LIMIT: u32 = 0x1005;
+const CSSLOT_ALTERNATE_LAST: u32 = 0x1004;
 const CS_HASHTYPE_SHA1: u8 = 1;
 const CS_HASHTYPE_SHA256: u8 = 2;
 const CS_HASHTYPE_SHA256_TRUNCATED: u8 = 3;
+
+// CodeDirectory versions that introduce optional trailing fields.
+const CS_SUPPORTSTEAMID: u32 = 0x20200;
+const CS_SUPPORTSEXECSEG: u32 = 0x20400;
+
+/// Parsed metadata from an embedded code-signature superblob.
+///
+/// Only fields present in the blob are populated; optional strings are
+/// `None` when their offset/version is absent. `entitlements` and
+/// `der_entitlements` contain the payload bytes following the generic-blob
+/// header (the XML plist or DER sequence respectively), ready for the kernel
+/// to wrap in a fresh `CS_GenericBlob`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSignatureInfo {
+    /// Darwin 20-byte cdhash (truncated digest of the primary/alternate CD).
+    pub cdhash: [u8; CDHASH_LEN],
+    /// Raw `CodeDirectory.hashType` (`1`=SHA1, `2`=SHA256, `3`=truncated).
+    pub cdhash_type: u8,
+    /// `CodeDirectory.identifier`, e.g. `com.apple.ls`.
+    pub identifier: Option<String>,
+    /// `CodeDirectory.teamID` (version >= 0x20200), e.g. `EQHXZ8M8AV`.
+    pub team_id: Option<String>,
+    /// `CodeDirectory.flags` code-signing flags.
+    pub flags: u32,
+    /// `CodeDirectory.platform` byte (non-zero for platform binaries).
+    pub platform: u8,
+    /// Embedded XML entitlements payload, when slot 5 is present.
+    pub entitlements: Option<Vec<u8>>,
+    /// Embedded DER entitlements payload, when slot 7 is present.
+    pub der_entitlements: Option<Vec<u8>>,
+    /// `CodeDirectory.execSegFlags` (version >= 0x20400).
+    pub exec_segment_flags: u64,
+    /// `CodeDirectory.version`.
+    pub version: u32,
+}
 
 /// Minimal streaming SHA-256 implementation (FIPS 180-4).
 struct Sha256 {
@@ -314,7 +353,31 @@ fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
-fn cdhash_at_blob(signature: &[u8], offset: usize, limit: usize) -> Option<[u8; CDHASH_LEN]> {
+fn be_u64(data: &[u8], offset: usize) -> Option<u64> {
+    let bytes = data.get(offset..offset.checked_add(8)?)?;
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
+}
+
+/// Reads a NUL-terminated string at `offset` within `blob`. Offsets below the
+/// fixed CodeDirectory header (44 bytes) or missing terminators yield `None`.
+fn cd_string(blob: &[u8], offset: usize) -> Option<String> {
+    if offset < 44 || offset >= blob.len() {
+        return None;
+    }
+    let rest = &blob[offset..];
+    let end = rest.iter().position(|&b| b == 0)?;
+    if end == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+/// Parses one CodeDirectory blob starting at `offset` inside `signature`.
+fn parse_code_directory(
+    signature: &[u8],
+    offset: usize,
+    limit: usize,
+) -> Option<CodeSignatureInfo> {
     if offset < 12 || offset.checked_add(44)? > limit {
         return None;
     }
@@ -325,8 +388,13 @@ fn cdhash_at_blob(signature: &[u8], offset: usize, limit: usize) -> Option<[u8; 
     if length < 44 || offset.checked_add(length)? > limit {
         return None;
     }
-    let hash_type = signature[offset + 37];
     let blob = &signature[offset..offset + length];
+    let version = be_u32(blob, 8)?;
+    let flags = be_u32(blob, 12)?;
+    let ident_offset = be_u32(blob, 20)? as usize;
+    let hash_type = blob[37];
+    let platform = blob[38];
+
     let mut out = [0u8; CDHASH_LEN];
     match hash_type {
         CS_HASHTYPE_SHA1 => out.copy_from_slice(&sha1(blob)),
@@ -335,13 +403,68 @@ fn cdhash_at_blob(signature: &[u8], offset: usize, limit: usize) -> Option<[u8; 
         }
         _ => return None,
     }
-    Some(out)
+
+    let identifier = cd_string(blob, ident_offset);
+    let team_offset = if version >= CS_SUPPORTSTEAMID && blob.len() >= 52 {
+        be_u32(blob, 48)? as usize
+    } else {
+        0
+    };
+    let team_id = if team_offset != 0 {
+        cd_string(blob, team_offset)
+    } else {
+        None
+    };
+    let exec_segment_flags = if version >= CS_SUPPORTSEXECSEG && blob.len() >= 88 {
+        be_u64(blob, 80)?
+    } else {
+        0
+    };
+
+    Some(CodeSignatureInfo {
+        cdhash: out,
+        cdhash_type: hash_type,
+        identifier,
+        team_id,
+        flags,
+        platform,
+        entitlements: None,
+        der_entitlements: None,
+        exec_segment_flags,
+        version,
+    })
 }
 
-/// Extracts the primary (or first supported alternate) CodeDirectory hash from
-/// an embedded-signature superblob. Returns `None` if the superblob is absent,
-/// malformed, or uses an unsupported hash type.
-pub fn cdhash_from_code_signature(signature: &[u8]) -> Option<[u8; CDHASH_LEN]> {
+/// Extracts the payload of an embedded generic blob (entitlements / DER
+/// entitlements) at `offset` inside the signature, if the slot is present.
+fn parse_embedded_payload(
+    signature: &[u8],
+    offset: usize,
+    limit: usize,
+    expected_magic: u32,
+) -> Option<Vec<u8>> {
+    if offset < 12 {
+        return None;
+    }
+    if offset.checked_add(8)? > limit {
+        return None;
+    }
+    if be_u32(signature, offset)? != expected_magic {
+        return None;
+    }
+    let length = be_u32(signature, offset.checked_add(4)?)? as usize;
+    if length < 8 || offset.checked_add(length)? > limit {
+        return None;
+    }
+    Some(signature[offset + 8..offset + length].to_vec())
+}
+
+/// Parses an embedded-signature superblob into code-signing metadata.
+///
+/// Returns `None` when the superblob is absent/malformed or has no
+/// CodeDirectory with a supported hash type. Entitlements slots are optional
+/// and decoded independently; malformed slots are ignored.
+pub fn parse_code_signature(signature: &[u8]) -> Option<CodeSignatureInfo> {
     if signature.len() < 12 {
         return None;
     }
@@ -353,30 +476,52 @@ pub fn cdhash_from_code_signature(signature: &[u8]) -> Option<[u8; CDHASH_LEN]> 
     if length < 12 || length > signature.len() {
         return None;
     }
-    let mut alternate = None;
-    for index in 0..count {
+    let mut primary: Option<CodeSignatureInfo> = None;
+    let mut alternate: Option<CodeSignatureInfo> = None;
+    let mut entitlements: Option<Vec<u8>> = None;
+    let mut der_entitlements: Option<Vec<u8>> = None;
+    let max_entries = (length - 12) / 8;
+    for index in 0..count.min(max_entries) {
         let entry = 12usize.checked_add(index.checked_mul(8)?)?;
-        if entry.checked_add(8)? > length {
-            break;
-        }
         let slot = be_u32(signature, entry)?;
         let offset = be_u32(signature, entry + 4)? as usize;
-        let is_primary = slot == CSSLOT_CODEDIRECTORY;
-        let is_alternate = (CSSLOT_ALTERNATE_FIRST..CSSLOT_ALTERNATE_LIMIT).contains(&slot);
-        if !is_primary && !is_alternate {
-            continue;
-        }
-        let Some(hash) = cdhash_at_blob(signature, offset, length) else {
-            continue;
-        };
-        if is_primary {
-            return Some(hash);
-        }
-        if alternate.is_none() {
-            alternate = Some(hash);
+        match slot {
+            CSSLOT_CODEDIRECTORY if primary.is_none() => {
+                primary = parse_code_directory(signature, offset, length);
+            }
+            CSSLOT_ALTERNATE_FIRST..=CSSLOT_ALTERNATE_LAST if alternate.is_none() => {
+                alternate = parse_code_directory(signature, offset, length);
+            }
+            CSSLOT_ENTITLEMENTS if entitlements.is_none() => {
+                entitlements = parse_embedded_payload(
+                    signature,
+                    offset,
+                    length,
+                    CSMAGIC_EMBEDDED_ENTITLEMENTS,
+                );
+            }
+            CSSLOT_DER_ENTITLEMENTS if der_entitlements.is_none() => {
+                der_entitlements = parse_embedded_payload(
+                    signature,
+                    offset,
+                    length,
+                    CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+                );
+            }
+            _ => {}
         }
     }
-    alternate
+    let mut info = primary.or(alternate)?;
+    info.entitlements = entitlements;
+    info.der_entitlements = der_entitlements;
+    Some(info)
+}
+
+/// Extracts the primary (or first supported alternate) CodeDirectory hash from
+/// an embedded-signature superblob. Returns `None` if the superblob is absent,
+/// malformed, or uses an unsupported hash type.
+pub fn cdhash_from_code_signature(signature: &[u8]) -> Option<[u8; CDHASH_LEN]> {
+    parse_code_signature(signature).map(|info| info.cdhash)
 }
 
 /// Fallback cdhash: first 20 bytes of SHA-256 over the Mach-O image bytes.

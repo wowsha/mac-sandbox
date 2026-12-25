@@ -30,9 +30,9 @@ use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
 use macsandbox_runtime::{
     LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig, RunError,
-    RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV, load_guest_macho,
-    map_cache_layout, prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
-    worker_connect,
+    RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
+    apply_macho_code_signature, load_guest_macho, map_cache_layout,
+    prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout, worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
@@ -459,6 +459,10 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
             .kernel
             .set_process_credentials(options.identity.uid, options.identity.gid);
     }
+    // Install the main binary's embedded code signature before dyld runs so
+    // csops/SecTask queries observe its real cdhash, identifier, team id,
+    // flags and XML entitlements (unsigned images keep synthetic defaults).
+    apply_macho_code_signature(&mut sandbox.kernel, &macho);
     // Attach the host Windows console as the guest controlling tty only when
     // stdin and stdout are both real consoles. Redirected/piped runs keep the
     // previous synthetic console behavior (`isatty` false).
@@ -591,6 +595,12 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
                 }
                 match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, userland) {
                     Ok(new_spec) => {
+                        match load_guest_macho(userland, &request.path) {
+                            Ok(macho) => {
+                                apply_macho_code_signature(&mut sandbox.kernel, &macho)
+                            }
+                            Err(_) => sandbox.kernel.clear_code_signature(),
+                        }
                         spec = new_spec;
                         entry = mapped.dyld_entry;
                     }
@@ -778,6 +788,9 @@ fn run_worker(
     sandbox.kernel.trace = options.trace;
     sandbox.kernel.set_policy(policy.clone());
     sandbox.kernel.configure_from_record(launch.child.clone());
+    if let Some(macho) = &macho {
+        apply_macho_code_signature(&mut sandbox.kernel, macho);
+    }
     if let Some(fork) = &launch.fork {
         sandbox.kernel.thread.cthread_self = fork.cthread_self;
         if let Some(main) = sandbox.kernel.threads.record_mut(1) {
@@ -988,6 +1001,12 @@ fn run_worker(
                 }
                 match prepare_exec_sandbox(&mut sandbox, &request, &layout, &mapped, &userland) {
                     Ok(new_spec) => {
+                        match load_guest_macho(&userland, &request.path) {
+                            Ok(macho) => {
+                                apply_macho_code_signature(&mut sandbox.kernel, &macho)
+                            }
+                            Err(_) => sandbox.kernel.clear_code_signature(),
+                        }
                         spec = Some(new_spec);
                         entry = mapped.dyld_entry;
                     }

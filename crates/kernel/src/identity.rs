@@ -27,7 +27,39 @@
 //! is here. Code-signature blobs pushed by a future `fcntl(F_ADDSIGS)` can be
 //! recorded with [`IdentityState::add_signature_blob`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Darwin 20-byte cdhash length.
+pub const SIGNATURE_CDHASH_LEN: usize = 20;
+
+/// Per-process code-signing metadata applied from a parsed Mach-O embedded
+/// signature (or left absent for the synthetic fallback). The fields mirror
+/// what XNU's `csops` exposes: cdhash + hash type, CodeDirectory flags and
+/// platform byte, identifier/team id, and embedded entitlement payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSignatureMetadata {
+    /// Darwin 20-byte cdhash (`CodeDirectory` digest, truncated to 20 bytes).
+    pub cdhash: [u8; SIGNATURE_CDHASH_LEN],
+    /// Raw `CodeDirectory.hashType` (`1` SHA1, `2` SHA256, `3` truncated).
+    pub cdhash_type: u8,
+    /// Signing identifier (`CodeDirectory.identifier`).
+    pub identifier: Option<String>,
+    /// Team identifier, `None` for ad-hoc/unsigned binaries.
+    pub team_id: Option<String>,
+    /// XML entitlements payload (without the 8-byte generic-blob header).
+    pub entitlements_xml: Option<Vec<u8>>,
+    /// DER entitlements payload (stored, but not advertised by csops; see
+    /// [`super::syscalls::codesign`] for the macOS 27 startup workaround).
+    pub der_entitlements: Option<Vec<u8>>,
+    /// `CodeDirectory.flags` code-signing bits.
+    pub code_directory_flags: u32,
+    /// `CodeDirectory.platform` byte (non-zero for platform binaries).
+    pub platform: u8,
+    /// `CodeDirectory.execSegFlags` (version >= 0x20400).
+    pub exec_segment_flags: u64,
+    /// Raw embedded signature superblob bytes, returned by `CS_OPS_BLOB`.
+    pub raw_signature: Option<Vec<u8>>,
+}
 
 /// Audit token value count (`audit_token_t.val[8]`).
 pub const AUDIT_TOKEN_VAL_COUNT: usize = 8;
@@ -305,6 +337,15 @@ pub struct IdentityState {
     /// Synthetic signing identity / team id.
     pub signing_id: String,
     pub team_id: String,
+    /// Parsed/synthetic non-default code-signature metadata; `None` keeps the
+    /// deterministic synthetic fallback (platform binary, FNV cdhash).
+    pub code_signature: Option<CodeSignatureMetadata>,
+    /// Additional boolean `com.apple.private.*` entitlements synthesized for
+    /// the process (configurable by the runtime/tests; merged into the XML
+    /// entitlements plist returned by `csops(CS_OPS_ENTITLEMENTS_BLOB)`).
+    pub synthetic_entitlements: BTreeSet<String>,
+    /// Synthetic `csrctl` active configuration flags (default 0 = SIP on).
+    pub csr_active_config: u32,
     /// Per-thread override identity set by `settid`/`settid_with_pid`.
     pub tid_override: Option<(u32, u32)>,
     /// Jetsam/memorystatus per-process flags (basic `memorystatus_control`).
@@ -415,6 +456,9 @@ impl IdentityState {
             validation_category: 1, // CS_VALIDATION_CATEGORY_PLATFORM
             signing_id: SYNTHETIC_SIGNING_ID.to_string(),
             team_id: SYNTHETIC_TEAM_ID.to_string(),
+            code_signature: None,
+            synthetic_entitlements: BTreeSet::new(),
+            csr_active_config: 0,
             tid_override: None,
             memstat_managed: false,
             memstat_freezable: false,
@@ -435,6 +479,122 @@ impl IdentityState {
     /// tests; also changes the entitlements plist accordingly).
     pub fn set_debug_entitled(&mut self, entitled: bool) {
         self.debug_entitled = entitled;
+    }
+
+    /// Records parsed code-signing metadata for this process and keeps the
+    /// legacy `signing_id`/`team_id` fields in sync.
+    pub fn set_code_signature(&mut self, metadata: CodeSignatureMetadata) {
+        if let Some(identifier) = &metadata.identifier {
+            self.signing_id = identifier.clone();
+        }
+        if let Some(team) = &metadata.team_id {
+            self.team_id = team.clone();
+        }
+        self.code_signature = Some(metadata);
+    }
+
+    /// Drops real code-signing metadata, returning to the synthetic defaults.
+    pub fn clear_code_signature(&mut self) {
+        self.code_signature = None;
+        self.signing_id = SYNTHETIC_SIGNING_ID.to_string();
+        self.team_id = SYNTHETIC_TEAM_ID.to_string();
+    }
+
+    /// Adds one synthetic boolean entitlement key (for `com.apple.private.*`
+    /// allowances requested by the runtime, tests or policy configuration).
+    pub fn add_synthetic_entitlement(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        if !key.is_empty() {
+            self.synthetic_entitlements.insert(key);
+        }
+    }
+
+    /// Replaces the synthetic entitlement key set.
+    pub fn set_synthetic_entitlements<I, S>(&mut self, keys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.synthetic_entitlements = keys
+            .into_iter()
+            .map(Into::into)
+            .filter(|key| !key.is_empty())
+            .collect();
+    }
+
+    /// Stored cdhash from parsed code-signing metadata, if any.
+    pub fn stored_cdhash(&self) -> Option<[u8; SIGNATURE_CDHASH_LEN]> {
+        self.code_signature.as_ref().map(|meta| meta.cdhash)
+    }
+
+    /// Stored `CodeDirectory.hashType`, or `0` for the synthetic fallback.
+    pub fn stored_cdhash_type(&self) -> u8 {
+        self.code_signature
+            .as_ref()
+            .map_or(0, |meta| meta.cdhash_type)
+    }
+
+    /// Signing identifier for `CS_OPS_IDENTITY`: real metadata absent returns
+    /// the synthetic identity; real metadata without an identifier returns
+    /// `None` (XNU `ENOENT`).
+    pub fn signing_identifier(&self) -> Option<String> {
+        match &self.code_signature {
+            Some(meta) => meta.identifier.clone(),
+            None => Some(self.signing_id.clone()),
+        }
+    }
+
+    /// Team identifier for `CS_OPS_TEAMID`: real metadata without a team id
+    /// returns `None` (XNU `ENOENT`); synthetic default returns
+    /// [`SYNTHETIC_TEAM_ID`].
+    pub fn team_identifier(&self) -> Option<String> {
+        match &self.code_signature {
+            Some(meta) => meta.team_id.clone(),
+            None => Some(self.team_id.clone()),
+        }
+    }
+
+    /// True when the process carries the `get-task-allow` entitlement set to
+    /// true, from the debug toggle, a synthetic key, or parsed XML plist.
+    pub fn has_get_task_allow(&self) -> bool {
+        if self.debug_entitled || self.synthetic_entitlements.contains("get-task-allow") {
+            return true;
+        }
+        if let Some(xml) = self
+            .code_signature
+            .as_ref()
+            .and_then(|meta| meta.entitlements_xml.as_ref())
+        {
+            let text = String::from_utf8_lossy(xml);
+            let needle = "<key>get-task-allow</key>";
+            if let Some(pos) = text.find(needle) {
+                return text[pos + needle.len()..].trim_start().starts_with("<true");
+            }
+        }
+        false
+    }
+
+    /// True when `key` is present as an entitlement (debug toggle, synthetic
+    /// set or parsed XML plist).
+    pub fn has_entitlement(&self, key: &str) -> bool {
+        if self.debug_entitled && key == "get-task-allow" {
+            return true;
+        }
+        if self.synthetic_entitlements.contains(key) {
+            return true;
+        }
+        if let Some(xml) = self
+            .code_signature
+            .as_ref()
+            .and_then(|meta| meta.entitlements_xml.as_ref())
+        {
+            let escaped = xml_escape(key);
+            let needle = format!("<key>{escaped}</key>");
+            if String::from_utf8_lossy(xml).contains(&needle) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Records a code-signature blob (future `fcntl(F_ADDSIGS)` hook).
@@ -527,30 +687,33 @@ impl IdentityState {
 
     /// Generates the XML entitlements plist for the current process.
     ///
-    /// The default is a valid empty dictionary; when the debug entitlement is
-    /// active the plist advertises `get-task-allow=true`.
+    /// Uses parsed XML entitlements from the binary's code signature when
+    /// present, otherwise an empty plist dictionary. Synthetic boolean
+    /// entitlements (the debug `get-task-allow` toggle and any
+    /// `synthetic_entitlements` keys) are merged in.
     pub fn entitlements_plist(&self) -> Vec<u8> {
-        if self.debug_entitled {
-            concat!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
-                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
-                "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
-                "<plist version=\"1.0\"><dict>",
-                "<key>get-task-allow</key><true/>",
-                "</dict></plist>\n"
-            )
-            .as_bytes()
-            .to_vec()
-        } else {
-            concat!(
+        let mut xml = match self
+            .code_signature
+            .as_ref()
+            .and_then(|meta| meta.entitlements_xml.as_ref())
+            .filter(|payload| !payload.is_empty())
+        {
+            Some(payload) => String::from_utf8_lossy(payload).into_owned(),
+            None => concat!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
                 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
                 "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
                 "<plist version=\"1.0\"><dict/></plist>\n"
             )
-            .as_bytes()
-            .to_vec()
+            .to_string(),
+        };
+        if self.debug_entitled {
+            xml = insert_entitlement(&xml, "get-task-allow");
         }
+        for key in &self.synthetic_entitlements {
+            xml = insert_entitlement(&xml, key);
+        }
+        xml.into_bytes()
     }
 
     /// `CS_OPS_ENTITLEMENTS_BLOB`: `CS_GenericBlob` with big-endian magic and
@@ -559,18 +722,31 @@ impl IdentityState {
         cs_generic_blob(CSMAGIC_EMBEDDED_ENTITLEMENTS, &self.entitlements_plist())
     }
 
-    /// `CS_OPS_DER_ENTITLEMENTS_BLOB`: a `CS_GenericBlob` carrying a minimal
-    /// DER payload (empty ASN.1 sequence `30 00`; documented stub).
+    /// `CS_OPS_DER_ENTITLEMENTS_BLOB`: a `CS_GenericBlob` carrying the stored
+    /// DER payload or a minimal empty ASN.1 sequence `30 00` fallback. (csops
+    /// still reports no DER blob by default; see `codesign.rs`.)
     pub fn der_entitlements_blob(&self) -> Vec<u8> {
-        cs_generic_blob(CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, &[0x30, 0x00])
+        let payload = self
+            .code_signature
+            .as_ref()
+            .and_then(|meta| meta.der_entitlements.as_deref())
+            .unwrap_or(&[0x30, 0x00]);
+        cs_generic_blob(CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, payload)
     }
 
-    /// `CS_OPS_BLOB`: an embedded-signature superblob wrapper containing the
-    /// entitlements blob. If a real blob was recorded by a signature hook it
-    /// is returned instead.
+    /// `CS_OPS_BLOB`: the raw embedded-signature superblob when parsed from a
+    /// real Mach-O signature (or recorded by `fcntl(F_ADDSIGS)`), otherwise a
+    /// synthetic superblob wrapper containing the entitlements blob.
     pub fn code_signature_blob(&self) -> Vec<u8> {
         if let Some(blob) = self.signature_blobs.last() {
             return blob.clone();
+        }
+        if let Some(raw) = self
+            .code_signature
+            .as_ref()
+            .and_then(|meta| meta.raw_signature.as_ref())
+        {
+            return raw.clone();
         }
         let ent = self.entitlements_blob();
         // CS_SuperBlob: magic (BE), length (BE), count (BE), then index entries
@@ -586,6 +762,60 @@ impl IdentityState {
         out.extend_from_slice(&ent);
         out
     }
+}
+
+/// Escapes the XML metacharacters used in entitlement keys.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Inserts `<key>name</key><true/>` into an XML plist dictionary unless the
+/// key is already present. Handles both `<dict/>` and `<dict>` forms.
+fn insert_entitlement(xml: &str, name: &str) -> String {
+    let escaped = xml_escape(name);
+    let entry = format!("<key>{escaped}</key><true/>");
+    if xml.contains(&format!("<key>{escaped}</key>")) {
+        return xml.to_string();
+    }
+    if let Some(pos) = xml.find("<dict/>") {
+        let mut out = String::with_capacity(xml.len() + entry.len() + 5);
+        out.push_str(&xml[..pos]);
+        out.push_str("<dict>");
+        out.push_str(&entry);
+        out.push_str("</dict>");
+        out.push_str(&xml[pos + "<dict/>".len()..]);
+        return out;
+    }
+    if let Some(pos) = xml.find("<dict>") {
+        let insert = pos + "<dict>".len();
+        let mut out = String::with_capacity(xml.len() + entry.len());
+        out.push_str(&xml[..insert]);
+        out.push_str(&entry);
+        out.push_str(&xml[insert..]);
+        return out;
+    }
+    if let Some(pos) = xml.find("<dict ")
+        && let Some(rel) = xml[pos..].find('>')
+    {
+        let insert = pos + rel + 1;
+        let mut out = String::with_capacity(xml.len() + entry.len());
+        out.push_str(&xml[..insert]);
+        out.push_str(&entry);
+        out.push_str(&xml[insert..]);
+        return out;
+    }
+    xml.to_string()
 }
 
 /// Builds a big-endian `CS_GenericBlob`: magic, total length, payload.
