@@ -50,7 +50,12 @@ download the IPSW from Apple with your consent).
   signals and job control), and a cross-worker Mach IPC broker (global port
   gids, rights/dispositions/port sets/dead names, bootstrap registry,
   receive trailers with sender audit tokens, OOL memory and OOL port arrays,
-  reply ports, synthetic bootstrap MIG and libxpc direct-bootstrap path).
+  reply ports, voucher/reply materialization, synthetic bootstrap MIG and
+  libxpc direct-bootstrap path). launchd's bootstrap/XPC control plane works
+  across top-level workers: PID 1 publishes its root bootstrap port, launchd
+  answers `launchctl` list/version/print/help over XPC, scans LaunchDaemons
+  and spawns `xpcproxy`/daemons through the SETEXEC spawn path, with dynamic
+  port names and workloop event delivery/return-changelist handling.
 - **TTY/PTY:** kernel TTY with termios/line discipline, `/dev/console`,
   `/dev/tty`, `/dev/ptmx` and `/dev/pts/N`/`/dev/ttysNNN`, master/slave PTY
   pairs, job-control signal generation, and a Windows console backend (attached
@@ -77,8 +82,12 @@ download the IPSW from Apple with your consent).
   checks, relative `AT_RESOLVE_BENEATH`, synthetic `/dev` including
   console/tty/ptmx/pts, `/dev/fd`, `/dev/stdin|out|err` and read-only block
   `disk*`/raw `rdisk*` nodes with `DKIOC*` metadata ioctls, synthetic APFS
-  root + `/System/Volumes/Data` + devfs `statfs`, and fixed-table
-  `mount`/`unmount` syscalls. Optional read-only
+  root + `/System/Volumes/Data` + devfs `statfs` (Data-overlay paths report
+  the writable Data volume in `statfs`/`getattrlist`), and fixed-table
+  `mount`/`unmount` syscalls. Virtual assets include BSD `/etc/master.passwd`
+  (10-field), `/etc/{passwd,group,hosts,services,protocols}`, FeatureFlags
+  `Profiles`/`Global`/`Unified` plists and the root per-user temp directory
+  skeleton under `/private/var/folders/zz/...`. Optional read-only
   `/Volumes/Shared/<name>` shared folders are validated by policy.
 - **Synthetic services:** cross-worker shared IOKit broker with platform
   profiles (`VirtualMac2,1` default; `MacBookAir10,1` alternate), expanded
@@ -97,14 +106,23 @@ download the IPSW from Apple with your consent).
   broker service registry; broker-hosted synthetic `cfprefsd`
   (`com.apple.cfprefsd.{agent,daemon,xpc.*,system,user}`, opt-in `--cfprefsd`)
   for CFPreferences read/write/delete/synchronize with plist storage under the
-  Data root; synthetic launchd bootstrap registry and direct MIG 439 path.
+  Data root; synthetic launchd bootstrap registry, root bootstrap publication
+  and direct MIG 439 path. Synthetic OpenDirectory/libinfo serves
+  `getpw*`/`getgr*`/`getgrouplist`/membership and basic host lookups from the
+  same seeded database as the virtual `/etc` files (including
+  `opendirectoryd.libinfo`, legacy DirectoryService aliases and
+  `opendirectoryd.api` registration); synthetic SecurityServer answers
+  bootstrap registration/check-in, safe status XPC dictionaries and generic
+  MIG failure statuses for `com.apple.SecurityServer`/securityd aliases without
+  claiming real keychain or authorization support.
 - **Performance:** on Windows, the populated dyld shared cache is created once
   per process tree in a named copy-on-write section and reused by every
   worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces
   private copies); in-place `execve` preserves the sealed cache mapping and
   refreshes COW views instead of remapping the cache.
 - **JIT:** AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host
-  `LOCK` operations + `cmpxchg16b`), pointer authentication, ordered
+  `LOCK` operations + `cmpxchg16b`), pointer authentication with arm64e
+  top-byte-ignore masking for data/PAC fallback memory accesses, ordered
   loads/stores and other optional instructions; 24 MHz counter/timebase
   reporting.
 - **Launcher/tools:** egui launcher (setup wizard, storage/cache/CPU settings,
@@ -120,9 +138,12 @@ system image and dyld cache: `/bin/ls -l /`, `/bin/date`,
 `zsh -f -c 'echo hi'`, interactive `zsh -f -i` with ZLE, real
 fork+exec of external commands, `/usr/bin/sw_vers`, `id`/`groups`/`whoami`,
 `env`, `ps -ax`, `df -h`, real `/sbin/mount` listing, `notifyutil` state/post,
-`launchctl help`, and basic `launchd --init` PID 1 startup/event-loop
-bring-up. Full launchd boot/LaunchDaemon spawning and `launchctl` XPC control
-remain in progress — see [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+`launchctl help`, `defaults write`/`read` persistence with a `--data-dir`,
+`plutil -lint`, `csrutil status`, `dscacheutil -q user/group`,
+`launchd --init` PID 1 startup and separate `launchctl version`/`list`
+control-plane calls. Full boot completion/early-daemon activation in minimal
+probe roots and remaining system services remain in progress - see
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Requirements
 

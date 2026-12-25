@@ -71,9 +71,12 @@ work yet and what to expect when trying real macOS software.
   non-blocking behavior.
 - Workloop `NOTE_WL_THREAD_REQUEST` spawns real libpthread `_pthread_wqthread`
   workers using the register/stack/event-list ABI, with worker returns parked
-  in `WorkqPark`. Workloop requests are fulfilled per request and do not yet
-  coalesce against an already-running servicer; some libdispatch/kevent_qos
-  paths (for example after dispatch port setup) still fail or spin.
+  in `WorkqPark`. Workloop event delivery copies ready MachPort messages into
+  the worker stack data area (`EVFILT_MACHPORT` events report the data pointer,
+  message length and trailer metadata; `kev->data` is 0 on success), a
+  returned changelist is applied and the same worker can resume with the next
+  ready eventlist, and a watchdog re-arms workloops for asynchronous events.
+  Real dispatch workloops can still hit untested QoS/coalescing edge cases.
 - External event polling while all guest threads are blocked uses a short
   polling interval (5 ms) for TTY/process-host events; TTY host input on
   Windows is only attached when stdin/stdout are real consoles.
@@ -89,10 +92,12 @@ work yet and what to expect when trying real macOS software.
   before fork are not snapshotted into the child, and `SCM_RIGHTS` applies only
   to broker-backed descriptors. Cross-worker directory listing/metadata does
   not merge remote socket bindings.
-- `posix_spawn` file actions/attributes, in-place `execve`, `SETEXEC`, broker
-  fd inheritance, CLOEXEC handling and environment/argv transfer work for the
-  tested paths. Real launchd job activation may require additional spawn
-  attributes/`xpcproxy` behavior (still in progress).
+- `posix_spawn` file actions/attributes (including guarded open and open-path
+  offsets), in-place `execve`, `SETEXEC`, broker fd inheritance, CLOEXEC
+  handling and environment/argv transfer work for the tested paths; exec
+  clears pthread/workqueue registration state and supports shebang and
+  flattened-symlink execution. LaunchDaemon activation still depends on the
+  launchd job dictionary/remaining spawn attributes described below.
 - `wait4`/`waitid` remain non-blocking: with no ready event they return
   `0` (or `ECHILD` when no matching children) and callers such as zsh poll;
   stop/continue/WUNTRACED/WCONTINUED statuses are reported when events are
@@ -106,33 +111,41 @@ work yet and what to expect when trying real macOS software.
   published process records with permission checks.
 - **Bootstrap/XPC:** a synthetic cross-worker bootstrap name registry and
   notification center exist, and a guarded macOS 27.3 libxpc patch routes
-  direct bootstrap lookups to synthetic MIG handling. The launchd/launchctl XPC
-  control plane is not complete: `launchctl list`/queries still time out or
-  fail awaiting launchd replies, `codesign -dv` gets through its security/csops
-  probes and then blocks waiting on a Mach/XPC reply, and real XPC service
-  activation/MachServices handoff is not implemented yet. XPC-domain wire
-  messages without synthetic handlers fail cleanly/queue-bounded.
+  direct bootstrap lookups to synthetic MIG handling. Launchd publishes its
+  root bootstrap port into the broker, and separate top-level `launchctl`
+  invocations share it: `launchctl version`, `list`, `print` and `help` talk to
+  launchd through the XPC bootstrap control plane and Mach receive/ool
+  copyout. Real launchd job CheckIn replies are minimal (full job dictionaries
+  are not exported), `codesign -dv` still blocks waiting on an unimplemented
+  Mach/XPC reply after its security/csops probes, and real XPC service
+  activation/MachServices handoff remains incomplete. XPC-domain wire messages
+  without synthetic handlers fail cleanly/queue-bounded.
 - **Mach IPC:** cross-worker messages support inline/guarded port descriptors,
   receive trailers (sender seqno/security/context/MAC + canonical audit
-  tokens), send/receive dispositions, port sets/dead names, OOL memory (eager
-  copy, 16 MiB cap, receiver-side mapping, `MACH_RCV_LARGE` requeue) and OOL
-  port arrays across workers, plus reply ports and node death cleanup.
+  tokens), normalized receiver dispositions (`ipc_object_copyin_type`),
+  freshly materialized reply/voucher rights, send/receive dispositions, port
+  sets/dead names, OOL memory (eager copy, 16 MiB cap, receiver-side mapping,
+  `MACH_RCV_LARGE` requeue) and OOL port arrays across workers, plus reply
+  ports, node death cleanup and `MACH_NOTIFY_DEAD_NAME`/`NO_SENDERS`
+  notifications (`PORT_DESTROYED` notification delivery is not implemented).
+  Dynamic port names preserve XNU's `3 mod 4` low-bit generation invariant.
   `MACH_SEND_TRAILER` is accepted but ignored; sender security tokens are the
   synthetic constant `{0,1}` (audit tokens carry synthetic pid/uid/audit
   state); OOL payloads are copied into broker metadata (no zero-copy), and
   scatter/vector auxiliary payloads are not implemented. Broker frames are
   capped at 64 MiB and OOL payloads at 16 MiB.
 - **launchd:** `launchd --init` starts as guest PID 1/root, sets up its
-  workloop, and can stay alive/idle at near-zero CPU, but full boot is still
-  in progress. The probe root needs `/sbin/fsck` (and APFS boot resources such
-  as `/sbin/fsck_apfs` / `/System/Library/Filesystems/apfs.fs/Contents/Resources`
-  for real fsck semantics); with a missing fsck launchd logs
-  `required boot task not present` and exits. Some configurations also hit the
-  guest breakpoint `objc_bp_assist_cfg_np: 1` (`JIT exception kind 8`), and
-  `kobject_mig#414`, `proc_info(callnum=5)`, `record_system_event` and spawn
-  file-action `ENOENT` gaps were observed during boot-task bring-up.
-  LaunchDaemon plist scanning/spawning, `launchctl` control plane and early
-  daemon service activation are not complete.
+  workloop, runs early boot tasks (with `/sbin/fsck` and a real `/sbin/mount`
+  present in the probe root), scans LaunchDaemons, and can launch `xpcproxy`
+  and shell/daemon jobs through SETEXEC and the shared bootstrap/XPC control
+  plane; `launchctl version`/`list`/`help` work from separate top-level
+  invocations sharing a `--data-dir`. A minimal probe root still lacks several
+  optional early boot helpers (`/usr/libexec/init_data_protection`,
+  `/usr/libexec/rc.temporaryDataVolume`, `/usr/libexec/usermanagerd`, etc.),
+  which are reported as missing/optional boot tasks; full boot completion,
+  early daemon service activation and some LaunchDaemon spawn attributes
+  remain in progress. Some configurations still hit the guest breakpoint
+  `objc_bp_assist_cfg_np: 1` (`JIT exception kind 8`).
 - **Networking:** loopback `127.0.0.1`/`::1` TCP and UDP are implemented and
   shared across host workers through the VFS broker (top-level invocations
   sharing a Data root join the same broker). Synthetic ICMP/ICMPv6 ping and
@@ -165,10 +178,16 @@ work yet and what to expect when trying real macOS software.
   scratch overlay is ephemeral.
 - Virtual files provide `/System/Library/CoreServices/SystemVersion.plist`,
   `SystemVersionCompat.plist`, `/System/Library/xpc/WorkloadProperties.plist`,
-  `/etc/sysctl.conf`, read-only `/etc/{passwd,group,hosts,services,protocols}`
-  fallbacks (base-tree files shadow them), placeholder `.keep` entries for
-  `/private/tmp`, `/private/var/{tmp,empty,root}` and `/tmp` aliases, plus
-  `/dev/fd`, `/dev/stdin|out|err`, `/dev/console`, `/dev/tty` and PTY nodes.
+  FeatureFlags `Profiles`/`Global`/`Unified` plists (exposing the synthetic
+  `DevelopmentPhase` schema), `/etc/sysctl.conf`, BSD `/etc/master.passwd`
+  and read-only `/etc/{passwd,group,hosts,services,protocols}` fallbacks
+  (base-tree files shadow them), placeholder `.keep` entries for
+  `/private/tmp`, `/private/var/{tmp,empty,root}`, the root per-user temp
+  directory `/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/{,T,C}`,
+  and `/tmp` aliases, plus `/dev/fd`, `/dev/stdin|out|err`, `/dev/console`,
+  `/dev/tty` and PTY nodes. `statfs`/`getattrlist` report Data-overlay paths
+  under `/private/{var,etc,tmp}` on the writable `/System/Volumes/Data`
+  volume (`/dev/disk3s5`) rather than the read-only root.
 - **Metadata/xattrs:** `getattrlist`/`getattrlistbulk` cover common
   `ATTR_CMN_*`/`ATTR_DIR_*`/`ATTR_FILE_*` fields; `setattrlist` mutations cover
   access mask, owner/group, flags, timestamps and FinderInfo; xattrs support
@@ -277,58 +296,68 @@ work yet and what to expect when trying real macOS software.
   common property-list types. Preferences persist as XML plists under the
   Data root (`<home>/Library/Preferences`, `ByHost` keyed by synthetic
   `IOPlatformUUID`, `/Library/Preferences` for any-user; volatile in-memory
-  fallback without a Data root). Limitations: replies use XML
-  `CFPreferencesPropertyList` data rather than cfprefsd's shared-memory
-  (`CFPreferencesShmemName`/`Index`/`State`) or `PlistFD`/`PlistDiff`
-  protocols; missing domains return an empty plist rather than macOS's exact
-  domain-not-found wording; direct-file fallback remains the default without
-  `--cfprefsd`, and direct `/usr/bin/defaults` execution with the avoid-daemon
-  env was not end-to-end verified because it hangs in Foundation on this base
-  tree before preference storage.
+  fallback without a Data root). Direct `/usr/bin/defaults write/read` with a
+  fresh `--data-dir` also persists via Foundation's direct-file fallback
+  (root `--uid 0 --gid 0`); non-root direct writes can select an unavailable
+  app-container path under `/var/empty/Library/Containers/...`. Limitations:
+  replies use XML `CFPreferencesPropertyList` data rather than cfprefsd's
+  shared-memory (`CFPreferencesShmemName`/`Index`/`State`) or
+  `PlistFD`/`PlistDiff` protocols, and missing domains return an empty plist
+  rather than macOS's exact domain-not-found wording.
 - **Bootstrap/XPC service stack:** the clean-room `CPX@` XPC codec
   (`kernel/src/xpc_wire.rs`) and synthetic bootstrap handlers
   (`kernel/src/xpc_service.rs`) answer modern libxpc `launch_msg("CheckIn")`
-  (`0x40000064`) with a minimal empty response dictionary,
+  (`0x40000064`) with a minimal response dictionary,
   `bootstrap_check_in3` (`0x400000ce`) with a caller-namespace receive-right
   reply plus instance UUID, and `bootstrap_look_up3` (`0x400000cf`/`0xd1`)
-  with broker-range lookup and a `MOVE_SEND` port reply; check-in/registration
-  cleans up on port/node death and malformed envelopes fail without blocking.
-  CheckIn replies intentionally omit full launchd job-export dictionaries, so
-  daemons needing job configuration receive defaults; dynamic
-  `bootstrap_register2`/`create_service` (`0xcb`/`0xcc`) and launchd XPC
-  control-plane routines (`0x320`/`0x324` etc.) are not handled. Deeper
-  synthetic services are still missing for opendirectory/libinfo,
-  SecurityServer/keychain, task-events and distributed notifications beyond
-  notifyd; cfprefsd exists as the opt-in protocol-limited implementation
-  above; daemons/tools requiring the missing services will block, fail or
-  spin.
-  Foundation/FeatureFlags plist compatibility gaps also remain.
+  with broker-range lookup and a `MOVE_SEND` port reply; launchd's root
+  bootstrap port is published to the broker and launchd-served control-plane
+  routines answer `launchctl`. Check-in/registration cleans up on port/node
+  death and malformed envelopes fail without blocking. CheckIn replies
+  intentionally omit full launchd job-export dictionaries, so daemons needing
+  job configuration receive defaults; dynamic
+  `bootstrap_register2`/`create_service` (`0xcb`/`0xcc`) and remaining launchd
+  control-plane routines are not handled.
+- **Synthetic OpenDirectory/libinfo and SecurityServer:** the broker serves
+  `opendirectoryd.libinfo` (and legacy DirectoryService/membership aliases)
+  lookups and RPCs for `getpw*`/`getgr*`/`getgrouplist`/membership and basic
+  host lookup from a seeded user/group/host database matching the virtual
+  `/etc` files; `opendirectoryd.api` is registered with synthetic host/status
+  handlers. `com.apple.SecurityServer` and related securityd names route to a
+  minimal safe synthetic service that handles bootstrap registration/check-in,
+  returns safe XPC status dictionaries and generic MIG failure statuses.
+  Limitations: `com.apple.system.opendirectoryd.api` query/node semantics are
+  not implemented (`dscl . -list /Users` can stall or return no records), host
+  RPCs do not replace DNS/mDNS, and SecurityServer does not implement keychain
+  storage, authorization policy/rights, ACLs, authd sessions or real securityd
+  XPC/MIG contracts; `/usr/bin/security` currently hits a guest memory fault
+  during initialization before reaching SecurityServer.
   Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
-  `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
-  `securityd`, `opendirectoryd`, `configd` and `mDNSResponder` can start and
-  stay alive; `syslogd`/`notifyd` now pass bootstrap CheckIn in short probes,
-  while `diskarbitrationd` still hits a guest exception (`JIT exception kind
-  8`), `logd` can exit before a stable loop, and one intermittent `notifyd`
-  guest memory fault (`addr=0x2f`, `pc=0x1855eab1c`) has been observed without
-  being root-caused. `xpcproxy` also requires launchd-provided serialized
-  argv/env and a bootstrap port leading to PID 1 (otherwise it exits 66 or
-  crashes in libxpc on a null `mach_ports_lookup3` slot 0). Missing VFS files
-  commonly probed by daemons include `/etc/localtime`,
+  `syslogd`, `notifyd`, `distnoted`, `securityd`, `opendirectoryd` and other
+  daemons can start and stay resident, with `syslogd`/`notifyd` passing
+  bootstrap CheckIn and `opendirectoryd`/`securityd` being served libinfo
+  requests. Known daemon gaps include `diskarbitrationd` guest exceptions
+  (`JIT exception kind 8`), `logd` exiting early, intermittent `notifyd`
+  faults and libdispatch/FeatureFlags issues in some early daemons; missing
+  VFS files still commonly probed include `/etc/localtime`,
   `/var/db/timezone/zoneinfo/{UTC,posixrules}`, `/etc/asl.conf`,
-  `/etc/asl/.noquota`, `/var/db/os_variant_override`,
-  `/System/Library/Preferences/Logging/Subsystems/*.plist` and
-  `/System/Library/FeatureFlags/{Profiles,Global,Unified/Profiles,Unified/Settings,Domain/Foundation}.plist`;
-  `/var/run/syslog` is only served when a syslogd process is running.
+  `/etc/asl/.noquota`, `/var/db/os_variant_override`, logging subsystem
+  plists and `/var/run/syslog` unless a syslogd process is running.
   `runningboardd`/`configd` expect root credentials (`iopolicysys` low-space
-  policy otherwise fails).
-- **Real-tool gaps:** `/usr/bin/plutil` previously exited 134 after a partial
-  plist and may still be affected by pending Foundation/FeatureFlags fixes;
-  `/usr/bin/defaults` may report domain-not-found depending on invocation;
-  `/usr/bin/csrutil status` can crash in Foundation FeatureFlags plist lookup;
-  `/usr/bin/file` lacks a magic database in a minimal probe root; `otool`/`nm`/
-  `strings` require Xcode developer tools; `pgrep`/tools using libdispatch
-  Mach semaphores/XPC can fail or hang; `sysctl`/`lsof` binaries may be absent
-  from a minimal probe root.
+  policy otherwise fails); `xpcproxy` requires launchd-provided serialized
+  argv/env and a bootstrap port leading to PID 1. FeatureFlags virtual plists
+  and the Data-volume/statfs compatibility needed by `defaults`/`csrutil` are
+  now in place, but some Foundation/plist edge cases remain.
+- **Real-tool gaps:** `/usr/bin/plutil -lint`/`-p`/`-convert`, `csrutil status`,
+  `defaults write/read` (root with `--data-dir`), `id`/`groups`/`whoami` and
+  `dscacheutil -q user/group` work on the current tree. Remaining gaps include
+  `/usr/bin/security` faulting during guest initialization, `dscl` stalling in
+  OpenDirectory/com.apple.system.opendirectoryd.api initialization, `/usr/bin/file`
+  lacking a magic database in a minimal probe root, `otool`/`nm`/`strings`
+  requiring Xcode developer tools, `shasum` missing libperl, `nohup` needing
+  vproc, DNS/BIND gaps, and `curl`/`w` hitting libdispatch BRK; `pgrep`/tools
+  using Mach semaphores/XPC can still fail or hang and `sysctl`/`lsof` may be
+  absent from a minimal probe root.
 
 ## TTY, job control and tools
 
@@ -344,9 +373,11 @@ work yet and what to expect when trying real macOS software.
   fork fixtures and basic zsh/job-control tests; full interactive shell job
   control (`fg`/`bg`, stop/continue TTY pgrp handoff across workers) is still
   limited by per-worker PTY state and non-blocking `wait4`/shell polling.
-- `launchctl help` works. `launchctl list`/queries depend on the launchd XPC
-  control plane (in progress); `notifyutil` state/post works, dispatch-wait
-  modes partially work.
+- `launchctl help`, `version`, `list` and basic `print` work against a running
+  `launchd --init` sharing a `--data-dir`; service-specific `print`/`kickstart`
+  paths can still fail with broken pipe, and full daemon activation depends on
+  remaining launchd/early-service contracts. `notifyutil` state/post works;
+  dispatch-wait modes partially work.
 
 ## Sandbox rules and launcher
 
@@ -381,38 +412,51 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   the mounting table; `/sbin/fsck -n` locates `/dev/disk3s1s1` and
   `/dev/rdisk3s1s1` but needs APFS filesystem helper resources to proceed.
 - `/bin/launchctl help` — exit 0.
-- `/usr/bin/defaults --cfprefsd` — write/read/delete, whole-domain,
+- `/usr/bin/defaults --cfprefsd` - write/read/delete, whole-domain,
   `-globalDomain`, `-currentHost` ByHost, and int/float/bool/data/array/dict/date
-  values work against the synthetic preference store.
+  values work against the synthetic preference store. Direct `defaults write`/
+  `read` (root, fresh `--data-dir`) also persists a plist through Foundation's
+  direct-file path.
+- `plutil -lint /System/Library/CoreServices/SystemVersion.plist` - OK;
+  `plutil -p`/`-convert json` produce expected output.
+- `dscacheutil -q user` / `-q group`, `id`, `groups`, `whoami` - exit 0 with
+  synthetic OpenDirectory/libinfo records (`root`/`daemon`/`nobody`/`user` and
+  seeded groups).
 - `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
 - `/usr/bin/logger hello` with `MACSANDBOX_LOG_FILE` set — record captured in
   the broker log ring/file (`[os_log] ... hello`); `/usr/bin/log help` exits
   with usage instead of hanging (`log show/stream` not implemented).
 - Standalone daemon harness (`--standalone-bootstrap --uid 0 --gid 0`):
-  `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
-  `securityd`, `opendirectoryd`, `configd`, `mDNSResponder`, `powerd`,
-  `launchservicesd`, `logd`, `aslmanager` and `lsd` start and stay alive in
-  short probes; `syslogd`/`notifyd` pass synthetic bootstrap CheckIn.
-  `diskarbitrationd` hits a guest exception, `logd` can exit before a stable
-  loop, and `xpcproxy` exits 66 because it must be launched by launchd with
-  job argv/env and a bootstrap port leading to PID 1.
+  `syslogd`, `notifyd`, `distnoted`, `securityd`, `opendirectoryd`,
+  `diskarbitrationd`, `runningboardd`, `configd`, `mDNSResponder`, `powerd`,
+  `launchservicesd`, `logd`, `aslmanager` and `lsd` start in short probes;
+  `syslogd`/`notifyd` pass synthetic bootstrap CheckIn, and
+  `opendirectoryd`/`securityd` stay resident with libinfo requests served.
+  `diskarbitrationd` still hits a guest exception, `logd` can exit early,
+  intermittent `notifyd` faults and configd/libdispatch/FeatureFlags issues
+  remain, and `xpcproxy` exits 66 when run directly because it must be
+  launched by launchd with job argv/env and a bootstrap port leading to PID 1.
 - `codesign -dv --verbose=4 /bin/ls` — loads real embedded signature/XML
   entitlements, passes csrctl/csops/Sandbox/AMFI probes, then blocks waiting
   for a Mach/XPC reply.
-- `csrutil status` — loads real signature and executes security probes, then
-  currently faults in guest Foundation/FeatureFlags plist lookup.
-- `launchd --init` — starts as PID 1, reaches workloop/boot startup and can
-  idle at near-zero CPU; full boot tasks, LaunchDaemon scanning/spawning and
-  `launchctl` IPC remain in progress (see Runtime section above).
+- `csrutil status` - exit 0, prints `System Integrity Protection status:
+  enabled.` after loading the real signature and completing security probes.
+- `launchd --init` - starts as PID 1, runs early boot tasks, scans
+  LaunchDaemons, stays alive and answers separate `launchctl version`/`list`/
+  `help` over the shared bootstrap/XPC control plane. Full boot completion and
+  LaunchDaemon/early-daemon activation in minimal probe roots remain in
+  progress (see Runtime section above).
 
 Longer-term gaps:
 
-- LaunchDaemon job activation, `xpcproxy`/extended spawn attributes,
-  MachServices check-in/lookup/handoff, KeepAlive/on-demand lifecycle and
-  `launchctl load/print/list` replies.
-- System service stack: syslog/os_log logger, opendirectory/dirhelper, security
-  server/keychain, task-events/power notifications, distributed notifications,
-  mDNSResponder/diskarbitration as needed by early daemons.
+- LaunchDaemon job activation, `xpcproxy`/extended spawn attributes, full
+  job-export CheckIn dictionaries, MachServices check-in/lookup/handoff,
+  KeepAlive/on-demand lifecycle and remaining `launchctl load/kickstart/print`
+  service operations.
+- System service stack: deeper OpenDirectory/local directory queries,
+  SecurityServer/keychain/authorization policies, task-events/distributed
+  notification details, DNS/mDNS and disk arbitration/IOKit media semantics as
+  needed by early daemons.
 - Real daemon binaries are not included in the repository; a minimal probe root
   may omit many `/sbin`/`/usr/libexec` helpers and plist-referenced resources.
 - GUI/desktop stack (WindowServer, CoreGraphics/CoreAnimation, Metal/GPU) and
