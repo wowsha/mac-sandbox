@@ -110,6 +110,15 @@ nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
 user:*:501:20:User:/var/empty:/bin/sh
 "#;
 
+/// `/etc/master.passwd` carries BSD master.passwd's 10-field layout
+/// (`class`, `change`, `expire` inserted after `gid`), which libc's privileged
+/// `getpwnam` path parses when euid == 0.
+const MASTER_PASSWD: &[u8] = br#"root:*:0:0::0:0:System Administrator:/var/root:/bin/sh
+daemon:*:1:1::0:0:System Services:/var/root:/usr/bin/false
+nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false
+user:*:501:20::0:0:User:/var/empty:/bin/sh
+"#;
+
 const GROUP: &[u8] = br#"wheel:*:0:root
 daemon:*:1:root
 kmem:x:2:root
@@ -238,8 +247,70 @@ raw		255	RAW
 
 const EMPTY_PLACEHOLDER: &[u8] = b"";
 
+/// Empty property-list dictionary used for FeatureFlags disclosure/global
+/// files that libsystem_featureflags probes on every lookup.
+const EMPTY_PLIST_DICT: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+</dict>
+</plist>
+"#;
+
+/// CoreFoundation feature-flag domain data.  `CFPreferencesWorkloops`
+/// switches CoreFoundation's direct-mode preferences engine onto dispatch
+/// workloops for its local cfprefsd queue; the older workqueue path is not
+/// serviceable without a running cfprefsd in the standalone sandbox.
+/// FeatureFlags treats an entry carrying both `Enabled` and
+/// `DevelopmentPhase` as disabled, so mirror the real domain plist and
+/// declare the flag through `DevelopmentPhase` only.
+const COREFOUNDATION_FEATURE_FLAGS_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFPreferencesWorkloops</key>
+	<dict>
+		<key>DevelopmentPhase</key>
+		<string>FeatureComplete</string>
+	</dict>
+</dict>
+</plist>
+"#;
+
 /// Synthetic regular files, sorted by canonical guest path.
 pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/Domain/CoreFoundation.plist",
+        data: COREFOUNDATION_FEATURE_FLAGS_PLIST,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/Global.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/GlobalDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/Profiles.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/ProfilesDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/Settings.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/Library/Preferences/FeatureFlags/SettingsDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/AppleInternal/Library/FeatureFlags/GlobalDisclosureOverrides.plist",
+        data: EMPTY_PLIST_DICT,
+    },
     VirtualFile {
         path: "/System/Library/CoreServices/SystemVersion.plist",
         data: SYSTEM_VERSION_PLIST,
@@ -247,6 +318,78 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
         path: "/System/Library/CoreServices/SystemVersionCompat.plist",
         data: SYSTEM_VERSION_COMPAT_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Domain/CoreFoundation.plist",
+        data: COREFOUNDATION_FEATURE_FLAGS_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Domain/Foundation.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Domain/Libtrace.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Global.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/GlobalDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Profiles.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/ProfilesDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Settings.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/SettingsDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Domain/CoreFoundation.plist",
+        data: COREFOUNDATION_FEATURE_FLAGS_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Domain/Foundation.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Domain/Libtrace.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Global.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/GlobalDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Profiles.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/ProfilesDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/Settings.plist",
+        data: EMPTY_PLIST_DICT,
+    },
+    VirtualFile {
+        path: "/System/Library/FeatureFlags/Unified/SettingsDisclosures.plist",
+        data: EMPTY_PLIST_DICT,
     },
     VirtualFile {
         path: "/System/Library/xpc/WorkloadProperties.plist",
@@ -259,6 +402,10 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
         path: "/private/etc/hosts",
         data: HOSTS,
+    },
+    VirtualFile {
+        path: "/private/etc/master.passwd",
+        data: MASTER_PASSWD,
     },
     VirtualFile {
         path: "/private/etc/passwd",

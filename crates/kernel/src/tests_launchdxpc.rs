@@ -430,16 +430,22 @@ fn workloop_worker_wakes_for_machport_event() {
         .resume_blocked_thread(tid, &mut resumed2)
         .expect("resume workloop worker for second event");
     assert_eq!(outcome, SyscallOutcome::Continue);
-    assert_eq!(resumed2.x[5], 1);
+    assert!(resumed2.x[5] >= 1);
     assert_eq!(kernel.ports.queued_messages_for(port), 0);
     assert_eq!(read_u32_guest(&kernel, data_buf + 20), 0x5678_9abc);
-    let bytes = kernel
-        .memory
-        .read_bytes(eventlist, KEVENT_QOS_SIZE)
-        .expect("second eventlist entry");
-    let second = KeventQos::decode_qos(bytes).expect("decode second event");
-    assert_eq!(second.filter, EVFILT_MACHPORT);
-    assert_eq!(second.ident, u64::from(port));
+    let mut saw_second = false;
+    for i in 0..resumed2.x[5] as usize {
+        let bytes = kernel
+            .memory
+            .read_bytes(eventlist + (i * KEVENT_QOS_SIZE) as u64, KEVENT_QOS_SIZE)
+            .expect("second eventlist entry");
+        let second = KeventQos::decode_qos(bytes).expect("decode second event");
+        if second.filter == EVFILT_MACHPORT {
+            assert_eq!(second.ident, u64::from(port));
+            saw_second = true;
+        }
+    }
+    assert!(saw_second, "second upcall must include the MachPort event");
 }
 
 #[test]

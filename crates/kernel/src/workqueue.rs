@@ -798,6 +798,19 @@ impl Workqueue {
         true
     }
 
+    /// True while a worker is still bound to (running or blocked on) the given
+    /// workloop. Used by the workloop watchdog to avoid dispatching a second
+    /// worker for a workloop whose current worker has not returned yet.
+    pub fn workloop_worker_active(&self, workloop_id: u64) -> bool {
+        self.workers.values().any(|w| {
+            w.workloop_id == workloop_id
+                && matches!(
+                    w.state,
+                    WorkqWorkerState::Runnable | WorkqWorkerState::Blocked
+                )
+        })
+    }
+
     /// Queues a kevent/workloop worker request. In the kernel this is what the
     /// kqueue layer uses to bring up a servicer; without a kqueue engine we
     /// model it as an overcommit worker with KEVENT/WORKLOOP flags.

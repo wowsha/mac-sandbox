@@ -304,6 +304,7 @@ struct ObjInfo<'a> {
     parent_path: &'a str,
     stat: vabi::Stat64,
     overlay: bool,
+    data_volume: bool,
     finder_info: [u8; 32],
     dir_entry_count: u32,
 }
@@ -397,7 +398,13 @@ fn pack_common(
     }
     if common & ATTR_CMN_FSID != 0 {
         let mut bytes = [0u8; 8];
-        bytes[0..4].copy_from_slice(&ROOT_DEV.to_le_bytes());
+        let dev = if obj.data_volume {
+            (ROOT_DEV + 2) as u32
+        } else {
+            ROOT_DEV as u32
+        };
+        bytes[0..4].copy_from_slice(&dev.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
         p.push_bytes(&bytes);
         actual.common |= ATTR_CMN_FSID;
     }
@@ -643,6 +650,7 @@ fn pack_volume(
     pack_common(p, al.common, obj, actual, report_full, pack_invalid);
     let vol = al.vol;
     let devfs = obj.guest_path == "/dev" || obj.guest_path.starts_with("/dev/");
+    let data = obj.data_volume && !devfs;
     let (block_size, blocks, free_blocks, files, free_files, dir_count) = if devfs {
         (4096u64, 0u64, 0u64, 1024u64, 1024u64, 16u32)
     } else {
@@ -708,23 +716,43 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_MAXOBJCOUNT;
     }
     if vol & ATTR_VOL_MOUNTPOINT != 0 {
-        p.push_string(if devfs { "/dev" } else { "/" });
+        p.push_string(if devfs {
+            "/dev"
+        } else if data {
+            "/System/Volumes/Data"
+        } else {
+            "/"
+        });
         actual.vol |= ATTR_VOL_MOUNTPOINT;
     }
     if vol & ATTR_VOL_NAME != 0 {
-        p.push_string(if devfs { "dev" } else { "Macintosh HD" });
+        p.push_string(if devfs {
+            "dev"
+        } else if data {
+            "Macintosh HD - Data"
+        } else {
+            "Macintosh HD"
+        });
         actual.vol |= ATTR_VOL_NAME;
     }
     if vol & ATTR_VOL_MOUNTFLAGS != 0 {
         p.push4(if devfs {
             vabi::DEVFS_MOUNT_FLAGS
+        } else if data {
+            vabi::DATA_MOUNT_FLAGS
         } else {
             vabi::ROOT_MOUNT_FLAGS
         });
         actual.vol |= ATTR_VOL_MOUNTFLAGS;
     }
     if vol & ATTR_VOL_MOUNTEDDEVICE != 0 {
-        p.push_string(if devfs { "devfs" } else { "/dev/disk3s1s1" });
+        p.push_string(if devfs {
+            "devfs"
+        } else if data {
+            "/dev/disk3s5"
+        } else {
+            "/dev/disk3s1s1"
+        });
         actual.vol |= ATTR_VOL_MOUNTEDDEVICE;
     }
     if vol & ATTR_VOL_ENCODINGSUSED != 0 {
@@ -988,12 +1016,17 @@ impl Kernel {
             .vfs
             .as_ref()
             .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
+        let data_volume = self.vfs.as_ref().is_some_and(|vfs| {
+            vfs.guest_path_on_data_volume(&path_stat.guest_path)
+                || macsandbox_vfs::Vfs::is_data_mount_path(&path)
+        });
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
+            data_volume,
             finder_info: self
                 .vfs
                 .as_ref()
@@ -1084,12 +1117,17 @@ impl Kernel {
             .vfs
             .as_ref()
             .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
+        let data_volume = self
+            .vfs
+            .as_ref()
+            .is_some_and(|vfs| vfs.guest_path_on_data_volume(&path_stat.guest_path));
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
+            data_volume,
             finder_info: self
                 .vfs
                 .as_ref()
@@ -1177,12 +1215,17 @@ impl Kernel {
                 .vfs
                 .as_ref()
                 .is_some_and(|vfs| vfs.guest_path_writable(&entry.guest_path));
+            let data_volume = self
+                .vfs
+                .as_ref()
+                .is_some_and(|vfs| vfs.guest_path_on_data_volume(&entry.guest_path));
             let obj = ObjInfo {
                 name: &entry.name,
                 guest_path: &entry.guest_path,
                 parent_path: &entry.parent_path,
                 stat: entry.stat,
                 overlay,
+                data_volume,
                 finder_info: self
                     .vfs
                     .as_ref()

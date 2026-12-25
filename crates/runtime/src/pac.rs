@@ -233,8 +233,12 @@ fn mask_for(size: u32) -> u64 {
     }
 }
 
+/// Apple arm64e data pointers ignore the top byte for memory accesses (TBI).
+const TBI_ADDR_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+
 fn base_addr(state: &GuestState, n: u8) -> u64 {
-    if n == 31 { state.sp } else { state.reg(n) }
+    let raw = if n == 31 { state.sp } else { state.reg(n) };
+    raw & TBI_ADDR_MASK
 }
 
 /// Sign-extends the low `bits` of `value`.
@@ -410,7 +414,7 @@ fn emulate_inner(
         // LDRAA/LDRAB authenticate the base data pointer, then load the
         // addressed word unchanged.
         let authed = base & DATA_PTR_MASK;
-        let addr = authed.wrapping_add(offset);
+        let addr = authed.wrapping_add(offset) & TBI_ADDR_MASK;
         let value = memory
             .read_u64(addr)
             .ok_or(EmulateOutcome::MemoryFault(addr))?;
@@ -1358,7 +1362,8 @@ mod tests {
         assert_eq!(state.pc, PC + 4);
 
         // Address arithmetic wrapping past the top of the address space does
-        // not panic; the wrapped second half is simply unmapped.
+        // not panic; TBI masks the tag byte and the resulting address is
+        // simply unmapped.
         let mut state = GuestState {
             pc: PC,
             ..Default::default()
@@ -1367,7 +1372,7 @@ mod tests {
         let word = enc_casp(false, false, false, 2, 9, 4);
         assert_eq!(
             emulate(&mut state, &mut memory, word),
-            EmulateOutcome::MemoryFault(u64::MAX - 3)
+            EmulateOutcome::MemoryFault((u64::MAX - 3) & TBI_ADDR_MASK)
         );
     }
 
@@ -2702,4 +2707,5 @@ mod tests {
         );
         assert_eq!(st.pc, PC);
     }
+
 }

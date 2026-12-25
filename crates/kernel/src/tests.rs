@@ -2172,9 +2172,9 @@ fn mach_reply_ports_send_and_receive_roundtrip() {
         &[rcv, MACH_RCV_MSG, 0, (size + 8) as u64, dest as u64, 0, 0],
     );
     assert_eq!(state.x[0], MACH_MSG_SUCCESS);
-    assert_eq!(read_u32_guest(&kernel, rcv + 8), reply);
-    // A MAKE_SEND_ONCE reply right is owned by the receiver after copyout,
-    // so it is reported as MOVE_SEND_ONCE.
+    let recv_reply = read_u32_guest(&kernel, rcv + 8);
+    assert_ne!(recv_reply, reply, "reply right is materialized fresh");
+    assert!(kernel.ports.has_send_once(recv_reply));
     assert_eq!(
         read_u32_guest(&kernel, rcv) & MACH_MSGH_BITS_REMOTE_MASK,
         MACH_MSG_TYPE_MOVE_SEND_ONCE
@@ -2187,7 +2187,7 @@ fn mach_reply_ports_send_and_receive_roundtrip() {
         reply_buf,
         MACH_MSG_TYPE_MOVE_SEND_ONCE,
         32,
-        reply,
+        recv_reply,
         0,
         0,
         502,

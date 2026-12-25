@@ -155,6 +155,12 @@ struct PortObject {
     guarded: bool,
     guard: u64,
     context: u64,
+    /// Registered `MACH_NOTIFY_PORT_DESTROYED` request: `(notify name, notify object id)`.
+    pd_notify: Option<(u32, u64)>,
+    /// Registered `MACH_NOTIFY_NO_SENDERS` request: `(notify name, notify object id)`.
+    ns_notify: Option<(u32, u64)>,
+    /// Highest send-right make count observed by the port.
+    mscount: u32,
     /// Member port object ids for a port set.
     members: BTreeSet<u64>,
     /// Globally unique port id when the cross-process Mach bridge is active
@@ -175,6 +181,9 @@ impl PortObject {
             guarded: false,
             guard: 0,
             context: 0,
+            pd_notify: None,
+            ns_notify: None,
+            mscount: 0,
             members: BTreeSet::new(),
             gid: 0,
             owner_node: 0,
@@ -620,6 +629,14 @@ impl PortTable {
         is_well_known(name)
     }
 
+    /// Local port object id behind a name (0/None for dead or unknown names).
+    pub fn object_id_for_name(&self, name: u32) -> Option<u64> {
+        self.entries
+            .get(&name)
+            .map(|entry| entry.object)
+            .filter(|object| *object != 0)
+    }
+
     pub fn has_receive(&self, name: u32) -> bool {
         self.entries.get(&name).is_some_and(|entry| entry.receive)
     }
@@ -900,6 +917,8 @@ impl PortTable {
         }
         if removed_receive && object_id != 0 {
             self.destroy_object(object_id);
+        } else if object_id != 0 {
+            self.maybe_deliver_no_senders(object_id);
         }
         KERN_SUCCESS
     }
@@ -944,6 +963,8 @@ impl PortTable {
         }
         if removed_receive && object_id != 0 {
             self.destroy_object(object_id);
+        } else if object_id != 0 {
+            self.maybe_deliver_no_senders(object_id);
         }
         KERN_SUCCESS
     }
@@ -1190,12 +1211,27 @@ impl PortTable {
         notify: u32,
         notify_poly: u32,
     ) -> Result<u32, u64> {
+        self.request_notification(name, msgid, 0, notify, notify_poly)
+    }
+
+    /// Registers a port notification request (`MACH_NOTIFY_DEAD_NAME`,
+    /// `MACH_NOTIFY_PORT_DESTROYED`, or `MACH_NOTIFY_NO_SENDERS`). Returns the
+    /// previously registered notify-port name (0 when none).
+    pub fn request_notification(
+        &mut self,
+        name: u32,
+        msgid: i32,
+        sync: u32,
+        notify: u32,
+        notify_poly: u32,
+    ) -> Result<u32, u64> {
         if !matches!(
             msgid,
-            MACH_NOTIFY_DEAD_NAME
-                | crate::abi::MACH_NOTIFY_NO_SENDERS
-                | crate::abi::MACH_NOTIFY_PORT_DESTROYED
+            MACH_NOTIFY_DEAD_NAME | MACH_NOTIFY_PORT_DESTROYED | MACH_NOTIFY_NO_SENDERS
         ) {
+            return Err(KERN_INVALID_VALUE);
+        }
+        if msgid == MACH_NOTIFY_PORT_DESTROYED && sync != 0 {
             return Err(KERN_INVALID_VALUE);
         }
         let Some(entry) = self.entries.get(&name).cloned() else {
@@ -1204,10 +1240,36 @@ impl PortTable {
         if entry.is_empty() {
             return Err(KERN_INVALID_NAME);
         }
+        if (msgid == MACH_NOTIFY_PORT_DESTROYED || msgid == MACH_NOTIFY_NO_SENDERS)
+            && !entry.receive
+        {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let existing_notify = if msgid == MACH_NOTIFY_DEAD_NAME {
+            entry.dn_notify
+        } else if msgid == MACH_NOTIFY_PORT_DESTROYED {
+            self.objects.get(&entry.object).and_then(|o| o.pd_notify)
+        } else {
+            self.objects.get(&entry.object).and_then(|o| o.ns_notify)
+        };
         if notify == MACH_PORT_NULL {
-            let previous = entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0);
-            if let Some(entry) = self.entries.get_mut(&name) {
-                entry.dn_notify = None;
+            let previous = existing_notify.map(|(prev, _)| prev).unwrap_or(0);
+            match msgid {
+                MACH_NOTIFY_DEAD_NAME => {
+                    if let Some(entry) = self.entries.get_mut(&name) {
+                        entry.dn_notify = None;
+                    }
+                }
+                MACH_NOTIFY_PORT_DESTROYED => {
+                    if let Some(object) = self.objects.get_mut(&entry.object) {
+                        object.pd_notify = None;
+                    }
+                }
+                _ => {
+                    if let Some(object) = self.objects.get_mut(&entry.object) {
+                        object.ns_notify = None;
+                    }
+                }
             }
             return Ok(previous);
         }
@@ -1233,7 +1295,7 @@ impl PortTable {
                     return Err(KERN_INVALID_RIGHT);
                 }
             }
-            MACH_MSG_TYPE_COPY_SEND => {
+            MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MOVE_SEND => {
                 if notify_entry.send == 0 {
                     return Err(KERN_INVALID_RIGHT);
                 }
@@ -1253,11 +1315,84 @@ impl PortTable {
             }
             return Ok(entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0));
         }
-        let previous = entry.dn_notify.map(|(prev, _)| prev).unwrap_or(0);
-        if let Some(entry) = self.entries.get_mut(&name) {
-            entry.dn_notify = Some((notify, notify_entry.object));
+        let previous = existing_notify.map(|(prev, _)| prev).unwrap_or(0);
+        match msgid {
+            MACH_NOTIFY_DEAD_NAME => {
+                if let Some(entry) = self.entries.get_mut(&name) {
+                    entry.dn_notify = Some((notify, notify_entry.object));
+                }
+            }
+            MACH_NOTIFY_PORT_DESTROYED => {
+                if let Some(object) = self.objects.get_mut(&entry.object) {
+                    object.pd_notify = Some((notify, notify_entry.object));
+                }
+            }
+            _ => {
+                let mscount = self
+                    .objects
+                    .get(&entry.object)
+                    .map(|o| o.mscount)
+                    .unwrap_or(0);
+                let no_senders = self.object_send_refs(entry.object) == 0;
+                if let Some(object) = self.objects.get_mut(&entry.object) {
+                    object.ns_notify = if no_senders && sync <= mscount {
+                        None
+                    } else {
+                        Some((notify, notify_entry.object))
+                    };
+                }
+                if no_senders && sync <= mscount {
+                    self.deliver_no_senders_notification(notify_entry.object, mscount);
+                }
+            }
         }
         Ok(previous)
+    }
+
+    fn object_send_refs(&self, object_id: u64) -> u64 {
+        self.entries
+            .values()
+            .filter(|e| e.object == object_id)
+            .map(|e| u64::from(e.send) + u64::from(e.send_once))
+            .sum()
+    }
+
+    /// Enqueues a `mach_notify_no_senders` message on `notify_object`.
+    fn deliver_no_senders_notification(&mut self, notify_object: u64, mscount: u32) {
+        let Some(object) = self.objects.get_mut(&notify_object) else {
+            return;
+        };
+        if object.dead {
+            return;
+        }
+        // mach_notify_no_senders: header(24) + NDR(8) + mscount(4) = 36 bytes.
+        let mut msg = vec![0u8; 36];
+        msg[4..8].copy_from_slice(&36u32.to_le_bytes());
+        msg[20..24].copy_from_slice(&MACH_NOTIFY_NO_SENDERS.to_le_bytes());
+        msg[28] = 1; // NDR int_rep: little endian
+        msg[32..36].copy_from_slice(&mscount.to_le_bytes());
+        object
+            .messages
+            .push_back(QueuedMessage::default_metadata(msg));
+    }
+
+    fn maybe_deliver_no_senders(&mut self, object_id: u64) {
+        if self.object_send_refs(object_id) != 0 {
+            return;
+        }
+        let Some((_name, notify_object)) = self
+            .objects
+            .get_mut(&object_id)
+            .and_then(|o| o.ns_notify.take())
+        else {
+            return;
+        };
+        let mscount = self
+            .objects
+            .get(&object_id)
+            .map(|o| o.mscount)
+            .unwrap_or(0);
+        self.deliver_no_senders_notification(notify_object, mscount);
     }
 
     fn deliver_dead_name_notification(&mut self, notify_object: u64, dead_name: u32) {
@@ -1957,6 +2092,15 @@ impl PortTable {
                     return KERN_INVALID_RIGHT;
                 }
                 updated.receive = false;
+                // XNU ipc_port_prepare_move() unguards a receive right when it
+                // enters a message; the receiver only gets a guard again via
+                // a guarded port descriptor with IMMOVABLE_RECEIVE.
+                let object_id = entry.object;
+                if let Some(object) = self.objects.get_mut(&object_id) {
+                    object.guarded = false;
+                    object.guard = 0;
+                    object.context = 0;
+                }
                 if let Some(owner) = new_owner_node {
                     let object_id = entry.object;
                     if let Some(object) = self.objects.get_mut(&object_id) {
@@ -1981,6 +2125,9 @@ impl PortTable {
             self.entries.remove(&name);
         } else {
             self.entries.insert(name, updated);
+        }
+        if disposition != MACH_MSG_TYPE_MOVE_RECEIVE {
+            self.maybe_deliver_no_senders(entry.object);
         }
         KERN_SUCCESS
     }

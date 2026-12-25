@@ -397,11 +397,10 @@ pub const MACH_HOST_CREATE_VOUCHER: u32 = 70;
 pub const MACH_VOUCHER_EXTRACT_ATTR_RECIPE: u32 = 72;
 pub const MACH_EXCLAVES_CTL: u32 = 88;
 /// Notification message id for a dead send/send-once right.
-pub const MACH_NOTIFY_DEAD_NAME: i32 = 0x48;
-/// Notification message id delivered when the last send right is gone.
-pub const MACH_NOTIFY_NO_SENDERS: i32 = 0x46;
-/// Notification message id for a destroyed port right.
 pub const MACH_NOTIFY_PORT_DESTROYED: i32 = 0x45;
+pub const MACH_NOTIFY_NO_SENDERS: i32 = 0x46;
+pub const MACH_NOTIFY_SEND_ONCE: i32 = 0x47;
+pub const MACH_NOTIFY_DEAD_NAME: i32 = 0x48;
 
 pub const MACH_PORT_TYPE: u32 = 76;
 pub const MACH_PORT_REQUEST_NOTIFICATION: u32 = 77;

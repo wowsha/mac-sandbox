@@ -520,6 +520,11 @@ impl Kernel {
             self.tty_poll_input();
         }
         self.fire_mk_timers_at(now);
+        // Events arriving on a dispatch workloop (for example a Mach port
+        // message queued into a libxpc listener source) must re-arm the
+        // workloop's thread request and wake a worker even when no thread is
+        // currently inside a kevent syscall.
+        let _ = self.workloop_watchdog();
         self.scan_waits_at(now);
     }
 

@@ -575,17 +575,29 @@ impl Kernel {
                     return_error(state, EINVAL);
                     return;
                 };
-                if item != 0 && affinity > 0 {
+                if options == WQOPS_THREAD_WORKLOOP_RETURN {
                     let workloop_id = self
                         .workqueue
                         .worker(worker_id)
                         .map(|w| w.workloop_id)
                         .unwrap_or(0);
-                    self.apply_workqueue_return_events(
-                        workloop_id,
-                        item,
-                        affinity as usize,
-                    );
+                    if workloop_id != 0 {
+                        if item != 0 && affinity > 0 {
+                            let _ = self.apply_workloop_return_changes(
+                                workloop_id,
+                                item,
+                                affinity,
+                            );
+                        }
+                        if self.workloop_has_ready_events(workloop_id)
+                            && self.blocking_enabled
+                            && self.resume_workqueue_worker_state(tid, worker_id, state)
+                        {
+                            // Same worker keeps servicing the workloop with the
+                            // next ready eventlist, like XNU's stack-events path.
+                            return;
+                        }
+                    }
                 }
                 let outcome = self
                     .workqueue

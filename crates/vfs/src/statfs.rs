@@ -216,13 +216,25 @@ impl Vfs {
 
     /// True when `path` names the synthetic Data volume mount point or a path
     /// below it.  Matched before alias normalization strips the prefix.
-    fn is_data_mount_path(path: &str) -> bool {
+    pub fn is_data_mount_path(path: &str) -> bool {
         let trimmed = if path == "/" {
             "/"
         } else {
             path.trim_end_matches('/')
         };
         trimmed == "/System/Volumes/Data" || trimmed.starts_with("/System/Volumes/Data/")
+    }
+
+    /// True when a canonical guest path is firmlinked onto the writable Data
+    /// volume (`/private/var`, `/private/etc`, `/private/tmp`).
+    pub fn guest_path_on_data_volume(&self, guest: &str) -> bool {
+        self.data_root.is_some()
+            && (guest == "/private/var"
+                || guest.starts_with("/private/var/")
+                || guest == "/private/etc"
+                || guest.starts_with("/private/etc/")
+                || guest == "/private/tmp"
+                || guest.starts_with("/private/tmp/"))
     }
 
     /// `statfs(path)`: synthetic mount record for the resolved path.
@@ -243,7 +255,7 @@ impl Vfs {
             | Resolved::VirtualDir { guest }
             | Resolved::Socket { guest } => guest.as_str(),
         };
-        if data_mount {
+        if data_mount || self.guest_path_on_data_volume(guest) {
             return Ok(Statfs64::data(owner));
         }
         Ok(self.mount_for_guest_path(guest, owner))
@@ -255,6 +267,9 @@ impl Vfs {
         let of = file.borrow();
         if matches!(of.kind, crate::Kind::Pipe { .. }) {
             return Err(err(EINVAL));
+        }
+        if self.guest_path_on_data_volume(&of.guest_path) {
+            return Ok(Statfs64::data(owner));
         }
         Ok(self.mount_for_guest_path(&of.guest_path, owner))
     }

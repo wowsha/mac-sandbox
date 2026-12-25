@@ -39,6 +39,9 @@ mod tests_securitystack;
 #[cfg(test)]
 mod tests_toolmatrix;
 
+#[cfg(test)]
+mod tests_foundationfix;
+
 pub use codesign::*;
 pub use commpage::*;
 pub use exec::*;

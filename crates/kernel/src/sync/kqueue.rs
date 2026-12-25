@@ -933,24 +933,41 @@ impl Kernel {
         now: u64,
         area: &mut DataArea,
     ) -> Vec<KeventQos> {
-        let mut outputs = Vec::new();
         if capacity == 0 {
-            return outputs;
+            return Vec::new();
         }
         let _ = syscall;
         let mut kq = kq.borrow_mut();
         // Best-effort workloop watchdog: re-arm the thread request if a
         // workloop has pending work but no owner and no active request.
-        if kq.workloop.is_some() {
+        let active_workloop = kq
+            .workloop
+            .as_ref()
+            .is_some_and(|wl| !self.workqueue.workloop_worker_active(wl.id));
+        if kq.workloop.is_some() && active_workloop {
             self.workloop_watchdog_inner(&mut kq, now);
         }
+        self.scan_ready_events_inner(&mut kq, capacity, now, area, false)
+    }
+
+    fn scan_ready_events_inner(
+        &mut self,
+        kq: &mut Kqueue,
+        capacity: usize,
+        now: u64,
+        area: &mut DataArea,
+        worker_stack: bool,
+    ) -> Vec<KeventQos> {
+        let mut outputs = Vec::new();
         let mut idx = 0usize;
         while idx < kq.knotes.len() && outputs.len() < capacity {
             if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
                 idx += 1;
                 continue;
             }
-            let (res, remove_after) = self.eval_knote(&mut kq, idx, now, area);
+            let msg_offset = area.offset;
+            let msg_ptr = area.ptr.saturating_add(area.offset as u64);
+            let (res, remove_after) = self.eval_knote(kq, idx, now, area);
             match res {
                 EvalResult::Inactive => {
                     idx += 1;
@@ -969,6 +986,22 @@ impl Kernel {
                     if kn.filter == EVFILT_TIMER {
                         ext[0] = 0;
                     }
+                    let mut data = out.data;
+                    if worker_stack
+                        && kn.filter == EVFILT_MACHPORT
+                        && kn.fflags & MACH_RCV_MSG as u32 != 0
+                    {
+                        // XNU kevent_workq_internal receives the message into
+                        // the worker's stack data area and reports its address
+                        // and size in ext[0]/ext[1] (data carries the port name,
+                        // which is MACH_PORT_NULL on success).
+                        let size = area.offset.saturating_sub(msg_offset) as u64;
+                        ext[0] = msg_ptr;
+                        ext[1] = size;
+                        ext[2] = 0;
+                        ext[3] = 0;
+                        data = 0;
+                    }
                     outputs.push(KeventQos {
                         ident: kn.ident,
                         filter: kn.filter,
@@ -977,7 +1010,7 @@ impl Kernel {
                         udata: kn.udata,
                         fflags: out.fflags,
                         xflags: 0,
-                        data: out.data,
+                        data,
                         ext,
                     });
                     let mut remove = remove_after;
@@ -1704,7 +1737,7 @@ impl Kernel {
                         }),
                     });
                 }
-                if !was_requested {
+                if !was_requested && !self.workqueue.workloop_worker_active(wl_id) {
                     let mut qos = crate::threads::priority_thread_qos(u64::from(kev.qos as u32));
                     if qos == THREAD_QOS_UNSPECIFIED {
                         qos = THREAD_QOS_LEGACY;
@@ -1846,6 +1879,48 @@ impl Kernel {
         }
     }
 
+    /// True when a knote has ready work that a workloop watchdog should wake
+    /// a worker for. Unlike the static helper this checks live port queues and
+    /// descriptor readiness instead of treating every fd/Mach-port watch as
+    /// perpetually ready.
+    fn knote_pending_work_now(&mut self, k: &Knote, now: u64) -> bool {
+        if !k.enabled {
+            return false;
+        }
+        match &k.state {
+            FilterState::MachPort => self.ports.queued_messages_for(k.ident as u32) > 0,
+            FilterState::Fd => {
+                let Ok(fd) = i32::try_from(k.ident) else {
+                    return false;
+                };
+                if self.is_tty_fd(fd) {
+                    let (readable, writable, _) =
+                        self.tty_poll_ready(fd).unwrap_or((false, false, false));
+                    return match k.filter {
+                        EVFILT_READ => readable,
+                        EVFILT_WRITE => writable,
+                        _ => false,
+                    };
+                }
+                if fd < 3 {
+                    return matches!(
+                        (fd, k.filter),
+                        (0, EVFILT_READ) | (1, EVFILT_WRITE) | (2, EVFILT_WRITE)
+                    );
+                }
+                let Some(poll) = self.vfs.as_ref().and_then(|v| v.fd_poll(fd).ok()) else {
+                    return false;
+                };
+                match k.filter {
+                    EVFILT_READ => poll.readable,
+                    EVFILT_WRITE => poll.writable,
+                    _ => false,
+                }
+            }
+            _ => knote_pending_work(k, now),
+        }
+    }
+
     fn workloop_watchdog_inner(&mut self, kq: &mut Kqueue, now: u64) {
         let Some(wl) = kq.workloop.as_ref() else {
             return;
@@ -1856,29 +1931,33 @@ impl Kernel {
         {
             return;
         }
-        // Readiness probe: any ready non-workloop knote means the workloop
-        // has work but no owner.
-        let has_work = kq
-            .knotes
-            .iter()
-            .any(|k| k.filter != EVFILT_WORKLOOP && knote_pending_work(k, now));
-        if has_work
-            && let Some(req) = kq.knotes.iter_mut().find(|k| {
-                k.filter == EVFILT_WORKLOOP
-                    && matches!(
-                        k.state,
-                        FilterState::Workloop(WlState {
-                            command: NOTE_WL_THREAD_REQUEST,
-                            ..
-                        })
-                    )
-            })
-        {
-            req.pending = true;
-            let wl = kq.workloop.as_mut().unwrap();
-            wl.thread_request = true;
-            wl.watchdog_rearms = wl.watchdog_rearms.saturating_add(1);
+        // Any ready non-workloop knote means the workloop has work but no
+        // owner and no pending thread request.
+        let mut has_work = false;
+        for k in kq.knotes.iter() {
+            if k.filter != EVFILT_WORKLOOP && self.knote_pending_work_now(k, now) {
+                has_work = true;
+                break;
+            }
         }
+        if !has_work {
+            return;
+        }
+        if let Some(req) = kq.knotes.iter_mut().find(|k| {
+            k.filter == EVFILT_WORKLOOP
+                && matches!(
+                    k.state,
+                    FilterState::Workloop(WlState {
+                        command: NOTE_WL_THREAD_REQUEST,
+                        ..
+                    })
+                )
+        }) {
+            req.pending = true;
+        }
+        let wl = kq.workloop.as_mut().unwrap();
+        wl.thread_request = true;
+        wl.watchdog_rearms = wl.watchdog_rearms.saturating_add(1);
     }
 
     /// True when a non-workloop knote currently has a deliverable event.
@@ -1961,15 +2040,31 @@ impl Kernel {
         let now = self.absolute_time_ns();
         let kqs = self.sync.kqueues.unique_kqueues();
         let mut rearmed = 0usize;
+        let mut requests: Vec<(u8, u64)> = Vec::new();
         for kq_rc in kqs {
             let mut kq = kq_rc.borrow_mut();
-            if kq.workloop.is_some() {
-                let before = kq.workloop.as_ref().map(|w| w.watchdog_rearms).unwrap_or(0);
+            if let Some(wl) = kq.workloop.as_ref() {
+                if self.workqueue.workloop_worker_active(wl.id) {
+                    continue;
+                }
+                let before = wl.watchdog_rearms;
                 self.workloop_watchdog_inner(&mut kq, now);
                 let after = kq.workloop.as_ref().map(|w| w.watchdog_rearms).unwrap_or(0);
                 if after > before {
                     rearmed += 1;
+                    let id = kq.workloop.as_ref().map(|w| w.id).unwrap_or(0);
+                    let qos = kq.workloop.as_ref().map(|w| w.qos).unwrap_or(0);
+                    let mut qos = crate::threads::priority_thread_qos(qos.max(0) as u64);
+                    if qos == THREAD_QOS_UNSPECIFIED {
+                        qos = THREAD_QOS_LEGACY;
+                    }
+                    requests.push((qos, id));
                 }
+            }
+        }
+        for (qos, id) in requests {
+            if id != 0 {
+                let _ = self.workq_request_workloop_worker(qos, id);
             }
         }
         rearmed
@@ -2719,27 +2814,27 @@ impl Kernel {
         }
     }
 
-    /// Applies the kevent changes that a workqueue worker returns from
-    /// userspace on `workq_kernreturn`. XNU's `workq_thread_return` runs the
-    /// pthread `workq_handle_stack_events` callback, which re-enters the
-    /// bound kqueue (or workq kqueue) with these changes before the thread is
-    /// parked or rebound.
-    pub(crate) fn apply_workqueue_return_events(
+    /// Applies the kevent changes a workqueue worker returned from a
+    /// workloop through `workq_kernreturn(WQOPS_THREAD_WORKLOOP_RETURN)`
+    /// (XNU `kevent_workq_internal` applies the returned changelist before
+    /// rescanning the workloop).
+    pub(crate) fn apply_workloop_return_changes(
         &mut self,
         workloop_id: u64,
-        event_list: u64,
-        count: usize,
-    ) {
-        let kq = if workloop_id != 0 {
-            self.sync.kqueues.workloops.get(&workloop_id).cloned()
-        } else {
-            Some(self.sync.kqueues.workq_kqueue())
+        changelist: u64,
+        nchanges: i32,
+    ) -> usize {
+        if changelist == 0 || nchanges <= 0 {
+            return 0;
+        }
+        let Some(kq) = self.sync.kqueues.workloops.get(&workloop_id).cloned() else {
+            return 0;
         };
-        let Some(kq) = kq else {
-            return;
-        };
-        for i in 0..count {
-            let Some(addr) = event_list.checked_add((i * KEVENT_QOS_SIZE) as u64) else {
+        let mut applied = 0usize;
+        for i in 0..nchanges as usize {
+            let Some(addr) = changelist
+                .checked_add((i * KEVENT_QOS_SIZE) as u64)
+            else {
                 break;
             };
             let Some(bytes) = self.memory.read_bytes(addr, KEVENT_QOS_SIZE) else {
@@ -2748,32 +2843,49 @@ impl Kernel {
             let Some(kev) = KeventQos::decode_qos(bytes) else {
                 break;
             };
-            if crate::syscalls::trace_detail_enabled() {
-                crate::syscalls::trace_detail(format_args!(
-                    "workq_apply idx={} ident={:#x} filter={} flags={:#x} fflags={:#x} qos={:#x} udata={:#x} ext={:?}",
-                    i, kev.ident, kev.filter, kev.flags, kev.fflags, kev.qos, kev.udata, kev.ext
-                ));
-            }
             let ctx = ChangeCtx {
                 is_qos: true,
                 change_addr: addr,
             };
-            if let Err(e) = self.process_change(&kq, kev, &ctx)
-                && crate::syscalls::trace_detail_enabled()
-            {
-                crate::syscalls::trace_detail(format_args!(
-                    "workq_apply_err idx={} err={}",
-                    i, e
-                ));
+            if self.process_change(&kq, kev, &ctx).is_ok() {
+                applied += 1;
             }
         }
+        applied
+    }
+
+    /// Non-destructive check for whether a workloop currently has work that a
+    /// worker could pick up (used after applying returned changes).
+    pub(crate) fn workloop_has_ready_events(&mut self, workloop_id: u64) -> bool {
+        let Some(kq) = self.sync.kqueues.workloops.get(&workloop_id).cloned() else {
+            return false;
+        };
+        let now = self.absolute_time_ns();
+        let kq = kq.borrow();
+        for k in &kq.knotes {
+            if !k.enabled {
+                continue;
+            }
+            if k.filter == EVFILT_WORKLOOP {
+                if let FilterState::Workloop(state) = &k.state
+                    && state.command == NOTE_WL_THREAD_REQUEST
+                    && k.pending
+                {
+                    return true;
+                }
+                continue;
+            }
+            if self.knote_pending_work_now(k, now) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Populates a workloop workqueue worker's stack event list (and data
-    /// area for Mach messages). A pending `NOTE_WL_THREAD_REQUEST` event wins
-    /// when libdispatch explicitly poked the workloop; otherwise ready source
-    /// knotes (MachPort, timers, ...) are drained exactly like `kevent_id`
-    /// would deliver them.
+    /// area for Mach messages). Explicit `NOTE_WL_THREAD_REQUEST` events and
+    /// ready source knotes (MachPort, timers, ...) are both drained exactly
+    /// like `kevent_id` would deliver them.
     pub(crate) fn prepare_workloop_worker_events(
         &mut self,
         workloop_id: u64,
@@ -2793,19 +2905,85 @@ impl Kernel {
         let mut outputs: Vec<KeventQos> = Vec::new();
         {
             let mut kq = kq_rc.borrow_mut();
-            let workloop_request = kq.knotes.iter().position(|kn| {
-                kn.filter == EVFILT_WORKLOOP
-                    && kn.enabled
-                    && kn.pending
-                    && matches!(
-                        kn.state,
-                        FilterState::Workloop(WlState {
-                            command: NOTE_WL_THREAD_REQUEST,
-                            ..
-                        })
-                    )
-            });
-            if let Some(idx) = workloop_request {
+            let mut idx = 0usize;
+            while idx < kq.knotes.len() && outputs.len() < max_events {
+                if kq.knotes[idx].filter == EVFILT_WORKLOOP {
+                    idx += 1;
+                    continue;
+                }
+                if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
+                    idx += 1;
+                    continue;
+                }
+                let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
+                match res {
+                    EvalResult::Inactive => idx += 1,
+                    EvalResult::Remove => {
+                        kq.knotes.remove(idx);
+                    }
+                    EvalResult::Active(out) => {
+                        let kn = &kq.knotes[idx];
+                        let mut out_flags = out.flags;
+                        let mut persistent = kn.flags & PERSISTENT_FLAGS;
+                        persistent &= !EV_VANISHED;
+                        out_flags |= persistent;
+                        let mut ext = out.ext.unwrap_or(kn.ext);
+                        if kn.filter == EVFILT_TIMER {
+                            ext[0] = 0;
+                        }
+                        let data = if kn.filter == EVFILT_MACHPORT
+                            && (kn.fflags & MACH_RCV_MSG as u32) != 0
+                        {
+                            // XNU reports MACH_PORT_NULL in kev->data on a
+                            // successful EVFILT_MACHPORT receive.
+                            0
+                        } else {
+                            out.data
+                        };
+                        outputs.push(KeventQos {
+                            ident: kn.ident,
+                            filter: kn.filter,
+                            qos: kn.qos,
+                            flags: out_flags,
+                            udata: kn.udata,
+                            fflags: out.fflags,
+                            xflags: 0,
+                            data,
+                            ext,
+                        });
+                        let mut remove = remove_after;
+                        let dispatch = kn.flags & EV_DISPATCH != 0
+                            && kn.filter != EVFILT_MACHPORT;
+                        let oneshot = kn.flags & EV_ONESHOT != 0;
+                        let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
+                        if dispatch {
+                            kq.knotes[idx].enabled = false;
+                        }
+                        if oneshot && !dispatch2 {
+                            remove = true;
+                        }
+                        if remove {
+                            kq.knotes.remove(idx);
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+            if outputs.len() < max_events
+                && let Some(idx) = kq.knotes.iter().position(|kn| {
+                    kn.filter == EVFILT_WORKLOOP
+                        && kn.enabled
+                        && kn.pending
+                        && matches!(
+                            kn.state,
+                            FilterState::Workloop(WlState {
+                                command: NOTE_WL_THREAD_REQUEST,
+                                ..
+                            })
+                        )
+                })
+            {
                 let kn = &kq.knotes[idx];
                 if crate::syscalls::trace_detail_enabled() {
                     let st = self.memory.read_u64(workloop_id.wrapping_add(0x38));
@@ -2829,62 +3007,6 @@ impl Kernel {
                 if let Some(wl) = kq.workloop.as_mut() {
                     wl.thread_request = false;
                     wl.last_activity_ns = now;
-                }
-            } else {
-                let mut idx = 0usize;
-                while idx < kq.knotes.len() && outputs.len() < max_events {
-                    if kq.knotes[idx].filter == EVFILT_WORKLOOP {
-                        idx += 1;
-                        continue;
-                    }
-                    if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
-                        idx += 1;
-                        continue;
-                    }
-                    let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
-                    match res {
-                        EvalResult::Inactive => idx += 1,
-                        EvalResult::Remove => {
-                            kq.knotes.remove(idx);
-                        }
-                        EvalResult::Active(out) => {
-                            let kn = &kq.knotes[idx];
-                            let mut out_flags = out.flags;
-                            let mut persistent = kn.flags & PERSISTENT_FLAGS;
-                            persistent &= !EV_VANISHED;
-                            out_flags |= persistent;
-                            let mut ext = out.ext.unwrap_or(kn.ext);
-                            if kn.filter == EVFILT_TIMER {
-                                ext[0] = 0;
-                            }
-                            outputs.push(KeventQos {
-                                ident: kn.ident,
-                                filter: kn.filter,
-                                qos: kn.qos,
-                                flags: out_flags,
-                                udata: kn.udata,
-                                fflags: out.fflags,
-                                xflags: 0,
-                                data: out.data,
-                                ext,
-                            });
-                            let mut remove = remove_after;
-                            let dispatch = kn.flags & EV_DISPATCH != 0 && kn.filter != EVFILT_MACHPORT;
-                            let oneshot = kn.flags & EV_ONESHOT != 0;
-                            let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
-                            if dispatch {
-                                kq.knotes[idx].enabled = false;
-                            }
-                            if oneshot && !dispatch2 {
-                                remove = true;
-                            }
-                            if remove {
-                                kq.knotes.remove(idx);
-                            } else {
-                                idx += 1;
-                            }
-                        }
-                    }
                 }
             }
         }

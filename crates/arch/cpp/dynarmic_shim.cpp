@@ -44,6 +44,13 @@ inline const void *host_cptr(VAddr vaddr) {
     return reinterpret_cast<const void *>(static_cast<std::uintptr_t>(vaddr));
 }
 
+// Apple arm64e user data pointers use TBI: bits 63:56 are a tag that hardware
+// ignores for data memory accesses (for example ObjC's FAST_IS_RW_POINTER
+// marker on class pointers). Instruction fetches are not tagged.
+inline VAddr data_address(VAddr vaddr) {
+    return vaddr & 0x00ffffffffffffffULL;
+}
+
 // Exclusive stores (STXR/STLXR/STXP) are host atomics: the compare and the
 // store must be one atomic instruction so they are atomic with respect to
 // other exclusive stores and with the LSE atomics emulated in Rust
@@ -237,7 +244,8 @@ public:
         return value;
     }
 
-    std::uint8_t MemoryRead8(VAddr vaddr) override {
+    std::uint8_t MemoryRead8(VAddr vaddr_in) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_READ);
         if (!guard) {
             RecordFault(vaddr);
@@ -248,7 +256,8 @@ public:
         return value;
     }
 
-    std::uint16_t MemoryRead16(VAddr vaddr) override {
+    std::uint16_t MemoryRead16(VAddr vaddr_in) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_READ);
         if (!guard) {
             RecordFault(vaddr);
@@ -259,7 +268,8 @@ public:
         return value;
     }
 
-    std::uint32_t MemoryRead32(VAddr vaddr) override {
+    std::uint32_t MemoryRead32(VAddr vaddr_in) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_READ);
         if (!guard) {
             RecordFault(vaddr);
@@ -270,7 +280,8 @@ public:
         return value;
     }
 
-    std::uint64_t MemoryRead64(VAddr vaddr) override {
+    std::uint64_t MemoryRead64(VAddr vaddr_in) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_READ);
         if (!guard) {
             RecordFault(vaddr);
@@ -281,7 +292,8 @@ public:
         return value;
     }
 
-    Vector MemoryRead128(VAddr vaddr) override {
+    Vector MemoryRead128(VAddr vaddr_in) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_READ);
         Vector value{};
         if (!guard) {
@@ -292,7 +304,8 @@ public:
         return value;
     }
 
-    void MemoryWrite8(VAddr vaddr, std::uint8_t value) override {
+    void MemoryWrite8(VAddr vaddr_in, std::uint8_t value) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
             RecordFault(vaddr);
@@ -301,7 +314,8 @@ public:
         std::memcpy(host_ptr(vaddr), &value, 1);
     }
 
-    void MemoryWrite16(VAddr vaddr, std::uint16_t value) override {
+    void MemoryWrite16(VAddr vaddr_in, std::uint16_t value) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
             RecordFault(vaddr);
@@ -310,7 +324,8 @@ public:
         std::memcpy(host_ptr(vaddr), &value, 2);
     }
 
-    void MemoryWrite32(VAddr vaddr, std::uint32_t value) override {
+    void MemoryWrite32(VAddr vaddr_in, std::uint32_t value) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
             RecordFault(vaddr);
@@ -319,7 +334,8 @@ public:
         std::memcpy(host_ptr(vaddr), &value, 4);
     }
 
-    void MemoryWrite64(VAddr vaddr, std::uint64_t value) override {
+    void MemoryWrite64(VAddr vaddr_in, std::uint64_t value) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
             RecordFault(vaddr);
@@ -328,7 +344,8 @@ public:
         std::memcpy(host_ptr(vaddr), &value, 8);
     }
 
-    void MemoryWrite128(VAddr vaddr, Vector value) override {
+    void MemoryWrite128(VAddr vaddr_in, Vector value) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
             RecordFault(vaddr);
@@ -343,8 +360,9 @@ public:
     // (compare-exchange reads and writes); unaligned reservations fault like
     // the alignment fault real exclusive instructions raise.
 
-    bool MemoryWriteExclusive8(VAddr vaddr, std::uint8_t value,
+    bool MemoryWriteExclusive8(VAddr vaddr_in, std::uint8_t value,
                                std::uint8_t expected) override {
+        VAddr vaddr = data_address(vaddr_in);
         MemoryAccessGuard guard(this, vaddr, 1,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
@@ -354,8 +372,9 @@ public:
         return ExclusiveStore8(host_ptr(vaddr), expected, value);
     }
 
-    bool MemoryWriteExclusive16(VAddr vaddr, std::uint16_t value,
+    bool MemoryWriteExclusive16(VAddr vaddr_in, std::uint16_t value,
                                 std::uint16_t expected) override {
+        VAddr vaddr = data_address(vaddr_in);
         if ((vaddr & 1) != 0) {
             RecordFault(vaddr);
             return false;
@@ -369,8 +388,9 @@ public:
         return ExclusiveStore16(host_ptr(vaddr), expected, value);
     }
 
-    bool MemoryWriteExclusive32(VAddr vaddr, std::uint32_t value,
+    bool MemoryWriteExclusive32(VAddr vaddr_in, std::uint32_t value,
                                 std::uint32_t expected) override {
+        VAddr vaddr = data_address(vaddr_in);
         if ((vaddr & 3) != 0) {
             RecordFault(vaddr);
             return false;
@@ -384,8 +404,9 @@ public:
         return ExclusiveStore32(host_ptr(vaddr), expected, value);
     }
 
-    bool MemoryWriteExclusive64(VAddr vaddr, std::uint64_t value,
+    bool MemoryWriteExclusive64(VAddr vaddr_in, std::uint64_t value,
                                 std::uint64_t expected) override {
+        VAddr vaddr = data_address(vaddr_in);
         if ((vaddr & 7) != 0) {
             RecordFault(vaddr);
             return false;
@@ -399,8 +420,9 @@ public:
         return ExclusiveStore64(host_ptr(vaddr), expected, value);
     }
 
-    bool MemoryWriteExclusive128(VAddr vaddr, Vector value,
+    bool MemoryWriteExclusive128(VAddr vaddr_in, Vector value,
                                  Vector expected) override {
+        VAddr vaddr = data_address(vaddr_in);
         if ((vaddr & 15) != 0) {
             RecordFault(vaddr);
             return false;

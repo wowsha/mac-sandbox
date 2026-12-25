@@ -118,6 +118,8 @@ mod tests_workloop;
 #[cfg(test)]
 mod tests_launchdxpc;
 #[cfg(test)]
+mod tests_foundationfix;
+#[cfg(test)]
 mod tests_launchd_stubs;
 #[cfg(test)]
 mod tests_launchdnext;

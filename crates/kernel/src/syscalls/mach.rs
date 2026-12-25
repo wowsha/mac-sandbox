@@ -483,7 +483,7 @@ impl Kernel {
         }
         let name = state.x[1] as u32;
         let msgid = state.x[2] as i32;
-        let _sync = state.x[3] as u32;
+        let sync = state.x[3] as u32;
         let notify = state.x[4] as u32;
         let notify_poly = state.x[5] as u32;
         let previous_ptr = state.x[6];
@@ -493,7 +493,7 @@ impl Kernel {
         }
         match self
             .ports
-            .request_dead_name_notification(name, msgid, notify, notify_poly)
+            .request_notification(name, msgid, sync, notify, notify_poly)
         {
             Ok(previous) => {
                 if previous_ptr != 0 && !self.memory.write_u32(previous_ptr, previous) {
@@ -705,6 +705,19 @@ impl Kernel {
         };
         let kr = self.do_mach_msg(packets, state);
         return_mach(state, kr);
+    }
+
+    /// Creates a fresh send-right name for a voucher object copied out to a
+    /// receiver. XNU grants the receiver its own voucher reference; in our
+    /// single-task namespace sharing the sender's name would let a receiver
+    /// deallocate the sender's voucher right.
+    fn materialize_voucher_right(&mut self, voucher: u32) -> u32 {
+        let Some(object_id) = self.ports.object_id_for_name(voucher) else {
+            return 0;
+        };
+        self.ports
+            .materialize_port_ref(OolPortRef::Local(object_id), MACH_MSG_TYPE_MOVE_SEND)
+            .unwrap_or(0)
     }
 
     /// Common send and/or receive path for the three `mach_msg*` traps.
@@ -2354,28 +2367,15 @@ impl Kernel {
             object_id,
             metadata,
         } = message;
-        let remote_disp = msg_bits_remote(original_hdr.bits);
-        let local_disp = msg_bits_local(original_hdr.bits);
-        let voucher_disp = msg_bits_voucher(original_hdr.bits);
+        // XNU ipc_object_copyin_type() converts sender dispositions into the
+        // receiver-side types that are reflected back in the header bits.
+        let dest_disp = copyin_type(msg_bits_remote(original_hdr.bits));
+        let reply_disp = copyin_type(msg_bits_local(original_hdr.bits));
         let other = original_hdr.bits & !MACH_MSGH_BITS_PORTS_MASK;
-        // Convert sender-side dispositions to the receiver-visible
-        // dispositions, matching XNU's ipc_kmsg_copyin/copyout header
-        // handling: sender reply (local) becomes received remote, sender
-        // destination (remote) becomes received local. A voucher right is
-        // only copied out when the caller asked for it and the sender
-        // actually supplied one.
-        let reply_type = copyin_type(local_disp);
-        let dest_type = copyin_type(remote_disp);
-        let (voucher_type, mut voucher_name) = if voucher_disp != 0
-            && options & MACH_RCV_VOUCHER != 0
-            && (original_hdr.voucher != 0 || metadata.voucher.is_some())
-        {
-            (MACH_MSG_TYPE_MOVE_SEND, original_hdr.voucher)
-        } else {
-            (0, 0)
-        };
+        let sender_reply_disp = msg_bits_local(original_hdr.bits);
 
-        // Reply port right.
+        // Reply port right: materialize the sender's reply name as a fresh
+        // right in this task's namespace rather than reusing the raw name.
         let mut reply_name = original_hdr.local;
         if let Some((target, disposition)) = metadata.reply {
             reply_name = self
@@ -2383,27 +2383,45 @@ impl Kernel {
                 .materialize_port_ref(target, disposition)
                 .unwrap_or(MACH_PORT_DEAD);
             out[12..16].copy_from_slice(&reply_name.to_le_bytes());
-        }
-        // Voucher port right.
-        if voucher_type != 0
-            && let Some(target) = metadata.voucher
+        } else if original_hdr.local != 0
+            && original_hdr.local != MACH_PORT_DEAD
+            && sender_reply_disp != 0
+            && let Some(object_id) = self.ports.object_id_for_name(original_hdr.local)
         {
-            let disposition = if voucher_disp == 0 {
-                MACH_MSG_TYPE_COPY_SEND
-            } else {
-                voucher_disp
-            };
-            voucher_name = match target {
-                OolPortRef::Gid(gid) => self
-                    .ports
-                    .materialize_voucher_for_gid(gid, disposition)
-                    .unwrap_or(MACH_PORT_DEAD),
-                other => self
-                    .ports
-                    .materialize_port_ref(other, disposition)
-                    .unwrap_or(MACH_PORT_DEAD),
-            };
+            reply_name = self
+                .ports
+                .materialize_port_ref(OolPortRef::Local(object_id), sender_reply_disp)
+                .unwrap_or(MACH_PORT_DEAD);
+            out[12..16].copy_from_slice(&reply_name.to_le_bytes());
         }
+        let voucher_name = if options & MACH_RCV_VOUCHER != 0 {
+            if let Some(target) = metadata.voucher {
+                let disposition = MACH_MSG_TYPE_MOVE_SEND;
+                match target {
+                    OolPortRef::Gid(gid) => self
+                        .ports
+                        .materialize_voucher_for_gid(gid, disposition)
+                        .unwrap_or(MACH_PORT_DEAD),
+                    other => self
+                        .ports
+                        .materialize_port_ref(other, disposition)
+                        .unwrap_or(MACH_PORT_DEAD),
+                }
+            } else if original_hdr.voucher != 0
+                && original_hdr.voucher != MACH_PORT_DEAD
+            {
+                self.materialize_voucher_right(original_hdr.voucher)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let voucher_disp = if voucher_name != 0 {
+            MACH_MSG_TYPE_MOVE_SEND
+        } else {
+            0
+        };
 
         // Inline port / guarded-port descriptors.
         for desc in &metadata.descriptors {
@@ -2470,7 +2488,7 @@ impl Kernel {
             .or_else(|| (original_hdr.remote != 0).then_some(original_hdr.remote))
             .unwrap_or(rcv_name);
         let received = MachMsgHeader {
-            bits: other | reply_type | (dest_type << 8) | (voucher_type << 16),
+            bits: other | reply_disp | (dest_disp << 8) | (voucher_disp << 16),
             size: msg_size as u32,
             remote: reply_name,
             local: dest_name,
@@ -3466,12 +3484,12 @@ impl Kernel {
                 }
             }
             _ => {
-                let existing = self.special_ports.get(&which).copied().filter(|&name| {
-                    name != MACH_PORT_NULL
-                        && name != MACH_PORT_DEAD
-                        && self.ports.is_valid(name)
-                });
-                if let Some(name) = existing {
+                // Unset special ports (for example TASK_DEBUG_CONTROL_PORT,
+                // flavor 10) have no server in the sandbox. Report a null
+                // port, as XNU does when the slot is empty, instead of
+                // fabricating a send right that accepts an XPC request and
+                // then never answers it.
+                if let Some(&name) = self.special_ports.get(&which) {
                     if let Some(gid) = self.ports.object_gid(name) {
                         self.ports
                             .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
@@ -3490,9 +3508,7 @@ impl Kernel {
                     self.special_ports.insert(which, name);
                     name
                 } else {
-                    let name = self.ports.allocate_send_right(PortKind::Generic);
-                    self.special_ports.insert(which, name);
-                    name
+                    MACH_PORT_NULL
                 }
             }
         };

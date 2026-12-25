@@ -4650,6 +4650,9 @@ fn prepare_data_root(root: &Path) -> io::Result<()> {
         "private/var/db",
         "private/var/log",
         "private/var/root",
+        "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
+        "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T",
+        "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C",
         "private/etc",
     ] {
         fs::create_dir_all(root.join(rel))?;
