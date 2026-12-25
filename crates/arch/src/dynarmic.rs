@@ -458,12 +458,6 @@ impl Executor {
         unsafe { dyn_shim_clear_cache(self.shim) };
     }
 
-    /// Clears a previously requested asynchronous halt before reusing the
-    /// executor for a new image after `execve`.
-    pub fn clear_halt(&mut self) {
-        unsafe { dyn_shim_clear_halt(self.shim) };
-    }
-
     /// Discards translated code covering `[start, start + length)`.
     pub fn invalidate_cache_range(&mut self, start: u64, length: u64) {
         unsafe { dyn_shim_invalidate_cache_range(self.shim, start, length) };

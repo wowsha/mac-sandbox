@@ -519,9 +519,13 @@ impl MachBridge for NotifyMockBridge {
                 header_id: delivery.token as i32,
                 bytes: notification_message_header(delivery.token),
                 descriptors: Vec::new(),
+                ool_memory: Vec::new(),
+                ool_ports: Vec::new(),
                 source_pid: 0,
                 source_uid: 0,
                 source_euid: 0,
+                source_audit_token: [0u32; 8],
+                source_security_token: [0, 1],
             }));
         }
         NotifyRpcResponse {
