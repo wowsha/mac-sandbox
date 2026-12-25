@@ -11,6 +11,7 @@ use macsandbox_kernel::{ExecRequest, Kernel, KernelError};
 use macsandbox_loader::{LoaderError, MachO};
 
 pub mod codesign;
+pub mod cfprefs;
 pub mod commpage;
 mod counter;
 pub mod exec;
@@ -24,6 +25,8 @@ mod threads;
 
 #[cfg(test)]
 mod tests_pid1;
+#[cfg(test)]
+mod tests_cfprefs;
 
 #[cfg(test)]
 mod tests_servestack;

@@ -1049,7 +1049,12 @@ impl PortTable {
         notify: u32,
         notify_poly: u32,
     ) -> Result<u32, u64> {
-        if msgid != MACH_NOTIFY_DEAD_NAME {
+        if !matches!(
+            msgid,
+            MACH_NOTIFY_DEAD_NAME
+                | crate::abi::MACH_NOTIFY_NO_SENDERS
+                | crate::abi::MACH_NOTIFY_PORT_DESTROYED
+        ) {
             return Err(KERN_INVALID_VALUE);
         }
         let Some(entry) = self.entries.get(&name).cloned() else {
@@ -1638,6 +1643,30 @@ impl PortTable {
         }
         let object_id = self.new_remote_object(PortKind::Generic, DEFAULT_QLIMIT, gid);
         Ok(self.allocate_right_entry(object_id, disposition))
+    }
+
+    /// Transfers the receive right under `name` to a synthetic service node
+    /// (used when an XPC connection check-in hands its request port to the
+    /// synthetic cfprefsd). The caller keeps (or is granted) a send right to
+    /// the moved port, matching Mach MOVE_RECEIVE semantics for a
+    /// receive+send right name.
+    pub fn transfer_receive_to_synthetic(&mut self, name: u32, owner_node: u32) -> bool {
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return false;
+        };
+        if !entry.receive || entry.object == 0 {
+            return false;
+        }
+        let object_id = entry.object;
+        if let Some(object) = self.objects.get_mut(&object_id) {
+            object.owner_node = owner_node;
+        }
+        let mut updated = entry;
+        updated.receive = false;
+        updated.send = updated.send.max(1);
+        updated.dn_notify = None;
+        self.entries.insert(name, updated);
+        true
     }
 
     /// Creates a new send right name to `gid` (used by bootstrap lookup).

@@ -36,7 +36,7 @@ use macsandbox_runtime::{
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] [--standalone-bootstrap] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] [--standalone-bootstrap] [--cfprefsd] <path-to-main> [args...]";
 
 /// Environment marker used while retrying in a fresh host address-space layout.
 const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
@@ -157,6 +157,9 @@ impl IdentityOptions {
 struct Options {
     trace: bool,
     standalone_bootstrap: bool,
+    /// Opt-in: let CFPreferences clients use the synthetic cfprefsd by not
+    /// forcing `CFPREFERENCES_AVOID_DAEMON=1` into their default environment.
+    cfprefsd: bool,
     userland: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
     arch: String,
@@ -177,6 +180,7 @@ where
 {
     let mut trace = false;
     let mut standalone_bootstrap = false;
+    let mut cfprefsd = false;
     let mut userland = None;
     let mut cache_dir = None;
     let mut arch = "arm64e".to_string();
@@ -195,6 +199,7 @@ where
         match arg.as_str() {
             "--trace" => trace = true,
             "--standalone-bootstrap" => standalone_bootstrap = true,
+            "--cfprefsd" => cfprefsd = true,
             "--userland" => {
                 let value = args
                     .next()
@@ -294,6 +299,7 @@ where
     Ok(Options {
         trace,
         standalone_bootstrap,
+        cfprefsd,
         userland,
         cache_dir,
         arch,
@@ -340,8 +346,9 @@ fn resolve_policy(options: &Options) -> Result<(Policy, Option<PathBuf>), String
 /// credentials and Windows-specific paths). Tools still need the conventional
 /// Unix variables expected by shells, Foundation/CoreFoundation, and scripts;
 /// `CFPREFERENCES_AVOID_DAEMON` keeps preference clients on direct file I/O
-/// when no cfprefsd is present.
-fn default_guest_env(identity: &ResolvedIdentity) -> Vec<String> {
+/// when no cfprefsd is present. Pass `--cfprefsd` to omit those variables and
+/// route CFPreferences through the synthetic broker-hosted cfprefsd service.
+fn default_guest_env(identity: &ResolvedIdentity, cfprefsd: bool) -> Vec<String> {
     let uid = identity.uid;
     let gid = identity.gid;
     let user = if uid == Some(0) { "root" } else { "user" };
@@ -349,6 +356,7 @@ fn default_guest_env(identity: &ResolvedIdentity) -> Vec<String> {
     let mut env = vec![
         "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec".to_string(),
         format!("HOME={home}"),
+        format!("CFFIXED_USER_HOME={home}"),
         format!("USER={user}"),
         format!("LOGNAME={user}"),
         "SHELL=/bin/sh".to_string(),
@@ -356,9 +364,11 @@ fn default_guest_env(identity: &ResolvedIdentity) -> Vec<String> {
         "TMPDIR=/tmp".to_string(),
         "LANG=C".to_string(),
         "LC_ALL=C".to_string(),
-        "CFPREFERENCES_AVOID_DAEMON=1".to_string(),
-        "__CFPREFERENCES_AVOID_DAEMON=1".to_string(),
     ];
+    if !cfprefsd {
+        env.push("CFPREFERENCES_AVOID_DAEMON=1".to_string());
+        env.push("__CFPREFERENCES_AVOID_DAEMON=1".to_string());
+    }
     if let Some(gid) = gid {
         env.push(format!("GROUPS={gid}"));
     }
@@ -587,7 +597,7 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     let mut spec = LaunchSpec::new(
         guest_path.clone(),
         argv,
-        default_guest_env(&options.identity),
+        default_guest_env(&options.identity, options.cfprefsd),
         header_addr,
     )
         .with_ptrauth_disabled(!macho.is_arm64e())
@@ -1085,7 +1095,7 @@ fn start_or_join_mach_broker(
     {
         return (None, Some(endpoint), None);
     }
-    match MachBroker::start() {
+    match MachBroker::start_with_data_root(data_root.map(Path::to_path_buf)) {
         Ok(broker) => {
             let endpoint = broker.endpoint();
             let guard = file.and_then(|path| {
@@ -1145,3 +1155,5 @@ fn main() -> ExitCode {
 mod tests_pid1;
 #[cfg(test)]
 mod tests_net_cli;
+#[cfg(test)]
+mod tests_cfprefsd;

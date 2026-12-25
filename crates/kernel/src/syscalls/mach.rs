@@ -1288,7 +1288,14 @@ impl Kernel {
         let is_bootstrap = self.task_bootstrap_gid() == Some(dest_gid);
         let is_notify = dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID;
         let is_log = dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID;
-        if owner == self.mach_node_id as u32 && !is_bootstrap && !is_notify && !is_log {
+        let is_cfprefs = dest_gid == crate::cfprefs::CFPREFS_SYNTHETIC_GID
+            || owner == crate::cfprefs::CFPREFS_SYNTHETIC_NODE;
+        if owner == self.mach_node_id as u32
+            && !is_bootstrap
+            && !is_notify
+            && !is_log
+            && !is_cfprefs
+        {
             return None;
         }
         if raw.len() > MAX_MESSAGE_SIZE as usize {
@@ -1354,6 +1361,13 @@ impl Kernel {
         // acknowledge two-way requests so callers never block.
         if dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID {
             return Some(self.try_synthetic_log_mig(h, &bytes));
+        }
+        // Synthetic cfprefsd: forward the raw XPC wire message to the shared
+        // broker-hosted preference store. Ports whose receive right was moved
+        // to the synthetic service by an XPC connection check-in also route
+        // here even though their gid keeps the original client node.
+        if is_cfprefs {
+            return Some(self.try_synthetic_cfprefs_mig(h, &bytes, &parsed));
         }
         let PreparedDescriptors {
             metadata,
@@ -1499,6 +1513,65 @@ impl Kernel {
         KERN_SUCCESS
     }
 
+    /// Handles cfprefsd messages addressed to the synthetic cfprefsd port.
+    /// The broker owns the shared preference store and XPC payload handling;
+    /// the kernel forwards the raw request and queues any reply bytes on the
+    /// client's reply port.
+    fn try_synthetic_cfprefs_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        let header_id = h.id as u32;
+        if header_id == crate::cfprefs::XPC_MSG_ID_CONNECTION_CHECKIN
+            || header_id == crate::cfprefs::XPC_MSG_ID_CONNECTION_RECHECKIN
+        {
+            for desc in descriptors {
+                if desc.disposition == crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE {
+                    self.ports.transfer_receive_to_synthetic(
+                        desc.name,
+                        crate::cfprefs::CFPREFS_SYNTHETIC_NODE,
+                    );
+                }
+            }
+            return KERN_SUCCESS;
+        }
+        let mut port_gids = Vec::new();
+        for desc in descriptors {
+            if matches!(
+                desc.kind,
+                crate::mach_bridge::MACH_MSG_DESC_PORT
+                    | crate::mach_bridge::MACH_MSG_DESC_GUARDED_PORT
+            ) {
+                port_gids.push(self.ports.object_gid(desc.name));
+            }
+        }
+        let request = crate::mach_bridge::CfPrefsRpcRequest {
+            node: self.mach_node_id as u32,
+            pid: self.pid,
+            uid: self.uid,
+            euid: self.euid,
+            header_id: h.id,
+            bytes: bytes.to_vec(),
+            port_gids,
+            ool_memory: Vec::new(),
+        };
+        let Some(response) = self.bridge_cfprefs(request) else {
+            return MACH_SEND_INVALID_DEST;
+        };
+        if response.status != 0 {
+            return MACH_SEND_INVALID_DEST;
+        }
+        if let Some(reply) = response.reply
+            && h.local != 0
+            && h.local != MACH_PORT_DEAD
+        {
+            self.enqueue_synthetic_system_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_synthetic_bootstrap_mig(
         &mut self,
@@ -1522,6 +1595,96 @@ impl Kernel {
             local_disp,
         ) {
             return Some(kr);
+        }
+        // libxpc's XPC bootstrap pipe routines are sent to the bootstrap
+        // port with XPC message id 0x40000000 | routine and a CPX-serialized
+        // dictionary payload (after the optional Mach descriptor table):
+        //  * 0x324 lookup-handle: service lookup used by bootstrap_look_up3
+        //  * 0x12d domain-port query (XPC domain/port state handshake)
+        let xpc_routine = match h.id as u32 {
+            id if id
+                == crate::cfprefs::XPC_MSG_ID_REQUEST
+                    | crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE =>
+            {
+                Some(crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE)
+            }
+            id if id == crate::cfprefs::XPC_MSG_ID_REQUEST | crate::cfprefs::XPC_ROUTINE_DOMAIN_PORT => {
+                Some(crate::cfprefs::XPC_ROUTINE_DOMAIN_PORT)
+            }
+            _ => None,
+        };
+        if let Some(routine) = xpc_routine {
+            if h.local == 0 || h.local == MACH_PORT_DEAD {
+                return Some(MACH_SEND_INVALID_REPLY);
+            }
+            let payload_off = if bytes.len() >= 28 && h.bits & 0x8000_0000 != 0 {
+                let desc_count = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+                28usize.saturating_add(desc_count.saturating_mul(12))
+            } else {
+                24
+            };
+            let payload = bytes.get(payload_off..).unwrap_or(&[]);
+            let request = crate::cfprefs::wire::decode_payload(payload);
+            let name = request
+                .as_ref()
+                .and_then(|v| crate::cfprefs::wire::dictionary_string(v, "name"))
+                .unwrap_or("");
+            // Reply with a CPX dictionary. libxpc's xpc_pipe_routine expects
+            // launchd replies to carry the requester's audit identity in
+            // `req_pid` / `rec_execcnt` (pid and pidversion); without them it
+            // rejects the reply with XPC_ERROR_CONNECTION_INVALID (0x76).
+            // For cfprefsd lookups, also return a send right to the
+            // broker-hosted synthetic cfprefsd port under the "port" key.
+            // Other services get no "port" key so callers can fall back.
+            let audit = self.current_audit_token();
+            let is_cfprefs_service = crate::cfprefs::is_cfprefs_service(name);
+            let mut entries = vec![
+                (
+                    "req_pid".to_string(),
+                    crate::cfprefs::wire::Value::UInt64(u64::from(audit[5])),
+                ),
+                (
+                    "rec_execcnt".to_string(),
+                    crate::cfprefs::wire::Value::UInt64(u64::from(audit[7])),
+                ),
+            ];
+            let reply = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE
+                && is_cfprefs_service
+                && let Ok(port_name) =
+                    self.ports
+                        .allocate_send_right_for_gid(crate::cfprefs::CFPREFS_SYNTHETIC_GID)
+            {
+                entries.push(("port".to_string(), crate::cfprefs::wire::Value::Port(0)));
+                let payload = crate::cfprefs::wire::encode_dictionary(&entries);
+                crate::cfprefs::wire::build_mach_reply_with_port(
+                    crate::cfprefs::XPC_MSG_ID_RESPONSE,
+                    port_name,
+                    &payload,
+                )
+            } else {
+                if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE {
+                    // launchd's XPC lookup reply reports unknown services via
+                    // an "error" key matching BOOTSTRAP_UNKNOWN_SERVICE.
+                    entries.push((
+                        "error".to_string(),
+                        crate::cfprefs::wire::Value::UInt64(
+                            crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
+                        ),
+                    ));
+                }
+                crate::cfprefs::wire::build_mach_reply(
+                    crate::cfprefs::XPC_MSG_ID_RESPONSE,
+                    &crate::cfprefs::wire::encode_dictionary(&entries),
+                )
+            };
+            self.enqueue_synthetic_system_reply(h.local, reply);
+            if matches!(
+                remote_disp,
+                MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_MOVE_SEND_ONCE
+            ) {
+                self.ports.consume_transfer(h.remote, remote_disp, None);
+            }
+            return Some(KERN_SUCCESS);
         }
         // libxpc's direct-MIG bootstrap_look_up2 variant uses routine id 439
         // (`reply = 539`) with the same name_t at offset 32 as bootstrap

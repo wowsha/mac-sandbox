@@ -21,6 +21,9 @@ pub enum Value {
     Bool(bool),
     Integer(i64),
     Real(f64),
+    /// Date as seconds since the CoreFoundation reference date
+    /// (2001-01-01T00:00:00Z).
+    Date(f64),
     String(String),
     Data(Vec<u8>),
     Array(Vec<Value>),
@@ -276,10 +279,17 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_tag(&mut self) -> Result<(), PlistError> {
+        let _ = self.skip_open_tag()?;
+        Ok(())
+    }
+
+    /// Skips an XML tag and reports whether it was self-closing (`<tag/>`).
+    fn skip_open_tag(&mut self) -> Result<bool, PlistError> {
         let rest = self.rest();
         let end = rest.find('>').ok_or(PlistError::Truncated("XML tag"))?;
+        let self_closing = end > 0 && rest.as_bytes()[end - 1] == b'/';
         self.pos += end + 1;
-        Ok(())
+        Ok(self_closing)
     }
 
     fn parse_value(&mut self) -> Result<Value, PlistError> {
@@ -313,7 +323,9 @@ impl<'a> XmlParser<'a> {
             return Err(PlistError::Invalid("expected XML value"));
         }
         if self.starts_with_tag("dict") {
-            self.skip_tag()?;
+            if self.skip_open_tag()? {
+                return Ok(Value::Dictionary(Dictionary::new()));
+            }
             let mut dict = Dictionary::new();
             loop {
                 self.skip_misc();
@@ -332,7 +344,9 @@ impl<'a> XmlParser<'a> {
             return Ok(Value::Dictionary(dict));
         }
         if self.starts_with_tag("array") {
-            self.skip_tag()?;
+            if self.skip_open_tag()? {
+                return Ok(Value::Array(Vec::new()));
+            }
             let mut values = Vec::new();
             loop {
                 self.skip_misc();
@@ -375,7 +389,9 @@ impl<'a> XmlParser<'a> {
         }
         if self.starts_with_tag("date") {
             let text = self.read_element_text("date")?;
-            return Ok(Value::String(text.trim().to_string()));
+            let seconds = parse_iso8601_date(text.trim())
+                .ok_or(PlistError::Invalid("date"))?;
+            return Ok(Value::Date(seconds));
         }
         if self.starts_with_tag("true") {
             self.skip_tag()?;
@@ -395,7 +411,9 @@ impl<'a> XmlParser<'a> {
     }
 
     fn read_element_text(&mut self, tag: &str) -> Result<String, PlistError> {
-        self.skip_tag()?;
+        if self.skip_open_tag()? {
+            return Ok(String::new());
+        }
         let rest = self.rest();
         let close = format!("</{tag}");
         let idx = rest
@@ -462,6 +480,101 @@ fn xml_escape(text: &str, out: &mut String) {
     }
 }
 
+const SECONDS_1970_TO_2001: i64 = 978_307_200;
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+/// Parses a property-list XML `<date>` value (`YYYY-MM-DDTHH:MM:SSZ`) into
+/// seconds since 2001-01-01T00:00:00Z.
+fn parse_iso8601_date(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let (date_part, time_part) = text.split_once('T').or_else(|| text.split_once(' '))?;
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: u32 = date_iter.next()?.parse().ok()?;
+    let day: u32 = date_iter.next()?.parse().ok()?;
+    if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (clock, offset_seconds) = if let Some(stripped) = time_part.strip_suffix('Z') {
+        (stripped, 0i64)
+    } else if let Some(stripped) = time_part.strip_suffix('z') {
+        (stripped, 0i64)
+    } else if let Some(index) = time_part.rfind(['+', '-']) {
+        let (clock, offset) = time_part.split_at(index);
+        let sign = if offset.starts_with('-') { -1i64 } else { 1 };
+        let mut parts = offset[1..].split(':');
+        let oh: i64 = parts.next()?.parse().ok()?;
+        let om: i64 = parts.next().unwrap_or("0").parse().ok()?;
+        (clock, sign * (oh * 3600 + om * 60))
+    } else {
+        (time_part, 0i64)
+    };
+    let mut time_iter = clock.split(':');
+    let hour: i64 = time_iter.next()?.parse().ok()?;
+    let minute: i64 = time_iter.next()?.parse().ok()?;
+    let second_text = time_iter.next()?;
+    if time_iter.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+    let (whole_second, fraction) = match second_text.split_once('.') {
+        Some((whole, frac)) => {
+            let frac_value = if frac.is_empty() {
+                0.0
+            } else {
+                format!("0.{frac}").parse::<f64>().ok()?
+            };
+            (whole.parse::<i64>().ok()?, frac_value)
+        }
+        None => (second_text.parse::<i64>().ok()?, 0.0),
+    };
+    if !(0..=60).contains(&whole_second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3600 + minute * 60 + whole_second
+        - offset_seconds
+        - SECONDS_1970_TO_2001;
+    Some(seconds as f64 + fraction)
+}
+
+/// Formats seconds since 2001-01-01T00:00:00Z as a property-list XML
+/// `<date>` value.
+fn format_iso8601_date(seconds: f64) -> String {
+    let total = (seconds + SECONDS_1970_TO_2001 as f64).floor();
+    let total = if total.is_finite() { total as i64 } else { 0 };
+    let days = total.div_euclid(86_400);
+    let rem = total.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    )
+}
+
 /// Serialises a value as an XML property list (`plist version="1.0"`).
 pub fn to_xml(value: &Value) -> String {
     let mut out = String::new();
@@ -490,6 +603,11 @@ fn write_xml_value(value: &Value, out: &mut String) {
             out.push_str("<real>");
             out.push_str(&v.to_string());
             out.push_str("</real>\n");
+        }
+        Value::Date(seconds) => {
+            out.push_str("<date>");
+            out.push_str(&format_iso8601_date(*seconds));
+            out.push_str("</date>\n");
         }
         Value::String(s) => {
             out.push_str("<string>");
@@ -657,6 +775,10 @@ fn encode_leaf(value: &Value) -> Vec<u8> {
         }
         Value::Real(v) => {
             out.push(0x23);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        Value::Date(v) => {
+            out.push(0x33);
             out.extend_from_slice(&v.to_be_bytes());
         }
         Value::String(s) => {
@@ -882,7 +1004,7 @@ impl<'a> BinaryParser<'a> {
                 let body = start.checked_add(1).ok_or(PlistError::Truncated("date"))?;
                 let bytes = self.slice_at(body, 8, "date")?;
                 let seconds = f64::from_bits(read_be(bytes)?);
-                Ok(Value::Real(seconds))
+                Ok(Value::Date(seconds))
             }
             0x4 => {
                 let body_start = start
@@ -1165,7 +1287,7 @@ fn encode_os_value(value: &Value, out: &mut Vec<u8>, end_collection: &mut bool) 
             os_tag(out, OS_NUMBER, 64, end_collection);
             out.extend_from_slice(&(*number as u64).to_le_bytes());
         }
-        Value::Real(number) => {
+        Value::Real(number) | Value::Date(number) => {
             os_tag(out, OS_NUMBER, 63, end_collection);
             out.extend_from_slice(&number.to_bits().to_le_bytes());
         }

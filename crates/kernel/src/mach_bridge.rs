@@ -267,6 +267,33 @@ pub struct LogRpcResponse {
     pub status: u32,
 }
 
+/// One synthetic `cfprefsd` client message forwarded from a worker kernel to
+/// the broker-hosted preference service. `bytes` are the raw Mach message
+/// bytes as received from the guest (header + body + descriptors); the
+/// broker-side XPC/protocol layer decodes the payload.
+#[derive(Debug, Clone)]
+pub struct CfPrefsRpcRequest {
+    pub node: u32,
+    pub pid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub header_id: i32,
+    pub bytes: Vec<u8>,
+    /// Global ids of inline port descriptors, in descriptor order.
+    pub port_gids: Vec<Option<u64>>,
+    /// Out-of-line memory blobs referenced by the request.
+    pub ool_memory: Vec<Vec<u8>>,
+}
+
+/// Reply to a synthetic `cfprefsd` RPC. `reply` holds the raw Mach bytes to
+/// enqueue on the client's reply port; `None` means no reply/one-way. `status`
+/// is diagnostic (`0` = handled, nonzero = rejected/unsupported).
+#[derive(Debug, Clone, Default)]
+pub struct CfPrefsRpcResponse {
+    pub reply: Option<Vec<u8>>,
+    pub status: u32,
+}
+
 /// Host transport installed on a [`crate::Kernel`].
 pub trait MachBridge {
     /// Node identity of this worker (nonzero, unique among live workers).
@@ -298,6 +325,14 @@ pub trait MachBridge {
     fn log_call(&mut self, request: LogRpcRequest) -> LogRpcResponse {
         let _ = request;
         LogRpcResponse { status: 1 }
+    }
+
+    /// Synchronous RPC to the broker-hosted synthetic `cfprefsd`. Returning
+    /// `None` means the service is unavailable (the kernel turns that into a
+    /// Mach send error so clients fail/fall back instead of blocking).
+    fn cfprefs_call(&mut self, request: CfPrefsRpcRequest) -> Option<CfPrefsRpcResponse> {
+        let _ = request;
+        None
     }
 
     /// Non-blocking drain of incoming events.
@@ -560,6 +595,15 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .map(|bridge| bridge.log_call(request))
+    }
+
+    pub(crate) fn bridge_cfprefs(
+        &mut self,
+        request: crate::mach_bridge::CfPrefsRpcRequest,
+    ) -> Option<crate::mach_bridge::CfPrefsRpcResponse> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.cfprefs_call(request))
     }
 
     /// Materializes one cross-process message into the local port namespace.

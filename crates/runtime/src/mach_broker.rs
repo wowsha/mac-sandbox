@@ -25,9 +25,9 @@ use macsandbox_kernel::bootstrap::{
 };
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
-    IncomingMessage, IokitMigReply, IokitMigRequest, LogRpcRequest, LogRpcResponse, MachBridge,
-    NotifyRpcRequest, NotifyRpcResponse, OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage,
-    PortGid,
+    CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
+    LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest, NotifyRpcResponse,
+    OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
@@ -59,6 +59,7 @@ const TAG_PORT_DIED_REQ: u8 = 4;
 const TAG_IOKIT: u8 = 5;
 const TAG_NOTIFY: u8 = 6;
 const TAG_LOG: u8 = 7;
+const TAG_CFPREFS: u8 = 8;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -727,6 +728,97 @@ fn apply_log(state: &mut BrokerState, sender_node: u32, req: &LogRpcRequest) -> 
     0
 }
 
+fn encode_cfprefs_request(req: &CfPrefsRpcRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.i32(req.pid);
+    out.u32(req.uid);
+    out.u32(req.euid);
+    out.i32(req.header_id);
+    out.bytes(&req.bytes);
+    out.u32(req.port_gids.len() as u32);
+    for gid in &req.port_gids {
+        match gid {
+            Some(gid) => {
+                out.u8(1);
+                out.u64(*gid);
+            }
+            None => {
+                out.u8(0);
+                out.u64(0);
+            }
+        }
+    }
+    out.u32(req.ool_memory.len() as u32);
+    for blob in &req.ool_memory {
+        out.bytes(blob);
+    }
+    out.0
+}
+
+fn decode_cfprefs_request(node: u32, data: &[u8]) -> Option<CfPrefsRpcRequest> {
+    let mut inp = WireIn::new(data);
+    let pid = inp.i32()?;
+    let uid = inp.u32()?;
+    let euid = inp.u32()?;
+    let header_id = inp.i32()?;
+    let bytes = inp.bytes()?;
+    let gid_count = inp.u32()? as usize;
+    if gid_count > 1024 {
+        return None;
+    }
+    let mut port_gids = Vec::with_capacity(gid_count);
+    for _ in 0..gid_count {
+        let present = inp.u8()? != 0;
+        let gid = inp.u64()?;
+        port_gids.push(present.then_some(gid));
+    }
+    let ool_count = inp.u32()? as usize;
+    if ool_count > 1024 {
+        return None;
+    }
+    let mut ool_memory = Vec::with_capacity(ool_count);
+    for _ in 0..ool_count {
+        ool_memory.push(inp.bytes()?);
+    }
+    Some(CfPrefsRpcRequest {
+        node,
+        pid,
+        uid,
+        euid,
+        header_id,
+        bytes,
+        port_gids,
+        ool_memory,
+    })
+}
+
+fn encode_cfprefs_response(resp: &CfPrefsRpcResponse) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u32(resp.status);
+    match &resp.reply {
+        Some(reply) => {
+            out.u8(1);
+            out.bytes(reply);
+        }
+        None => {
+            out.u8(0);
+            out.bytes(&[]);
+        }
+    }
+    out.0
+}
+
+fn decode_cfprefs_response(data: &[u8]) -> Option<CfPrefsRpcResponse> {
+    let mut inp = WireIn::new(data);
+    let status = inp.u32()?;
+    let has_reply = inp.u8()? != 0;
+    let reply = inp.bytes()?;
+    Some(CfPrefsRpcResponse {
+        status,
+        reply: has_reply.then_some(reply),
+    })
+}
+
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
@@ -788,6 +880,8 @@ struct BrokerState {
     log: LogStore,
     log_file: Option<PathBuf>,
     log_stderr: bool,
+    /// Shared synthetic cfprefsd preference store/protocol handler.
+    cfprefs: crate::cfprefs::CfPrefsService,
 }
 
 impl BrokerState {
@@ -931,6 +1025,12 @@ pub struct MachBroker {
 impl MachBroker {
     /// Binds a loopback listener and spawns its accept/service threads.
     pub fn start() -> Result<Self, u64> {
+        Self::start_with_data_root(None)
+    }
+
+    /// Like [`Self::start`], but configures the broker-hosted preference
+    /// store to persist plists under the given Data-volume root.
+    pub fn start_with_data_root(data_root: Option<std::path::PathBuf>) -> Result<Self, u64> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| macsandbox_kernel::EIO)?;
         let addr = listener
             .local_addr()
@@ -964,6 +1064,7 @@ impl MachBroker {
             log: LogStore::new(),
             log_file,
             log_stderr,
+            cfprefs: crate::cfprefs::CfPrefsService::new(data_root),
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -1160,6 +1261,7 @@ impl MachBroker {
             state.services.retain(|_, entry| entry.owner_node != node);
             state.notify.release_node(node);
             state.log.release_node(node);
+            state.cfprefs.release_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -1414,6 +1516,30 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 let encoded = encode_log_response(&LogRpcResponse { status });
                 send_resp(&writer, req_id, 0, &encoded);
             }
+            TAG_CFPREFS => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(request) = decode_cfprefs_request(sender_node, payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let response = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    state.cfprefs.handle_rpc(request)
+                };
+                match response {
+                    Some(response) => {
+                        let encoded = encode_cfprefs_response(&response);
+                        send_resp(&writer, req_id, 0, &encoded);
+                    }
+                    None => send_resp(&writer, req_id, 1, &[]),
+                }
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -1456,6 +1582,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             state.services.retain(|_, entry| entry.owner_node != node);
             state.notify.release_node(node);
             state.log.release_node(node);
+            state.cfprefs.release_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -1475,6 +1602,13 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
 }
 
 fn handle_bootstrap(
+    state: &Arc<Mutex<BrokerState>>,
+    request: &BootstrapRequest,
+) -> BootstrapResponse {
+    handle_bootstrap_inner(state, request)
+}
+
+fn handle_bootstrap_inner(
     state: &Arc<Mutex<BrokerState>>,
     request: &BootstrapRequest,
 ) -> BootstrapResponse {
@@ -1515,6 +1649,16 @@ fn handle_bootstrap(
             return Some(ServiceEntry {
                 gid: SYSLOG_SYNTHETIC_GID,
                 owner_node: SYSLOG_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
+        // cfprefsd is likewise broker-hosted: CoreFoundation preference
+        // clients resolve these names to the shared synthetic pref store.
+        if macsandbox_kernel::cfprefs::is_cfprefs_service(&request.name) {
+            return Some(ServiceEntry {
+                gid: macsandbox_kernel::cfprefs::CFPREFS_SYNTHETIC_GID,
+                owner_node: macsandbox_kernel::cfprefs::CFPREFS_SYNTHETIC_NODE,
                 pid: 1,
                 checked_in: true,
             });
@@ -1825,6 +1969,15 @@ impl MachBridge for MachBridgeClient {
             }
             None => LogRpcResponse { status: 1 },
         }
+    }
+
+    fn cfprefs_call(&mut self, request: CfPrefsRpcRequest) -> Option<CfPrefsRpcResponse> {
+        let body = encode_cfprefs_request(&request);
+        let (status, body) = self.request(TAG_CFPREFS, &body)?;
+        if status != 0 {
+            return None;
+        }
+        decode_cfprefs_response(&body)
     }
 
     fn poll_events(&mut self) -> Vec<BridgeEvent> {

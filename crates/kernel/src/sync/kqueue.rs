@@ -1303,7 +1303,7 @@ impl Kernel {
                 Ok((FilterState::Vnode { pending: 0 }, 0))
             }
             EVFILT_PROC => {
-                if kev.ident != self.pid as u64 {
+                if kev.ident != self.pid as u64 && kev.ident != 1 {
                     return Err(ESRCH);
                 }
                 if kev.fflags & (NOTE_TRACK | NOTE_TRACKERR | NOTE_CHILD) != 0 {
@@ -1375,7 +1375,7 @@ impl Kernel {
                 self.vnode_fd_check(kev.ident, EVFILT_READ)?;
             }
             EVFILT_PROC => {
-                if kev.ident != self.pid as u64 {
+                if kev.ident != self.pid as u64 && kev.ident != 1 {
                     return Err(ESRCH);
                 }
             }

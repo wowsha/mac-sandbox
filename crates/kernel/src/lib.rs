@@ -38,6 +38,7 @@
 
 pub mod abi;
 pub mod bootstrap;
+pub mod cfprefs;
 pub mod identity;
 pub mod limits;
 pub mod mach_bridge;
@@ -78,6 +79,8 @@ mod tests_memory_threads;
 mod tests_mach_bridge;
 #[cfg(test)]
 mod tests_iokit_bridge;
+#[cfg(test)]
+mod tests_cfprefsd;
 #[cfg(test)]
 mod tests_iokit_events;
 #[cfg(test)]
