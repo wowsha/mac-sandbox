@@ -90,8 +90,12 @@ download the IPSW from Apple with your consent).
   capturing `syslog(3)`/`os_log`/`NSLog`-shim traffic (firehose ring slots,
   `/var/run/syslog` datagrams and `__os_log_simple` packets) via
   `com.apple.system.logger`/`com.apple.logd` (optional host sink via
-  `MACSANDBOX_LOG_FILE` or `MACSANDBOX_LOG_STDERR=1`); synthetic launchd
-  bootstrap registry.
+  `MACSANDBOX_LOG_FILE` or `MACSANDBOX_LOG_STDERR=1`); clean-room `CPX@` XPC
+  wire codec and synthetic bootstrap XPC handlers for libxpc
+  `launch_msg("CheckIn")` (`0x40000064`), `bootstrap_check_in3` (`0x400000ce`)
+  and `bootstrap_look_up3` (`0x400000cf`/`0xd1`) backed by the shared Mach
+  broker service registry; synthetic launchd bootstrap registry and direct
+  MIG 439 path.
 - **Performance:** on Windows, the populated dyld shared cache is created once
   per process tree in a named copy-on-write section and reused by every
   worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces

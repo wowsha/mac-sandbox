@@ -269,19 +269,30 @@ work yet and what to expect when trying real macOS software.
   does not consume descriptor rights; legacy bootstrap XPC-pipe service
   discovery (`0x40000324` path) fails fast so clients fall back rather than
   block.
-- **Bootstrap/system services still missing:** there is no synthetic
-  opendirectory/dirhelper, SecurityServer/keychain, task-events, distnoted,
-  cfprefsd or xpcproxy/MachServices implementation yet; daemons/tools
-  requiring those services will block, fail or spin. Foundation/FeatureFlags
-  plist compatibility gaps also remain.
+- **Bootstrap/XPC service stack:** the clean-room `CPX@` XPC codec
+  (`kernel/src/xpc_wire.rs`) and synthetic bootstrap handlers
+  (`kernel/src/xpc_service.rs`) answer modern libxpc `launch_msg("CheckIn")`
+  (`0x40000064`) with a minimal empty response dictionary,
+  `bootstrap_check_in3` (`0x400000ce`) with a caller-namespace receive-right
+  reply plus instance UUID, and `bootstrap_look_up3` (`0x400000cf`/`0xd1`)
+  with broker-range lookup and a `MOVE_SEND` port reply; check-in/registration
+  cleans up on port/node death and malformed envelopes fail without blocking.
+  CheckIn replies intentionally omit full launchd job-export dictionaries, so
+  daemons needing job configuration receive defaults; dynamic
+  `bootstrap_register2`/`create_service` (`0xcb`/`0xcc`) and launchd XPC
+  control-plane routines (`0x320`/`0x324` etc.) are not handled. Deeper
+  synthetic services are still missing for opendirectory/libinfo,
+  SecurityServer/keychain, task-events, distributed notifications beyond
+  notifyd, and cfprefsd; daemons/tools requiring them will block, fail or spin.
+  Foundation/FeatureFlags plist compatibility gaps also remain.
   Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
   `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
   `securityd`, `opendirectoryd`, `configd` and `mDNSResponder` can start and
-  stay alive, but most block awaiting a bootstrap/XPC server reply: modern
-  libxpc sends `msgh_id 0x40000064` (XPC dictionary beginning `CPX@` with
-  `type=CheckIn`) to the bootstrap port after direct-MIG 439 lookups for
-  `com.apple.system.notification_center`/`com.apple.system.logger`, and no
-  reply is generated yet. `xpcproxy` also requires launchd-provided serialized
+  stay alive; `syslogd`/`notifyd` now pass bootstrap CheckIn in short probes,
+  while `diskarbitrationd` still hits a guest exception (`JIT exception kind
+  8`), `logd` can exit before a stable loop, and one intermittent `notifyd`
+  guest memory fault (`addr=0x2f`, `pc=0x1855eab1c`) has been observed without
+  being root-caused. `xpcproxy` also requires launchd-provided serialized
   argv/env and a bootstrap port leading to PID 1 (otherwise it exits 66 or
   crashes in libxpc on a null `mach_ports_lookup3` slot 0). Missing VFS files
   commonly probed by daemons include `/etc/localtime`,
@@ -359,10 +370,11 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
 - Standalone daemon harness (`--standalone-bootstrap --uid 0 --gid 0`):
   `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
   `securityd`, `opendirectoryd`, `configd`, `mDNSResponder`, `powerd`,
-  `launchservicesd`, `logd`, `aslmanager` and `lsd` start and stay alive
-  (several wait on an XPC bootstrap reply; `xpcproxy` exits 66 because it must
-  be launched by launchd with job argv/env and a bootstrap port leading to
-  PID 1).
+  `launchservicesd`, `logd`, `aslmanager` and `lsd` start and stay alive in
+  short probes; `syslogd`/`notifyd` pass synthetic bootstrap CheckIn.
+  `diskarbitrationd` hits a guest exception, `logd` can exit before a stable
+  loop, and `xpcproxy` exits 66 because it must be launched by launchd with
+  job argv/env and a bootstrap port leading to PID 1.
 - `codesign -dv --verbose=4 /bin/ls` — loads real embedded signature/XML
   entitlements, passes csrctl/csops/Sandbox/AMFI probes, then blocks waiting
   for a Mach/XPC reply.
