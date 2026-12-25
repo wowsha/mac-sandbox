@@ -3,3 +3,4 @@
 /docs
 **/*.rs.bk
 *.macho
+/tmp/
