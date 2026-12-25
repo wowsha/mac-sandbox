@@ -501,6 +501,19 @@ impl Workqueue {
         }
     }
 
+    /// True if another worker (besides `exclude`) is already servicing
+    /// `workloop_id`.
+    fn has_other_active_workloop_worker(&self, workloop_id: u64, exclude: Option<u64>) -> bool {
+        self.workers.values().any(|w| {
+            w.workloop_id == workloop_id
+                && Some(w.id) != exclude
+                && !matches!(
+                    w.state,
+                    WorkqWorkerState::Parked | WorkqWorkerState::Terminated
+                )
+        })
+    }
+
     /// Selects the next admissible pending request (manager first, then the
     /// highest QoS; cooperative beats overcommit at equal QoS, and constrained
     /// only wins with a strictly higher QoS).
@@ -514,6 +527,9 @@ impl Workqueue {
         let mut best: Option<(WorkqRequest, u64, (u8, u8))> = None;
         for req in &self.pending_requests {
             if req.remaining == 0 {
+                continue;
+            }
+            if req.workloop && self.has_other_active_workloop_worker(req.workloop_id, exclude) {
                 continue;
             }
             let admissible = match req.kind {
@@ -827,6 +843,27 @@ impl Workqueue {
 
     pub fn worker(&self, id: u64) -> Option<&WorkqWorker> {
         self.workers.get(&id)
+    }
+
+    /// True when a worker is currently assigned to `workloop_id` and has not
+    /// yet parked or terminated. Prevents the kqueue bridge from handing the
+    /// same workloop more than one servicer before libdispatch claims
+    /// ownership of it.
+    pub fn has_active_workloop_worker(&self, workloop_id: u64) -> bool {
+        self.workers.values().any(|w| {
+            w.workloop_id == workloop_id
+                && !matches!(
+                    w.state,
+                    WorkqWorkerState::Parked | WorkqWorkerState::Terminated
+                )
+        })
+    }
+
+    /// True when a workloop worker request is queued but not dispatched yet.
+    pub fn has_pending_workloop_request(&self, workloop_id: u64) -> bool {
+        self.pending_requests
+            .iter()
+            .any(|r| r.workloop && r.workloop_id == workloop_id && r.remaining > 0)
     }
 
     pub fn worker_mut(&mut self, id: u64) -> Option<&mut WorkqWorker> {

@@ -1070,6 +1070,10 @@ fn synthetic_devices() {
             assert_eq!(e.ino, inode_of(&format!("/dev/{}", e.name)));
         }
     }
+    let disk = vfs.fstatat(AT_FDCWD, "/dev/disk3s1s1", 0).unwrap();
+    assert_eq!(disk.st_mode & S_IFMT, S_IFBLK);
+    let raw = vfs.fstatat(AT_FDCWD, "/dev/rdisk3s1s1", 0).unwrap();
+    assert_eq!(raw.st_mode & S_IFMT, S_IFCHR);
     vfs.close(devdir).unwrap();
 
     // /dev/null: reads EOF, writes succeed, lseek succeeds.

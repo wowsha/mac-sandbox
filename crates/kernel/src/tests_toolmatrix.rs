@@ -423,15 +423,17 @@ fn exec_resets_pthread_registration_for_new_image() {
     kernel.threads.registration.registered = true;
     kernel.threads.registration.dispatchqueue_offset = 0x40;
     kernel.thread.pthread_registered = true;
-    kernel.exec_current_process(crate::ExecRequest {
-        pid: 1000,
-        path: "/bin/ls".to_string(),
-        argv: vec!["/bin/ls".to_string()],
-        env: Vec::new(),
-        attrs: crate::SpawnAttributes::default(),
-        file_actions: Vec::new(),
-        replace_current: true,
-    });
+    kernel
+        .exec_current_process(crate::ExecRequest {
+            pid: 1000,
+            path: "/bin/ls".to_string(),
+            argv: vec!["/bin/ls".to_string()],
+            env: Vec::new(),
+            attrs: crate::SpawnAttributes::default(),
+            file_actions: Vec::new(),
+            replace_current: true,
+        })
+        .expect("exec reset");
     assert!(!kernel.threads.registration.registered);
     assert_eq!(kernel.threads.registration.dispatchqueue_offset, 0);
     assert!(!kernel.thread.pthread_registered);

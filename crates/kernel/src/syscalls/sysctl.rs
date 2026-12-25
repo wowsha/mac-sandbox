@@ -107,6 +107,7 @@ pub(crate) const KERN_MIB_SINGLEUSER: i32 = 1042;
 pub(crate) const KERN_MIB_EXCLAVES_STATUS: i32 = 1043;
 pub(crate) const KERN_MIB_EXCLAVES_BOOT_STAGE: i32 = 1044;
 pub(crate) const KERN_MIB_EXCLAVES_RELAXED_REQUIREMENTS: i32 = 1045;
+pub(crate) const KERN_MIB_LOCKDOWN_MODE_STATE_PUBLIC: i32 = 1046;
 pub(crate) const KERN_MIB_SYSV_BASE: i32 = 1200;
 
 const KERN_ARGMAX: i32 = 8;
@@ -552,6 +553,10 @@ const FIXED_SYSCTLS: &[(&str, &[i32])] = &[
     (
         "security.mac.lockdown_mode_state",
         &[CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE],
+    ),
+    (
+        "security.mac.lockdown_mode_state_public",
+        &[CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE_PUBLIC],
     ),
     (
         "security.mac.amfi.developer_mode_status",
@@ -1259,7 +1264,8 @@ impl Kernel {
             [CTL_KERN, KERN_MIB_EXCLAVES_STATUS] => sysctl_i32(0xFF),
             [CTL_KERN, KERN_MIB_EXCLAVES_BOOT_STAGE] => sysctl_i32(-1),
             [CTL_KERN, KERN_MIB_EXCLAVES_RELAXED_REQUIREMENTS] => sysctl_u64(0),
-            [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE] => sysctl_i32(0),
+            [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE]
+            | [CTL_KERN, KERN_MIB_LOCKDOWN_MODE_STATE_PUBLIC] => sysctl_i32(0),
             [CTL_KERN, KERN_MIB_AMFI_DEVELOPER_MODE]
             | [CTL_KERN, KERN_MIB_AMFI_UNSIGNED_POLICY]
             | [CTL_KERN, 1020]
@@ -1383,6 +1389,13 @@ impl Kernel {
     /// by pid 1 (or root) with validation and read-back state; everything else
     /// is read-only (`EPERM`).
     fn sysctl_apply_write(&mut self, mib: &[i32], data: &[u8]) -> Result<(), u64> {
+        if trace_detail_enabled() {
+            trace_detail(format_args!(
+                "sysctl write mib={mib:?} len={} data={:?}",
+                data.len(),
+                String::from_utf8_lossy(data)
+            ));
+        }
         let launchd = self.pid == 1 || self.euid == 0;
         if let Some(result) = self.net_sysctl_write(mib, data, launchd) {
             return result;
@@ -1724,7 +1737,7 @@ impl Kernel {
         };
         let name_str = String::from_utf8_lossy(name_bytes);
         let name = name_str.split('\0').next().unwrap_or("");
-        if self.trace && trace_detail_enabled() {
+        if trace_detail_enabled() {
             let write = newp != 0 || newlen != 0;
             trace_detail(format_args!(
                 "sysctlbyname {name} {} oldp={oldp:#x} oldlenp={oldlenp:#x} newp={newp:#x} newlen={newlen}",

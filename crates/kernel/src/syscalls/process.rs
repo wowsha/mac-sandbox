@@ -43,7 +43,7 @@
 
 use macsandbox_arch::GuestState;
 
-use super::{TrapKind, return_error, return_value};
+use super::{TrapKind, return_error, return_value, trace_detail};
 use crate::abi::*;
 use crate::process::*;
 use crate::signals::SINFO_SIZE;
@@ -281,7 +281,10 @@ impl Kernel {
             file_actions: Vec::new(),
             replace_current: true,
         };
-        self.exec_current_process(request);
+        if let Err(e) = self.exec_current_process(request) {
+            return_error(state, e);
+            return;
+        }
         return_value(state, 0);
     }
 
@@ -334,6 +337,9 @@ impl Kernel {
                 return;
             }
         };
+        trace_detail(format_args!(
+            "posix_spawn path={path} argv={argv:?} attrs={attrs:?} actions={file_actions:?}"
+        ));
 
         if attrs.has(POSIX_SPAWN_SETPGROUP) && attrs.pgroup < 0 {
             return_error(state, EINVAL);
@@ -368,7 +374,10 @@ impl Kernel {
                 file_actions,
                 replace_current: true,
             };
-            self.exec_current_process(request);
+            if let Err(e) = self.exec_current_process(request) {
+                return_error(state, e);
+                return;
+            }
             return_value(state, 0);
             return;
         }
@@ -711,6 +720,14 @@ impl Kernel {
                 if !(0..=5).contains(&typ) {
                     return Err(EINVAL);
                 }
+                attrs.port_actions.push(crate::process::SpawnPortAction {
+                    kind: typ,
+                    mask: get_u32(&blob, base + 4),
+                    new_port: get_u32(&blob, base + 8),
+                    behavior: get_i32(&blob, base + 12),
+                    flavor: get_i32(&blob, base + 16),
+                    which: get_i32(&blob, base + 20),
+                });
             }
         }
 
@@ -1683,6 +1700,97 @@ impl Kernel {
             return;
         }
 
+        if callnum == PROC_INFO_CALL_SETCONTROL {
+            if pid != self.pid {
+                return_error(state, EINVAL);
+                return;
+            }
+            if buffersize_raw < 0 {
+                return_error(state, EINVAL);
+                return;
+            }
+            match flavor {
+                PROC_SELFSET_PCONTROL => {
+                    if (arg as u32) > P_PCMAX {
+                        return_error(state, EINVAL);
+                        return;
+                    }
+                }
+                PROC_SELFSET_THREADNAME => {
+                    let len = buffersize_raw as usize;
+                    if len > MAXTHREADNAMESIZE - 1 {
+                        return_error(state, ENAMETOOLONG);
+                        return;
+                    }
+                    if len > 0 && self.memory.read_bytes(buffer, len).is_none() {
+                        return_error(state, EFAULT);
+                        return;
+                    }
+                }
+                PROC_SELFSET_VMRSRCOWNER => {
+                    if self.euid != 0 {
+                        return_error(state, EPERM);
+                        return;
+                    }
+                }
+                PROC_SELFSET_DELAYIDLESLEEP => {}
+                _ => {
+                    return_error(state, ENOTSUP);
+                    return;
+                }
+            }
+            return_value(state, 0);
+            return;
+        }
+
+        if callnum == PROC_INFO_CALL_DIRTYCONTROL {
+            let target = if pid == 0 { self.pid } else { pid };
+            if self.snapshot_for_pid(target).is_none() {
+                return_error(state, ESRCH);
+                return;
+            }
+            match flavor {
+                PROC_DIRTYCONTROL_TRACK
+                | PROC_DIRTYCONTROL_SET
+                | PROC_DIRTYCONTROL_CLEAR => return_value(state, 0),
+                PROC_DIRTYCONTROL_GET => return_value(state, 0),
+                _ => return_error(state, EINVAL),
+            }
+            return;
+        }
+
+        if callnum == PROC_INFO_CALL_PIDRUSAGE {
+            let target = if pid == 0 { self.pid } else { pid };
+            if self.snapshot_for_pid(target).is_none() {
+                return_error(state, ESRCH);
+                return;
+            }
+            let size = match flavor {
+                0 => 96usize,
+                1 => 144,
+                2 => 160,
+                3 => 232,
+                4 => 296,
+                5 => 304,
+                6 => RUSAGE_INFO_V6_SIZE,
+                _ => {
+                    return_error(state, EINVAL);
+                    return;
+                }
+            };
+            if buffer == 0 || !self.memory.is_mapped(buffer, size) {
+                return_error(state, EFAULT);
+                return;
+            }
+            let out = vec![0u8; size];
+            if !self.memory.write_bytes(buffer, &out) {
+                return_error(state, EFAULT);
+                return;
+            }
+            return_value(state, 0);
+            return;
+        }
+
         if callnum == PROC_INFO_CALL_PIDORIGINATORINFO {
             if pid != 0 && self.snapshot_for_pid(pid).is_none() {
                 return_error(state, EINVAL);
@@ -1954,6 +2062,26 @@ impl Kernel {
                 }
                 return_value(state, out.len() as u64);
             }
+            PROC_PIDEXITREASONBASICINFO => {
+                if buffersize < PROC_EXITREASONBASICINFO_SIZE {
+                    return_error(state, ENOMEM);
+                    return;
+                }
+                if buffer == 0
+                    || !self
+                        .memory
+                        .is_mapped(buffer, PROC_EXITREASONBASICINFO_SIZE)
+                {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                let out = [0u8; PROC_EXITREASONBASICINFO_SIZE];
+                if !self.memory.write_bytes(buffer, &out) {
+                    return_error(state, EFAULT);
+                    return;
+                }
+                return_value(state, PROC_EXITREASONBASICINFO_SIZE as u64);
+            }
             _ => {
                 let key = format!("proc_info(flavor={flavor})");
                 self.note_unimplemented(TrapKind::Bsd, SYS_PROC_INFO as i64, key, state, None);
@@ -1976,6 +2104,30 @@ impl Kernel {
         self.proc_info_impl(
             callnum, pid, flavor, arg, buffer, buffersize, flags, ext_id, state,
         );
+    }
+
+    /// `record_system_event(552)`: `(type, subsystem, event, payload)`.
+    ///
+    /// XNU gates this on `com.apple.private.record_system_event`; the sandbox
+    /// models the entitlement as root/init (launchd records boot milestones).
+    /// The strings are validated like `copyinstr` up to the kernel event log
+    /// limits and then accepted without emitting a host event stream.
+    pub(crate) fn sys_record_system_event(&mut self, state: &mut GuestState) {
+        if self.euid != 0 && self.pid != 1 {
+            return_error(state, EPERM);
+            return;
+        }
+        let event_ptr = state.x[2];
+        let payload_ptr = state.x[3];
+        if let Err(e) = read_guest_c_string(self, event_ptr, SYSTEM_EVENT_EVENT_MAX) {
+            return_error(state, e);
+            return;
+        }
+        if let Err(e) = read_guest_c_string(self, payload_ptr, SYSTEM_EVENT_PAYLOAD_MAX) {
+            return_error(state, e);
+            return;
+        }
+        return_value(state, 0);
     }
 
     // -----------------------------------------------------------------------

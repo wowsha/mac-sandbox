@@ -353,6 +353,8 @@ struct EvalOut {
     data: i64,
     fflags: u32,
     flags: u16,
+    /// Replacement `kevent.ext[..]` data (e.g. MachPort message pointer/size).
+    ext: Option<[u64; 4]>,
 }
 
 enum EvalResult {
@@ -783,7 +785,7 @@ impl Kernel {
         };
         let now = self.absolute_time_ns();
         let mut outputs: Vec<KeventQos> = Vec::new();
-        let mut receipt_error: Option<u64> = None;
+        let mut change_error: Option<u64> = None;
 
         // Apply changes.
         for i in 0..nchanges {
@@ -835,46 +837,42 @@ impl Kernel {
                     }
                 }
                 Err(e) => {
-                    if receipt {
-                        if outputs.len() < nevents {
-                            outputs.push(KeventQos {
-                                ident: kev.ident,
-                                filter: kev.filter,
-                                flags: EV_ERROR,
-                                qos: kev.qos,
-                                udata: kev.udata,
-                                fflags: kev.fflags,
-                                xflags: 0,
-                                data: e as i64,
-                                ext: kev.ext,
-                            });
-                        }
+                    // XNU turns failed changes into EV_ERROR events in the
+                    // output list while space remains (libdispatch relies on
+                    // this for kevent_id with KEVENT_FLAG_ERROR_EVENTS). Only
+                    // when the list is full does the change error make the
+                    // syscall itself fail.
+                    if outputs.len() < nevents {
+                        outputs.push(KeventQos {
+                            ident: kev.ident,
+                            filter: kev.filter,
+                            flags: EV_ERROR,
+                            qos: kev.qos,
+                            udata: kev.udata,
+                            fflags: kev.fflags,
+                            xflags: 0,
+                            data: e as i64,
+                            ext: kev.ext,
+                        });
                     } else {
-                        receipt_error = Some(e);
+                        change_error = Some(e);
                         break;
                     }
                 }
             }
         }
-        if let Some(e) = receipt_error {
-            // Receipts already produced are still reported in the event list
-            // if they fit; on a change error without receipts the syscall
-            // fails (matching Darwin's change processing order).
-            if outputs.is_empty() {
-                err(state, e);
-                return;
+        if let Some(e) = change_error {
+            if !outputs.is_empty() {
+                let _ = self.write_event_outputs(state, syscall, event, &outputs, &mut area);
             }
-            // Write outputs that were produced before the failing change, then
-            // report the error. Rare in practice.
-            let _ = self.write_event_outputs(state, syscall, event, &outputs, &mut area);
             err(state, e);
             return;
         }
 
-        // Scan ready events unless only change errors were requested.
-        if flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
-            let capacity = nevents.saturating_sub(outputs.len());
-            let ready = self.scan_ready_events(&kq, syscall, capacity, now, &mut area);
+        // XNU only scans for pending events when no change produced an
+        // EV_ERROR/EV_RECEIPT output and KEVENT_FLAG_ERROR_EVENTS is clear.
+        if flags & KEVENT_FLAG_ERROR_EVENTS == 0 && outputs.is_empty() {
+            let ready = self.scan_ready_events(&kq, syscall, nevents, now, &mut area);
             outputs.extend(ready);
         }
 
@@ -967,7 +965,7 @@ impl Kernel {
                     // EV_VANISHED is an output indication, not retained.
                     persistent &= !EV_VANISHED;
                     out_flags |= persistent;
-                    let mut ext = kn.ext;
+                    let mut ext = out.ext.unwrap_or(kn.ext);
                     if kn.filter == EVFILT_TIMER {
                         ext[0] = 0;
                     }
@@ -1304,7 +1302,10 @@ impl Kernel {
                 Ok((FilterState::Vnode { pending: 0 }, 0))
             }
             EVFILT_PROC => {
-                if kev.ident != self.pid as u64 && kev.ident != 1 {
+                let Ok(pid) = i32::try_from(kev.ident) else {
+                    return Err(ESRCH);
+                };
+                if pid != self.pid && pid != 1 && self.snapshot_for_pid(pid).is_none() {
                     return Err(ESRCH);
                 }
                 if kev.fflags & (NOTE_TRACK | NOTE_TRACKERR | NOTE_CHILD) != 0 {
@@ -1376,7 +1377,10 @@ impl Kernel {
                 self.vnode_fd_check(kev.ident, EVFILT_READ)?;
             }
             EVFILT_PROC => {
-                if kev.ident != self.pid as u64 && kev.ident != 1 {
+                let Ok(pid) = i32::try_from(kev.ident) else {
+                    return Err(ESRCH);
+                };
+                if pid != self.pid && pid != 1 && self.snapshot_for_pid(pid).is_none() {
                     return Err(ESRCH);
                 }
             }
@@ -1445,23 +1449,15 @@ impl Kernel {
         let Some(vfs) = self.vfs.as_ref() else {
             return Err(EBADF);
         };
-        let poll = vfs.fd_poll(fd).map_err(|e| e.errno())?;
-        match filter {
-            EVFILT_READ => {
-                if poll.kind == macsandbox_vfs::FdPollKind::Dir || poll.readable {
-                    Ok(())
-                } else {
-                    Err(EBADF)
-                }
-            }
-            EVFILT_WRITE => {
-                if poll.writable {
-                    Ok(())
-                } else {
-                    Err(EBADF)
-                }
-            }
-            _ => Ok(()),
+        let access = vfs.fd_access(fd).map_err(|e| e.errno());
+        match access {
+            Ok((can_read, can_write)) => match filter {
+                EVFILT_READ if can_read => Ok(()),
+                EVFILT_WRITE if can_write => Ok(()),
+                EVFILT_READ | EVFILT_WRITE => Err(EBADF),
+                _ => Ok(()),
+            },
+            Err(e) => Err(e),
         }
     }
 
@@ -1549,6 +1545,13 @@ impl Kernel {
         let tid = self.thread.thread_id;
         let wl_id = kq.workloop.as_ref().unwrap().id;
         let cmd = kev.fflags & NOTE_WL_COMMANDS_MASK;
+        if crate::syscalls::trace_detail_enabled() {
+            let st = self.memory.read_u64(wl_id.wrapping_add(0x38));
+            crate::syscalls::trace_detail(format_args!(
+                "wl_change tid={} wl={:#x} ident={:#x} udata={:#x} flags={:#x} fflags={:#x} qos={:#x} state={:?}",
+                tid, wl_id, kev.ident, kev.udata, kev.flags, kev.fflags, kev.qos, st
+            ));
+        }
 
         // Debounce address/value check (ext[1] = addr, ext[2] = mask,
         // ext[3] = expected value; output writes the loaded value back).
@@ -1847,7 +1850,10 @@ impl Kernel {
         let Some(wl) = kq.workloop.as_ref() else {
             return;
         };
-        if wl.owner.is_some() || wl.thread_request {
+        if wl.owner.is_some()
+            || wl.thread_request
+            || self.workqueue.has_active_workloop_worker(wl.id)
+        {
             return;
         }
         // Readiness probe: any ready non-workloop knote means the workloop
@@ -1872,6 +1878,80 @@ impl Kernel {
             let wl = kq.workloop.as_mut().unwrap();
             wl.thread_request = true;
             wl.watchdog_rearms = wl.watchdog_rearms.saturating_add(1);
+        }
+    }
+
+    /// True when a non-workloop knote currently has a deliverable event.
+    fn knote_has_ready_work(&self, kn: &Knote, now: u64) -> bool {
+        if !kn.enabled {
+            return false;
+        }
+        match &kn.state {
+            FilterState::User { triggered, .. } => *triggered,
+            FilterState::Timer(timer) => timer.deadline <= now,
+            FilterState::Signal { count } => *count > 0,
+            FilterState::Proc { pending, .. }
+            | FilterState::Vnode { pending }
+            | FilterState::Fs { pending }
+            | FilterState::Vm { pending }
+            | FilterState::MemoryStatus { pending } => *pending != 0,
+            FilterState::MachPort => self.ports.queued_messages_for(kn.ident as u32) > 0,
+            FilterState::Workloop(_) | FilterState::Fd => false,
+        }
+    }
+
+    /// Requests a workloop worker when an asynchronously queued event (a
+    /// Mach message arriving over the bridge, a process exit, a signal, ...)
+    /// makes a workloop's knote deliverable while no worker is active.
+    /// Real XNU activates the workloop from the event source; the sandbox's
+    /// userspace workqueue only learns about it by being handed a worker.
+    pub(crate) fn kqueue_activate_ready_workloops(&mut self) {
+        let now = self.absolute_time_ns();
+        let kqs: Vec<_> = self.sync.kqueues.workloops.values().cloned().collect();
+        let mut requests = Vec::new();
+        for kq_rc in kqs {
+            let kq = kq_rc.borrow_mut();
+            let Some(wl) = kq.workloop.as_ref() else {
+                continue;
+            };
+            if wl.owner.is_some()
+                || self.workqueue.has_active_workloop_worker(wl.id)
+                || self.workqueue.has_pending_workloop_request(wl.id)
+            {
+                continue;
+            }
+            let ready: Vec<_> = kq
+                .knotes
+                .iter()
+                .filter(|kn| kn.filter != EVFILT_WORKLOOP && self.knote_has_ready_work(kn, now))
+                .map(|kn| (kn.qos, kn.filter, kn.ident, kn.fflags))
+                .collect();
+            let Some(&(kn_qos, _, _, _)) = ready.first() else {
+                continue;
+            };
+            let wl_id = wl.id;
+            let mut qos = crate::threads::priority_thread_qos(u64::from(kn_qos as u32));
+            if qos == THREAD_QOS_UNSPECIFIED {
+                qos = crate::threads::priority_thread_qos(u64::from(wl.qos as u32));
+            }
+            if qos == THREAD_QOS_UNSPECIFIED {
+                qos = THREAD_QOS_LEGACY;
+            }
+            if crate::syscalls::trace_detail_enabled() {
+                let work: Vec<_> = ready
+                    .iter()
+                    .map(|(_, f, i, ff)| format!("({},{:#x},{:#x})", f, i, ff))
+                    .collect();
+                let st = self.memory.read_u64(wl_id.wrapping_add(0x38));
+                crate::syscalls::trace_detail(format_args!(
+                    "wl_activate wl={:#x} qos={:#x} work=[{}] state={:?}",
+                    wl_id, qos, work.join(" "), st
+                ));
+            }
+            requests.push((qos, wl_id));
+        }
+        for (qos, workloop_id) in requests {
+            let _ = self.workq_request_workloop_worker(qos, workloop_id);
         }
     }
 
@@ -2087,6 +2167,7 @@ impl Kernel {
                     data,
                     fflags,
                     flags: kn.out_flags | if exit { EV_EOF } else { 0 },
+                    ext: None,
                 };
                 kn.out_flags = 0;
                 kn.pending = false;
@@ -2110,6 +2191,7 @@ impl Kernel {
                             data: count as i64,
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2141,6 +2223,7 @@ impl Kernel {
                         data: saved_data,
                         fflags: saved_fflags & NOTE_FFLAGSMASK,
                         flags: 0,
+                        ext: None,
                     }),
                     false,
                 )
@@ -2163,6 +2246,7 @@ impl Kernel {
                             data: 0,
                             fflags: pending,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2196,6 +2280,7 @@ impl Kernel {
                     data: 0,
                     fflags: pending,
                     flags: 0,
+                    ext: None,
                 }),
                 false,
             )
@@ -2239,6 +2324,7 @@ impl Kernel {
                     data: out_data,
                     fflags: 0,
                     flags: if hup { EV_EOF } else { 0 },
+                    ext: None,
                 }),
                 false,
             );
@@ -2257,6 +2343,7 @@ impl Kernel {
                     data: out_data,
                     fflags: 0,
                     flags: if eof { EV_EOF } else { 0 },
+                    ext: None,
                 }),
                 false,
             );
@@ -2270,6 +2357,7 @@ impl Kernel {
                             data: 0,
                             fflags: 0,
                             flags: EV_VANISHED | EV_EOF,
+                            ext: None,
                         }),
                         true,
                     );
@@ -2296,6 +2384,7 @@ impl Kernel {
                         data: avail,
                         fflags: 0,
                         flags: eof,
+                        ext: None,
                     }),
                     false,
                 )
@@ -2308,6 +2397,7 @@ impl Kernel {
                             data: avail,
                             fflags: 0,
                             flags: EV_EOF,
+                            ext: None,
                         }),
                         false,
                     );
@@ -2318,6 +2408,7 @@ impl Kernel {
                             data: avail,
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2333,6 +2424,7 @@ impl Kernel {
                             data: avail,
                             fflags: 0,
                             flags: EV_EOF,
+                            ext: None,
                         }),
                         false,
                     );
@@ -2343,6 +2435,7 @@ impl Kernel {
                             data: avail,
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2357,6 +2450,7 @@ impl Kernel {
                             data: 0,
                             fflags: 0,
                             flags: EV_EOF,
+                            ext: None,
                         }),
                         false,
                     );
@@ -2368,6 +2462,7 @@ impl Kernel {
                             data: space,
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2382,6 +2477,7 @@ impl Kernel {
                             data: 0,
                             fflags: 0,
                             flags: EV_EOF,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2391,6 +2487,7 @@ impl Kernel {
                             data: poll.read_bytes.max(1),
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2403,6 +2500,7 @@ impl Kernel {
                             data: 0,
                             fflags: 0,
                             flags: EV_EOF,
+                            ext: None,
                         }),
                         false,
                     );
@@ -2414,6 +2512,7 @@ impl Kernel {
                             data: space,
                             fflags: 0,
                             flags: 0,
+                            ext: None,
                         }),
                         false,
                     )
@@ -2426,6 +2525,7 @@ impl Kernel {
                     data: poll.write_bytes.max(1),
                     fflags: 0,
                     flags: 0,
+                    ext: None,
                 }),
                 false,
             ),
@@ -2434,6 +2534,7 @@ impl Kernel {
                     data: poll.write_bytes.max(1),
                     fflags: 0,
                     flags: 0,
+                    ext: None,
                 }),
                 false,
             ),
@@ -2479,6 +2580,7 @@ impl Kernel {
                 data,
                 fflags: 0,
                 flags: 0,
+                ext: None,
             }),
             false,
         )
@@ -2499,41 +2601,48 @@ impl Kernel {
         }
         if (fflags & MACH_RCV_MSG as u32) != 0
             && area.remaining > 0
-            && area.ptr != 0
-            && self
-                .ports
-                .front_message_len_for(ident)
-                .is_none_or(|len| len <= area.remaining)
+            && let Some(msg) = self.ports.dequeue_message_for(ident)
         {
-            let cap = area.remaining.min(u32::MAX as usize) as u32;
-            let dst = area.ptr.saturating_add(area.offset as u64);
-            let kr = self.receive_message(
+            let remaining = area.remaining;
+            let msg_addr = area.ptr.wrapping_add(area.offset as u64);
+            let rcv_size = remaining.min(u32::MAX as usize) as u32;
+            match self.copyout_received_message(
+                msg,
                 ident,
-                dst,
-                cap,
+                msg_addr,
+                rcv_size,
                 u64::from(fflags),
-                0,
-                false,
-                false,
-            );
-            if kr == MACH_MSG_SUCCESS {
-                let msg_len = self
-                    .memory
-                    .read_u32(dst + 4)
-                    .map(|v| v as usize)
-                    .unwrap_or(0);
-                if msg_len > 0 && msg_len <= area.remaining {
-                    let trailer = crate::syscalls::mach::requested_trailer_size(u64::from(fflags))
-                        .min(area.remaining.saturating_sub(msg_len));
-                    let total = msg_len + trailer;
-                    area.offset += total;
-                    area.remaining -= total;
+            ) {
+                Ok((msg_size, written)) => {
+                    let written = written as usize;
+                    let trailer_len = written.saturating_sub(msg_size as usize);
+                    area.offset += written;
+                    area.remaining -= written;
                     area.used = true;
                     return (
                         EvalResult::Active(EvalOut {
-                            data: msg_len as i64,
+                            data: i64::from(msg_size),
                             fflags: 0,
                             flags: 0,
+                            ext: Some([
+                                msg_addr,
+                                u64::from(msg_size),
+                                (trailer_len as u64) << 32,
+                                0,
+                            ]),
+                        }),
+                        false,
+                    );
+                }
+                Err(_kr) => {
+                    // The message was requeued (e.g. too large for this copyout
+                    // area). Report no data rather than consuming it.
+                    return (
+                        EvalResult::Active(EvalOut {
+                            data: 0,
+                            fflags: 0,
+                            flags: 0,
+                            ext: Some([0, 0, 0, 0]),
                         }),
                         false,
                     );
@@ -2545,6 +2654,7 @@ impl Kernel {
                 data: 0,
                 fflags: 0,
                 flags: 0,
+                ext: None,
             }),
             false,
         )
@@ -2583,6 +2693,7 @@ impl Kernel {
                         data: 0,
                         fflags: kn_fflags & NOTE_WL_COMMANDS_MASK,
                         flags: 0,
+                        ext: None,
                     }),
                     false,
                 )
@@ -2599,6 +2710,7 @@ impl Kernel {
                         data: 0,
                         fflags: NOTE_WL_SYNC_WAKE,
                         flags: 0,
+                        ext: None,
                     }),
                     true,
                 )
@@ -2607,45 +2719,102 @@ impl Kernel {
         }
     }
 
-    pub(crate) fn take_workloop_worker_events(
+    /// Applies the kevent changes that a workqueue worker returns from
+    /// userspace on `workq_kernreturn`. XNU's `workq_thread_return` runs the
+    /// pthread `workq_handle_stack_events` callback, which re-enters the
+    /// bound kqueue (or workq kqueue) with these changes before the thread is
+    /// parked or rebound.
+    pub(crate) fn apply_workqueue_return_events(
         &mut self,
         workloop_id: u64,
-        max_events: usize,
-        data_buf: u64,
-        data_cap: usize,
-    ) -> Vec<KeventQos> {
-        let Some(kq) = self.sync.kqueues.workloops.get(&workloop_id).cloned() else {
-            return Vec::new();
+        event_list: u64,
+        count: usize,
+    ) {
+        let kq = if workloop_id != 0 {
+            self.sync.kqueues.workloops.get(&workloop_id).cloned()
+        } else {
+            Some(self.sync.kqueues.workq_kqueue())
         };
+        let Some(kq) = kq else {
+            return;
+        };
+        for i in 0..count {
+            let Some(addr) = event_list.checked_add((i * KEVENT_QOS_SIZE) as u64) else {
+                break;
+            };
+            let Some(bytes) = self.memory.read_bytes(addr, KEVENT_QOS_SIZE) else {
+                break;
+            };
+            let Some(kev) = KeventQos::decode_qos(bytes) else {
+                break;
+            };
+            if crate::syscalls::trace_detail_enabled() {
+                crate::syscalls::trace_detail(format_args!(
+                    "workq_apply idx={} ident={:#x} filter={} flags={:#x} fflags={:#x} qos={:#x} udata={:#x} ext={:?}",
+                    i, kev.ident, kev.filter, kev.flags, kev.fflags, kev.qos, kev.udata, kev.ext
+                ));
+            }
+            let ctx = ChangeCtx {
+                is_qos: true,
+                change_addr: addr,
+            };
+            if let Err(e) = self.process_change(&kq, kev, &ctx)
+                && crate::syscalls::trace_detail_enabled()
+            {
+                crate::syscalls::trace_detail(format_args!(
+                    "workq_apply_err idx={} err={}",
+                    i, e
+                ));
+            }
+        }
+    }
+
+    /// Populates a workloop workqueue worker's stack event list (and data
+    /// area for Mach messages). A pending `NOTE_WL_THREAD_REQUEST` event wins
+    /// when libdispatch explicitly poked the workloop; otherwise ready source
+    /// knotes (MachPort, timers, ...) are drained exactly like `kevent_id`
+    /// would deliver them.
+    pub(crate) fn prepare_workloop_worker_events(
+        &mut self,
+        workloop_id: u64,
+        event_list: u64,
+        data_buf: u64,
+        data_capacity: usize,
+        max_events: usize,
+    ) -> Option<usize> {
+        let kq_rc = self.sync.kqueues.workloops.get(&workloop_id).cloned()?;
         let now = self.absolute_time_ns();
-        let mut kq = kq.borrow_mut();
-        let mut out = Vec::new();
         let mut area = DataArea {
             ptr: data_buf,
             offset: 0,
-            remaining: data_cap,
+            remaining: data_capacity,
             used: false,
         };
-        let mut idx = 0usize;
-        while idx < kq.knotes.len() && out.len() < max_events {
-            if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
-                idx += 1;
-                continue;
-            }
-            // A pending workloop thread request is always handed to the
-            // worker (the idle-queue guard applies only to kevent scans).
-            if kq.knotes[idx].filter == EVFILT_WORKLOOP
-                && kq.knotes[idx].pending
-                && matches!(
-                    &kq.knotes[idx].state,
-                    FilterState::Workloop(WlState {
-                        command: NOTE_WL_THREAD_REQUEST,
-                        ..
-                    })
-                )
-            {
+        let mut outputs: Vec<KeventQos> = Vec::new();
+        {
+            let mut kq = kq_rc.borrow_mut();
+            let workloop_request = kq.knotes.iter().position(|kn| {
+                kn.filter == EVFILT_WORKLOOP
+                    && kn.enabled
+                    && kn.pending
+                    && matches!(
+                        kn.state,
+                        FilterState::Workloop(WlState {
+                            command: NOTE_WL_THREAD_REQUEST,
+                            ..
+                        })
+                    )
+            });
+            if let Some(idx) = workloop_request {
                 let kn = &kq.knotes[idx];
-                out.push(KeventQos {
+                if crate::syscalls::trace_detail_enabled() {
+                    let st = self.memory.read_u64(workloop_id.wrapping_add(0x38));
+                    crate::syscalls::trace_detail(format_args!(
+                        "wl_take wl={:#x} ident={:#x} udata={:#x} fflags={:#x} state={:?}",
+                        workloop_id, kn.ident, kn.udata, kn.fflags, st
+                    ));
+                }
+                outputs.push(KeventQos {
                     ident: kn.ident,
                     filter: EVFILT_WORKLOOP,
                     flags: kn.flags & PERSISTENT_FLAGS,
@@ -2661,69 +2830,79 @@ impl Kernel {
                     wl.thread_request = false;
                     wl.last_activity_ns = now;
                 }
-                idx += 1;
-                continue;
-            }
-            let data_start = area.offset;
-            let cap_before = area.remaining;
-            let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
-            match res {
-                EvalResult::Inactive => {
-                    idx += 1;
-                }
-                EvalResult::Remove => {
-                    kq.knotes.remove(idx);
-                }
-                EvalResult::Active(active) => {
-                    let kn = &kq.knotes[idx];
-                    let mut flags = active.flags | (kn.flags & PERSISTENT_FLAGS);
-                    flags &= !EV_VANISHED;
-                    let mut ext = kn.ext;
-                    if kn.filter == EVFILT_TIMER {
-                        ext[0] = 0;
-                    }
-                    if kn.filter == EVFILT_MACHPORT && active.data > 0 {
-                        let msg_len = active.data as usize;
-                        let trailer_len = crate::syscalls::mach::requested_trailer_size(
-                            u64::from(kn.fflags),
-                        )
-                        .min(cap_before.saturating_sub(msg_len));
-                        ext[0] = data_buf.saturating_add(data_start as u64);
-                        ext[1] = msg_len as u64;
-                        ext[2] = (trailer_len as u64) << 32;
-                        ext[3] = 0;
-                    }
-                    out.push(KeventQos {
-                        ident: kn.ident,
-                        filter: kn.filter,
-                        flags,
-                        qos: kn.qos,
-                        udata: kn.udata,
-                        fflags: active.fflags,
-                        xflags: 0,
-                        data: active.data,
-                        ext,
-                    });
-                    // Workloop event delivery is followed by the source's
-                    // in-process handler; libdispatch does not issue an
-                    // explicit EV_ENABLE re-arm for a workloop EVFILT_MACHPORT
-                    // knote, so keep the message queue armed for the next
-                    // queued message.
-                    let dispatch = kn.flags & EV_DISPATCH != 0 && kn.filter != EVFILT_MACHPORT;
-                    let oneshot = kn.flags & EV_ONESHOT != 0;
-                    let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
-                    if dispatch {
-                        kq.knotes[idx].enabled = false;
-                    }
-                    if (oneshot && !dispatch2) || remove_after {
-                        kq.knotes.remove(idx);
-                    } else {
+            } else {
+                let mut idx = 0usize;
+                while idx < kq.knotes.len() && outputs.len() < max_events {
+                    if kq.knotes[idx].filter == EVFILT_WORKLOOP {
                         idx += 1;
+                        continue;
+                    }
+                    if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
+                        idx += 1;
+                        continue;
+                    }
+                    let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
+                    match res {
+                        EvalResult::Inactive => idx += 1,
+                        EvalResult::Remove => {
+                            kq.knotes.remove(idx);
+                        }
+                        EvalResult::Active(out) => {
+                            let kn = &kq.knotes[idx];
+                            let mut out_flags = out.flags;
+                            let mut persistent = kn.flags & PERSISTENT_FLAGS;
+                            persistent &= !EV_VANISHED;
+                            out_flags |= persistent;
+                            let mut ext = out.ext.unwrap_or(kn.ext);
+                            if kn.filter == EVFILT_TIMER {
+                                ext[0] = 0;
+                            }
+                            outputs.push(KeventQos {
+                                ident: kn.ident,
+                                filter: kn.filter,
+                                qos: kn.qos,
+                                flags: out_flags,
+                                udata: kn.udata,
+                                fflags: out.fflags,
+                                xflags: 0,
+                                data: out.data,
+                                ext,
+                            });
+                            let mut remove = remove_after;
+                            let dispatch = kn.flags & EV_DISPATCH != 0 && kn.filter != EVFILT_MACHPORT;
+                            let oneshot = kn.flags & EV_ONESHOT != 0;
+                            let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
+                            if dispatch {
+                                kq.knotes[idx].enabled = false;
+                            }
+                            if oneshot && !dispatch2 {
+                                remove = true;
+                            }
+                            if remove {
+                                kq.knotes.remove(idx);
+                            } else {
+                                idx += 1;
+                            }
+                        }
                     }
                 }
             }
         }
-        out
+        if crate::syscalls::trace_detail_enabled() {
+            for (i, ev) in outputs.iter().enumerate() {
+                crate::syscalls::trace_detail(format_args!(
+                    "wl_prepare idx={} ident={:#x} filter={} flags={:#x} fflags={:#x} qos={:#x} udata={:#x} data={} ext={:?}",
+                    i, ev.ident, ev.filter, ev.flags, ev.fflags, ev.qos, ev.udata, ev.data, ev.ext
+                ));
+            }
+        }
+        for (i, event) in outputs.iter().enumerate() {
+            let addr = event_list.checked_add((i * KEVENT_QOS_SIZE) as u64)?;
+            if !self.memory.write_bytes(addr, &event.encode_qos()) {
+                return None;
+            }
+        }
+        Some(outputs.len())
     }
 
     // -- notifications -------------------------------------------------------

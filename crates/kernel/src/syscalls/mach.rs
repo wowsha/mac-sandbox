@@ -138,12 +138,15 @@ fn is_kobject_id(id: i32) -> bool {
             | 3410
             | 3413
             | 3418
+            | 3420
             | 3613
             | 4811
             | 4817
             | 4822
             | 8000
             | 8001
+            | 3215
+            | 3216
     ) || crate::thread_mig::is_thread_mig_id(id)
 }
 
@@ -269,20 +272,6 @@ impl Kernel {
                 return_mach(state, KERN_FAILURE);
             }
 
-            // -- VM backing-store triggers (launchd startup asserts success) --
-            MACH_MACX_TRIGGERS => {
-                // args: (hi_water, low_water, flags, alert_port). XNU accepts
-                // SWAP_COMPACT_DISABLE (0x10) / SWAP_COMPACT_ENABLE (0x20) and
-                // returns ENOTSUP for other flags.
-                let flags = state.x[2] as u32;
-                let kr = if flags & 0x30 != 0 {
-                    KERN_SUCCESS
-                } else {
-                    ENOTSUP
-                };
-                return_mach(state, kr);
-            }
-
             // -- yield / PFZ --
             MACH_SWTCH_PRI | MACH_SWTCH | MACH_THREAD_SWITCH => {
                 self.handle_mach_yield(state);
@@ -292,6 +281,17 @@ impl Kernel {
             // -- time --
             MACH_TIMEBASE_INFO => self.handle_mach_timebase_info(state),
             MACH_WAIT_UNTIL => self.handle_mach_wait_until(state),
+            MACH_MACX_TRIGGERS => {
+                // (hi_water, low_water, flags, alert_port); launchd's
+                // enable-swap boot task passes SWAP_COMPACT_ENABLE (0x20).
+                let flags = state.x[2] as u32;
+                let kr = if flags & (0x10 | 0x20) != 0 && self.euid == 0 {
+                    KERN_SUCCESS
+                } else {
+                    KERN_FAILURE
+                };
+                return_mach(state, kr);
+            }
 
             // -- synchronisation: mk_timer (sync/timer.rs) --
             MACH_MK_TIMER_CREATE => self.handle_mk_timer_create(state),
@@ -2080,9 +2080,24 @@ impl Kernel {
             }
             return MACH_RCV_TIMED_OUT;
         };
+        match self.copyout_received_message(message, rcv_name, rcv_ptr, rcv_size, options) {
+            Ok(_) => MACH_MSG_SUCCESS,
+            Err(kr) => kr,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copyout_received_message(
+        &mut self,
+        message: crate::ports::DequeuedMessage,
+        rcv_name: u32,
+        rcv_ptr: u64,
+        rcv_size: u32,
+        options: u64,
+    ) -> Result<(u32, u32), u64> {
         let msg_size = message.bytes.len();
         if msg_size < 24 {
-            return MACH_RCV_HEADER_ERROR;
+            return Err(MACH_RCV_HEADER_ERROR);
         }
         if msg_size > rcv_size as usize {
             if options & MACH_RCV_LARGE != 0 {
@@ -2094,35 +2109,35 @@ impl Kernel {
                     && rcv_size >= 8
                     && !self.memory.write_u32(rcv_ptr + 4, msg_size as u32)
                 {
-                    return MACH_RCV_INVALID_DATA;
+                    return Err(MACH_RCV_INVALID_DATA);
                 }
                 if options & MACH_RCV_LARGE_IDENTITY != 0
                     && rcv_ptr != 0
                     && rcv_size >= 16
                     && !self.memory.write_u32(rcv_ptr + 12, rcv_name)
                 {
-                    return MACH_RCV_INVALID_DATA;
+                    return Err(MACH_RCV_INVALID_DATA);
                 }
             }
-            return MACH_RCV_TOO_LARGE;
+            return Err(MACH_RCV_TOO_LARGE);
         }
         if rcv_ptr == 0 || !self.memory.is_mapped(rcv_ptr, msg_size) {
             self.ports.requeue_message(message);
-            return MACH_RCV_INVALID_DATA;
+            return Err(MACH_RCV_INVALID_DATA);
         }
         let Some(original_hdr) = MachMsgHeader::parse(&message.bytes[..24]) else {
-            return MACH_RCV_HEADER_ERROR;
+            return Err(MACH_RCV_HEADER_ERROR);
         };
 
         // Validate descriptor offsets before doing any side effects.
         for blob in &message.metadata.ool_memory {
             if blob.offset as usize + 16 > msg_size {
-                return MACH_RCV_BODY_ERROR;
+                return Err(MACH_RCV_BODY_ERROR);
             }
         }
         for arr in &message.metadata.ool_ports {
             if arr.offset as usize + 16 > msg_size {
-                return MACH_RCV_BODY_ERROR;
+                return Err(MACH_RCV_BODY_ERROR);
             }
         }
 
@@ -2188,7 +2203,7 @@ impl Kernel {
                 let _ = self.memory.unmap(addr, size);
             }
             self.ports.requeue_message(message);
-            return MACH_RCV_BODY_ERROR;
+            return Err(MACH_RCV_BODY_ERROR);
         }
 
         let crate::ports::DequeuedMessage {
@@ -2201,6 +2216,22 @@ impl Kernel {
         let local_disp = msg_bits_local(original_hdr.bits);
         let voucher_disp = msg_bits_voucher(original_hdr.bits);
         let other = original_hdr.bits & !MACH_MSGH_BITS_PORTS_MASK;
+        // Convert sender-side dispositions to the receiver-visible
+        // dispositions, matching XNU's ipc_kmsg_copyin/copyout header
+        // handling: sender reply (local) becomes received remote, sender
+        // destination (remote) becomes received local. A voucher right is
+        // only copied out when the caller asked for it and the sender
+        // actually supplied one.
+        let reply_type = copyin_type(local_disp);
+        let dest_type = copyin_type(remote_disp);
+        let (voucher_type, mut voucher_name) = if voucher_disp != 0
+            && options & MACH_RCV_VOUCHER != 0
+            && (original_hdr.voucher != 0 || metadata.voucher.is_some())
+        {
+            (MACH_MSG_TYPE_MOVE_SEND, original_hdr.voucher)
+        } else {
+            (0, 0)
+        };
 
         // Reply port right.
         let mut reply_name = original_hdr.local;
@@ -2212,8 +2243,9 @@ impl Kernel {
             out[12..16].copy_from_slice(&reply_name.to_le_bytes());
         }
         // Voucher port right.
-        let mut voucher_name = original_hdr.voucher;
-        if let Some(target) = metadata.voucher {
+        if voucher_type != 0
+            && let Some(target) = metadata.voucher
+        {
             let disposition = if voucher_disp == 0 {
                 MACH_MSG_TYPE_COPY_SEND
             } else {
@@ -2295,18 +2327,8 @@ impl Kernel {
             .receive_name_for_object(object_id)
             .or_else(|| (original_hdr.remote != 0).then_some(original_hdr.remote))
             .unwrap_or(rcv_name);
-        // A sender's MAKE_SEND/MAKE_SEND_ONCE disposition creates a new right
-        // for the receiver; on copyout the receiver owns it, so it is
-        // reported as the corresponding MOVE disposition.  In particular a
-        // reply port sent with MAKE_SEND_ONCE becomes MOVE_SEND_ONCE (0x12),
-        // which libxpc requires when validating an XPC request message.
-        let reply_disp = match local_disp {
-            MACH_MSG_TYPE_MAKE_SEND => MACH_MSG_TYPE_MOVE_SEND,
-            MACH_MSG_TYPE_MAKE_SEND_ONCE => MACH_MSG_TYPE_MOVE_SEND_ONCE,
-            other => other,
-        };
         let received = MachMsgHeader {
-            bits: other | reply_disp | (remote_disp << 8) | (voucher_disp << 16),
+            bits: other | reply_type | (dest_type << 8) | (voucher_type << 16),
             size: msg_size as u32,
             remote: reply_name,
             local: dest_name,
@@ -2318,13 +2340,14 @@ impl Kernel {
             for (addr, size) in allocated {
                 let _ = self.memory.unmap(addr, size);
             }
-            return MACH_RCV_INVALID_DATA;
+            return Err(MACH_RCV_INVALID_DATA);
         }
 
         // Append the requested format-0 trailer (best effort when the receive
         // buffer cannot hold the whole requested trailer).
         let trailer_size = requested_trailer_size(options);
         let remaining = (rcv_size as usize).saturating_sub(msg_size);
+        let mut trailer_written = 0usize;
         if trailer_size > 0 && remaining > 0 {
             let mut trailer = vec![0u8; trailer_size];
             trailer[0..4].copy_from_slice(&MACH_MSG_TRAILER_FORMAT_0.to_le_bytes());
@@ -2350,11 +2373,12 @@ impl Kernel {
             // msgh_ad and msg_labels_t sender (elements >= AV/LABELS) stay
             // zero as no MAC labels are attached in the sandbox.
             let copy_len = trailer_size.min(remaining);
+            trailer_written = copy_len;
             let _ = self
                 .memory
                 .write_bytes(rcv_ptr + msg_size as u64, &trailer[..copy_len]);
         }
-        MACH_MSG_SUCCESS
+        Ok((msg_size as u32, (msg_size + trailer_written) as u32))
     }
 
     /// Resumes a blocking Mach receive after its wait became ready.
@@ -2434,6 +2458,7 @@ impl Kernel {
                 3403 => self.complete_task_ports_register(data, send_size, rcv_size),
                 3404 => self.complete_task_ports_lookup(data, send_size, rcv_size),
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
+                3420 => self.complete_task_policy_set(data, send_size, rcv_size),
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
                 3405 => match self.complete_task_info_appcompat(data, send_size, rcv_size) {
                     Some(ok) => ok,
@@ -2442,6 +2467,7 @@ impl Kernel {
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
+                414 => self.complete_simple_success_reply(data, rcv_size, 414),
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
                 413 => self.complete_host_set_special_port(data, send_size, rcv_size),
                 415 => {
@@ -2454,6 +2480,10 @@ impl Kernel {
                     self.complete_mach_vm_deferred_reclamation_allocate(data, send_size, rcv_size)
                 }
                 8000 | 8001 => self.complete_simple_success_reply(data, rcv_size, msg_id),
+                3215 => {
+                    self.complete_mach_port_extract_right(remote, data, send_size, rcv_size)
+                }
+                3216 => self.complete_mach_port_set_seqno(data, send_size, rcv_size),
                 _ => {
                     // Unknown MIG routine: answer with a generic MIG error
                     // reply (MIG_BAD_ID) so the caller does not stall.
@@ -3097,6 +3127,81 @@ impl Kernel {
 
     /// Builds a minimal simple `mig_reply_error_t` (header + NDR + RetCode)
     /// with `KERN_SUCCESS` for routines without out parameters.
+    /// `mach_port_extract_right` (mach_port subsystem id 3215, kobject call on
+    /// a task port): `(name, msgt_name)` after the 8-byte NDR record, with a
+    /// complex MIG reply carrying the extracted right descriptor (the shape
+    /// `__kernelrpc_mach_port_extract_right` expects: header + descriptor
+    /// count + one port descriptor, 40 bytes).
+    fn complete_mach_port_extract_right(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0
+            || send_size < 40
+            || rcv_size < 36
+            || !self.memory.is_mapped(data, send_size as usize)
+        {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let msgt_name = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        if remote != TASK_SELF_PORT {
+            return self.mig_simple_reply(data, rcv_size, 3215, KERN_INVALID_TASK);
+        }
+        if rcv_size < 40 || !self.memory.is_mapped(data, 40) {
+            return false;
+        }
+        match self.ports.extract_right(name, msgt_name) {
+            Ok((poly, poly_type)) => {
+                let mut reply = [0u8; 40];
+                reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+                reply[20..24].copy_from_slice(&(3215 + 100i32).to_le_bytes());
+                reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+                reply[28..32].copy_from_slice(&poly.to_le_bytes());
+                reply[36..40].copy_from_slice(&(poly_type << 16).to_le_bytes());
+                self.memory.write_bytes(data, &reply)
+            }
+            Err(kr) => self.mig_simple_reply(data, rcv_size, 3215, kr),
+        }
+    }
+
+    /// `mach_port_set_seqno` (mach_port subsystem id 3216, kobject call on a
+    /// task port): `(name, seqno)` after the 8-byte NDR record.
+    fn complete_mach_port_set_seqno(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 36 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let seqno = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        let kr = if self.ports.set_seqno(name, seqno) {
+            KERN_SUCCESS
+        } else {
+            KERN_INVALID_NAME
+        };
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3216 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&req[24..32]);
+        reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     fn complete_simple_success_reply(&mut self, data: u64, rcv_size: u32, request_id: i32) -> bool {
         if data == 0 || rcv_size < 36 {
             return false;
@@ -3256,6 +3361,36 @@ impl Kernel {
         reply[24..28].copy_from_slice(&1u32.to_le_bytes());
         reply[28..32].copy_from_slice(&port_name.to_le_bytes());
         reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// `task_policy_set` (task subsystem id 3420): `(flavor, count,
+    /// policy_info[count])` after the NDR record; validates the inline array
+    /// and returns a simple success reply. xpcproxy sets its QoS policy
+    /// before exec and treats `MIG_BAD_ID` as fatal.
+    fn complete_task_policy_set(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 40) else {
+            return false;
+        };
+        let count = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        let needed = 40u32.saturating_add(count.saturating_mul(4));
+        if send_size < needed {
+            return self.mig_simple_reply(data, rcv_size, 3420, KERN_INVALID_ARGUMENT);
+        }
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3420 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&req[24..32]);
+        // RetCode at 32..36 remains KERN_SUCCESS.
         self.memory.write_bytes(data, &reply)
     }
 

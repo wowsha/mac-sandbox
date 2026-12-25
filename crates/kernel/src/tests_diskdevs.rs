@@ -382,6 +382,7 @@ fn statfs_getfsstat_and_fstatfs_with_disks() {
 fn mount_unmount_funmount_syscalls() {
     let fx = Fixture::new();
     let mut kernel = fx.kernel();
+    kernel.euid = 0;
 
     let mount = |kernel: &mut Kernel, fs: &[u8], dir: &[u8], flags: u64| -> GuestState {
         let fs_p = put_cstr(kernel, fs);

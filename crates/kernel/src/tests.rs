@@ -1960,7 +1960,7 @@ fn mach_msg_send_receive_roundtrip_and_errors() {
     assert_eq!(rbits & MACH_MSGH_BITS_REMOTE_MASK, 0);
     assert_eq!(
         (rbits & MACH_MSGH_BITS_LOCAL_MASK) >> 8,
-        MACH_MSG_TYPE_COPY_SEND
+        MACH_MSG_TYPE_MOVE_SEND
     );
     assert_eq!(read_u32_guest(&kernel, rcv + 4), size);
     assert_eq!(read_u32_guest(&kernel, rcv + 8), 0); // original local port

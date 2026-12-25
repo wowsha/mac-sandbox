@@ -301,3 +301,47 @@ fn host_get_exception_ports_mig_reply_matches_fixed_layout() {
     assert_eq!(read_u32(&kernel, buf + 416), 1);
     assert_eq!(read_i32(&kernel, buf + 420), KERN_SUCCESS as i32);
 }
+
+#[test]
+fn kevent_id_reports_failed_change_as_ev_error_event() {
+    let mut kernel = Kernel::new();
+    register_workqueue(&mut kernel);
+    let wl_id = 0x5151_6161;
+    let (_, state) = request_workloop(&mut kernel, wl_id, 0x8000_0000_1111);
+    assert!(!state.carry());
+    let _ = take_worker_event(&mut kernel);
+
+    let change = scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let kev = KeventQos {
+        ident: 0x9999,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_DELETE,
+        qos: 0,
+        udata: 0,
+        fflags: 0,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_guest(&mut kernel, change, &kev.encode_qos());
+    let event = scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let flags = KEVENT_FLAG_WORKLOOP
+        | KEVENT_FLAG_IMMEDIATE
+        | KEVENT_FLAG_ERROR_EVENTS
+        | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST;
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[wl_id, change, 1, event, 1, 0, 0, u64::from(flags)],
+    );
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry(), "change error must be an EV_ERROR event");
+    assert_eq!(state.x[0], 1);
+    let bytes = kernel
+        .memory
+        .read_bytes(event, KEVENT_QOS_SIZE)
+        .expect("event bytes");
+    let out = KeventQos::decode_qos(bytes).expect("decode ev_error");
+    assert_ne!(out.flags & EV_ERROR, 0);
+    assert_eq!(out.data, ENOENT as i64);
+}

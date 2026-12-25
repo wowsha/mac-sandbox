@@ -268,10 +268,11 @@ fn local_power_event_delivers_interest_message_and_port_death_cleans_up() {
         u32::from_le_bytes(msg[0..4].try_into().unwrap()) & MACH_MSGH_BITS_COMPLEX,
         0
     );
-    // Receiver bits: MOVE_SEND reply + COPY_SEND destination + complex.
+    // Receiver bits: MOVE_SEND reply, MOVE_SEND destination (sender's
+    // COPY_SEND is normalized on copyin like XNU), and complex.
     assert_eq!(
         u32::from_le_bytes(msg[0..4].try_into().unwrap()),
-        0x8000_1311
+        0x8000_1111
     );
     let provider = u32::from_le_bytes(msg[28..32].try_into().unwrap());
     assert!(provider >= IOKIT_PORT_BASE);

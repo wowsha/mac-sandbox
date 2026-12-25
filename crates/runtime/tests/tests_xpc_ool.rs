@@ -405,7 +405,11 @@ fn cross_worker_ool_ports_copy_move_and_reply_rights() {
         MACH_MSG_TYPE_MOVE_RECEIVE,
     );
     assert_eq!(send_message(&mut b, msg, size), MACH_MSG_SUCCESS);
-    assert!(!b.ports.is_valid(moved));
+    // The receive right has been moved; B's send right (which may share the
+    // same coalesced name) remains valid.
+    assert!(!b.ports.has_receive(moved));
+    assert!(b.ports.has_send(keep_send));
+    assert!(b.ports.is_valid(keep_send));
 
     recv_wait(&mut a, inbox_a, rcv_a, size + 8, 0);
     let arr_move = a.memory.read_u64(rcv_a + 28).unwrap();

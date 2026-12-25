@@ -624,6 +624,19 @@ impl PortTable {
         self.entries.get(&name).is_some_and(|entry| entry.receive)
     }
 
+    /// `mach_port_set_seqno(task, name, seqno)`: updates the sequence number
+    /// of the port object behind `name`.
+    pub fn set_seqno(&mut self, name: u32, seqno: u32) -> bool {
+        let Some(object_id) = self.entries.get(&name).map(|entry| entry.object) else {
+            return false;
+        };
+        let Some(object) = self.objects.get_mut(&object_id) else {
+            return false;
+        };
+        object.seqno = seqno;
+        true
+    }
+
     pub fn has_send(&self, name: u32) -> bool {
         self.entries.get(&name).is_some_and(|entry| entry.send > 0)
     }
@@ -632,6 +645,123 @@ impl PortTable {
         self.entries
             .get(&name)
             .is_some_and(|entry| entry.send_once > 0)
+    }
+
+    /// `mach_port_extract_right`: takes or derives a right named by `name` for
+    /// transfer out of this space, returning the newly materialized local name
+    /// and the `mach_msg_type_name_t` reported to the caller.
+    ///
+    /// Like XNU's `ipc_object_copyin` + `ipc_object_copyin_type`, this checks
+    /// the source right required by `msgt_name`, consumes one user ref for
+    /// `MOVE_*` dispositions (the `MAKE_*`/`COPY_*` forms leave the source
+    /// intact), and reports the received-port disposition (`MOVE_RECEIVE`,
+    /// `MOVE_SEND` or `MOVE_SEND_ONCE`).
+    pub fn extract_right(&mut self, name: u32, msgt_name: u32) -> Result<(u32, u32), u64> {
+        if !(MACH_MSG_TYPE_MOVE_RECEIVE..=MACH_MSG_TYPE_MAKE_SEND_ONCE).contains(&msgt_name) {
+            return Err(KERN_INVALID_VALUE);
+        }
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.dead_name > 0 || entry.object == 0 {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(object) = self.objects.get(&entry.object) else {
+            return Err(KERN_INVALID_RIGHT);
+        };
+        if object.dead {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        enum Consume {
+            None,
+            Send,
+            SendOnce,
+            Receive,
+        }
+        let (receive, send, send_once, consume) = match msgt_name {
+            MACH_MSG_TYPE_MOVE_RECEIVE => {
+                if !entry.receive {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (true, 0, 0, Consume::Receive)
+            }
+            MACH_MSG_TYPE_MOVE_SEND => {
+                if entry.send == 0 {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (false, 1, 0, Consume::Send)
+            }
+            MACH_MSG_TYPE_COPY_SEND => {
+                if entry.send == 0 {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (false, 1, 0, Consume::None)
+            }
+            MACH_MSG_TYPE_MAKE_SEND => {
+                if !entry.receive {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (false, 1, 0, Consume::None)
+            }
+            MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                if entry.send_once == 0 {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (false, 0, 1, Consume::SendOnce)
+            }
+            MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                if !entry.receive {
+                    return Err(KERN_INVALID_RIGHT);
+                }
+                (false, 0, 1, Consume::None)
+            }
+            _ => return Err(KERN_INVALID_VALUE),
+        };
+        let new_name = self.alloc_name();
+        self.entries.insert(
+            new_name,
+            PortName {
+                object: entry.object,
+                receive,
+                send,
+                send_once,
+                ..PortName::default()
+            },
+        );
+        match consume {
+            Consume::None => {}
+            Consume::Send => {
+                if let Some(current) = self.entries.get_mut(&name) {
+                    current.send = current.send.saturating_sub(1);
+                }
+            }
+            Consume::SendOnce => {
+                if let Some(current) = self.entries.get_mut(&name) {
+                    current.send_once = current.send_once.saturating_sub(1);
+                }
+            }
+            Consume::Receive => {
+                if let Some(current) = self.entries.get_mut(&name) {
+                    current.receive = false;
+                }
+            }
+        }
+        if !matches!(consume, Consume::None)
+            && self.entries.get(&name).is_some_and(PortName::is_empty)
+        {
+            self.entries.remove(&name);
+        }
+        let poly_type = match msgt_name {
+            MACH_MSG_TYPE_MOVE_RECEIVE => MACH_MSG_TYPE_MOVE_RECEIVE,
+            MACH_MSG_TYPE_MOVE_SEND_ONCE | MACH_MSG_TYPE_MAKE_SEND_ONCE => {
+                MACH_MSG_TYPE_MOVE_SEND_ONCE
+            }
+            _ => MACH_MSG_TYPE_MOVE_SEND,
+        };
+        Ok((new_name, poly_type))
     }
 
     /// True when any name in this task's namespace holds a receive right for

@@ -136,6 +136,8 @@ mod tests_perfexec;
 #[cfg(test)]
 mod tests_servicestack;
 mod itimer;
+#[cfg(test)]
+mod tests_launchdboot;
 mod thread;
 pub mod timebase;
 mod thread_mig;

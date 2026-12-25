@@ -200,11 +200,17 @@ pub const SYS_LOG_DATA: u16 = 533;
 pub const SYS_MEMORYSTATUS_AVAILABLE_MEMORY: u16 = 534;
 pub const SYS_OBJC_BP_ASSIST_CFG_NP: u16 = 535;
 pub const SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP: u16 = 536;
+pub const SYS_UNMOUNT: u16 = 159;
+pub const SYS_MOUNT: u16 = 167;
 pub const SYS_FSTATFS64: u16 = 346;
 pub const SYS_GETATTRLISTBULK: u16 = 461;
 pub const SYS_FSCTL: u16 = 242;
 pub const SYS_FFSCTL: u16 = 245;
 pub const SYS_MAP_WITH_LINKING_NP: u16 = 550;
+pub const SYS_RECORD_SYSTEM_EVENT: u16 = 552;
+/// `record_system_event(552)` string limits (`bsd/sys/event_log.h`).
+pub const SYSTEM_EVENT_EVENT_MAX: usize = 64;
+pub const SYSTEM_EVENT_PAYLOAD_MAX: usize = 96;
 
 // -- network-capable BSD syscalls (Darwin numbers). The socket layer is not
 //    implemented yet; while `Policy::network` is false these are refused with
@@ -320,9 +326,7 @@ pub const SYS_REVOKE: u16 = 56;
 pub const SYS_FLOCK: u16 = 131;
 pub const SYS_STATFS: u16 = 157;
 pub const SYS_FSTATFS: u16 = 158;
-pub const SYS_UNMOUNT: u16 = 159;
 pub const SYS_FUNMOUNT: u16 = 164;
-pub const SYS_MOUNT: u16 = 167;
 pub const SYS_GETFH: u16 = 161;
 pub const SYS_FDATASYNC: u16 = 187;
 pub const SYS_PATHCONF: u16 = 191;
@@ -384,6 +388,7 @@ pub const MACH_THREAD_GET_SPECIAL_REPLY_PORT: u32 = 50;
 /// `macx_triggers` (51): VM swap compaction triggers from launchd.
 pub const MACH_MACX_TRIGGERS: u32 = 51;
 pub const MACH_PFZ_EXIT: u32 = 58;
+/// `macx_triggers` Mach trap (swap compaction enable/disable).
 pub const MACH_SWTCH_PRI: u32 = 59;
 pub const MACH_SWTCH: u32 = 60;
 pub const MACH_THREAD_SWITCH: u32 = 61;
@@ -1192,6 +1197,16 @@ pub const PROC_PIDUNIQIDENTIFIERINFO: u32 = 17;
 /// `PROC_PIDT_BSDINFOWITHUNIQID`: `struct proc_bsdinfo` (136 bytes) followed
 /// by `struct proc_uniqidentifierinfo` (56 bytes) = 192 bytes.
 pub const PROC_PIDT_BSDINFOWITHUNIQID: u32 = 18;
+/// `PROC_PIDEXITREASONBASICINFO`: packed `proc_exitreasonbasicinfo` (24 bytes).
+pub const PROC_PIDEXITREASONBASICINFO: u32 = 25;
+pub const PROC_EXITREASONBASICINFO_SIZE: usize = 24;
+/// `rusage_info_v6` size (`proc_pid_rusage` flavor 6).
+pub const RUSAGE_INFO_V6_SIZE: usize = 464;
+/// `proc_dirtycontrol` flavors (`bsd/sys/proc_info.h`).
+pub const PROC_DIRTYCONTROL_TRACK: u32 = 1;
+pub const PROC_DIRTYCONTROL_SET: u32 = 2;
+pub const PROC_DIRTYCONTROL_GET: u32 = 3;
+pub const PROC_DIRTYCONTROL_CLEAR: u32 = 4;
 
 pub const MAXCOMLEN: usize = 16;
 pub const MAXPATHLEN: usize = 1024;
@@ -1218,6 +1233,8 @@ pub const PROC_FLAG_PSUGID: u32 = 0x2000;
 
 // Additional proc_info flavors / call numbers (`bsd/sys/proc_info*.h`).
 pub const PROC_INFO_CALL_LISTPIDS: i32 = 0x1;
+pub const PROC_INFO_CALL_SETCONTROL: i32 = 0x5;
+pub const PROC_INFO_CALL_DIRTYCONTROL: i32 = 0x8;
 pub const PROC_INFO_CALL_TERMINATE: i32 = 0x7;
 pub const PROC_INFO_CALL_PIDRUSAGE: i32 = 0x9;
 pub const PROC_INFO_CALL_PIDORIGINATORINFO: i32 = 0xa;
@@ -1235,6 +1252,13 @@ pub const PROC_TTY_ONLY: i32 = 3;
 pub const PROC_UID_ONLY: i32 = 4;
 pub const PROC_RUID_ONLY: i32 = 5;
 pub const PROC_PPID_ONLY: i32 = 6;
+/// `proc_info(PROC_INFO_CALL_SETCONTROL)` flavors (`bsd/sys/proc_info.h`).
+pub const PROC_SELFSET_PCONTROL: u32 = 1;
+pub const PROC_SELFSET_THREADNAME: u32 = 2;
+pub const PROC_SELFSET_VMRSRCOWNER: u32 = 3;
+pub const PROC_SELFSET_DELAYIDLESLEEP: u32 = 4;
+pub const MAXTHREADNAMESIZE: usize = 64;
+pub const P_PCMAX: u32 = 3;
 /// `PIF_COMPARE_*` flags for `proc_info_extended_id`.
 pub const PIF_COMPARE_IDVERSION: u32 = 1;
 pub const PIF_COMPARE_UNIQUEID: u32 = 2;

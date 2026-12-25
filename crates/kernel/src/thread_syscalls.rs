@@ -18,8 +18,7 @@ use crate::threads::{
     make_priority_from_qos, priority_relpri, priority_thread_qos,
 };
 use crate::workqueue::{
-    KEVENT_QOS_S_SIZE, WQ_KEVENT_LIST_BYTES, WorkqReturnOutcome, WorkqWorkerKind,
-    WorkqWorkerState,
+    WQ_KEVENT_LIST_BYTES, WorkqReturnOutcome, WorkqWorkerKind, WorkqWorkerState,
 };
 
 /// Size of `struct _pthread_registration_data` (packed).
@@ -553,6 +552,12 @@ impl Kernel {
                 }
             }
             WQOPS_THREAD_RETURN | WQOPS_THREAD_KEVENT_RETURN | WQOPS_THREAD_WORKLOOP_RETURN => {
+                if crate::syscalls::trace_detail_enabled() {
+                    crate::syscalls::trace_detail(format_args!(
+                        "workq_return tid={} options={:#x} item={:#x} affinity={:#x} prio={:#x}",
+                        self.threads.current_tid(), options, item, affinity, prio
+                    ));
+                }
                 if !self.workqueue.opened {
                     return_error(state, EINVAL);
                     return;
@@ -570,6 +575,18 @@ impl Kernel {
                     return_error(state, EINVAL);
                     return;
                 };
+                if item != 0 && affinity > 0 {
+                    let workloop_id = self
+                        .workqueue
+                        .worker(worker_id)
+                        .map(|w| w.workloop_id)
+                        .unwrap_or(0);
+                    self.apply_workqueue_return_events(
+                        workloop_id,
+                        item,
+                        affinity as usize,
+                    );
+                }
                 let outcome = self
                     .workqueue
                     .return_worker(worker_id, options, item, affinity);
@@ -707,21 +724,21 @@ impl Kernel {
                     return None;
                 }
                 data_resid -= 8;
-                let events = self.take_workloop_worker_events(
+                nkevents = self.prepare_workloop_worker_events(
                     workloop_id,
-                    WORKQ_KEVENT_LIST_LEN,
+                    event_list,
                     data_buf,
-                    WORKQ_KEVENT_DATA_SIZE.saturating_sub(8),
-                );
-                for (i, event) in events.iter().enumerate() {
-                    let addr = event_list + (i * KEVENT_QOS_S_SIZE) as u64;
-                    if !self.memory.write_bytes(addr, &event.encode_qos()) {
-                        return None;
-                    }
-                }
-                nkevents = events.len();
+                    data_resid,
+                    WORKQ_KEVENT_LIST_LEN,
+                )?;
             }
             stack_top = (data_buf + data_resid as u64) & !0xF;
+        }
+        if crate::syscalls::trace_detail_enabled() {
+            crate::syscalls::trace_detail(format_args!(
+                "wq_launch tid={} worker={:?} wl={:#x} flags={:#x} nkevents={} sp={:#x}",
+                tid, worker_id, workloop_id, upcall_flags, nkevents, stack_top
+            ));
         }
         let mut cpu = ArmThreadState64 {
             pc: reg.wqthread,
@@ -981,6 +998,16 @@ impl Kernel {
         qos: u8,
         workloop_id: u64,
     ) -> Result<(), u64> {
+        if crate::syscalls::trace_detail_enabled() {
+            crate::syscalls::trace_detail(format_args!(
+                "wq_req_wl tid={} qos={:#x} wl={:#x} active={} pending={}",
+                self.threads.current_tid(),
+                qos,
+                workloop_id,
+                self.workqueue.has_active_workloop_worker(workloop_id),
+                self.workqueue.has_pending_workloop_request(workloop_id)
+            ));
+        }
         let result = self.workqueue.request_workloop_worker(qos, workloop_id);
         self.sync_workqueue_workers();
         result

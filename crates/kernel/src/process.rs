@@ -1171,6 +1171,7 @@ pub struct SpawnAttributes {
     pub persona: Option<PersonaCred>,
     pub posix_cred: Option<PosixCred>,
     pub subsystem_root_path: Option<String>,
+    pub port_actions: Vec<SpawnPortAction>,
 }
 
 impl SpawnAttributes {
@@ -1213,6 +1214,20 @@ pub enum SpawnFileAction {
     Fchdir {
         fd: i32,
     },
+}
+
+/// One validated port action from `posix_spawn` (`_ps_port_action_t`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnPortAction {
+    /// `PSPA_SPECIAL` (0), `PSPA_EXCEPTION` (1), `PSPA_AU_SESSION` (2),
+    /// `PSPA_IMP_WATCHPORTS` (3), `PSPA_REGISTERED_PORTS` (4), or
+    /// `PSPA_PTRAUTH_TASK_PORT` (5).
+    pub kind: i32,
+    pub mask: u32,
+    pub new_port: u32,
+    pub behavior: i32,
+    pub flavor: i32,
+    pub which: i32,
 }
 
 /// A request to load/replace a process image. Queued on the kernel for the
@@ -1689,6 +1704,7 @@ impl Kernel {
             h.poll(self);
         }
         self.process_host = host;
+        self.kqueue_activate_ready_workloops();
     }
 
     /// Current process exit status once its record is a zombie (used by the
@@ -2104,11 +2120,21 @@ impl Kernel {
     /// pending signals, applies spawn attributes, resets the thread table to
     /// one main thread and the workqueue engine, and queues an [`ExecRequest`]
     /// for the runtime.
-    pub(crate) fn exec_current_process(&mut self, request: ExecRequest) {
+    pub(crate) fn exec_current_process(&mut self, request: ExecRequest) -> Result<(), u64> {
         self.sync_current_process();
         let pid = self.pid;
         let now_ns = self.elapsed_since_start().as_nanos().min(u64::MAX as u128) as u64;
         let attrs = request.attrs.clone();
+
+        // Apply posix_spawn file/port actions before resetting the image. For
+        // plain execve both lists are empty; the descriptor cleanup below
+        // still closes FD_CLOEXEC descriptors as required by XNU.
+        self.apply_spawn_file_actions(&request.file_actions)?;
+        self.apply_spawn_port_actions(&attrs.port_actions);
+        self.finish_spawn_fd_table(
+            &request.file_actions,
+            attrs.has(POSIX_SPAWN_CLOEXEC_DEFAULT),
+        );
 
         // Signals: exec reset, then posix_spawn attributes.
         self.signals.on_exec();
@@ -2218,6 +2244,23 @@ impl Kernel {
                 h.exec_current(self, &request);
             }
             self.process_host = host;
+        }
+        Ok(())
+    }
+
+    fn apply_spawn_port_actions(&mut self, actions: &[SpawnPortAction]) {
+        for action in actions {
+            if action.kind == 0 {
+                let which = action.which;
+                if which < 0 {
+                    continue;
+                }
+                if action.new_port == 0 {
+                    self.special_ports.remove(&(which as u32));
+                } else if self.ports.is_valid(action.new_port) {
+                    self.special_ports.insert(which as u32, action.new_port);
+                }
+            }
         }
     }
 

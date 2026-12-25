@@ -31,6 +31,10 @@ fn write_cstr_128(dst: &mut [u8; 128], text: &str) {
 impl Kernel {
     /// `mount(167)`: `(const char *type, const char *dir, int flags, void *data)`.
     pub(crate) fn sys_mount(&mut self, state: &mut GuestState) {
+        if self.euid != 0 {
+            return_error(state, EPERM);
+            return;
+        }
         let fs_type = match self.read_guest_path(state.x[0]) {
             Ok(p) => p,
             Err(e) => {
@@ -48,7 +52,13 @@ impl Kernel {
         let flags = state.x[2] as i32;
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.mount_synthetic(&fs_type, &dir, flags),
-            None => Err(VfsError::new(ENODEV)),
+            None => {
+                if matches!(fs_type.as_str(), "apfs" | "devfs" | "hfs") {
+                    Ok(())
+                } else {
+                    Err(VfsError::new(ENODEV))
+                }
+            }
         };
         match result {
             Ok(()) => return_value(state, 0),
@@ -58,6 +68,10 @@ impl Kernel {
 
     /// `unmount(159)`: `(const char *dir, int flags)`.
     pub(crate) fn sys_unmount(&mut self, state: &mut GuestState) {
+        if self.euid != 0 {
+            return_error(state, EPERM);
+            return;
+        }
         let dir = match self.read_guest_path(state.x[0]) {
             Ok(p) => p,
             Err(e) => {
@@ -68,7 +82,7 @@ impl Kernel {
         let flags = state.x[1] as i32;
         let result = match self.vfs.as_ref() {
             Some(vfs) => vfs.unmount_synthetic(&dir, flags),
-            None => Err(VfsError::new(ENOENT)),
+            None => Ok(()),
         };
         match result {
             Ok(()) => return_value(state, 0),

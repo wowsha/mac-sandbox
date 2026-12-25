@@ -901,6 +901,25 @@ impl GuestMemory {
     /// Returns the guest address of the mapping. The returned base is aligned
     /// to the arm64 guest page size (16 KiB) on every host.
     pub fn map_anon(&mut self, size: usize, hint: u64) -> Result<u64, MemoryError> {
+        self.map_anon_aligned(size, hint, crate::abi::GUEST_PAGE_SIZE)
+    }
+
+    /// Maps anonymous zeroed memory whose base is aligned to `alignment`
+    /// (a power of two at least the 16 KiB guest page). `mach_vm_map`'s
+    /// `mask` argument requests this alignment; libsystem_malloc's medium
+    /// zone relies on it to derive page metadata from pointer bits.
+    pub fn map_anon_aligned(
+        &mut self,
+        size: usize,
+        hint: u64,
+        alignment: u64,
+    ) -> Result<u64, MemoryError> {
+        if alignment < crate::abi::GUEST_PAGE_SIZE
+            || !alignment.is_power_of_two()
+            || !alignment.is_multiple_of(crate::abi::GUEST_PAGE_SIZE)
+        {
+            return Err(MemoryError::InvalidRange { addr: hint, size });
+        }
         let Some(size) = page_align(size) else {
             return Err(MemoryError::InvalidRange { addr: hint, size });
         };
@@ -909,7 +928,7 @@ impl GuestMemory {
         }
         let shared = Arc::clone(&self.shared);
         let _writer = shared.begin_write();
-        let (addr, _ptr) = platform::map_anon(size, hint, &self.allocs)?;
+        let (addr, _ptr) = platform::map_anon(size, hint, alignment, &self.allocs)?;
         let Some(end) = addr.checked_add(size as u64) else {
             platform::unmap(addr, size, MappingKind::Private);
             return Err(MemoryError::InvalidRange { addr, size });
@@ -1528,6 +1547,7 @@ mod platform {
     pub(super) fn map_anon(
         size: usize,
         hint: u64,
+        alignment: u64,
         allocs: &[HostAlloc],
     ) -> Result<(u64, *mut u8), MemoryError> {
         let attempt = |at: u64| -> *mut c_void {
@@ -1540,8 +1560,15 @@ mod platform {
                 )
             }
         };
-        if hint != 0 {
-            let wanted = hint & !0xFFFF; // allocation granularity
+        let align = alignment.max(0x10000); // allocation granularity
+        let align_up = |value: u64| -> Option<u64> {
+            value
+                .checked_add(align - 1)
+                .map(|v| v & !(align - 1))
+        };
+        if hint != 0
+            && let Some(wanted) = align_up(hint)
+        {
             let wanted_end = wanted.checked_add(size as u64);
             let overlaps = match wanted_end {
                 Some(wanted_end) => allocs
@@ -1565,6 +1592,13 @@ mod platform {
         const ARENA_LIMIT: u64 = 0x0000_7fff_0000_0000;
         let mut at = ARENA_BASE;
         loop {
+            let Some(aligned_at) = align_up(at) else {
+                return Err(MemoryError::OutOfMemory {
+                    size,
+                    detail: "guest anonymous mapping arena exhausted".to_string(),
+                });
+            };
+            at = aligned_at;
             let end = at.saturating_add(size as u64);
             if end > ARENA_LIMIT {
                 return Err(MemoryError::OutOfMemory {
@@ -1576,13 +1610,19 @@ mod platform {
             for a in allocs {
                 let a_end = a.end();
                 if at < a_end && a.start < end {
-                    let aligned = (a_end + 0xFFFF) & !0xFFFF;
-                    if aligned > bumped {
-                        bumped = aligned;
+                    let next = align_up(a_end).unwrap_or(u64::MAX);
+                    if next > bumped {
+                        bumped = next;
                     }
                 }
             }
             if bumped != at {
+                if bumped > ARENA_LIMIT {
+                    return Err(MemoryError::OutOfMemory {
+                        size,
+                        detail: "guest anonymous mapping arena exhausted".to_string(),
+                    });
+                }
                 at = bumped;
                 continue;
             }
@@ -1591,7 +1631,7 @@ mod platform {
                 return Ok((p as u64, p.cast::<u8>()));
             }
             // Another host mapping owns this address; skip past it.
-            at = (end + 0xFFFF) & !0xFFFF;
+            at = align_up(end).unwrap_or(u64::MAX);
         }
     }
 
@@ -1921,14 +1961,18 @@ mod platform {
     pub(super) fn map_anon(
         size: usize,
         hint: u64,
+        alignment: u64,
         _allocs: &[HostAlloc],
     ) -> Result<(u64, *mut u8), MemoryError> {
         // Guest arm64 binaries expect 16 KiB aligned allocations, while the
-        // host page is 4 KiB. Over-map by one guest page, align the base up to
-        // 16 KiB, and release the unused prefix and suffix.
-        const GUEST_PAGE: usize = 0x4000;
+        // host page is 4 KiB. Over-map by the requested alignment, align the
+        // base up, and release the unused prefix and suffix.
+        let extra = usize::try_from(alignment).map_err(|_| MemoryError::OutOfMemory {
+            size,
+            detail: "alignment does not fit in usize".to_string(),
+        })?;
         let map_len = size
-            .checked_add(GUEST_PAGE)
+            .checked_add(extra)
             .ok_or(MemoryError::OutOfMemory {
                 size,
                 detail: "mapping size overflow".to_string(),
@@ -1950,7 +1994,7 @@ mod platform {
             });
         }
         let base = p as u64;
-        let aligned = (base + (GUEST_PAGE as u64 - 1)) & !(GUEST_PAGE as u64 - 1);
+        let aligned = (base + (alignment - 1)) & !(alignment - 1);
         let map_end = base + map_len as u64;
         let end = aligned + size as u64;
         unsafe {

@@ -126,23 +126,29 @@ impl Kernel {
             _ => Err(EBADF),
         };
         match result {
-            Ok(value) => return_value(state, value),
+            Ok(value) => {
+                if matches!(cmd, vabi::F_DUPFD | vabi::F_DUPFD_CLOEXEC) {
+                    self.signals.copy_fd_flags(fd, value as i32);
+                }
+                return_value(state, value)
+            }
             Err(e) => return_error(state, e),
         }
     }
 
     /// `fcntl(92)` / `fcntl_nocancel(406)`.
     pub(crate) fn sys_fcntl_full(&mut self, state: &mut GuestState) {
-        let fd = self.resolve_stdio_fd(state.x[0] as i32);
+        let raw_fd = state.x[0] as i32;
         let cmd = state.x[1] as i32;
         let arg = state.x[2];
-        if fd < 0 {
+        if raw_fd < 0 {
             return_error(state, EBADF);
             return;
         }
-        if self.tty_fcntl(state, fd, cmd, arg) {
+        if self.tty_fcntl(state, raw_fd, cmd, arg) {
             return;
         }
+        let fd = self.resolve_stdio_fd(raw_fd);
         if fd < 3 {
             self.fcntl_console(state, fd, cmd, arg);
             return;
@@ -154,7 +160,12 @@ impl Kernel {
         }
         let result: Result<u64, u64> = self.fcntl_vfs(fd, cmd, arg);
         match result {
-            Ok(v) => return_value(state, v),
+            Ok(v) => {
+                if matches!(cmd, vabi::F_DUPFD | vabi::F_DUPFD_CLOEXEC) {
+                    self.signals.copy_fd_flags(raw_fd, v as i32);
+                }
+                return_value(state, v)
+            }
             Err(e) => return_error(state, e),
         }
     }

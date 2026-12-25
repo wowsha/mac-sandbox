@@ -463,12 +463,16 @@ fn dynamic_port_names_keep_xnu_low_bits() {
 #[test]
 fn macx_triggers_accepts_swap_compaction_flags() {
     let mut kernel = Kernel::new();
+    kernel.euid = 0;
     for flags in [0x10u64, 0x20u64] {
         let st = call_mach(&mut kernel, MACH_MACX_TRIGGERS, &[0, 0, flags, 0]);
         assert_eq!(st.x[0], KERN_SUCCESS, "flags {flags:#x}");
     }
     let st = call_mach(&mut kernel, MACH_MACX_TRIGGERS, &[0, 0, 0x40, 0]);
-    assert_eq!(st.x[0], ENOTSUP);
+    assert_eq!(st.x[0], KERN_FAILURE);
+    kernel.euid = 501;
+    let st = call_mach(&mut kernel, MACH_MACX_TRIGGERS, &[0, 0, 0x20, 0]);
+    assert_eq!(st.x[0], KERN_FAILURE);
 }
 
 #[test]
@@ -807,7 +811,7 @@ fn cross_worker_xpc_request_reply_with_reply_and_voucher_rights() {
         MACH_MSG_TRAP,
         &[
             rcv_buf,
-            MACH_RCV_MSG,
+            MACH_RCV_MSG | MACH_RCV_VOUCHER,
             0,
             256,
             u64::from(service),
@@ -822,8 +826,8 @@ fn cross_worker_xpc_request_reply_with_reply_and_voucher_rights() {
         MACH_MSG_TYPE_MOVE_SEND_ONCE,
         "reply port must be received as MOVE_SEND_ONCE"
     );
-    assert_eq!((recv_bits >> 8) & 0xff, MACH_MSG_TYPE_COPY_SEND);
-    assert_eq!((recv_bits >> 16) & 0xff, MACH_MSG_TYPE_COPY_SEND);
+    assert_eq!((recv_bits >> 8) & 0xff, MACH_MSG_TYPE_MOVE_SEND);
+    assert_eq!((recv_bits >> 16) & 0xff, MACH_MSG_TYPE_MOVE_SEND);
     let reply_name = read_u32_guest(&server, rcv_buf + 8);
     let local_name = read_u32_guest(&server, rcv_buf + 12);
     let voucher_name = read_u32_guest(&server, rcv_buf + 16);

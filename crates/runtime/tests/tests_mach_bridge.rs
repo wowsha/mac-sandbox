@@ -144,7 +144,7 @@ fn cross_process_message_reply_port_and_dead_name() {
         recv_bits & MACH_MSGH_BITS_REMOTE_MASK,
         MACH_MSG_TYPE_MOVE_SEND_ONCE
     );
-    assert_eq!((recv_bits & MACH_MSGH_BITS_LOCAL_MASK) >> 8, MACH_MSG_TYPE_COPY_SEND);
+    assert_eq!((recv_bits & MACH_MSGH_BITS_LOCAL_MASK) >> 8, MACH_MSG_TYPE_MOVE_SEND);
     let reply_name_a = read_u32(&a, rcv_a + 8);
     assert_ne!(reply_name_a, 0);
     assert_eq!(read_u32(&a, rcv_a + 12), port_a);

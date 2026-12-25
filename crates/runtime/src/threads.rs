@@ -497,7 +497,7 @@ impl RuntimeShared {
 
     fn report_guest_exception(&self, tid: u64, state: &GuestState, pc: u64, kind: i32) {
         eprintln!(
-            "[runtime] guest exception tid={tid} kind={kind} pc={pc:#x} state.pc={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x29={:#x} x30={:#x}",
+            "[runtime] guest exception tid={tid} kind={kind} pc={pc:#x} state.pc={:#x} sp={:#x} x0={:#x} x1={:#x} x2={:#x} x8={:#x} x16={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x24={:#x} x29={:#x} x30={:#x}",
             state.pc,
             state.sp,
             state.x[0],
@@ -508,6 +508,9 @@ impl RuntimeShared {
             state.x[19],
             state.x[20],
             state.x[21],
+            state.x[22],
+            state.x[23],
+            state.x[24],
             state.x[29],
             state.x[30],
         );
@@ -827,6 +830,18 @@ impl RuntimeShared {
                     return Err(WorkerFailure::GuestMemoryFault { pc, addr });
                 }
                 Halt::Exception { pc, kind } => {
+                    // Dynarmic reports the A64 hint "wait"/event instructions
+                    // (WFI, WFE, SEV, SEVL, YIELD) through ExceptionRaised.
+                    // They are architectural hints, not guest faults: advance
+                    // past the instruction and yield the host thread so spin
+                    // loops (e.g. libdispatch's WFE retry loop) make progress.
+                    if matches!(kind, 3..=7) {
+                        state.pc = pc.wrapping_add(4);
+                        if matches!(kind, 3 | 4 | 7) {
+                            std::thread::yield_now();
+                        }
+                        continue;
+                    }
                     self.report_guest_exception(tid, &state, pc, kind);
                     return Err(WorkerFailure::GuestException { pc, kind });
                 }

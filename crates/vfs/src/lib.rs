@@ -3046,6 +3046,55 @@ impl Vfs {
         })
     }
 
+    fn install_stdio_fd(
+        &mut self,
+        source_fd: i32,
+        min_fd: i32,
+        status_flags: i32,
+        fd_flags: u32,
+    ) -> Result<i32, VfsError> {
+        let guest = format!("/dev/fd/{source_fd}");
+        let stat = self.dev_fd_stat(source_fd, &guest);
+        let fd = self.alloc_fd_from(min_fd)?;
+        let ofd_id = self.next_ofd_id();
+        self.fds.insert(
+            fd,
+            FdEntry {
+                file: Rc::new(RefCell::new(OpenFile {
+                    kind: Kind::Stdio(source_fd),
+                    offset: 0,
+                    flags: status_flags,
+                    guest_path: guest,
+                    stat,
+                    writable: false,
+                    extra: locks::OfdState::new(ofd_id),
+                })),
+                fd_flags,
+            },
+        );
+        Ok(fd)
+    }
+
+    /// `fcntl(F_DUPFD)`/`F_DUPFD_CLOEXEC` on a synthetic console stream slot
+    /// (0/1/2) when no kernel tty owns the slot. Allocates at or above
+    /// `min_fd` an fd backed by the same host standard stream.
+    pub fn dup_stdio_fd(
+        &mut self,
+        source_fd: i32,
+        min_fd: i32,
+        cloexec: bool,
+    ) -> Result<i32, VfsError> {
+        if !(0..3).contains(&source_fd) {
+            return Err(err(EBADF));
+        }
+        if !(0..MAX_OPEN_FDS).contains(&min_fd) {
+            return Err(err(EINVAL));
+        }
+        let status_flags = if source_fd == 0 { O_RDONLY } else { O_WRONLY };
+        let fd_flags = if cloexec { FD_CLOEXEC } else { 0 };
+        self.install_stdio_fd(source_fd, min_fd, status_flags, fd_flags)
+    }
+
     /// Opens `/dev/fd/<source_fd>` semantics: duplicate the open file
     /// description of `source_fd` (or synthesize a console stream duplicate
     /// for slots 0/1/2). Requested access must be a subset of the source
@@ -3082,26 +3131,7 @@ impl Vfs {
             if flags & O_DIRECTORY != 0 {
                 return Err(err(ENOTDIR));
             }
-            let guest = format!("/dev/fd/{source_fd}");
-            let stat = self.dev_fd_stat(source_fd, &guest);
-            let fd = self.alloc_fd_from(FIRST_FD)?;
-            let ofd_id = self.next_ofd_id();
-            self.fds.insert(
-                fd,
-                FdEntry {
-                    file: Rc::new(RefCell::new(OpenFile {
-                        kind: Kind::Stdio(source_fd),
-                        offset: 0,
-                        flags: status_flags,
-                        guest_path: guest,
-                        stat,
-                        writable: false,
-                        extra: locks::OfdState::new(ofd_id),
-                    })),
-                    fd_flags,
-                },
-            );
-            return Ok(fd);
+            return self.install_stdio_fd(source_fd, FIRST_FD, status_flags, fd_flags);
         }
         let entry = self.fds.get(&source_fd).ok_or_else(|| err(EBADF))?;
         let file = Rc::clone(&entry.file);

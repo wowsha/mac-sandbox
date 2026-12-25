@@ -89,6 +89,41 @@ impl Vfs {
         self.fds.contains_key(&fd) || self.reserved.contains(&fd)
     }
 
+    /// Access modes of `fd` as `(can_read, can_write)` without consulting
+    /// current readiness. Used by `EVFILT_READ`/`EVFILT_WRITE` registration,
+    /// which must succeed for a valid descriptor whose data is not ready yet.
+    pub fn fd_access(&self, fd: i32) -> Result<(bool, bool), VfsError> {
+        let file = self.file_of(fd)?;
+        let of = file.borrow();
+        let access = of.access_mode();
+        let mut can_read = access != O_WRONLY;
+        let mut can_write = access != O_RDONLY;
+        match &of.kind {
+            Kind::Dir(_) => {
+                can_read = true;
+                can_write = false;
+            }
+            Kind::Virtual(_) => {
+                can_read = true;
+                can_write = false;
+            }
+            Kind::Stdio(slot) => {
+                can_read = *slot == 0;
+                can_write = *slot != 0;
+            }
+            Kind::Pipe { writer, .. } | Kind::BrokerPipe { writer, .. } => {
+                can_read = !*writer;
+                can_write = *writer;
+            }
+            Kind::Socket(_) => {
+                can_read = access != O_WRONLY;
+                can_write = access != O_RDONLY;
+            }
+            _ => {}
+        }
+        Ok((can_read, can_write))
+    }
+
     /// Returns a readiness snapshot for `fd`, or `EBADF` when it is not open.
     pub fn fd_poll(&self, fd: i32) -> Result<FdPoll, VfsError> {
         let file = self.file_of(fd)?;

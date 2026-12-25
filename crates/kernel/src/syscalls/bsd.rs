@@ -87,7 +87,7 @@ impl Kernel {
                 SyscallOutcome::Continue
             }
             SYS_GUARDED_OPEN_NP | SYS_GUARDED_OPEN_DPROTECTED_NP => {
-                self.sys_guarded_open(state, number);
+                self.sys_guarded_open_np(state, number);
                 SyscallOutcome::Continue
             }
             SYS_GUARDED_CLOSE_NP => {
@@ -232,6 +232,14 @@ impl Kernel {
             }
             SYS_FSTATFS64 => {
                 self.sys_fstatfs64(state);
+                SyscallOutcome::Continue
+            }
+            SYS_MOUNT => {
+                self.sys_mount(state);
+                SyscallOutcome::Continue
+            }
+            SYS_UNMOUNT => {
+                self.sys_unmount(state);
                 SyscallOutcome::Continue
             }
             SYS_GETATTRLIST => {
@@ -634,6 +642,10 @@ impl Kernel {
             }
             SYS_GETENTROPY => {
                 self.sys_getentropy(state);
+                SyscallOutcome::Continue
+            }
+            SYS_RECORD_SYSTEM_EVENT => {
+                self.sys_record_system_event(state);
                 SyscallOutcome::Continue
             }
 

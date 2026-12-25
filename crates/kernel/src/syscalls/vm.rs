@@ -46,6 +46,19 @@ fn valid_prot(prot: u32) -> bool {
     prot & !(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE) == 0
 }
 
+/// Converts `mach_vm_map`'s alignment mask (a power of two minus one) into a
+/// guest-page-aligned power of two. `mask == 0` keeps the 16 KiB guest page.
+fn vm_map_alignment(mask: u64) -> Option<u64> {
+    if mask == 0 {
+        return Some(GUEST_PAGE_SIZE);
+    }
+    let alignment = mask.checked_add(1)?;
+    if !alignment.is_power_of_two() {
+        return None;
+    }
+    Some(alignment.max(GUEST_PAGE_SIZE))
+}
+
 impl Kernel {
     // -- BSD memory syscalls -------------------------------------------------
 
@@ -518,13 +531,16 @@ impl Kernel {
             return Err(KERN_INVALID_ARGUMENT);
         }
         let mapped = if flags & VM_FLAGS_ANYWHERE != 0 {
+            let Some(alignment) = vm_map_alignment(mask) else {
+                return Err(KERN_INVALID_ARGUMENT);
+            };
             let hint = if flags & VM_FLAGS_RANDOM_ADDR != 0 {
                 0
             } else {
                 (requested & !mask) & !(GUEST_PAGE_SIZE - 1)
             };
             self.memory
-                .map_anon(size, hint)
+                .map_anon_aligned(size, hint, alignment)
                 .map_err(|_| KERN_NO_SPACE)?
         } else {
             if requested == 0 || !requested.is_multiple_of(GUEST_PAGE_SIZE) {
@@ -594,12 +610,16 @@ impl Kernel {
         };
 
         let mapped = if flags & VM_FLAGS_ANYWHERE != 0 {
+            let Some(alignment) = vm_map_alignment(mask) else {
+                return_mach(state, KERN_INVALID_ARGUMENT);
+                return;
+            };
             let hint = if flags & VM_FLAGS_RANDOM_ADDR != 0 {
                 0
             } else {
                 (requested & !mask) & !(GUEST_PAGE_SIZE - 1)
             };
-            match self.memory.map_anon(size, hint) {
+            match self.memory.map_anon_aligned(size, hint, alignment) {
                 Ok(mapped) => mapped,
                 Err(_) => {
                     return_mach(state, KERN_NO_SPACE);

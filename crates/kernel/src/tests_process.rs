@@ -5,8 +5,10 @@
 use std::sync::{Arc, Mutex};
 
 use macsandbox_arch::GuestState;
+use macsandbox_vfs::Vfs;
 
 use crate::abi::*;
+use crate::ports::PortKind;
 use crate::process::*;
 use crate::signals::{
     CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGABRT, SIGCHLD, SIGCONT,
@@ -1248,7 +1250,7 @@ fn posix_spawn_validates_arguments_attributes_and_blobs() {
     let mut no_nul_open = vec![0u8; SPAWN_FILE_ACTION_SIZE];
     put_i32(&mut no_nul_open, 0, 0);
     put_i32(&mut no_nul_open, 4, 3);
-    for b in &mut no_nul_open[14..] {
+    for b in &mut no_nul_open[14..14 + MAXPATHLEN] {
         *b = b'a';
     }
     let (fa, fa_size) = build_file_actions(&mut kernel, 1, &[no_nul_open]);
@@ -2694,4 +2696,88 @@ fn proc_terminate_sends_sigterm_to_child_and_validates() {
         &[PROC_INFO_CALL_TERMINATE as u64, 4242, 0, 0, 0, 0],
     );
     assert_err(&state, ESRCH);
+}
+
+#[test]
+fn posix_spawn_setexec_applies_port_and_file_actions() {
+    let root = std::env::temp_dir().join(format!(
+        "macsandbox-setexec-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::write(root.join("bin/echo"), b"").unwrap();
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/sbin/parent");
+    kernel.ports.set_node_id(1000);
+    kernel.attach_vfs(Vfs::new(root.clone()));
+    let log = MockHost::install(&mut kernel);
+    let extra_fd = kernel
+        .vfs
+        .as_mut()
+        .unwrap()
+        .open("/dev/null", 0)
+        .expect("open /dev/null");
+    assert_eq!(extra_fd, 3);
+    let port = kernel.ports.allocate_send_right(PortKind::Generic);
+    let gid = kernel.ports.object_gid(port).unwrap();
+
+    let path = alloc_cstr(&mut kernel, "/bin/echo");
+    let argv = alloc_string_vec(&mut kernel, &["/bin/echo"]);
+    let env = alloc_string_vec(&mut kernel, &[]);
+    let attr = build_attr_full(
+        &mut kernel,
+        POSIX_SPAWN_SETEXEC,
+        0,
+        0,
+        0,
+        [0; 4],
+        0,
+        0,
+    );
+
+    // File action: close the extra descriptor.
+    let close_action = action_blob(1, extra_fd, &[]);
+    let (fa_ptr, fa_size) = build_file_actions(&mut kernel, 1, &[close_action]);
+
+    // Port action: PSPA_SPECIAL sets special port 4 (bootstrap) to `port`.
+    let mut pa = vec![0u8; SPAWN_PORT_ACTIONS_HEADER_SIZE + SPAWN_PORT_ACTION_SIZE];
+    put_i32(&mut pa, 0, 1);
+    put_i32(&mut pa, 4, 1);
+    let act = SPAWN_PORT_ACTIONS_HEADER_SIZE;
+    put_i32(&mut pa, act, 0); // PSPA_SPECIAL
+    put_u32(&mut pa, act + 8, port);
+    put_i32(&mut pa, act + 20, 4); // TASK_BOOTSTRAP_PORT
+    let pa_ptr = alloc_bytes(&mut kernel, &pa);
+
+    let desc = build_desc_full(
+        &mut kernel,
+        SPAWN_ATTR_PREFIX_SIZE as u64,
+        attr,
+        fa_size as u64,
+        fa_ptr,
+        pa.len() as u64,
+        pa_ptr,
+        0,
+        0,
+        0,
+        0,
+    );
+    let (outcome, state) = spawn_call(&mut kernel, 0, path, desc, argv, env);
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert_ok(&state, 0);
+
+    {
+        let log = log.lock().unwrap();
+        assert!(log.spawns.is_empty(), "SETEXEC must not spawn a child");
+        assert_eq!(log.execs.len(), 1);
+        assert!(log.execs[0].replace_current);
+    }
+    assert!(kernel.pending_exec().is_some());
+    assert_eq!(kernel.task_bootstrap_gid(), Some(gid));
+    assert!(!kernel.vfs.as_ref().unwrap().is_open(extra_fd));
+    let _ = std::fs::remove_dir_all(&root);
 }

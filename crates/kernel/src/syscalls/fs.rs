@@ -226,8 +226,29 @@ impl Kernel {
             self.unimplemented_bsd(number, state);
             return;
         }
+        self.open_guest_path(state, state.x[0], state.x[1] as i32);
+    }
+
+    /// `guarded_open_np(441)`: `(path, guard, guardflags, flags, mode)`.
+    /// Guarded descriptors protect against fd confusion; the sandbox does not
+    /// enforce guard matching on close (see `guarded_close_np`), so open the
+    /// path with the requested flags and accept the guard attributes.
+    pub(crate) fn sys_guarded_open_np(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            self.unimplemented_bsd(number, state);
+            return;
+        }
         let path_addr = state.x[0];
-        let flags = state.x[1] as i32;
+        let guard_ptr = state.x[1];
+        let flags = state.x[3] as i32;
+        if guard_ptr != 0 && self.memory.read_u64(guard_ptr).is_none() {
+            return_error(state, EFAULT);
+            return;
+        }
+        self.open_guest_path(state, path_addr, flags);
+    }
+
+    fn open_guest_path(&mut self, state: &mut GuestState, path_addr: u64, flags: i32) {
         let path = match self.read_guest_path(path_addr) {
             Ok(p) => p,
             Err(e) => {
@@ -265,45 +286,6 @@ impl Kernel {
             None => vfs.open(&path, flags),
         };
         match result {
-            Ok(fd) => return_value(state, fd as u64),
-            Err(e) => return_error(state, errno_from_vfs(e)),
-        }
-    }
-
-    /// `guarded_open_np(441)` / `guarded_open_dprotected_np(484)`.
-    /// `(path, guard, guardflags, flags, mode[, dpclass])`: the guard is a
-    /// userspace pointer used by libsystem's guarded-file machinery; the
-    /// sandbox VFS has no guarded-file restrictions, so open the path with
-    /// the supplied flags like `open`.
-    pub(crate) fn sys_guarded_open(&mut self, state: &mut GuestState, number: u16) {
-        if self.vfs.is_none() {
-            self.unimplemented_bsd(number, state);
-            return;
-        }
-        let path_addr = state.x[0];
-        let flags = state.x[3] as i32;
-        let path = match self.read_guest_path(path_addr) {
-            Ok(p) => p,
-            Err(e) => {
-                return_error(state, e);
-                return;
-            }
-        };
-        if self.open_redirected_dev_fd(state, vabi::AT_FDCWD, &path, flags) {
-            return;
-        }
-        if let Some(result) = self.tty_try_open(&path, flags) {
-            match result {
-                Ok(fd) => return_value(state, fd as u64),
-                Err(e) => return_error(state, e),
-            }
-            return;
-        }
-        let Some(vfs) = self.vfs.as_mut() else {
-            return_error(state, EBADF);
-            return;
-        };
-        match vfs.open(&path, flags) {
             Ok(fd) => return_value(state, fd as u64),
             Err(e) => return_error(state, errno_from_vfs(e)),
         }
