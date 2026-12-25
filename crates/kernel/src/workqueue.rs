@@ -999,7 +999,11 @@ impl Workqueue {
         worker.upcall_flags = 0;
         worker.kevent_bound = false;
         worker.workloop_bound = false;
-        worker.workloop_id = 0;
+        // A parked workloop worker stays attached to its workloop so that
+        // later events can wake the same worker.
+        if op != WQOPS_THREAD_WORKLOOP_RETURN {
+            worker.workloop_id = 0;
+        }
         worker.has_stack = true;
         if self.event_manager_worker == Some(id) {
             self.event_manager_worker = None;

@@ -1514,10 +1514,9 @@ impl Kernel {
             }
             [CTL_HW, HW_MIB_MEMPATH] => {
                 require_launchd()?;
+                // XNU's sysctl_mempath accepts an empty (single-NUL) string;
+                // launchd clears hw.mempath this way during boot.
                 let value = sysctl_write_string(data, 1023)?;
-                if value.is_empty() {
-                    return Err(EINVAL);
-                }
                 self.identity.sysctl.mempath = Some(value);
                 Ok(())
             }

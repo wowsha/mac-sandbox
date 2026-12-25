@@ -278,7 +278,9 @@ impl Kernel {
     }
 
     /// True when the scheduler should wake periodically to poll an external
-    /// event source (the tty backend or an active process supervisor).
+    /// event source (the tty backend, an active process supervisor, or the
+    /// cross-process Mach bridge, whose reader thread delivers messages from
+    /// other workers while every guest thread is parked in a wait).
     pub fn needs_polling_wakeup(&self) -> bool {
         self.tty.is_some()
             || self.process_host_needs_poll()
@@ -551,6 +553,7 @@ impl Kernel {
     /// Re-evaluates every blocked wait against signals, deadlines and
     /// primitive/port/kqueue readiness.
     pub fn scan_waits_at(&mut self, now: u64) {
+        self.wake_ready_workloops();
         let tids = self.waits.waiting_tids();
         for tid in tids {
             let Some(entry) = self.waits.get(tid) else {

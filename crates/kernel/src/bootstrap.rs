@@ -425,9 +425,20 @@ impl crate::Kernel {
 
     /// Ensures this task has a bootstrap port (a receive right owned by this
     /// process when none was inherited) and returns its gid.
+    ///
+    /// When a cross-process bridge is installed and launchd has published its
+    /// root bootstrap port, prefer that port (matching macOS, where children
+    /// inherit launchd's bootstrap send right) instead of creating a private
+    /// receive right in the parent.
     pub fn ensure_task_bootstrap_port(&mut self) -> u64 {
         if let Some(gid) = self.task_bootstrap_gid() {
             return gid;
+        }
+        if let Some(gid) = self.bridge_root_bootstrap_gid() {
+            let name = self.set_task_bootstrap_gid(gid);
+            if name != MACH_PORT_NULL {
+                return gid;
+            }
         }
         let port = self.ports.allocate();
         let gid = self.ports.object_gid(port).unwrap_or(0);

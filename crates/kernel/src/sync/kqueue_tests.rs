@@ -965,7 +965,12 @@ fn machport_filter_and_qos_data_area() {
     );
     ok(&st, 0);
 
-    let msg = vec![0x55u8; 32];
+    let mut msg = vec![0u8; 32];
+    msg[0..4].copy_from_slice(&MACH_MSG_TYPE_COPY_SEND.to_le_bytes());
+    msg[4..8].copy_from_slice(&32u32.to_le_bytes());
+    msg[8..12].copy_from_slice(&port.to_le_bytes());
+    msg[20..24].copy_from_slice(&0x1234_5678i32.to_le_bytes());
+    msg[24..32].copy_from_slice(b"testbody");
     let kr = kernel
         .ports
         .enqueue_message(port, MACH_MSG_TYPE_COPY_SEND, msg.clone(), 0, 0, true);
@@ -981,11 +986,21 @@ fn machport_filter_and_qos_data_area() {
     assert_eq!(out.filter, EVFILT_MACHPORT);
     assert_eq!(out.data, 32);
     assert_eq!(out.udata, 0xabc);
+    // The queued message is copied out with the receiver header and an
+    // 8-byte default trailer, consuming 40 bytes of the data area.
+    assert_eq!(kernel.memory.read_u32(data_out + 4), Some(32));
+    assert_eq!(kernel.memory.read_u32(data_out + 12), Some(port));
     assert_eq!(
-        kernel.memory.read_bytes(data_out, 32).unwrap(),
-        msg.as_slice()
+        kernel.memory.read_u32(data_out + 20),
+        Some(0x1234_5678)
     );
-    assert_eq!(kernel.memory.read_u64(data_avail).unwrap(), 32);
+    assert_eq!(
+        kernel.memory.read_bytes(data_out + 24, 8).unwrap(),
+        b"testbody"
+    );
+    assert_eq!(kernel.memory.read_u32(data_out + 32), Some(0));
+    assert_eq!(kernel.memory.read_u32(data_out + 36), Some(8));
+    assert_eq!(kernel.memory.read_u64(data_avail).unwrap(), 24);
     assert_eq!(kernel.ports.queued_messages_for(port), 0);
 
     assert_eq!(

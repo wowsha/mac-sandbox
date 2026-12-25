@@ -43,7 +43,16 @@ pub const TASK_SELF_PORT: u32 = 0x0203;
 pub const THREAD_SELF_PORT: u32 = 0x0303;
 
 /// First dynamic name handed out by `allocate_*`.
-const FIRST_DYNAMIC_PORT: u32 = 0x1000;
+///
+/// XNU port names come from `MACH_PORT_MAKE(index, generation)`: the low two
+/// bits carry the `IE_BITS_ROLL_MASK` generation bits and are always `0b11`.
+/// Userland relies on this (libsystem_platform's `os_unfair_lock` stores the
+/// `__TSD_MACH_THREAD_SELF` token in the lock word and checks `(word | 1) ==
+/// token`; an even thread-port name trips `os_unfair_lock_assert_owner`).
+const FIRST_DYNAMIC_PORT: u32 = 0x1003;
+/// Keep the XNU low-bit generation invariant (`name & 3 == 3`) for every
+/// synthetic dynamic port name.
+const DYNAMIC_PORT_STEP: u32 = 4;
 
 /// First synthetic IOKit object port name (`io_object_t` / `io_connect_t`).
 pub const IOKIT_PORT_BASE: u32 = 0x4100_0000;
@@ -84,6 +93,8 @@ pub enum PortKind {
     Task,
     Thread,
     Voucher,
+    /// Shared-memory object returned by `mach_make_memory_entry_64`.
+    MemoryEntry,
     /// `mach_reply_port` (receive right only).
     ReplyPort,
     /// `thread_get_special_reply_port` (receive + send right).
@@ -351,7 +362,7 @@ impl PortTable {
                 self.next_name = FIRST_DYNAMIC_PORT;
             }
             let name = self.next_name;
-            self.next_name = self.next_name.wrapping_add(1);
+            self.next_name = self.next_name.wrapping_add(DYNAMIC_PORT_STEP);
             if self.next_name < FIRST_DYNAMIC_PORT || self.next_name >= IOKIT_PORT_BASE {
                 self.next_name = FIRST_DYNAMIC_PORT;
             }
@@ -1604,6 +1615,25 @@ impl PortTable {
     /// returning the new local name. Dead ports yield a dead-name right for
     /// send-ish dispositions (or `MACH_PORT_DEAD` for receive transfers).
     pub fn materialize_right_for_gid(&mut self, gid: u64, disposition: u32) -> Result<u32, u64> {
+        self.materialize_right_for_gid_kind(gid, disposition, PortKind::Generic)
+    }
+
+    /// Materializes a cross-process voucher right, creating it as a voucher
+    /// object so voucher validation and attribute traps recognize it.
+    pub fn materialize_voucher_for_gid(
+        &mut self,
+        gid: u64,
+        disposition: u32,
+    ) -> Result<u32, u64> {
+        self.materialize_right_for_gid_kind(gid, disposition, PortKind::Voucher)
+    }
+
+    fn materialize_right_for_gid_kind(
+        &mut self,
+        gid: u64,
+        disposition: u32,
+        kind: PortKind,
+    ) -> Result<u32, u64> {
         if gid == 0 {
             return Err(KERN_INVALID_CAPABILITY);
         }
@@ -1622,11 +1652,33 @@ impl PortTable {
                 }
                 return Ok(self.allocate_dead_name_with_refs(1));
             }
+            if kind == PortKind::Voucher
+                && let Some(object) = self.objects.get_mut(&object_id)
+                && object.kind == PortKind::Generic
+            {
+                object.kind = PortKind::Voucher;
+            }
             if is_receive
                 && self.node_id != 0
                 && let Some(object) = self.objects.get_mut(&object_id)
             {
                 object.owner_node = self.node_id as u32;
+            }
+            // A received send right to a port the task already holds reuses
+            // the existing port name (XNU's ipc_port_copyout_send coalesces
+            // rights by object). launchd depends on this: domain->port stores
+            // the bootstrap port name and identifies domains by comparing it
+            // with the port name received in a `domain-port` descriptor.
+            if matches!(
+                disposition,
+                MACH_MSG_TYPE_MOVE_SEND | MACH_MSG_TYPE_COPY_SEND | MACH_MSG_TYPE_MAKE_SEND
+            ) && let Some((&name, entry)) = self
+                .entries
+                .iter_mut()
+                .find(|(_, entry)| entry.object == object_id && (entry.receive || entry.send > 0))
+            {
+                entry.send = entry.send.saturating_add(1).max(1);
+                return Ok(name);
             }
             let name = self.allocate_right_entry(object_id, disposition);
             if is_receive {
@@ -1639,9 +1691,9 @@ impl PortTable {
         }
         // Materialize a brand-new receive right for a transferred port.
         if is_receive {
-            return Ok(self.ensure_receive_for_gid(gid, PortKind::Generic));
+            return Ok(self.ensure_receive_for_gid(gid, kind));
         }
-        let object_id = self.new_remote_object(PortKind::Generic, DEFAULT_QLIMIT, gid);
+        let object_id = self.new_remote_object(kind, DEFAULT_QLIMIT, gid);
         Ok(self.allocate_right_entry(object_id, disposition))
     }
 
@@ -1975,6 +2027,17 @@ impl PortTable {
                     .unwrap_or(0)
             })
             .sum()
+    }
+
+    /// Byte length of the next queued message reachable through `name`.
+    pub fn front_message_len_for(&self, name: u32) -> Option<usize> {
+        let sources = self.receive_sources(name).ok()?;
+        sources.into_iter().find_map(|object_id| {
+            self.objects
+                .get(&object_id)
+                .and_then(|object| object.messages.front())
+                .map(|message| message.bytes.len())
+        })
     }
 
     /// Dequeues one message from the first member object with data.

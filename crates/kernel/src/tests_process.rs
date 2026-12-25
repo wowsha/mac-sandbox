@@ -250,7 +250,7 @@ fn fa_open(fd: i32, oflag: i32, mode: u16, path: &str) -> Vec<u8> {
     let mut payload = vec![0u8; SPAWN_FILE_ACTION_SIZE - 8];
     put_i32(&mut payload, 0, oflag);
     payload[4..6].copy_from_slice(&mode.to_le_bytes());
-    payload[8..8 + path.len()].copy_from_slice(path.as_bytes());
+    payload[6..6 + path.len()].copy_from_slice(path.as_bytes());
     action_blob(0, fd, &payload)
 }
 
@@ -1248,7 +1248,7 @@ fn posix_spawn_validates_arguments_attributes_and_blobs() {
     let mut no_nul_open = vec![0u8; SPAWN_FILE_ACTION_SIZE];
     put_i32(&mut no_nul_open, 0, 0);
     put_i32(&mut no_nul_open, 4, 3);
-    for b in &mut no_nul_open[16..] {
+    for b in &mut no_nul_open[14..] {
         *b = b'a';
     }
     let (fa, fa_size) = build_file_actions(&mut kernel, 1, &[no_nul_open]);

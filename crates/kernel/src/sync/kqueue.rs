@@ -391,21 +391,6 @@ impl DataArea {
         })
     }
 
-    fn write(&mut self, kernel: &mut Kernel, bytes: &[u8]) -> bool {
-        if bytes.len() > self.remaining || self.ptr == 0 {
-            return false;
-        }
-        let Some(addr) = self.ptr.checked_add(self.offset as u64) else {
-            return false;
-        };
-        if !kernel.memory.write_bytes(addr, bytes) {
-            return false;
-        }
-        self.offset += bytes.len();
-        self.remaining -= bytes.len();
-        self.used = true;
-        true
-    }
 }
 
 struct ChangeCtx {
@@ -1075,6 +1060,22 @@ impl Kernel {
                         && s.woken)
             }
             _ => knote_pending_work(kn, now) || knote_forced_deliver(kn),
+        }
+    }
+
+    /// True when `kn` represents actual deliverable work that should cause a
+    /// workloop owner/wakeup (unlike the conservative idle-queue guard, an
+    /// `EVFILT_MACHPORT` knote is only ready while the watched port has a
+    /// queued message).
+    fn knote_work_ready_for_workloop(&self, kn: &Knote, now: u64) -> bool {
+        if !kn.enabled {
+            return false;
+        }
+        match &kn.state {
+            FilterState::Workloop(_) => false,
+            FilterState::MachPort => self.ports.queued_messages_for(kn.ident as u32) > 0,
+            FilterState::Fd => self.knote_ready_for_wait(kn, now),
+            _ => knote_pending_work(kn, now),
         }
     }
 
@@ -1849,8 +1850,8 @@ impl Kernel {
         if wl.owner.is_some() || wl.thread_request {
             return;
         }
-        // Rough readiness probe: any pending/triggered/expired non-workloop
-        // knote means the workloop has work but no owner.
+        // Readiness probe: any ready non-workloop knote means the workloop
+        // has work but no owner.
         let has_work = kq
             .knotes
             .iter()
@@ -1892,6 +1893,64 @@ impl Kernel {
             }
         }
         rearmed
+    }
+
+    /// Wakes workloop workers whose workloops have deliverable knotes (for
+    /// example a Mach port with a newly queued message from the bridge). Called
+    /// when polling waits so asynchronous events reach libdispatch even while
+    /// every guest thread is parked.
+    pub(crate) fn wake_ready_workloops(&mut self) {
+        let now = self.absolute_time_ns();
+        let kqs: Vec<(u64, Rc<RefCell<Kqueue>>)> = self
+            .sync
+            .kqueues
+            .workloops
+            .iter()
+            .map(|(&id, kq)| (id, Rc::clone(kq)))
+            .collect();
+        for (id, kq_rc) in kqs {
+            let (rearmed, qos) = {
+                let mut kq = kq_rc.borrow_mut();
+                let Some(wl) = kq.workloop.as_ref() else {
+                    continue;
+                };
+                if wl.owner.is_some() || wl.thread_request {
+                    continue;
+                }
+                let has_active_worker = self.workqueue.workers.values().any(|w| {
+                    w.workloop_id == id
+                        && matches!(
+                            w.state,
+                            crate::workqueue::WorkqWorkerState::Runnable
+                                | crate::workqueue::WorkqWorkerState::Blocked
+                        )
+                        && w.tid != 0
+                        && (!self.is_thread_blocked(w.tid)
+                            || self.wait_wake_reason(w.tid).is_some())
+                });
+                if has_active_worker {
+                    continue;
+                }
+                let has_work = kq
+                    .knotes
+                    .iter()
+                    .any(|k| self.knote_work_ready_for_workloop(k, now));
+                if !has_work {
+                    continue;
+                }
+                let wl = kq.workloop.as_mut().unwrap();
+                wl.watchdog_rearms = wl.watchdog_rearms.saturating_add(1);
+                (true, wl.qos)
+            };
+            if !rearmed {
+                continue;
+            }
+            let mut qos = crate::threads::priority_thread_qos(u64::from(qos as u32));
+            if qos == THREAD_QOS_UNSPECIFIED {
+                qos = THREAD_QOS_LEGACY;
+            }
+            let _ = self.workq_request_workloop_worker(qos, id);
+        }
     }
 
     // -- kqueue_workloop_ctl -------------------------------------------------
@@ -2440,23 +2499,45 @@ impl Kernel {
         }
         if (fflags & MACH_RCV_MSG as u32) != 0
             && area.remaining > 0
-            && let Some(msg) = self.ports.dequeue_message_for(ident)
+            && area.ptr != 0
+            && self
+                .ports
+                .front_message_len_for(ident)
+                .is_none_or(|len| len <= area.remaining)
         {
-            if msg.bytes.len() <= area.remaining {
-                let len = msg.bytes.len();
-                if area.write(self, &msg.bytes) {
+            let cap = area.remaining.min(u32::MAX as usize) as u32;
+            let dst = area.ptr.saturating_add(area.offset as u64);
+            let kr = self.receive_message(
+                ident,
+                dst,
+                cap,
+                u64::from(fflags),
+                0,
+                false,
+                false,
+            );
+            if kr == MACH_MSG_SUCCESS {
+                let msg_len = self
+                    .memory
+                    .read_u32(dst + 4)
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                if msg_len > 0 && msg_len <= area.remaining {
+                    let trailer = crate::syscalls::mach::requested_trailer_size(u64::from(fflags))
+                        .min(area.remaining.saturating_sub(msg_len));
+                    let total = msg_len + trailer;
+                    area.offset += total;
+                    area.remaining -= total;
+                    area.used = true;
                     return (
                         EvalResult::Active(EvalOut {
-                            data: len as i64,
+                            data: msg_len as i64,
                             fflags: 0,
                             flags: 0,
                         }),
                         false,
                     );
                 }
-                self.ports.requeue_message(msg);
-            } else {
-                self.ports.requeue_message(msg);
             }
         }
         (
@@ -2530,6 +2611,8 @@ impl Kernel {
         &mut self,
         workloop_id: u64,
         max_events: usize,
+        data_buf: u64,
+        data_cap: usize,
     ) -> Vec<KeventQos> {
         let Some(kq) = self.sync.kqueues.workloops.get(&workloop_id).cloned() else {
             return Vec::new();
@@ -2537,37 +2620,108 @@ impl Kernel {
         let now = self.absolute_time_ns();
         let mut kq = kq.borrow_mut();
         let mut out = Vec::new();
-        for idx in 0..kq.knotes.len() {
-            if out.len() >= max_events {
-                break;
-            }
-            let kn = &kq.knotes[idx];
-            if !kn.enabled || kn.filter != EVFILT_WORKLOOP || !kn.pending {
+        let mut area = DataArea {
+            ptr: data_buf,
+            offset: 0,
+            remaining: data_cap,
+            used: false,
+        };
+        let mut idx = 0usize;
+        while idx < kq.knotes.len() && out.len() < max_events {
+            if !kq.knotes[idx].enabled && !knote_forced_deliver(&kq.knotes[idx]) {
+                idx += 1;
                 continue;
             }
-            let FilterState::Workloop(state) = &kn.state else {
-                continue;
-            };
-            if state.command != NOTE_WL_THREAD_REQUEST {
+            // A pending workloop thread request is always handed to the
+            // worker (the idle-queue guard applies only to kevent scans).
+            if kq.knotes[idx].filter == EVFILT_WORKLOOP
+                && kq.knotes[idx].pending
+                && matches!(
+                    &kq.knotes[idx].state,
+                    FilterState::Workloop(WlState {
+                        command: NOTE_WL_THREAD_REQUEST,
+                        ..
+                    })
+                )
+            {
+                let kn = &kq.knotes[idx];
+                out.push(KeventQos {
+                    ident: kn.ident,
+                    filter: EVFILT_WORKLOOP,
+                    flags: kn.flags & PERSISTENT_FLAGS,
+                    qos: kn.qos,
+                    udata: kn.udata,
+                    fflags: kn.fflags & NOTE_WL_COMMANDS_MASK,
+                    xflags: 0,
+                    data: 0,
+                    ext: kn.ext,
+                });
+                kq.knotes[idx].pending = false;
+                if let Some(wl) = kq.workloop.as_mut() {
+                    wl.thread_request = false;
+                    wl.last_activity_ns = now;
+                }
+                idx += 1;
                 continue;
             }
-            out.push(KeventQos {
-                ident: kn.ident,
-                filter: EVFILT_WORKLOOP,
-                flags: kn.flags & PERSISTENT_FLAGS,
-                qos: kn.qos,
-                udata: kn.udata,
-                fflags: kn.fflags,
-                xflags: 0,
-                data: 0,
-                ext: kn.ext,
-            });
-            kq.knotes[idx].pending = false;
-            if let Some(wl) = kq.workloop.as_mut() {
-                wl.thread_request = false;
-                wl.last_activity_ns = now;
+            let data_start = area.offset;
+            let cap_before = area.remaining;
+            let (res, remove_after) = self.eval_knote(&mut kq, idx, now, &mut area);
+            match res {
+                EvalResult::Inactive => {
+                    idx += 1;
+                }
+                EvalResult::Remove => {
+                    kq.knotes.remove(idx);
+                }
+                EvalResult::Active(active) => {
+                    let kn = &kq.knotes[idx];
+                    let mut flags = active.flags | (kn.flags & PERSISTENT_FLAGS);
+                    flags &= !EV_VANISHED;
+                    let mut ext = kn.ext;
+                    if kn.filter == EVFILT_TIMER {
+                        ext[0] = 0;
+                    }
+                    if kn.filter == EVFILT_MACHPORT && active.data > 0 {
+                        let msg_len = active.data as usize;
+                        let trailer_len = crate::syscalls::mach::requested_trailer_size(
+                            u64::from(kn.fflags),
+                        )
+                        .min(cap_before.saturating_sub(msg_len));
+                        ext[0] = data_buf.saturating_add(data_start as u64);
+                        ext[1] = msg_len as u64;
+                        ext[2] = (trailer_len as u64) << 32;
+                        ext[3] = 0;
+                    }
+                    out.push(KeventQos {
+                        ident: kn.ident,
+                        filter: kn.filter,
+                        flags,
+                        qos: kn.qos,
+                        udata: kn.udata,
+                        fflags: active.fflags,
+                        xflags: 0,
+                        data: active.data,
+                        ext,
+                    });
+                    // Workloop event delivery is followed by the source's
+                    // in-process handler; libdispatch does not issue an
+                    // explicit EV_ENABLE re-arm for a workloop EVFILT_MACHPORT
+                    // knote, so keep the message queue armed for the next
+                    // queued message.
+                    let dispatch = kn.flags & EV_DISPATCH != 0 && kn.filter != EVFILT_MACHPORT;
+                    let oneshot = kn.flags & EV_ONESHOT != 0;
+                    let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
+                    if dispatch {
+                        kq.knotes[idx].enabled = false;
+                    }
+                    if (oneshot && !dispatch2) || remove_after {
+                        kq.knotes.remove(idx);
+                    } else {
+                        idx += 1;
+                    }
+                }
             }
-            break;
         }
         out
     }

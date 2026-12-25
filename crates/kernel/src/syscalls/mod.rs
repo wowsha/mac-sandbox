@@ -230,7 +230,7 @@ impl Kernel {
         if std::env::var_os("MACSANDBOX_TRACE_FRAMES").is_some() {
             let mut fp = state.x[29];
             let mut frames = Vec::new();
-            for _ in 0..10 {
+            for _ in 0..24 {
                 if fp == 0 {
                     break;
                 }

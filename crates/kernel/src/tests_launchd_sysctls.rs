@@ -296,8 +296,9 @@ fn launchd_sysctl_writes_are_validated_and_require_init() {
         EINVAL,
     );
     write_err(&mut kernel, "kern.userspacereboottime", &[0u8; 4], EINVAL);
-    // Empty mempath and overlong version strings are invalid.
-    write_err(&mut kernel, "hw.mempath", b"\0", EINVAL);
+    // launchd clears hw.mempath with a single-NUL string; XNU accepts it.
+    write_ok(&mut kernel, "hw.mempath", b"\0");
+    expect_cstr(&mut kernel, "hw.mempath", "");
     let long = [b'1'; 60];
     write_err(&mut kernel, "kern.osreleasetype", &long, EINVAL);
     // Invalid UTF-8 in a string sysctl is rejected.

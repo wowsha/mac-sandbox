@@ -218,7 +218,7 @@ fn bridge_incoming_message_rewrites_ports_descriptors_and_rights() {
     bytes[28..32].copy_from_slice(&0xdead_beefu32.to_le_bytes()); // placeholder name
     bytes[36..40].copy_from_slice(&(MACH_MSG_TYPE_COPY_SEND << 16).to_le_bytes());
     bytes[40..44].copy_from_slice(b"okay");
-    state.lock().unwrap().events.push(BridgeEvent::Message(IncomingMessage {
+    state.lock().unwrap().events.push(BridgeEvent::Message(Box::new(IncomingMessage {
         dest_gid,
         dest_disposition: MACH_MSG_TYPE_COPY_SEND,
         reply_gid: Some(reply_gid),
@@ -235,12 +235,13 @@ fn bridge_incoming_message_rewrites_ports_descriptors_and_rights() {
         }],
         ool_memory: Vec::new(),
         ool_ports: Vec::new(),
+        shmem_writes: Vec::new(),
         source_pid: 900,
         source_uid: 0,
         source_euid: 0,
         source_audit_token: [0; 8],
         source_security_token: [0, 1],
-    }));
+    })));
     kernel.poll_mach_bridge();
     assert_eq!(kernel.ports.queued_messages(dest), 1);
     let rcv = scratch(&mut kernel, 0x400);

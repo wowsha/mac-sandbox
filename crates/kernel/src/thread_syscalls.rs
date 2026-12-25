@@ -707,8 +707,12 @@ impl Kernel {
                     return None;
                 }
                 data_resid -= 8;
-                let events =
-                    self.take_workloop_worker_events(workloop_id, WORKQ_KEVENT_LIST_LEN);
+                let events = self.take_workloop_worker_events(
+                    workloop_id,
+                    WORKQ_KEVENT_LIST_LEN,
+                    data_buf,
+                    WORKQ_KEVENT_DATA_SIZE.saturating_sub(8),
+                );
                 for (i, event) in events.iter().enumerate() {
                     let addr = event_list + (i * KEVENT_QOS_S_SIZE) as u64;
                     if !self.memory.write_bytes(addr, &event.encode_qos()) {

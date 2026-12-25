@@ -62,6 +62,14 @@ pub struct OolPortsArray {
     pub entries: Vec<OolPortRef>,
 }
 
+/// Shared-memory bytes captured when a mapped memory-entry range is unmapped
+/// and delivered back to the owning worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShmemWrite {
+    pub gid: u64,
+    pub bytes: Vec<u8>,
+}
+
 /// Resolved inline port descriptor (port or guarded port).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedDescriptor {
@@ -81,6 +89,8 @@ pub struct MessageMetadata {
     pub security_token: [u32; 2],
     /// Reply port right transferred into the message.
     pub reply: Option<(OolPortRef, u32)>,
+    /// Voucher port right carried in `msgh_voucher_port`.
+    pub voucher: Option<OolPortRef>,
     pub descriptors: Vec<QueuedDescriptor>,
     pub ool_memory: Vec<OolMemoryBlob>,
     pub ool_ports: Vec<OolPortsArray>,
@@ -92,6 +102,7 @@ impl Default for MessageMetadata {
             audit_token: [0; 8],
             security_token: KERNEL_SECURITY_TOKEN,
             reply: None,
+            voucher: None,
             descriptors: Vec::new(),
             ool_memory: Vec::new(),
             ool_ports: Vec::new(),
@@ -130,6 +141,8 @@ pub struct OutgoingMessage {
     pub ool_ports: Vec<OolPortsArray>,
     /// Gids whose receive right moves to the destination worker.
     pub move_receive_gids: Vec<u64>,
+    /// Shared-memory updates written by mapping receivers back to owners.
+    pub shmem_writes: Vec<ShmemWrite>,
     pub source_pid: i32,
     pub source_uid: u32,
     pub source_euid: u32,
@@ -151,6 +164,7 @@ pub struct IncomingMessage {
     pub descriptors: Vec<BridgeDescriptor>,
     pub ool_memory: Vec<OolMemoryBlob>,
     pub ool_ports: Vec<OolPortsArray>,
+    pub shmem_writes: Vec<ShmemWrite>,
     pub source_pid: i32,
     pub source_uid: u32,
     pub source_euid: u32,
@@ -161,7 +175,7 @@ pub struct IncomingMessage {
 /// Event delivered asynchronously by the bridge to the local kernel.
 #[derive(Debug, Clone)]
 pub enum BridgeEvent {
-    Message(IncomingMessage),
+    Message(Box<IncomingMessage>),
     /// A worker node disconnected/exited; its ports become dead names.
     NodeDied(u32),
     /// A single port's receive right was destroyed.
@@ -340,6 +354,19 @@ pub trait MachBridge {
 
     /// Tell the broker this worker's receive right for `gid` is gone.
     fn port_died(&mut self, gid: PortGid);
+
+    /// Publish the launchd (pid 1) bootstrap XPC root port gid so that
+    /// independently launched top-level clients (for example a separate
+    /// `launchctl` sharing the Data root) can bind their task bootstrap port
+    /// to the same receive right.
+    fn set_root_bootstrap_gid(&mut self, gid: u64) {
+        let _ = gid;
+    }
+
+    /// Fetch the published launchd bootstrap root port gid, if any.
+    fn root_bootstrap_gid(&mut self) -> Option<u64> {
+        None
+    }
 
     /// Best-effort disconnect on process exit.
     fn close(&mut self) {}
@@ -535,7 +562,7 @@ impl crate::Kernel {
         let events = bridge.poll_events();
         for event in events {
             match event {
-                BridgeEvent::Message(message) => self.deliver_incoming_message(message),
+                BridgeEvent::Message(message) => self.deliver_incoming_message(*message),
                 BridgeEvent::NodeDied(node) => {
                     self.ports.mark_node_dead(node);
                 }
@@ -568,6 +595,24 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .map(|bridge| bridge.bootstrap_call(request))
+    }
+
+    /// Records the root launchd bootstrap port gid in the shared broker.
+    pub(crate) fn bridge_set_root_bootstrap_gid(&mut self, gid: u64) {
+        if gid == 0 {
+            return;
+        }
+        if let Some(bridge) = self.mach_bridge.as_mut() {
+            bridge.set_root_bootstrap_gid(gid);
+        }
+    }
+
+    /// Asks the shared broker for launchd's bootstrap root port gid.
+    pub(crate) fn bridge_root_bootstrap_gid(&mut self) -> Option<u64> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.root_bootstrap_gid())
+            .filter(|gid| *gid != 0)
     }
 
     pub(crate) fn bridge_iokit_call(
@@ -606,8 +651,61 @@ impl crate::Kernel {
             .and_then(|bridge| bridge.cfprefs_call(request))
     }
 
+    /// Applies shared-memory writeback bytes to local exported regions.
+    pub(crate) fn apply_shmem_writes(&mut self, writes: &[ShmemWrite]) {
+        for write in writes {
+            let Some(&(addr, size)) = self.shmem_exports.get(&write.gid) else {
+                continue;
+            };
+            let len = usize::try_from(size)
+                .unwrap_or(usize::MAX)
+                .min(write.bytes.len());
+            if len > 0 {
+                let _ = self.memory.write_bytes(addr, &write.bytes[..len]);
+            }
+        }
+    }
+
+    /// Snapshots a mapped shared-memory range before it is unmapped and
+    /// queues the non-empty bytes for writeback to the owning worker.
+    pub(crate) fn capture_shmem_mapping(&mut self, addr: u64, size: usize) {
+        let req_end = addr.saturating_add(size as u64);
+        let mut captured = Vec::new();
+        self.shmem_mappings.retain(|&(gid, map_addr, map_size)| {
+            let map_end = map_addr.saturating_add(map_size);
+            let overlaps = map_addr < req_end && addr < map_end;
+            if !overlaps {
+                return true;
+            }
+            let len = usize::try_from(map_size).unwrap_or(0);
+            if let Some(bytes) = self.memory.read_bytes(map_addr, len) {
+                let used = bytes
+                    .iter()
+                    .rposition(|&b| b != 0)
+                    .map(|pos| pos + 1)
+                    .unwrap_or(0);
+                if used > 0 {
+                    captured.push(ShmemWrite {
+                        gid,
+                        bytes: bytes[..used].to_vec(),
+                    });
+                }
+            }
+            false
+        });
+        self.shmem_pending_writes.extend(captured);
+    }
+
+    /// Takes captured shared-memory bytes to attach to the next outgoing
+    /// message.
+    pub(crate) fn collect_shmem_writes(&mut self) -> Vec<ShmemWrite> {
+        std::mem::take(&mut self.shmem_pending_writes)
+    }
+
     /// Materializes one cross-process message into the local port namespace.
-    fn deliver_incoming_message(&mut self, message: IncomingMessage) {
+    fn deliver_incoming_message(&mut self, mut message: IncomingMessage) {
+        let shmem_writes = std::mem::take(&mut message.shmem_writes);
+        self.apply_shmem_writes(&shmem_writes);
         let object_id = match self.ports.ensure_object_for_gid(message.dest_gid) {
             Some(id) => id,
             None => return,
@@ -626,6 +724,7 @@ impl crate::Kernel {
             reply: message
                 .reply_gid
                 .map(|gid| (OolPortRef::Gid(gid), message.reply_disposition)),
+            voucher: message.voucher_gid.map(OolPortRef::Gid),
             descriptors: message
                 .descriptors
                 .iter()

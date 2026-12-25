@@ -86,6 +86,14 @@ impl Kernel {
                 self.sys_openat(state, number);
                 SyscallOutcome::Continue
             }
+            SYS_GUARDED_OPEN_NP | SYS_GUARDED_OPEN_DPROTECTED_NP => {
+                self.sys_guarded_open(state, number);
+                SyscallOutcome::Continue
+            }
+            SYS_GUARDED_CLOSE_NP => {
+                self.sys_close(state, number);
+                SyscallOutcome::Continue
+            }
             SYS_CLOSE => {
                 self.sys_close(state, number);
                 SyscallOutcome::Continue

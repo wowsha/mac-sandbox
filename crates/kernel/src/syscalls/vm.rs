@@ -211,6 +211,7 @@ impl Kernel {
             return;
         };
         let start = addr & !(GUEST_PAGE_SIZE - 1);
+        self.capture_shmem_mapping(start, size);
         match self.memory.unmap(start, size) {
             Ok(()) => return_value(state, 0),
             Err(_) => return_error(state, EINVAL),
@@ -456,6 +457,7 @@ impl Kernel {
             return;
         };
         let start = address & !(GUEST_PAGE_SIZE - 1);
+        self.capture_shmem_mapping(start, unmap_size);
         match self.memory.unmap(start, unmap_size) {
             Ok(()) => return_mach(state, KERN_SUCCESS),
             // Deallocating an already-unmapped range is idempotent in Mach.

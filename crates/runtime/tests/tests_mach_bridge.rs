@@ -138,7 +138,12 @@ fn cross_process_message_reply_port_and_dead_name() {
     let rcv_a = map_scratch(&mut a, 0x4000);
     recv_message_wait(&mut a, port_a, rcv_a, size + 8);
     let recv_bits = read_u32(&a, rcv_a);
-    assert_eq!(recv_bits & MACH_MSGH_BITS_REMOTE_MASK, MACH_MSG_TYPE_MAKE_SEND_ONCE);
+    // The receiver owns the transferred reply right, so MAKE_SEND_ONCE is
+    // reported as MOVE_SEND_ONCE on copyout.
+    assert_eq!(
+        recv_bits & MACH_MSGH_BITS_REMOTE_MASK,
+        MACH_MSG_TYPE_MOVE_SEND_ONCE
+    );
     assert_eq!((recv_bits & MACH_MSGH_BITS_LOCAL_MASK) >> 8, MACH_MSG_TYPE_COPY_SEND);
     let reply_name_a = read_u32(&a, rcv_a + 8);
     assert_ne!(reply_name_a, 0);
@@ -252,6 +257,62 @@ fn in_place_exec_keeps_bootstrap_port_and_bridge() {
 }
 
 #[test]
+fn cross_process_root_bootstrap_gid_publish_and_client_reachability() {
+    let broker = MachBroker::start().expect("broker");
+    let mut launchd = new_worker(&broker, 1, 1);
+    let root = alloc_receive(&mut launchd);
+    let root_gid = launchd.ports.object_gid(root).expect("root gid");
+
+    // launchd publishes its root bootstrap port with task_set_special_port(4)
+    // (task MIG 3410); the shared broker stores the gid.
+    let req = map_scratch(&mut launchd, 0x200);
+    write_bytes(&mut launchd, req + 28, &root.to_le_bytes());
+    write_bytes(&mut launchd, req + 48, &4u32.to_le_bytes());
+    let options = MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL;
+    let bits = MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND;
+    let st = call_mach(
+        &mut launchd,
+        MACH_MSG2_TRAP,
+        &[
+            req,
+            options,
+            (52u64 << 32) | u64::from(bits),
+            u64::from(TASK_SELF_PORT),
+            u64::from(3410u32) << 32,
+            1,
+            64,
+            0,
+        ],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+
+    // An independent top-level client binds its TASK_BOOTSTRAP_PORT to the
+    // published gid and can send to launchd's root port through the broker.
+    let mut client = new_worker(&broker, 2, 1000);
+    assert_eq!(client.ensure_task_bootstrap_port(), root_gid);
+    let client_boot = client
+        .ports
+        .materialize_right_for_gid(root_gid, MACH_MSG_TYPE_COPY_SEND)
+        .expect("client bootstrap send right");
+    let msg = map_scratch(&mut client, 0x400);
+    write_header(
+        &mut client,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        32,
+        client_boot,
+        0,
+        4242,
+    );
+    write_bytes(&mut client, msg + 24, b"boot");
+    assert_eq!(send_message(&mut client, msg, 32), MACH_MSG_SUCCESS);
+    let rcv = map_scratch(&mut launchd, 0x400);
+    recv_message_wait(&mut launchd, root, rcv, 40);
+    assert_eq!(read_i32(&launchd, rcv + 20), 4242);
+    assert_eq!(read_bytes(&launchd, rcv + 24, 4), b"boot");
+}
+
+#[test]
 fn cross_process_port_destroy_broadcasts_dead_name() {
     let broker = MachBroker::start().expect("broker");
     let mut a = new_worker(&broker, 1, 301);
@@ -317,8 +378,9 @@ fn cross_process_port_descriptors_transfer_rights_and_port_sets() {
     write_bytes(&mut b, msg_b + 28, &desc);
     write_bytes(&mut b, msg_b + 40, b"xfer");
     assert_eq!(send_message(&mut b, msg_b, size), MACH_MSG_SUCCESS);
-    // MOVE_SEND consumed B's separate send right.
-    assert!(!b.ports.is_valid(send_svc_b));
+    // MOVE_SEND consumed the send right; B's receive right remains.
+    assert!(!b.ports.has_send(send_svc_b));
+    assert!(b.ports.has_receive(svc_b));
 
     let rcv_a = map_scratch(&mut a, 0x4000);
     recv_message_wait(&mut a, inbox_a, rcv_a, size + 8);

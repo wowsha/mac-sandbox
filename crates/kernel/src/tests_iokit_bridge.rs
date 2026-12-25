@@ -48,6 +48,7 @@ impl MachBridge for MockIokitBridge {
             descriptors: message.descriptors,
             ool_memory: message.ool_memory,
             ool_ports: message.ool_ports,
+            shmem_writes: message.shmem_writes,
             source_pid: message.source_pid,
             source_uid: message.source_uid,
             source_euid: message.source_euid,
@@ -59,7 +60,7 @@ impl MachBridge for MockIokitBridge {
             .inboxes
             .entry(dest_node)
             .or_default()
-            .push(BridgeEvent::Message(incoming));
+            .push(BridgeEvent::Message(Box::new(incoming)));
         Ok(())
     }
 

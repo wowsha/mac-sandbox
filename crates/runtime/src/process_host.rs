@@ -747,9 +747,12 @@ impl RuntimeProcessHost {
             if remove
                 && let Some(mut worker) = self.workers.remove(&pid)
             {
+                let host_node = worker.child.id();
                 let _ = worker.child.wait();
                 if let Some(broker) = &self.local_broker {
-                    broker.node_exited(pid as u32);
+                    // Workers register with their host process id as the
+                    // Mach bridge node id (see run_worker).
+                    broker.node_exited(host_node);
                 }
             }
         }

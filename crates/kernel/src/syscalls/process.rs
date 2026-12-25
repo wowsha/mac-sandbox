@@ -627,7 +627,9 @@ impl Kernel {
                     0 => {
                         let oflag = get_i32(act, 8);
                         let mode = u16::from_le_bytes([act[12], act[13]]);
-                        let path = c_string_in_slice(&act[16..16 + MAXPATHLEN]).ok_or(EINVAL)?;
+                        // `_psfa_action_t.psfaa_openargs`: oflag at 8, mode at
+                        // 12, then the path at 14 (char array, 2-byte aligned).
+                        let path = c_string_in_slice(&act[14..14 + MAXPATHLEN]).ok_or(EINVAL)?;
                         if arg < 0 {
                             return Err(EINVAL);
                         }

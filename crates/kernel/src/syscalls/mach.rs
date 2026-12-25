@@ -148,7 +148,7 @@ fn is_kobject_id(id: i32) -> bool {
 }
 
 /// Requested format-0 trailer size from `MACH_RCV_TRAILER_ELEMENTS(options)`.
-fn requested_trailer_size(options: u64) -> usize {
+pub(crate) fn requested_trailer_size(options: u64) -> usize {
     match ((options >> 24) & 0xf) as u32 {
         MACH_RCV_TRAILER_NULL => 8,    // mach_msg_trailer_t
         MACH_RCV_TRAILER_SEQNO => 12,  // + seqno
@@ -267,6 +267,20 @@ impl Kernel {
                     );
                 }
                 return_mach(state, KERN_FAILURE);
+            }
+
+            // -- VM backing-store triggers (launchd startup asserts success) --
+            MACH_MACX_TRIGGERS => {
+                // args: (hi_water, low_water, flags, alert_port). XNU accepts
+                // SWAP_COMPACT_DISABLE (0x10) / SWAP_COMPACT_ENABLE (0x20) and
+                // returns ENOTSUP for other flags.
+                let flags = state.x[2] as u32;
+                let kr = if flags & 0x30 != 0 {
+                    KERN_SUCCESS
+                } else {
+                    ENOTSUP
+                };
+                return_mach(state, kr);
             }
 
             // -- yield / PFZ --
@@ -1345,10 +1359,14 @@ impl Kernel {
             {
                 return Some(kr);
             }
-            // Fail other bootstrap wire protocols (legacy XPC pipe service
-            // discovery) immediately instead of queueing an unanswerable
-            // message on our own bootstrap port, which would wedge the client.
-            return Some(MACH_SEND_INVALID_DEST);
+            // Fail unhandled bootstrap wire protocols immediately when the
+            // bootstrap port is process-local (standalone run): queueing an
+            // unanswerable message on our own port would wedge the client.
+            // When the bootstrap port is launchd's remote root port, forward
+            // the message to its owner through the broker instead.
+            if owner == self.mach_node_id as u32 {
+                return Some(MACH_SEND_INVALID_DEST);
+            }
         }
         // Synthetic notification center (`com.apple.system.notification_center`):
         // forward the raw MIG request to the shared broker-hosted notifyd and
@@ -1398,6 +1416,7 @@ impl Kernel {
             ool_memory: metadata.ool_memory,
             ool_ports: metadata.ool_ports,
             move_receive_gids,
+            shmem_writes: self.collect_shmem_writes(),
             source_pid: self.pid,
             source_uid: self.uid,
             source_euid: self.euid,
@@ -1986,7 +2005,7 @@ impl Kernel {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn receive_message(
+    pub(crate) fn receive_message(
         &mut self,
         rcv_name: u32,
         rcv_ptr: u64,
@@ -2192,6 +2211,25 @@ impl Kernel {
                 .unwrap_or(MACH_PORT_DEAD);
             out[12..16].copy_from_slice(&reply_name.to_le_bytes());
         }
+        // Voucher port right.
+        let mut voucher_name = original_hdr.voucher;
+        if let Some(target) = metadata.voucher {
+            let disposition = if voucher_disp == 0 {
+                MACH_MSG_TYPE_COPY_SEND
+            } else {
+                voucher_disp
+            };
+            voucher_name = match target {
+                OolPortRef::Gid(gid) => self
+                    .ports
+                    .materialize_voucher_for_gid(gid, disposition)
+                    .unwrap_or(MACH_PORT_DEAD),
+                other => self
+                    .ports
+                    .materialize_port_ref(other, disposition)
+                    .unwrap_or(MACH_PORT_DEAD),
+            };
+        }
 
         // Inline port / guarded-port descriptors.
         for desc in &metadata.descriptors {
@@ -2257,12 +2295,22 @@ impl Kernel {
             .receive_name_for_object(object_id)
             .or_else(|| (original_hdr.remote != 0).then_some(original_hdr.remote))
             .unwrap_or(rcv_name);
+        // A sender's MAKE_SEND/MAKE_SEND_ONCE disposition creates a new right
+        // for the receiver; on copyout the receiver owns it, so it is
+        // reported as the corresponding MOVE disposition.  In particular a
+        // reply port sent with MAKE_SEND_ONCE becomes MOVE_SEND_ONCE (0x12),
+        // which libxpc requires when validating an XPC request message.
+        let reply_disp = match local_disp {
+            MACH_MSG_TYPE_MAKE_SEND => MACH_MSG_TYPE_MOVE_SEND,
+            MACH_MSG_TYPE_MAKE_SEND_ONCE => MACH_MSG_TYPE_MOVE_SEND_ONCE,
+            other => other,
+        };
         let received = MachMsgHeader {
-            bits: other | local_disp | (remote_disp << 8) | (voucher_disp << 16),
+            bits: other | reply_disp | (remote_disp << 8) | (voucher_disp << 16),
             size: msg_size as u32,
             remote: reply_name,
             local: dest_name,
-            voucher: original_hdr.voucher,
+            voucher: voucher_name,
             id: original_hdr.id,
         };
         out[..24].copy_from_slice(&received.encode());
@@ -2401,9 +2449,7 @@ impl Kernel {
                 }
                 222 => self.complete_host_create_mach_voucher(data, send_size, rcv_size),
                 4811 => self.complete_mach_vm_map(data, send_size, rcv_size),
-                4817 => {
-                    self.complete_mach_make_memory_entry(data, send_size, rcv_size)
-                }
+                4817 => self.complete_mach_make_memory_entry_64(data, send_size, rcv_size),
                 4822 => {
                     self.complete_mach_vm_deferred_reclamation_allocate(data, send_size, rcv_size)
                 }
@@ -3095,6 +3141,17 @@ impl Kernel {
             *slot = name;
         }
         self.registered_ports = ports;
+        // launchd stashes its root bootstrap/XPC port in slot 0 when it starts
+        // (right after clearing its own TASK_BOOTSTRAP_PORT). Publish that
+        // port's gid so independently launched top-level clients can bind to
+        // the same bootstrap service through the shared broker.
+        if self.pid == 1
+            && ports[0] != 0
+            && self.ports.is_valid(ports[0])
+            && let Some(gid) = self.ports.object_gid(ports[0])
+        {
+            self.bridge_set_root_bootstrap_gid(gid);
+        }
         let mut reply = [0u8; 36];
         reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
         reply[4..8].copy_from_slice(&36u32.to_le_bytes());
@@ -3134,10 +3191,12 @@ impl Kernel {
         if data == 0 || send_size < 36 || rcv_size < 40 {
             return false;
         }
-        let Some(req) = self.memory.read_bytes(data, 36).map(|b| b.to_vec()) else {
-            return false;
+        let which = {
+            let Some(req) = self.memory.read_bytes(data, 36) else {
+                return false;
+            };
+            u32::from_le_bytes([req[32], req[33], req[34], req[35]])
         };
-        let which = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
         let port_name = match which {
             1 => TASK_SELF_PORT,
             2 => HOST_SELF_PORT,
@@ -3160,7 +3219,12 @@ impl Kernel {
                 }
             }
             _ => {
-                if let Some(&name) = self.special_ports.get(&which) {
+                let existing = self.special_ports.get(&which).copied().filter(|&name| {
+                    name != MACH_PORT_NULL
+                        && name != MACH_PORT_DEAD
+                        && self.ports.is_valid(name)
+                });
+                if let Some(name) = existing {
                     if let Some(gid) = self.ports.object_gid(name) {
                         self.ports
                             .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
@@ -3168,6 +3232,16 @@ impl Kernel {
                     } else {
                         name
                     }
+                } else if which == 4
+                    && let Some(gid) = self.bridge_root_bootstrap_gid()
+                    && let Ok(name) =
+                        self.ports
+                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                {
+                    // Top-level client bound to launchd's published root
+                    // bootstrap port (TASK_BOOTSTRAP_PORT).
+                    self.special_ports.insert(which, name);
+                    name
                 } else {
                     let name = self.ports.allocate_send_right(PortKind::Generic);
                     self.special_ports.insert(which, name);
@@ -3175,8 +3249,6 @@ impl Kernel {
                 }
             }
         };
-        let mut ndr = [0u8; 8];
-        ndr.copy_from_slice(&req[24..32]);
         let mut reply = [0u8; 40];
         reply[0..4].copy_from_slice(&(0x8000_0012u32).to_le_bytes());
         reply[4..8].copy_from_slice(&40u32.to_le_bytes());
@@ -3194,17 +3266,35 @@ impl Kernel {
         if data == 0 || send_size < 52 || rcv_size < 36 {
             return false;
         }
-        let Some(req) = self.memory.read_bytes(data, 52) else {
-            return false;
+        let (port_name, which, ndr) = {
+            let Some(req) = self.memory.read_bytes(data, 52) else {
+                return false;
+            };
+            let port_name = u32::from_le_bytes([req[28], req[29], req[30], req[31]]);
+            let which = u32::from_le_bytes([req[48], req[49], req[50], req[51]]);
+            let mut ndr = [0u8; 8];
+            ndr.copy_from_slice(&req[40..48]);
+            (port_name, which, ndr)
         };
-        let port_name = u32::from_le_bytes([req[28], req[29], req[30], req[31]]);
-        let which = u32::from_le_bytes([req[48], req[49], req[50], req[51]]);
-        self.special_ports.insert(which, port_name);
+        if port_name == MACH_PORT_NULL {
+            self.special_ports.remove(&which);
+        } else {
+            if !self.ports.is_valid(port_name) {
+                return false;
+            }
+            self.special_ports.insert(which, port_name);
+            if which == 4
+                && self.pid == 1
+                && let Some(gid) = self.ports.object_gid(port_name)
+            {
+                self.bridge_set_root_bootstrap_gid(gid);
+            }
+        }
         let mut reply = [0u8; 36];
         reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
         reply[4..8].copy_from_slice(&36u32.to_le_bytes());
         reply[20..24].copy_from_slice(&(3410 + 100i32).to_le_bytes());
-        reply[24..32].copy_from_slice(&req[40..48]);
+        reply[24..32].copy_from_slice(&ndr);
         self.memory.write_bytes(data, &reply)
     }
 
@@ -3314,6 +3404,45 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// Handles `mach_make_memory_entry_64` (mach_vm subsystem id 4817),
+    /// returning a send right for a memory-entry port that carries the
+    /// exported guest range and its size.
+    fn complete_mach_make_memory_entry_64(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 68 || rcv_size < 56 || !self.memory.is_mapped(data, 56) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 68) else {
+            return false;
+        };
+        let size = u64::from_le_bytes(req[48..56].try_into().unwrap());
+        let address = u64::from_le_bytes(req[56..64].try_into().unwrap());
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[40..48]);
+        let permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
+        let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
+        if let Some(gid) = self.ports.object_gid(port_name) {
+            self.shmem_exports.insert(gid, (address, size));
+        }
+        if permission & 7 != 0 {
+            self.note_firehose_memory_entry(port_name, address, size);
+        }
+        let mut reply = [0u8; 56];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(4817 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+        reply[40..48].copy_from_slice(&ndr);
+        reply[48..56].copy_from_slice(&size.to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Handles the MIG `mach_vm_map` kobject call (mach_vm subsystem id 4811).
     fn complete_mach_vm_map(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 100 || rcv_size < 44 {
@@ -3331,15 +3460,33 @@ impl Kernel {
         let flags = word(72) as u64;
         let object_offset = dword(76);
         let copy = word(84);
-        let cur_prot = word(88);
+        // Callers such as libxpc pass VM_PROT_IS_LOCAL alongside the base
+        // protection bits; only the base RWX bits affect the synthetic map.
+        let cur_prot = word(88) & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
         let max_prot = word(92);
         let inheritance = word(96);
         let mut ndr = [0u8; 8];
         ndr.copy_from_slice(&req[40..48]);
 
-        let result = if object_name != 0 || object_offset != 0 {
-            // No memory-object backing is available in the sandbox.
+        let result = if object_offset != 0 {
             Err(KERN_INVALID_ARGUMENT)
+        } else if object_name != 0 {
+            // Cross-process memory-entry mapping: allocate local pages in
+            // this worker and remember the association so the contents can
+            // be copied back to the owner when this mapping is unmapped.
+            let gid = self.ports.object_gid(object_name).unwrap_or(0);
+            if gid == 0 {
+                Err(KERN_INVALID_ARGUMENT)
+            } else {
+                let _ = (copy, max_prot, inheritance);
+                match self.map_vm_anonymous(address_in, size, mask, flags, cur_prot) {
+                    Ok(mapped) => {
+                        self.shmem_mappings.push((gid, mapped, size));
+                        Ok(mapped)
+                    }
+                    Err(kr) => Err(kr),
+                }
+            }
         } else {
             let _ = (copy, max_prot, inheritance);
             self.map_vm_anonymous(address_in, size, mask, flags, cur_prot)
@@ -3359,47 +3506,6 @@ impl Kernel {
                 reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
             }
         }
-        self.memory.write_bytes(data, &reply)
-    }
-
-    /// Handles `mach_make_memory_entry_64` (mach_vm subsystem id 4817).
-    /// Returns a synthetic memory-entry send right with the requested size;
-    /// no real memory object backs it (libdispatch's firehose registration
-    /// only needs a valid port to hand to the log daemon).
-    fn complete_mach_make_memory_entry(
-        &mut self,
-        data: u64,
-        send_size: u32,
-        rcv_size: u32,
-    ) -> bool {
-        if data == 0 || send_size < 68 || rcv_size < 64 || !self.memory.is_mapped(data, 68) {
-            return false;
-        }
-        let Some(req) = self.memory.read_bytes(data, 68) else {
-            return false;
-        };
-        let size = u64::from_le_bytes(req[48..56].try_into().unwrap());
-        let permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
-        if permission & 7 == 0 {
-            return self.mig_simple_reply(data, rcv_size, 4817, KERN_INVALID_ARGUMENT);
-        }
-        let mut ndr = [0u8; 8];
-        ndr.copy_from_slice(&req[40..48]);
-        let port_name = self.ports.allocate_send_right(PortKind::Generic);
-        let offset = u64::from_le_bytes(req[56..64].try_into().unwrap());
-        self.note_firehose_memory_entry(port_name, offset, size);
-        // Wire layout expected by the generated MIG client stub:
-        // header(24), desc_count(4), port descriptor(12), NDR/padding(8),
-        // inout size u64 at offset 48, total 56 bytes.
-        let mut reply = [0u8; 56];
-        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
-        reply[4..8].copy_from_slice(&56u32.to_le_bytes());
-        reply[20..24].copy_from_slice(&(4817 + 100i32).to_le_bytes());
-        reply[24..28].copy_from_slice(&1u32.to_le_bytes());
-        reply[28..32].copy_from_slice(&port_name.to_le_bytes());
-        reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
-        reply[40..48].copy_from_slice(&ndr);
-        reply[48..56].copy_from_slice(&size.to_le_bytes());
         self.memory.write_bytes(data, &reply)
     }
 

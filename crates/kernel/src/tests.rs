@@ -2173,9 +2173,11 @@ fn mach_reply_ports_send_and_receive_roundtrip() {
     );
     assert_eq!(state.x[0], MACH_MSG_SUCCESS);
     assert_eq!(read_u32_guest(&kernel, rcv + 8), reply);
+    // A MAKE_SEND_ONCE reply right is owned by the receiver after copyout,
+    // so it is reported as MOVE_SEND_ONCE.
     assert_eq!(
         read_u32_guest(&kernel, rcv) & MACH_MSGH_BITS_REMOTE_MASK,
-        MACH_MSG_TYPE_MAKE_SEND_ONCE
+        MACH_MSG_TYPE_MOVE_SEND_ONCE
     );
 
     // Send a reply to the reply port (the kernel-created send-once right).

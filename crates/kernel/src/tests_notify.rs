@@ -509,7 +509,7 @@ impl MachBridge for NotifyMockBridge {
             request.port_gid,
         );
         for delivery in outcome.deliveries {
-            state.events.push(BridgeEvent::Message(IncomingMessage {
+            state.events.push(BridgeEvent::Message(Box::new(IncomingMessage {
                 dest_gid: delivery.port_gid,
                 dest_disposition: 0,
                 reply_gid: None,
@@ -521,12 +521,13 @@ impl MachBridge for NotifyMockBridge {
                 descriptors: Vec::new(),
                 ool_memory: Vec::new(),
                 ool_ports: Vec::new(),
+                shmem_writes: Vec::new(),
                 source_pid: 0,
                 source_uid: 0,
                 source_euid: 0,
                 source_audit_token: [0u32; 8],
                 source_security_token: [0, 1],
-            }));
+            })));
         }
         NotifyRpcResponse {
             reply: outcome.reply,

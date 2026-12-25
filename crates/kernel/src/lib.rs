@@ -112,6 +112,8 @@ mod tests_wait_sched;
 #[cfg(test)]
 mod tests_workloop;
 #[cfg(test)]
+mod tests_launchdxpc;
+#[cfg(test)]
 mod tests_launchd_stubs;
 #[cfg(test)]
 mod tests_launchdnext;
@@ -375,6 +377,12 @@ pub struct Kernel {
     registered_ports: [u32; 3],
     /// Address of the task's deferred-reclamation ring buffer, if allocated.
     deferred_reclamation_buffer: Option<u64>,
+    /// Local shared-memory regions exported through memory-entry ports.
+    shmem_exports: BTreeMap<u64, (u64, u64)>,
+    /// Remote memory-entry mappings: `(gid, guest address, size)`.
+    shmem_mappings: Vec<(u64, u64, u64)>,
+    /// Captured shared-memory bytes waiting for the next outgoing message.
+    shmem_pending_writes: Vec<crate::mach_bridge::ShmemWrite>,
     /// Kernel-to-runtime thread lifecycle notifications (create/exit).
     pending_thread_events: Vec<crate::threads::ThreadEvent>,
 
@@ -460,6 +468,9 @@ impl Kernel {
             special_ports: BTreeMap::new(),
             registered_ports: [0; 3],
             deferred_reclamation_buffer: None,
+            shmem_exports: BTreeMap::new(),
+            shmem_mappings: Vec::new(),
+            shmem_pending_writes: Vec::new(),
             pending_thread_events: Vec::new(),
             clock: ClockState::new(),
             bsd_syscall_count: 0,

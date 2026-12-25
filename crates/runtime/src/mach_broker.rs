@@ -27,7 +27,7 @@ use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
     CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
     LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest, NotifyRpcResponse,
-    OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid,
+    OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid, ShmemWrite,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
@@ -60,6 +60,7 @@ const TAG_IOKIT: u8 = 5;
 const TAG_NOTIFY: u8 = 6;
 const TAG_LOG: u8 = 7;
 const TAG_CFPREFS: u8 = 8;
+const TAG_ROOT_BOOTSTRAP: u8 = 9;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -281,6 +282,29 @@ fn decode_ool_ports(inp: &mut WireIn) -> Option<Vec<OolPortsArray>> {
     Some(out)
 }
 
+fn encode_shmem_writes(out: &mut WireOut, writes: &[ShmemWrite]) {
+    out.u32(writes.len() as u32);
+    for write in writes {
+        out.u64(write.gid);
+        out.bytes(&write.bytes);
+    }
+}
+
+fn decode_shmem_writes(inp: &mut WireIn) -> Option<Vec<ShmemWrite>> {
+    let count = inp.u32()? as usize;
+    if count > 100_000 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        out.push(ShmemWrite {
+            gid: inp.u64()?,
+            bytes: inp.bytes()?,
+        });
+    }
+    Some(out)
+}
+
 fn encode_outgoing(msg: &OutgoingMessage) -> Vec<u8> {
     let mut out = WireOut::new();
     out.u64(msg.dest_gid);
@@ -324,6 +348,7 @@ fn encode_outgoing(msg: &OutgoingMessage) -> Vec<u8> {
     out.u32(msg.source_security_token[1]);
     encode_ool_memory(&mut out, &msg.ool_memory);
     encode_ool_ports(&mut out, &msg.ool_ports);
+    encode_shmem_writes(&mut out, &msg.shmem_writes);
     out.0
 }
 
@@ -358,6 +383,7 @@ fn decode_outgoing(data: &[u8]) -> Option<OutgoingMessage> {
     let source_security_token = [inp.u32()?, inp.u32()?];
     let ool_memory = decode_ool_memory(&mut inp)?;
     let ool_ports = decode_ool_ports(&mut inp)?;
+    let shmem_writes = decode_shmem_writes(&mut inp)?;
     Some(OutgoingMessage {
         dest_gid,
         dest_disposition,
@@ -371,6 +397,7 @@ fn decode_outgoing(data: &[u8]) -> Option<OutgoingMessage> {
         ool_memory,
         ool_ports,
         move_receive_gids,
+        shmem_writes,
         source_pid,
         source_uid,
         source_euid,
@@ -418,6 +445,7 @@ fn encode_incoming(msg: &IncomingMessage) -> Vec<u8> {
     out.u32(msg.source_security_token[1]);
     encode_ool_memory(&mut out, &msg.ool_memory);
     encode_ool_ports(&mut out, &msg.ool_ports);
+    encode_shmem_writes(&mut out, &msg.shmem_writes);
     out.0
 }
 
@@ -444,6 +472,7 @@ fn decode_incoming(data: &[u8]) -> Option<IncomingMessage> {
     let source_security_token = [inp.u32()?, inp.u32()?];
     let ool_memory = decode_ool_memory(&mut inp)?;
     let ool_ports = decode_ool_ports(&mut inp)?;
+    let shmem_writes = decode_shmem_writes(&mut inp)?;
     Some(IncomingMessage {
         dest_gid,
         dest_disposition,
@@ -456,6 +485,7 @@ fn decode_incoming(data: &[u8]) -> Option<IncomingMessage> {
         descriptors,
         ool_memory,
         ool_ports,
+        shmem_writes,
         source_pid,
         source_uid,
         source_euid,
@@ -882,6 +912,9 @@ struct BrokerState {
     log_stderr: bool,
     /// Shared synthetic cfprefsd preference store/protocol handler.
     cfprefs: crate::cfprefs::CfPrefsService,
+    /// launchd's root bootstrap/XPC port gid, published by the pid-1 worker
+    /// so independent top-level clients can reach the system bootstrap port.
+    root_bootstrap_gid: u64,
 }
 
 impl BrokerState {
@@ -995,6 +1028,7 @@ impl BrokerState {
                 descriptors,
                 ool_memory: Vec::new(),
                 ool_ports: Vec::new(),
+                shmem_writes: Vec::new(),
                 source_pid: 0,
                 source_uid: 0,
                 source_euid: 0,
@@ -1065,6 +1099,7 @@ impl MachBroker {
             log_file,
             log_stderr,
             cfprefs: crate::cfprefs::CfPrefsService::new(data_root),
+            root_bootstrap_gid: 0,
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -1262,6 +1297,9 @@ impl MachBroker {
             state.notify.release_node(node);
             state.log.release_node(node);
             state.cfprefs.release_node(node);
+            if gid_node(state.root_bootstrap_gid) == node {
+                state.root_bootstrap_gid = 0;
+            }
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -1370,6 +1408,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                                 descriptors: msg.descriptors.clone(),
                                 ool_memory: msg.ool_memory.clone(),
                                 ool_ports: msg.ool_ports.clone(),
+                                shmem_writes: msg.shmem_writes.clone(),
                                 source_pid: msg.source_pid,
                                 source_uid: msg.source_uid,
                                 source_euid: msg.source_euid,
@@ -1477,6 +1516,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                                 descriptors: Vec::new(),
                                 ool_memory: Vec::new(),
                                 ool_ports: Vec::new(),
+                                shmem_writes: Vec::new(),
                                 source_pid: 0,
                                 source_uid: 0,
                                 source_euid: 0,
@@ -1540,6 +1580,35 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     None => send_resp(&writer, req_id, 1, &[]),
                 }
             }
+            TAG_ROOT_BOOTSTRAP => {
+                if node.is_none() {
+                    break;
+                }
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let Some(op) = inp.u8() else { break };
+                let mut state = match state.lock() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                match op {
+                    0 => {
+                        let Some(gid) = inp.u64() else { break };
+                        state.root_bootstrap_gid = gid;
+                        drop(state);
+                        send_resp(&writer, req_id, 0, &[]);
+                    }
+                    1 => {
+                        let gid = state.root_bootstrap_gid;
+                        drop(state);
+                        send_resp(&writer, req_id, 0, &gid.to_le_bytes());
+                    }
+                    _ => {
+                        drop(state);
+                        send_resp(&writer, req_id, 1, &[]);
+                    }
+                }
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -1551,6 +1620,9 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 state.owner_overrides.remove(&gid);
                 state.services.retain(|_, entry| entry.gid != gid);
                 state.forget_wake_port(gid);
+                if state.root_bootstrap_gid == gid {
+                    state.root_bootstrap_gid = 0;
+                }
                 let mut out = WireOut::new();
                 out.u8(TAG_PORT_DIED_EV);
                 out.u64(gid);
@@ -1583,6 +1655,9 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             state.notify.release_node(node);
             state.log.release_node(node);
             state.cfprefs.release_node(node);
+            if gid_node(state.root_bootstrap_gid) == node {
+                state.root_bootstrap_gid = 0;
+            }
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -1890,7 +1965,7 @@ fn client_reader(mut reader: TcpStream, shared: Arc<ClientShared>) {
                 if let Some(msg) = decode_incoming(&frame[1..])
                     && let Ok(mut incoming) = shared.incoming.lock()
                 {
-                    incoming.push(BridgeEvent::Message(msg));
+                    incoming.push(BridgeEvent::Message(Box::new(msg)));
                 }
             }
             TAG_NODE_DIED => {
@@ -1993,6 +2068,24 @@ impl MachBridge for MachBridgeClient {
         out.u8(TAG_PORT_DIED_REQ);
         out.u64(gid);
         let _ = self.async_frame(&out.0);
+    }
+
+    fn set_root_bootstrap_gid(&mut self, gid: u64) {
+        let mut body = WireOut::new();
+        body.u8(0);
+        body.u64(gid);
+        let _ = self.request(TAG_ROOT_BOOTSTRAP, &body.0);
+    }
+
+    fn root_bootstrap_gid(&mut self) -> Option<u64> {
+        let mut body = WireOut::new();
+        body.u8(1);
+        let (_, payload) = self.request(TAG_ROOT_BOOTSTRAP, &body.0)?;
+        if payload.len() < 8 {
+            return None;
+        }
+        let gid = u64::from_le_bytes(payload[..8].try_into().ok()?);
+        (gid != 0).then_some(gid)
     }
 
     fn close(&mut self) {

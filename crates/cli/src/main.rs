@@ -557,7 +557,11 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     let _keep_mach_broker = keep_mach_broker;
     let _keep_mach_endpoint_guard = mach_endpoint_guard;
     if let Some(endpoint) = &mach_endpoint {
-        let node_id = sandbox.kernel.pid.max(1) as u32;
+        // Node ids must be unique across every live host worker sharing this
+        // Data root. Guest pids allocated by different supervisors collide
+        // (launchd's first child and an independent top-level `launchctl`
+        // both default to guest pid 1000), so use the host process id.
+        let node_id = std::process::id();
         if let Ok(client) = MachBridgeClient::connect(endpoint, node_id, sandbox.kernel.pid) {
             sandbox.kernel.set_mach_bridge(Box::new(client));
             // Expose the broker-backed synthetic bootstrap namespace through
@@ -921,7 +925,7 @@ fn run_worker(
     }
 
     if let Some(endpoint) = &broker_endpoint {
-        let node_id = pid.max(1) as u32;
+        let node_id = std::process::id();
         match MachBridgeClient::connect(endpoint, node_id, pid) {
             Ok(client) => {
                 sandbox.kernel.set_mach_bridge(Box::new(client));

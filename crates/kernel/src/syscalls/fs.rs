@@ -270,6 +270,45 @@ impl Kernel {
         }
     }
 
+    /// `guarded_open_np(441)` / `guarded_open_dprotected_np(484)`.
+    /// `(path, guard, guardflags, flags, mode[, dpclass])`: the guard is a
+    /// userspace pointer used by libsystem's guarded-file machinery; the
+    /// sandbox VFS has no guarded-file restrictions, so open the path with
+    /// the supplied flags like `open`.
+    pub(crate) fn sys_guarded_open(&mut self, state: &mut GuestState, number: u16) {
+        if self.vfs.is_none() {
+            self.unimplemented_bsd(number, state);
+            return;
+        }
+        let path_addr = state.x[0];
+        let flags = state.x[3] as i32;
+        let path = match self.read_guest_path(path_addr) {
+            Ok(p) => p,
+            Err(e) => {
+                return_error(state, e);
+                return;
+            }
+        };
+        if self.open_redirected_dev_fd(state, vabi::AT_FDCWD, &path, flags) {
+            return;
+        }
+        if let Some(result) = self.tty_try_open(&path, flags) {
+            match result {
+                Ok(fd) => return_value(state, fd as u64),
+                Err(e) => return_error(state, e),
+            }
+            return;
+        }
+        let Some(vfs) = self.vfs.as_mut() else {
+            return_error(state, EBADF);
+            return;
+        };
+        match vfs.open(&path, flags) {
+            Ok(fd) => return_value(state, fd as u64),
+            Err(e) => return_error(state, errno_from_vfs(e)),
+        }
+    }
+
     /// `openat(463)` / `openat_nocancel(464)`.
     pub(crate) fn sys_openat(&mut self, state: &mut GuestState, number: u16) {
         if self.vfs.is_none() {
