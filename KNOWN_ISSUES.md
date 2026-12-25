@@ -269,6 +269,22 @@ work yet and what to expect when trying real macOS software.
   does not consume descriptor rights; legacy bootstrap XPC-pipe service
   discovery (`0x40000324` path) fails fast so clients fall back rather than
   block.
+- **Synthetic cfprefsd:** opt-in `--cfprefsd` omits
+  `CFPREFERENCES_AVOID_DAEMON`/`__CFPREFERENCES_AVOID_DAEMON` and handles
+  `com.apple.cfprefsd.{agent,daemon,xpc.agent,xpc.daemon,system,user}`
+  lookups, XPC connection check-in (`0x77303074`/`0x77494e74`),
+  reads/writes/deletes/synchronize, global/ByHost/any-user domains, and
+  common property-list types. Preferences persist as XML plists under the
+  Data root (`<home>/Library/Preferences`, `ByHost` keyed by synthetic
+  `IOPlatformUUID`, `/Library/Preferences` for any-user; volatile in-memory
+  fallback without a Data root). Limitations: replies use XML
+  `CFPreferencesPropertyList` data rather than cfprefsd's shared-memory
+  (`CFPreferencesShmemName`/`Index`/`State`) or `PlistFD`/`PlistDiff`
+  protocols; missing domains return an empty plist rather than macOS's exact
+  domain-not-found wording; direct-file fallback remains the default without
+  `--cfprefsd`, and direct `/usr/bin/defaults` execution with the avoid-daemon
+  env was not end-to-end verified because it hangs in Foundation on this base
+  tree before preference storage.
 - **Bootstrap/XPC service stack:** the clean-room `CPX@` XPC codec
   (`kernel/src/xpc_wire.rs`) and synthetic bootstrap handlers
   (`kernel/src/xpc_service.rs`) answer modern libxpc `launch_msg("CheckIn")`
@@ -282,8 +298,10 @@ work yet and what to expect when trying real macOS software.
   `bootstrap_register2`/`create_service` (`0xcb`/`0xcc`) and launchd XPC
   control-plane routines (`0x320`/`0x324` etc.) are not handled. Deeper
   synthetic services are still missing for opendirectory/libinfo,
-  SecurityServer/keychain, task-events, distributed notifications beyond
-  notifyd, and cfprefsd; daemons/tools requiring them will block, fail or spin.
+  SecurityServer/keychain, task-events and distributed notifications beyond
+  notifyd; cfprefsd exists as the opt-in protocol-limited implementation
+  above; daemons/tools requiring the missing services will block, fail or
+  spin.
   Foundation/FeatureFlags plist compatibility gaps also remain.
   Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
   `syslogd`, `notifyd`, `distnoted`, `diskarbitrationd`, `runningboardd`,
@@ -363,6 +381,9 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   the mounting table; `/sbin/fsck -n` locates `/dev/disk3s1s1` and
   `/dev/rdisk3s1s1` but needs APFS filesystem helper resources to proceed.
 - `/bin/launchctl help` — exit 0.
+- `/usr/bin/defaults --cfprefsd` — write/read/delete, whole-domain,
+  `-globalDomain`, `-currentHost` ByHost, and int/float/bool/data/array/dict/date
+  values work against the synthetic preference store.
 - `notifyutil -v -s com.example.test 42 -g ... -p ...` — exit 0, prints state.
 - `/usr/bin/logger hello` with `MACSANDBOX_LOG_FILE` set — record captured in
   the broker log ring/file (`[os_log] ... hello`); `/usr/bin/log help` exits

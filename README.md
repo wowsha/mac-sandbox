@@ -94,8 +94,10 @@ download the IPSW from Apple with your consent).
   wire codec and synthetic bootstrap XPC handlers for libxpc
   `launch_msg("CheckIn")` (`0x40000064`), `bootstrap_check_in3` (`0x400000ce`)
   and `bootstrap_look_up3` (`0x400000cf`/`0xd1`) backed by the shared Mach
-  broker service registry; synthetic launchd bootstrap registry and direct
-  MIG 439 path.
+  broker service registry; broker-hosted synthetic `cfprefsd`
+  (`com.apple.cfprefsd.{agent,daemon,xpc.*,system,user}`, opt-in `--cfprefsd`)
+  for CFPreferences read/write/delete/synchronize with plist storage under the
+  Data root; synthetic launchd bootstrap registry and direct MIG 439 path.
 - **Performance:** on Windows, the populated dyld shared cache is created once
   per process tree in a named copy-on-write section and reused by every
   worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces
@@ -273,6 +275,12 @@ Notes:
   through `.macsandbox-broker` / `.macsandbox-mach-broker` files there.
 - `--init` configures the process as guest PID 1/root with the launchd-style
   synthetic identity. `--pid`, `--ppid`, `--uid`, `--gid` override identity.
+- `--cfprefsd` enables the synthetic CFPreferences daemon: it omits
+  `CFPREFERENCES_AVOID_DAEMON`/`__CFPREFERENCES_AVOID_DAEMON` and routes
+  Foundation/CoreFoundation and `/usr/bin/defaults` preference XPC traffic
+  through the broker-hosted store under the Data root (`Library/Preferences`,
+  `ByHost`, global/any-user). Without the flag, preference clients keep the
+  direct-file fallback environment.
 - `--standalone-bootstrap` (opt-in daemon harness) installs a process-local
   synthetic task bootstrap port and publishes it as slot 0 of the
   `mach_ports_lookup3` stash (what launchd sets up before exec). System daemons
