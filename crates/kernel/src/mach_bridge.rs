@@ -308,6 +308,56 @@ pub struct CfPrefsRpcResponse {
     pub status: u32,
 }
 
+/// One synthetic OpenDirectory/libinfo client message forwarded from a
+/// worker kernel to the broker-hosted directory service. `bytes` are the raw
+/// Mach message bytes as received from the guest.
+#[derive(Debug, Clone)]
+pub struct OpenDirectoryRpcRequest {
+    pub node: u32,
+    pub pid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub header_id: i32,
+    pub bytes: Vec<u8>,
+    /// Global ids of inline port descriptors, in descriptor order.
+    pub port_gids: Vec<Option<u64>>,
+    /// Out-of-line memory blobs referenced by the request.
+    pub ool_memory: Vec<Vec<u8>>,
+}
+
+/// Reply to a synthetic OpenDirectory RPC. `reply` holds the raw Mach bytes
+/// to enqueue on the client's reply port; `status` is diagnostic (`0` =
+/// handled, nonzero = rejected/unsupported).
+#[derive(Debug, Clone, Default)]
+pub struct OpenDirectoryRpcResponse {
+    pub reply: Option<Vec<u8>>,
+    pub status: u32,
+}
+
+/// One synthetic SecurityServer/securityd client message forwarded from a
+/// worker kernel to the broker-hosted synthetic security service.
+#[derive(Debug, Clone)]
+pub struct SecurityServiceRpcRequest {
+    pub node: u32,
+    pub pid: i32,
+    pub uid: u32,
+    pub euid: u32,
+    pub header_id: i32,
+    pub bytes: Vec<u8>,
+    /// Global ids of inline port descriptors, in descriptor order.
+    pub port_gids: Vec<Option<u64>>,
+    /// Out-of-line memory blobs referenced by the request.
+    pub ool_memory: Vec<Vec<u8>>,
+}
+
+/// Reply to a synthetic SecurityServer RPC. `reply` holds the raw Mach bytes
+/// to enqueue on the client's reply port.
+#[derive(Debug, Clone, Default)]
+pub struct SecurityServiceRpcResponse {
+    pub reply: Option<Vec<u8>>,
+    pub status: u32,
+}
+
 /// Host transport installed on a [`crate::Kernel`].
 pub trait MachBridge {
     /// Node identity of this worker (nonzero, unique among live workers).
@@ -345,6 +395,25 @@ pub trait MachBridge {
     /// `None` means the service is unavailable (the kernel turns that into a
     /// Mach send error so clients fail/fall back instead of blocking).
     fn cfprefs_call(&mut self, request: CfPrefsRpcRequest) -> Option<CfPrefsRpcResponse> {
+        let _ = request;
+        None
+    }
+
+    /// Synchronous RPC to the broker-hosted synthetic OpenDirectory/libinfo
+    /// service. Returning `None` means the service is unavailable.
+    fn opendirectory_call(
+        &mut self,
+        request: OpenDirectoryRpcRequest,
+    ) -> Option<OpenDirectoryRpcResponse> {
+        let _ = request;
+        None
+    }
+
+    /// Synchronous RPC to the broker-hosted synthetic SecurityServer service.
+    fn security_service_call(
+        &mut self,
+        request: SecurityServiceRpcRequest,
+    ) -> Option<SecurityServiceRpcResponse> {
         let _ = request;
         None
     }
@@ -649,6 +718,24 @@ impl crate::Kernel {
         self.mach_bridge
             .as_mut()
             .and_then(|bridge| bridge.cfprefs_call(request))
+    }
+
+    pub(crate) fn bridge_opendirectory(
+        &mut self,
+        request: crate::mach_bridge::OpenDirectoryRpcRequest,
+    ) -> Option<crate::mach_bridge::OpenDirectoryRpcResponse> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.opendirectory_call(request))
+    }
+
+    pub(crate) fn bridge_security_service(
+        &mut self,
+        request: crate::mach_bridge::SecurityServiceRpcRequest,
+    ) -> Option<crate::mach_bridge::SecurityServiceRpcResponse> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.security_service_call(request))
     }
 
     /// Applies shared-memory writeback bytes to local exported regions.

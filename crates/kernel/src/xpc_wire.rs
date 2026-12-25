@@ -863,8 +863,11 @@ pub fn encode_serialized(root: &XpcValue) -> Result<(Vec<u8>, Vec<XpcOutPort>), 
 /// rights, `MOVE_RECEIVE` for receive rights, `MOVE_SEND_ONCE` for send-once
 /// rights).  XPC pipe replies always use the fixed msgh_id `0x20000000`
 /// (`XPC_REPLY_MSGH_ID`); the reply port itself correlates the request.
-pub fn build_reply_message(root: &XpcValue) -> Result<Vec<u8>, XpcWireError> {
-    let (body, ports) = encode_message_body(root)?;
+fn build_reply_from_encoded(
+    body: Vec<u8>,
+    ports: Vec<XpcOutPort>,
+    msg_id: i32,
+) -> Result<Vec<u8>, XpcWireError> {
     let desc_bytes = if ports.is_empty() {
         0usize
     } else {
@@ -896,7 +899,7 @@ pub fn build_reply_message(root: &XpcValue) -> Result<Vec<u8>, XpcWireError> {
     // (the XPC reply-port sanity check in libxpc requires that).
     msg[12..16].copy_from_slice(&0u32.to_le_bytes());
     msg[16..20].copy_from_slice(&0u32.to_le_bytes());
-    msg[20..24].copy_from_slice(&XPC_REPLY_MSGH_ID.to_le_bytes());
+    msg[20..24].copy_from_slice(&msg_id.to_le_bytes());
     let body_start = 24 + desc_bytes;
     if !ports.is_empty() {
         msg[24..28].copy_from_slice(&(ports.len() as u32).to_le_bytes());
@@ -910,6 +913,29 @@ pub fn build_reply_message(root: &XpcValue) -> Result<Vec<u8>, XpcWireError> {
     }
     msg[body_start..].copy_from_slice(&body);
     Ok(msg)
+}
+
+pub fn build_reply_message(root: &XpcValue) -> Result<Vec<u8>, XpcWireError> {
+    let (body, ports) = encode_message_body(root)?;
+    build_reply_from_encoded(body, ports, XPC_REPLY_MSGH_ID)
+}
+
+/// Encodes any XPC object (dictionary, array, ...) as a `CPX@` Mach message
+/// payload. Used by synthetic services whose replies are not dictionaries.
+pub fn encode_message_object(
+    root: &XpcValue,
+) -> Result<(Vec<u8>, Vec<XpcOutPort>), XpcWireError> {
+    encode_with_magic(XPC_MESSAGE_MAGIC, root)
+}
+
+/// Builds a complete synthetic Mach reply carrying an arbitrary XPC root
+/// object and an explicit `msgh_id`.
+pub fn build_reply_message_with_id(
+    root: &XpcValue,
+    msg_id: i32,
+) -> Result<Vec<u8>, XpcWireError> {
+    let (body, ports) = encode_message_object(root)?;
+    build_reply_from_encoded(body, ports, msg_id)
 }
 
 /// Returns true when `msg_id` is an XPC pipe message id (high bits base).

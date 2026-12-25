@@ -1304,11 +1304,17 @@ impl Kernel {
         let is_log = dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID;
         let is_cfprefs = dest_gid == crate::cfprefs::CFPREFS_SYNTHETIC_GID
             || owner == crate::cfprefs::CFPREFS_SYNTHETIC_NODE;
+        let is_opendirectory = dest_gid == crate::directory::OPENDIRECTORY_SYNTHETIC_GID
+            || owner == crate::directory::OPENDIRECTORY_SYNTHETIC_NODE;
+        let is_security = dest_gid == crate::security_server::SECURITY_SYNTHETIC_GID
+            || owner == crate::security_server::SECURITY_SYNTHETIC_NODE;
         if owner == self.mach_node_id as u32
             && !is_bootstrap
             && !is_notify
             && !is_log
             && !is_cfprefs
+            && !is_opendirectory
+            && !is_security
         {
             return None;
         }
@@ -1386,6 +1392,12 @@ impl Kernel {
         // here even though their gid keeps the original client node.
         if is_cfprefs {
             return Some(self.try_synthetic_cfprefs_mig(h, &bytes, &parsed));
+        }
+        if is_opendirectory {
+            return Some(self.try_synthetic_opendirectory_mig(h, &bytes, &parsed));
+        }
+        if is_security {
+            return Some(self.try_synthetic_security_mig(h, &bytes, &parsed));
         }
         let PreparedDescriptors {
             metadata,
@@ -1591,6 +1603,130 @@ impl Kernel {
         KERN_SUCCESS
     }
 
+    /// Handles XPC connection check-in for a synthetic XPC service: a
+    /// MOVE_RECEIVE port descriptor hands the client's connection receive
+    /// port to the synthetic service node so subsequent requests addressed to
+    /// that port route back here. Returns true when the message was a
+    /// check-in/re-check-in.
+    fn handle_synthetic_xpc_checkin(
+        &mut self,
+        h: &MachMsgHeader,
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+        owner_node: u32,
+    ) -> bool {
+        let header_id = h.id as u32;
+        if header_id != crate::cfprefs::XPC_MSG_ID_CONNECTION_CHECKIN
+            && header_id != crate::cfprefs::XPC_MSG_ID_CONNECTION_RECHECKIN
+        {
+            return false;
+        }
+        for desc in descriptors {
+            if desc.disposition == crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE {
+                self.ports.transfer_receive_to_synthetic(desc.name, owner_node);
+            }
+        }
+        true
+    }
+
+    fn synthetic_service_port_gids(
+        &self,
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> Vec<Option<u64>> {
+        let mut port_gids = Vec::new();
+        for desc in descriptors {
+            if matches!(
+                desc.kind,
+                crate::mach_bridge::MACH_MSG_DESC_PORT
+                    | crate::mach_bridge::MACH_MSG_DESC_GUARDED_PORT
+            ) {
+                port_gids.push(self.ports.object_gid(desc.name));
+            }
+        }
+        port_gids
+    }
+
+    /// Handles messages addressed to the synthetic OpenDirectory/libinfo
+    /// service (and ports checked in to its synthetic node).
+    fn try_synthetic_opendirectory_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        if self.handle_synthetic_xpc_checkin(
+            h,
+            descriptors,
+            crate::directory::OPENDIRECTORY_SYNTHETIC_NODE,
+        ) {
+            return KERN_SUCCESS;
+        }
+        let port_gids = self.synthetic_service_port_gids(descriptors);
+        let request = crate::mach_bridge::OpenDirectoryRpcRequest {
+            node: self.mach_node_id as u32,
+            pid: self.pid,
+            uid: self.uid,
+            euid: self.euid,
+            header_id: h.id,
+            bytes: bytes.to_vec(),
+            port_gids,
+            ool_memory: Vec::new(),
+        };
+        let Some(response) = self.bridge_opendirectory(request) else {
+            return MACH_SEND_INVALID_DEST;
+        };
+        if response.status != 0 {
+            return MACH_SEND_INVALID_DEST;
+        }
+        if let Some(reply) = response.reply
+            && h.local != 0
+            && h.local != MACH_PORT_DEAD
+        {
+            self.enqueue_synthetic_system_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
+    /// Handles messages addressed to the synthetic SecurityServer/securityd
+    /// service (and ports checked in to its synthetic node).
+    fn try_synthetic_security_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        if self.handle_synthetic_xpc_checkin(
+            h,
+            descriptors,
+            crate::security_server::SECURITY_SYNTHETIC_NODE,
+        ) {
+            return KERN_SUCCESS;
+        }
+        let port_gids = self.synthetic_service_port_gids(descriptors);
+        let request = crate::mach_bridge::SecurityServiceRpcRequest {
+            node: self.mach_node_id as u32,
+            pid: self.pid,
+            uid: self.uid,
+            euid: self.euid,
+            header_id: h.id,
+            bytes: bytes.to_vec(),
+            port_gids,
+            ool_memory: Vec::new(),
+        };
+        let Some(response) = self.bridge_security_service(request) else {
+            return MACH_SEND_INVALID_DEST;
+        };
+        if response.status != 0 {
+            return MACH_SEND_INVALID_DEST;
+        }
+        if let Some(reply) = response.reply
+            && h.local != 0
+            && h.local != MACH_PORT_DEAD
+        {
+            self.enqueue_synthetic_system_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_synthetic_bootstrap_mig(
         &mut self,
@@ -1656,7 +1792,15 @@ impl Kernel {
             // broker-hosted synthetic cfprefsd port under the "port" key.
             // Other services get no "port" key so callers can fall back.
             let audit = self.current_audit_token();
-            let is_cfprefs_service = crate::cfprefs::is_cfprefs_service(name);
+            let synthetic_gid = if crate::cfprefs::is_cfprefs_service(name) {
+                Some(crate::cfprefs::CFPREFS_SYNTHETIC_GID)
+            } else if crate::directory::is_opendirectory_service(name) {
+                Some(crate::directory::OPENDIRECTORY_SYNTHETIC_GID)
+            } else if crate::security_server::is_security_service(name) {
+                Some(crate::security_server::SECURITY_SYNTHETIC_GID)
+            } else {
+                None
+            };
             let mut entries = vec![
                 (
                     "req_pid".to_string(),
@@ -1668,10 +1812,8 @@ impl Kernel {
                 ),
             ];
             let reply = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE
-                && is_cfprefs_service
-                && let Ok(port_name) =
-                    self.ports
-                        .allocate_send_right_for_gid(crate::cfprefs::CFPREFS_SYNTHETIC_GID)
+                && let Some(gid) = synthetic_gid
+                && let Ok(port_name) = self.ports.allocate_send_right_for_gid(gid)
             {
                 entries.push(("port".to_string(), crate::cfprefs::wire::Value::Port(0)));
                 let payload = crate::cfprefs::wire::encode_dictionary(&entries);

@@ -17,8 +17,10 @@ mod counter;
 pub mod exec;
 pub mod lse_atomics;
 pub mod mach_broker;
+pub mod opendirectory;
 mod pac;
 pub mod process_host;
+pub mod security_server;
 pub mod shared_cache;
 pub mod startup;
 mod threads;
@@ -31,6 +33,8 @@ mod tests_cfprefs;
 
 #[cfg(test)]
 mod tests_servestack;
+#[cfg(test)]
+mod tests_securitystack;
 
 #[cfg(test)]
 mod tests_toolmatrix;

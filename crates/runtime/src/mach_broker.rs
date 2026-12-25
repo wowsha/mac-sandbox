@@ -27,7 +27,8 @@ use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
     CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
     LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest, NotifyRpcResponse,
-    OolMemoryBlob, OolPortRef, OolPortsArray, OutgoingMessage, PortGid, ShmemWrite,
+    OolMemoryBlob, OolPortRef, OolPortsArray, OpenDirectoryRpcRequest, OpenDirectoryRpcResponse,
+    OutgoingMessage, PortGid, SecurityServiceRpcRequest, SecurityServiceRpcResponse, ShmemWrite,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
@@ -61,6 +62,8 @@ const TAG_NOTIFY: u8 = 6;
 const TAG_LOG: u8 = 7;
 const TAG_CFPREFS: u8 = 8;
 const TAG_ROOT_BOOTSTRAP: u8 = 9;
+const TAG_OPENDIRECTORY: u8 = 10;
+const TAG_SECURITYSERVICE: u8 = 11;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -849,6 +852,112 @@ fn decode_cfprefs_response(data: &[u8]) -> Option<CfPrefsRpcResponse> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_rpc_envelope(
+    pid: i32,
+    uid: u32,
+    euid: u32,
+    header_id: i32,
+    bytes: &[u8],
+    port_gids: &[Option<u64>],
+    ool_memory: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.i32(pid);
+    out.u32(uid);
+    out.u32(euid);
+    out.i32(header_id);
+    out.bytes(bytes);
+    out.u32(port_gids.len() as u32);
+    for gid in port_gids {
+        match gid {
+            Some(gid) => {
+                out.u8(1);
+                out.u64(*gid);
+            }
+            None => {
+                out.u8(0);
+                out.u64(0);
+            }
+        }
+    }
+    out.u32(ool_memory.len() as u32);
+    for blob in ool_memory {
+        out.bytes(blob);
+    }
+    out.0
+}
+
+struct RpcEnvelope {
+    pid: i32,
+    uid: u32,
+    euid: u32,
+    header_id: i32,
+    bytes: Vec<u8>,
+    port_gids: Vec<Option<u64>>,
+    ool_memory: Vec<Vec<u8>>,
+}
+
+fn decode_rpc_envelope(data: &[u8]) -> Option<RpcEnvelope> {
+    let mut inp = WireIn::new(data);
+    let pid = inp.i32()?;
+    let uid = inp.u32()?;
+    let euid = inp.u32()?;
+    let header_id = inp.i32()?;
+    let bytes = inp.bytes()?;
+    let gid_count = inp.u32()? as usize;
+    if gid_count > 1024 {
+        return None;
+    }
+    let mut port_gids = Vec::with_capacity(gid_count);
+    for _ in 0..gid_count {
+        let present = inp.u8()? != 0;
+        let gid = inp.u64()?;
+        port_gids.push(present.then_some(gid));
+    }
+    let ool_count = inp.u32()? as usize;
+    if ool_count > 1024 {
+        return None;
+    }
+    let mut ool_memory = Vec::with_capacity(ool_count);
+    for _ in 0..ool_count {
+        ool_memory.push(inp.bytes()?);
+    }
+    Some(RpcEnvelope {
+        pid,
+        uid,
+        euid,
+        header_id,
+        bytes,
+        port_gids,
+        ool_memory,
+    })
+}
+
+fn encode_rpc_response(status: u32, reply: Option<&[u8]>) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u32(status);
+    match reply {
+        Some(reply) => {
+            out.u8(1);
+            out.bytes(reply);
+        }
+        None => {
+            out.u8(0);
+            out.bytes(&[]);
+        }
+    }
+    out.0
+}
+
+fn decode_rpc_response(data: &[u8]) -> Option<(u32, Option<Vec<u8>>)> {
+    let mut inp = WireIn::new(data);
+    let status = inp.u32()?;
+    let has_reply = inp.u8()? != 0;
+    let reply = inp.bytes()?;
+    Some((status, has_reply.then_some(reply)))
+}
+
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
     let len = payload.len() as u32;
     stream.write_all(&len.to_le_bytes())?;
@@ -915,6 +1024,10 @@ struct BrokerState {
     /// launchd's root bootstrap/XPC port gid, published by the pid-1 worker
     /// so independent top-level clients can reach the system bootstrap port.
     root_bootstrap_gid: u64,
+    /// Shared synthetic OpenDirectory/libinfo service.
+    opendirectory: crate::opendirectory::OpenDirectoryService,
+    /// Shared synthetic SecurityServer/securityd service.
+    security: crate::security_server::SecurityService,
 }
 
 impl BrokerState {
@@ -1100,6 +1213,8 @@ impl MachBroker {
             log_stderr,
             cfprefs: crate::cfprefs::CfPrefsService::new(data_root),
             root_bootstrap_gid: 0,
+            opendirectory: crate::opendirectory::OpenDirectoryService::new(),
+            security: crate::security_server::SecurityService::new(),
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -1209,6 +1324,102 @@ impl MachBroker {
         }
     }
 
+    /// Looks up a synthetic user by name in the broker-hosted directory.
+    pub fn opendirectory_lookup_user(&self, name: &str) -> Option<crate::opendirectory::UserRecord> {
+        self.state
+            .lock()
+            .ok()?
+            .opendirectory
+            .user_by_name(name)
+            .cloned()
+    }
+
+    /// Looks up a synthetic user by numeric uid in the broker-hosted directory.
+    pub fn opendirectory_lookup_uid(&self, uid: i32) -> Option<crate::opendirectory::UserRecord> {
+        self.state
+            .lock()
+            .ok()?
+            .opendirectory
+            .user_by_uid(uid)
+            .cloned()
+    }
+
+    /// Looks up a synthetic group by name in the broker-hosted directory.
+    pub fn opendirectory_lookup_group(
+        &self,
+        name: &str,
+    ) -> Option<crate::opendirectory::GroupRecord> {
+        self.state
+            .lock()
+            .ok()?
+            .opendirectory
+            .group_by_name(name)
+            .cloned()
+    }
+
+    /// Group database entries naming `user` as a member.
+    pub fn opendirectory_groups_for_user(
+        &self,
+        user: &str,
+    ) -> Vec<crate::opendirectory::GroupRecord> {
+        self.state
+            .lock()
+            .map(|state| {
+                state
+                    .opendirectory
+                    .groups_for_user(user)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Host records matching `name` (primary name or alias).
+    pub fn opendirectory_lookup_host(&self, name: &str) -> Vec<crate::opendirectory::HostRecord> {
+        self.state
+            .lock()
+            .map(|state| {
+                state
+                    .opendirectory
+                    .hosts_by_name(name)
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Number of nodes with recorded synthetic OpenDirectory requests.
+    pub fn opendirectory_tracked_nodes(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.opendirectory.tracked_nodes())
+            .unwrap_or(0)
+    }
+
+    pub fn opendirectory_query_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.opendirectory.query_count())
+            .unwrap_or(0)
+    }
+
+    /// Number of nodes with recorded synthetic SecurityServer requests.
+    pub fn security_tracked_nodes(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.security.tracked_nodes())
+            .unwrap_or(0)
+    }
+
+    pub fn security_request_count(&self) -> u64 {
+        self.state
+            .lock()
+            .map(|state| state.security.request_count())
+            .unwrap_or(0)
+    }
+
     /// Posts a synthetic IOPMrootDomain power/sleep/wake event to every
     /// registered client across workers.
     pub fn iokit_post_power_event(&self, event: macsandbox_iokit::PowerEvent) -> usize {
@@ -1300,6 +1511,8 @@ impl MachBroker {
             if gid_node(state.root_bootstrap_gid) == node {
                 state.root_bootstrap_gid = 0;
             }
+            state.opendirectory.release_node(node);
+            state.security.release_node(node);
             let frame = {
                 let mut out = WireOut::new();
                 out.u8(TAG_NODE_DIED);
@@ -1609,6 +1822,76 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     }
                 }
             }
+            TAG_OPENDIRECTORY => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(env) = decode_rpc_envelope(payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let request = OpenDirectoryRpcRequest {
+                    node: sender_node,
+                    pid: env.pid,
+                    uid: env.uid,
+                    euid: env.euid,
+                    header_id: env.header_id,
+                    bytes: env.bytes,
+                    port_gids: env.port_gids,
+                    ool_memory: env.ool_memory,
+                };
+                let response = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    state.opendirectory.handle_rpc(request)
+                };
+                match response {
+                    Some(response) => {
+                        let encoded =
+                            encode_rpc_response(response.status, response.reply.as_deref());
+                        send_resp(&writer, req_id, 0, &encoded);
+                    }
+                    None => send_resp(&writer, req_id, 1, &[]),
+                }
+            }
+            TAG_SECURITYSERVICE => {
+                let Some(sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(env) = decode_rpc_envelope(payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let request = SecurityServiceRpcRequest {
+                    node: sender_node,
+                    pid: env.pid,
+                    uid: env.uid,
+                    euid: env.euid,
+                    header_id: env.header_id,
+                    bytes: env.bytes,
+                    port_gids: env.port_gids,
+                    ool_memory: env.ool_memory,
+                };
+                let response = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    state.security.handle_rpc(request)
+                };
+                match response {
+                    Some(response) => {
+                        let encoded =
+                            encode_rpc_response(response.status, response.reply.as_deref());
+                        send_resp(&writer, req_id, 0, &encoded);
+                    }
+                    None => send_resp(&writer, req_id, 1, &[]),
+                }
+            }
             TAG_PORT_DIED_REQ => {
                 let Some(sender_node) = node else { break };
                 let mut inp = WireIn::new(&frame[1..]);
@@ -1658,6 +1941,8 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
             if gid_node(state.root_bootstrap_gid) == node {
                 state.root_bootstrap_gid = 0;
             }
+            state.opendirectory.release_node(node);
+            state.security.release_node(node);
             let mut out = WireOut::new();
             out.u8(TAG_NODE_DIED);
             out.u32(node);
@@ -1734,6 +2019,26 @@ fn handle_bootstrap_inner(
             return Some(ServiceEntry {
                 gid: macsandbox_kernel::cfprefs::CFPREFS_SYNTHETIC_GID,
                 owner_node: macsandbox_kernel::cfprefs::CFPREFS_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
+        // OpenDirectory/libinfo clients (id, groups, dscl, libsystem_info)
+        // resolve these names to the shared synthetic directory database.
+        if macsandbox_kernel::directory::is_opendirectory_service(&request.name) {
+            return Some(ServiceEntry {
+                gid: macsandbox_kernel::directory::OPENDIRECTORY_SYNTHETIC_GID,
+                owner_node: macsandbox_kernel::directory::OPENDIRECTORY_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
+        // SecurityServer/securityd clients resolve to the synthetic security
+        // compatibility service.
+        if macsandbox_kernel::security_server::is_security_service(&request.name) {
+            return Some(ServiceEntry {
+                gid: macsandbox_kernel::security_server::SECURITY_SYNTHETIC_GID,
+                owner_node: macsandbox_kernel::security_server::SECURITY_SYNTHETIC_NODE,
                 pid: 1,
                 checked_in: true,
             });
@@ -2053,6 +2358,48 @@ impl MachBridge for MachBridgeClient {
             return None;
         }
         decode_cfprefs_response(&body)
+    }
+
+    fn opendirectory_call(
+        &mut self,
+        request: OpenDirectoryRpcRequest,
+    ) -> Option<OpenDirectoryRpcResponse> {
+        let body = encode_rpc_envelope(
+            request.pid,
+            request.uid,
+            request.euid,
+            request.header_id,
+            &request.bytes,
+            &request.port_gids,
+            &request.ool_memory,
+        );
+        let (status, body) = self.request(TAG_OPENDIRECTORY, &body)?;
+        if status != 0 {
+            return None;
+        }
+        let (status, reply) = decode_rpc_response(&body)?;
+        Some(OpenDirectoryRpcResponse { reply, status })
+    }
+
+    fn security_service_call(
+        &mut self,
+        request: SecurityServiceRpcRequest,
+    ) -> Option<SecurityServiceRpcResponse> {
+        let body = encode_rpc_envelope(
+            request.pid,
+            request.uid,
+            request.euid,
+            request.header_id,
+            &request.bytes,
+            &request.port_gids,
+            &request.ool_memory,
+        );
+        let (status, body) = self.request(TAG_SECURITYSERVICE, &body)?;
+        if status != 0 {
+            return None;
+        }
+        let (status, reply) = decode_rpc_response(&body)?;
+        Some(SecurityServiceRpcResponse { reply, status })
     }
 
     fn poll_events(&mut self) -> Vec<BridgeEvent> {

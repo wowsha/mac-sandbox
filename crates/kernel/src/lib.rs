@@ -39,6 +39,7 @@
 pub mod abi;
 pub mod bootstrap;
 pub mod cfprefs;
+pub mod directory;
 pub mod identity;
 pub mod limits;
 pub mod mach_bridge;
@@ -50,6 +51,7 @@ pub mod notify;
 mod ports;
 pub mod process;
 mod rng;
+pub mod security_server;
 pub mod signals;
 pub mod sync;
 pub mod syslog;
@@ -154,6 +156,8 @@ mod tests_syslog;
 mod tests_pty;
 #[cfg(test)]
 mod tests_jobctrl;
+#[cfg(test)]
+mod tests_securitystack;
 mod workqueue;
 
 use std::collections::BTreeMap;
