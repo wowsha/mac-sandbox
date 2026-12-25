@@ -120,7 +120,7 @@ fn mig_error_to_u64(kr: i32) -> u64 {
 fn is_kobject_id(id: i32) -> bool {
     matches!(
         id,
-        200 | 205
+        200 | 201 | 202 | 205
             | 206
             | 222
             | 225
@@ -577,11 +577,16 @@ impl Kernel {
 
     // -- misc traps ----------------------------------------------------------
 
-    /// `mach_generate_activity_id` (-43): `(count, activity_id*)`.
+    /// `mach_generate_activity_id` (-43): `(target, count, activity_id*)`.
+    ///
+    /// The target port is accepted for ABI compatibility (XNU's implementation
+    /// only validates the count); the returned id is the pre-increment value.
     fn mach_generate_activity_id(&mut self, state: &mut GuestState) {
-        let count = state.x[0] as i32;
-        let id_ptr = state.x[1];
-        if count <= 0 || count > 0x1_0000 || id_ptr == 0 {
+        let _target = state.x[0] as u32;
+        let count = state.x[1] as i32;
+        let id_ptr = state.x[2];
+        // MACH_ACTIVITY_ID_COUNT_MAX is 16.
+        if count <= 0 || count > 16 || id_ptr == 0 {
             return_mach(state, KERN_INVALID_ARGUMENT);
             return;
         }
@@ -875,6 +880,74 @@ impl Kernel {
                         return KERN_SUCCESS;
                     }
                 }
+            }
+
+            // Synthetic bootstrap MIG service: intercept bootstrap routine
+            // ids addressed to the task bootstrap port and answer locally
+            // after consulting the broker-backed global name registry. This
+            // applies even when the bootstrap port is owned by this process
+            // (standalone runs without launchd), not only cross-worker sends.
+            let dest_gid = self
+                .ports
+                .send_object_and_gid(h.remote, remote_disp)
+                .ok()
+                .map(|(_, gid)| gid);
+            if dest_gid.is_some()
+                && dest_gid == self.task_bootstrap_gid()
+                && let Some(raw) =
+                    self.memory.read_bytes(call.data, call.send_size as usize)
+            {
+                let raw = raw.to_vec();
+                if self.trace && trace_detail_enabled() {
+                    let n = raw.len().min(512);
+                    let hex: String = raw[..n].iter().map(|b| format!("{b:02x}")).collect();
+                    trace_detail(format_args!(
+                        "bootstrap send id={:#x} size={} remote={:#x} local={:#x} bytes={hex}",
+                        h.id,
+                        call.send_size,
+                        h.remote,
+                        h.local
+                    ));
+                }
+                let parsed = if h.bits & MACH_MSGH_BITS_COMPLEX != 0 {
+                    match parse_descriptors(&raw, desc_count) {
+                        Ok(parsed) => parsed,
+                        Err(kr) => return kr,
+                    }
+                } else {
+                    Vec::new()
+                };
+                if let Some(kr) =
+                    self.try_synthetic_bootstrap_mig(&h, &raw, &parsed, remote_disp, local_disp)
+                {
+                    if kr != KERN_SUCCESS {
+                        return kr;
+                    }
+                    if rcv {
+                        let rcv_ptr = if call.rcv_ptr != 0 {
+                            call.rcv_ptr
+                        } else {
+                            call.data
+                        };
+                        return self.receive_message(
+                            call.rcv_name,
+                            rcv_ptr,
+                            call.rcv_size,
+                            call.options,
+                            call.timeout,
+                            pending_signal,
+                            true,
+                        );
+                    }
+                    return KERN_SUCCESS;
+                }
+                // No launchd bootstrap server is running in the sandbox for
+                // other bootstrap wire protocols (e.g. the XPC-domain
+                // service-discovery messages used by newer libxpc). Fail
+                // the send instead of queueing an unanswerable message on
+                // the bootstrap port, which would fill the queue and wedge
+                // the client.
+                return MACH_SEND_INVALID_DEST;
             }
 
             if let Err(kr) = self.ports.send_destination(h.remote, remote_disp) {
@@ -1568,7 +1641,14 @@ impl Kernel {
                 flags: 0,
             },
         };
-        let response = self.bridge_bootstrap(request)?;
+        let response = match self.bridge_bootstrap(request) {
+            Some(response) => response,
+            None => crate::mach_bridge::BootstrapResponse {
+                status: crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
+                gid: 0,
+                pid: 0,
+            },
+        };
         // Build the reply body.
         let mut reply = Vec::new();
         let status = response.status as u32;
@@ -1748,6 +1828,17 @@ impl Kernel {
             // Historical non-blocking statuses.
             if options & MACH_RCV_INTERRUPT != 0 && pending_signal {
                 return MACH_RCV_INTERRUPTED;
+            }
+            // A special reply port is per-thread and transient. Returning a
+            // permanent timeout for an unbounded receive on one makes
+            // libdispatch's Mach receive path treat it as an unexpected
+            // error (and deliberately trap). Report the reply port as gone
+            // instead, which clients already handle as a failed operation.
+            if !self.blocking_enabled
+                && options & MACH_RCV_TIMEOUT == 0
+                && self.ports.kind(rcv_name) == Some(crate::ports::PortKind::SpecialReplyPort)
+            {
+                return MACH_RCV_PORT_DIED;
             }
             return MACH_RCV_TIMED_OUT;
         };
@@ -2058,6 +2149,8 @@ impl Kernel {
         let known = {
             match msg_id {
                 200 => self.complete_host_info(data, send_size, rcv_size),
+                201 => self.complete_host_statistics(data, send_size, rcv_size, false),
+                202 => self.complete_host_statistics(data, send_size, rcv_size, true),
                 205 => self.complete_host_get_io_main(data, send_size, rcv_size),
                 206 => self.complete_host_get_clock_service(data, send_size, rcv_size),
                 225 => self.complete_host_set_atm_diagnostic_flag(data, send_size, rcv_size),
@@ -2075,7 +2168,10 @@ impl Kernel {
                 3404 => self.complete_task_ports_lookup(data, send_size, rcv_size),
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
-                3405 => self.complete_task_info(data, send_size, rcv_size),
+                3405 => match self.complete_task_info_appcompat(data, send_size, rcv_size) {
+                    Some(ok) => ok,
+                    None => self.complete_task_info(data, send_size, rcv_size),
+                },
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
@@ -2486,7 +2582,7 @@ impl Kernel {
     /// Request layout: header (24), NDR (8), `flavor` (4), `count` (4).
     /// Reply layout: header (24), NDR (8), `RetCode` (4), `count` (4), data.
     fn complete_host_info(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
-        if data == 0 || send_size < 40 || rcv_size < 72 {
+        if data == 0 || send_size < 40 || rcv_size < 40 {
             return false;
         }
         let Some(req) = self.memory.read_bytes(data, 40) else {
@@ -2494,62 +2590,115 @@ impl Kernel {
         };
         let flavor = i32::from_le_bytes([req[32], req[33], req[34], req[35]]);
         let count = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
-        let mut reply = vec![0u8; 72];
+        let mut ndr = [0u8; 8];
+        ndr.copy_from_slice(&req[24..32]);
+        let mut reply = vec![0u8; 40];
         reply[0..4].copy_from_slice(&0x12u32.to_le_bytes()); // MOVE_SEND_ONCE
-        reply[4..8].copy_from_slice(&72u32.to_le_bytes());
         reply[20..24].copy_from_slice(&300i32.to_le_bytes()); // id + 100
+        reply[24..32].copy_from_slice(&ndr);
         // NDR_record: int_rep = little endian.
         reply[28] = 1;
         // RetCode = KERN_SUCCESS (offset 32..36).
-        if flavor == 5 {
-            // HOST_PRIORITY_INFO: eight priorities, mirroring xnu host.c.
-            let priorities: [i32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
-            let out_count = count.min(8);
-            reply[36..40].copy_from_slice(&out_count.to_le_bytes());
-            for (i, value) in priorities.iter().take(out_count as usize).enumerate() {
-                let off = 40 + i * 4;
-                reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        let mut status = KERN_SUCCESS;
+        match flavor {
+            1 => {
+                // HOST_BASIC_INFO. The first five words are the legacy
+                // layout; newer callers pass HOST_BASIC_INFO_COUNT (12) and
+                // receive the extended fields including max_mem. Older
+                // callers receive HOST_BASIC_INFO_OLD_COUNT (5).
+                if count < 5 {
+                    status = KERN_FAILURE;
+                } else {
+                    let mut words: Vec<u32> = vec![
+                        1,                 // max_cpus
+                        1,                 // avail_cpus
+                        0x7fff_f000,       // memory_size (capped at 2 GiB)
+                        CPU_TYPE_ARM64 as u32,
+                        CPU_SUBTYPE_ARM64E as u32,
+                    ];
+                    if count >= 12 {
+                        words.extend_from_slice(&[
+                            0, // cpu_threadtype
+                            1, // physical_cpu
+                            1, // physical_cpu_max
+                            1, // logical_cpu
+                            1, // logical_cpu_max
+                        ]);
+                        let max_mem = 8u64 << 30;
+                        words.push(max_mem as u32);
+                        words.push((max_mem >> 32) as u32);
+                    }
+                    reply[36..40].copy_from_slice(&(words.len() as u32).to_le_bytes());
+                    let base = reply.len();
+                    reply.resize(base + words.len() * 4, 0);
+                    for (i, word) in words.iter().enumerate() {
+                        let off = base + i * 4;
+                        reply[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
             }
-        } else if flavor == 1 {
-            // HOST_BASIC_INFO: one CPU, arm64e, 8 GiB RAM. The reply is 12
-            // integer_t words: ten 32-bit fields followed by the 64-bit
-            // max_mem split into two little-endian words.
-            let max_mem: u64 = 8u64 << 30;
-            let basic: [u32; 12] = [
-                1,
-                1,
-                0x7fff_f000,
-                CPU_TYPE_ARM64 as u32,
-                CPU_SUBTYPE_ARM64E as u32,
-                0,
-                1,
-                1,
-                1,
-                1,
-                max_mem as u32,
-                (max_mem >> 32) as u32,
-            ];
-            let out_count = count.min(basic.len() as u32);
-            reply[36..40].copy_from_slice(&out_count.to_le_bytes());
-            let full = out_count == basic.len() as u32;
-            if full {
-                let size = 40 + basic.len() * 4;
-                reply[4..8].copy_from_slice(&(size as u32).to_le_bytes());
-                reply.resize(size, 0);
+            5 => {
+                // HOST_PRIORITY_INFO: eight priorities, mirroring xnu host.c.
+                if count < 8 {
+                    status = KERN_FAILURE;
+                } else {
+                    let priorities: [i32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
+                    reply[36..40].copy_from_slice(&8u32.to_le_bytes());
+                    let base = reply.len();
+                    reply.resize(base + 32, 0);
+                    for (i, value) in priorities.iter().enumerate() {
+                        let off = base + i * 4;
+                        reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
             }
-            let mut off = 40;
-            for value in basic.iter().take(out_count as usize) {
-                reply[off..off + 4].copy_from_slice(&value.to_le_bytes());
-                off += 4;
+            6 => {
+                // HOST_SCHED_INFO: { min_timeout, min_quantum } in ms.
+                if count < 2 {
+                    status = KERN_FAILURE;
+                } else {
+                    reply[36..40].copy_from_slice(&2u32.to_le_bytes());
+                    let base = reply.len();
+                    reply.resize(base + 8, 0);
+                    reply[base..base + 4].copy_from_slice(&1u32.to_le_bytes());
+                    reply[base + 4..base + 8].copy_from_slice(&1u32.to_le_bytes());
+                }
             }
+            7 | 8 => {
+                // HOST_SEMAPHORE_TRAPS / HOST_MACH_MSG_TRAP: present, no data.
+                reply[36..40].copy_from_slice(&0u32.to_le_bytes());
+            }
+            11 => {
+                // HOST_CAN_HAS_DEBUGGER: true.
+                if count < 1 {
+                    status = KERN_FAILURE;
+                } else {
+                    reply[36..40].copy_from_slice(&1u32.to_le_bytes());
+                    let base = reply.len();
+                    reply.resize(base + 4, 0);
+                    reply[base..base + 4].copy_from_slice(&1u32.to_le_bytes());
+                }
+            }
+            _ => {
+                // Unsupported flavor: return KERN_FAILURE.
+                status = KERN_FAILURE;
+            }
+        }
+        if status != KERN_SUCCESS {
+            reply.truncate(40);
+            reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+            reply[32..36].copy_from_slice(&(status as u32).to_le_bytes());
         } else {
-            // Unsupported flavor: return KERN_FAILURE.
-            reply[32..36].copy_from_slice(&5u32.to_le_bytes());
+            let len = reply.len() as u32;
+            reply[4..8].copy_from_slice(&len.to_le_bytes());
+        }
+        if reply.len() > rcv_size as usize {
+            return false;
         }
         self.memory.write_bytes(data, &reply)
     }
 
-    /// Synthesizes a complex MIG reply for `host_get_clock_service`
+        /// Synthesizes a complex MIG reply for `host_get_clock_service`
     /// (`mach_host` id 206) carrying one `MOVE_SEND` port descriptor.
     fn complete_host_get_clock_service(
         &mut self,
@@ -2763,13 +2912,31 @@ impl Kernel {
         if data == 0 || send_size < 36 || rcv_size < 40 {
             return false;
         }
-        let Some(req) = self.memory.read_bytes(data, 36) else {
+        let Some(req) = self.memory.read_bytes(data, 36).map(|b| b.to_vec()) else {
             return false;
         };
         let which = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
         let port_name = match which {
             1 => TASK_SELF_PORT,
             2 => HOST_SELF_PORT,
+            4 => {
+                // TASK_BOOTSTRAP_PORT: use the launchd-inherited/registered
+                // bootstrap port when present. Without one (standalone run),
+                // report no bootstrap port instead of fabricating an unserved
+                // port: newer libxpc would otherwise use it for XPC-domain
+                // service discovery and wait forever for launchd.
+                if let Some(&name) = self.special_ports.get(&which) {
+                    if let Some(gid) = self.ports.object_gid(name) {
+                        self.ports
+                            .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+                            .unwrap_or(name)
+                    } else {
+                        name
+                    }
+                } else {
+                    MACH_PORT_NULL
+                }
+            }
             _ => {
                 if let Some(&name) = self.special_ports.get(&which) {
                     if let Some(gid) = self.ports.object_gid(name) {

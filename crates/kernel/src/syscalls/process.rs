@@ -265,6 +265,11 @@ impl Kernel {
                 return;
             }
         };
+        if super::trace_detail_enabled() {
+            super::trace_detail(format_args!(
+                "execve path={path} argv={argv:?} env={env:?}"
+            ));
+        }
         self.sync_current_process();
         let request = ExecRequest {
             pid: self.pid,

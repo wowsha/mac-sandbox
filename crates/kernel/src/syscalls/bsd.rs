@@ -142,6 +142,18 @@ impl Kernel {
                 self.sys_fsync(state);
                 SyscallOutcome::Continue
             }
+            SYS_READV | SYS_READV_NOCANCEL => {
+                self.sys_readv(state);
+                SyscallOutcome::Continue
+            }
+            SYS_WRITEV | SYS_WRITEV_NOCANCEL => {
+                self.sys_writev(state);
+                SyscallOutcome::Continue
+            }
+            SYS_PREADV | SYS_PREADV_NOCANCEL => {
+                self.sys_preadv(state);
+                SyscallOutcome::Continue
+            }
             SYS_PREAD | SYS_PREAD_NOCANCEL => {
                 self.sys_pread(state);
                 SyscallOutcome::Continue

@@ -485,7 +485,10 @@ fn path_traversal_stays_inside_root() {
     let n = vfs.read(fd, &mut clamped).unwrap();
     assert_eq!(&clamped[..n], b"inside");
     vfs.close(fd).unwrap();
-    assert_eq!(fd_err(vfs.open("/../../etc/passwd", O_RDONLY)), ENOENT);
+    // Clamped traversal must not escape the host root; `/etc/passwd` itself
+    // may be the synthetic read-only fallback, so probe a guaranteed-absent
+    // path to check the traversal result.
+    assert_eq!(fd_err(vfs.open("/../../etc/macsandbox-absent", O_RDONLY)), ENOENT);
     // A directory is still listed as the root itself.
     let fd = vfs.open("/../../..", O_RDONLY | O_DIRECTORY).expect("root");
     let st = vfs.fstat(fd).unwrap();

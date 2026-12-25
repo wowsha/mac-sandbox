@@ -330,6 +330,37 @@ fn resolve_policy(options: &Options) -> Result<(Policy, Option<PathBuf>), String
     Ok((policy, config_data_root))
 }
 
+/// Builds a small, deterministic guest environment for the initial process.
+///
+/// The host environment is intentionally not forwarded (it can contain
+/// credentials and Windows-specific paths). Tools still need the conventional
+/// Unix variables expected by shells, Foundation/CoreFoundation, and scripts;
+/// `CFPREFERENCES_AVOID_DAEMON` keeps preference clients on direct file I/O
+/// when no cfprefsd is present.
+fn default_guest_env(identity: &ResolvedIdentity) -> Vec<String> {
+    let uid = identity.uid;
+    let gid = identity.gid;
+    let user = if uid == Some(0) { "root" } else { "user" };
+    let home = if uid == Some(0) { "/var/root" } else { "/var/empty" };
+    let mut env = vec![
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/libexec".to_string(),
+        format!("HOME={home}"),
+        format!("USER={user}"),
+        format!("LOGNAME={user}"),
+        "SHELL=/bin/sh".to_string(),
+        "TERM=dumb".to_string(),
+        "TMPDIR=/tmp".to_string(),
+        "LANG=C".to_string(),
+        "LC_ALL=C".to_string(),
+        "CFPREFERENCES_AVOID_DAEMON=1".to_string(),
+        "__CFPREFERENCES_AVOID_DAEMON=1".to_string(),
+    ];
+    if let Some(gid) = gid {
+        env.push(format!("GROUPS={gid}"));
+    }
+    env
+}
+
 /// Derives the guest path (`/bin/ls`) of a host executable path relative to
 /// the userland root. Falls back to `/<file-name>` when the executable is not
 /// under the provided tree.
@@ -533,7 +564,12 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     let mut argv = vec![guest_path.clone()];
     argv.extend(options.positional.iter().skip(1).cloned());
     let header_addr = macho.preferred_load_address();
-    let mut spec = LaunchSpec::new(guest_path.clone(), argv, Vec::new(), header_addr)
+    let mut spec = LaunchSpec::new(
+        guest_path.clone(),
+        argv,
+        default_guest_env(&options.identity),
+        header_addr,
+    )
         .with_ptrauth_disabled(!macho.is_arm64e())
         .with_macho_hashes(&macho);
     spec.executable_file = Some((ROOT_DEV as u64, inode_of(&guest_path)));

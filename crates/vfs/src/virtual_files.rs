@@ -101,14 +101,14 @@ const HOSTS: &[u8] = br#"##
 /// Minimal passwd/group databases so `getpwuid(3)` / `getgrgid(3)` resolve
 /// the synthetic default uid/gid (501/20) locally instead of waiting on an
 /// unavailable DirectoryService responder.
-const PASSWD: &[u8] = br#"root:x:0:0:System Administrator:/var/root:/bin/sh
-daemon:x:1:1:System Services:/var/root:/usr/bin/false
-nobody:x:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
-macsandbox:x:501:20:macsandbox:/private/tmp:/bin/sh
+const PASSWD: &[u8] = br#"root:*:0:0:System Administrator:/var/root:/bin/sh
+daemon:*:1:1:System Services:/var/root:/usr/bin/false
+nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
+user:*:501:20:User:/var/empty:/bin/sh
 "#;
 
-const GROUP: &[u8] = br#"wheel:x:0:root
-daemon:x:1:root
+const GROUP: &[u8] = br#"wheel:*:0:root
+daemon:*:1:root
 kmem:x:2:root
 sys:x:3:root
 tty:x:4:root
@@ -116,7 +116,7 @@ operator:x:5:root
 mail:x:6:root
 bin:x:7:root
 everyone:x:12:
-staff:x:20:root
+staff:*:20:root,user
 nobody:x:-2:
 nogroup:x:-1:
 "#;
@@ -233,6 +233,8 @@ mpls-in-ip	137	MPLS-in-IP
 raw		255	RAW
 "#;
 
+const EMPTY_PLACEHOLDER: &[u8] = b"";
+
 /// Synthetic regular files, sorted by canonical guest path.
 pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
@@ -270,6 +272,22 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     VirtualFile {
         path: "/private/etc/sysctl.conf",
         data: SYSCTL_CONF,
+    },
+    VirtualFile {
+        path: "/private/tmp/.keep",
+        data: EMPTY_PLACEHOLDER,
+    },
+    VirtualFile {
+        path: "/private/var/empty/.keep",
+        data: EMPTY_PLACEHOLDER,
+    },
+    VirtualFile {
+        path: "/private/var/root/.keep",
+        data: EMPTY_PLACEHOLDER,
+    },
+    VirtualFile {
+        path: "/private/var/tmp/.keep",
+        data: EMPTY_PLACEHOLDER,
     },
 ];
 

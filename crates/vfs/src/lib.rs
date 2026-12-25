@@ -60,6 +60,8 @@ mod tests_fsgaps;
 #[cfg(test)]
 mod tests_launchdpolish;
 #[cfg(test)]
+mod tests_appcompat;
+#[cfg(test)]
 mod tests_process_host;
 #[cfg(test)]
 mod tests_broker;

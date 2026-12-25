@@ -966,15 +966,15 @@ fn activity_id_pid_for_task_and_timers() {
     let cell = map_scratch(&mut kernel, 0x4000);
     let task = TASK_SELF_PORT as u64;
 
-    // mach_generate_activity_id (-43)
-    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[2, cell]);
+    // mach_generate_activity_id (-43): (target, count, activity_id*).
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[task, 2, cell]);
     assert_eq!(state.x[0], KERN_SUCCESS);
     let id1 = read_u64_guest(&kernel, cell);
     assert_eq!(id1, 1);
-    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[3, cell]);
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[task, 3, cell]);
     assert_eq!(state.x[0], KERN_SUCCESS);
     assert_eq!(read_u64_guest(&kernel, cell), 3);
-    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[0, cell]);
+    let (_, state) = call_mach(&mut kernel, MACH_GENERATE_ACTIVITY_ID, &[task, 0, cell]);
     assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
 
     // pid_for_task (-46)

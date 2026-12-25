@@ -110,6 +110,8 @@ mod tests_datafs;
 mod tests_vfs_tools;
 #[cfg(test)]
 mod tests_pid1;
+#[cfg(test)]
+mod tests_appcompat;
 mod thread;
 pub mod timebase;
 mod thread_mig;

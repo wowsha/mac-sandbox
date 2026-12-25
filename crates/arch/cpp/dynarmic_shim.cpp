@@ -582,11 +582,12 @@ void dyn_shim_request_halt(DynShim *shim) {
     }
 }
 
-void dyn_shim_clear_halt(DynShim *shim) {
+void dyn_shim_clear_halt_request(DynShim *shim) {
     if (!shim) return;
     shim->callbacks.halt_requested.store(false, std::memory_order_release);
     if (shim->jit) {
         shim->jit->ClearHalt(HaltReason::UserDefined1);
+        shim->jit->ClearHalt(HaltReason::UserDefined2);
     }
 }
 

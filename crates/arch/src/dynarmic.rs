@@ -38,7 +38,7 @@ unsafe extern "C" {
     fn dyn_shim_destroy(shim: *mut DynShim);
     fn dyn_shim_clear_exclusive_state(shim: *mut DynShim);
     fn dyn_shim_request_halt(shim: *mut DynShim);
-    fn dyn_shim_clear_halt(shim: *mut DynShim);
+    fn dyn_shim_clear_halt_request(shim: *mut DynShim);
     fn dyn_shim_set_clock_base(shim: *mut DynShim, ticks: u64);
     fn dyn_shim_set_memory_validator(
         shim: *mut DynShim,
@@ -228,12 +228,6 @@ impl ExecutorControl {
         unsafe { dyn_shim_request_halt(self.shim as *mut DynShim) };
     }
 
-    /// Clears a previously requested halt before reusing the executor for a
-    /// new image after `execve`.
-    pub fn clear_halt(&mut self) {
-        unsafe { dyn_shim_clear_halt(self.shim as *mut DynShim) };
-    }
-
     /// Discards all translated code in the JIT instance. Safe to call while
     /// another thread is executing in the JIT.
     pub fn clear_cache(self) {
@@ -304,6 +298,12 @@ impl Executor {
     /// the JIT-local exclusive flag. Call when the thread stops running.
     pub fn clear_exclusive_state(&mut self) {
         unsafe { dyn_shim_clear_exclusive_state(self.shim) };
+    }
+
+    /// Clears a previously requested halt (for example the stop request that
+    /// ends the old image on `execve`) so the executor can run a new image.
+    pub fn clear_halt_request(&mut self) {
+        unsafe { dyn_shim_clear_halt_request(self.shim) };
     }
 
     /// Sets the value that guest reads of `CNTPCT_EL0` (and the runtime's

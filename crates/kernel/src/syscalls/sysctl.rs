@@ -1032,7 +1032,8 @@ impl Kernel {
                     .map(|(_, v)| sysctl_i32(*v))
                     .ok_or(ENOENT);
             }
-            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL] => {
+            [CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL]
+            | [CTL_KERN, KERN_PROC_MIB, KERN_PROC_ALL, 0] => {
                 let mut out = Vec::new();
                 for rec in self.process_snapshots_sorted() {
                     out.extend_from_slice(&self.synthetic_kinfo_proc_for(&rec));
