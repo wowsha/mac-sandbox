@@ -101,7 +101,10 @@ const HOSTS: &[u8] = br#"##
 /// Minimal passwd/group databases so `getpwuid(3)` / `getgrgid(3)` resolve
 /// the synthetic default uid/gid (501/20) locally instead of waiting on an
 /// unavailable DirectoryService responder.
-const PASSWD: &[u8] = br#"root:*:0:0:System Administrator:/var/root:/bin/sh
+const PASSWD: &[u8] = br#"##
+# Synthetic user database for the macsandbox guest.
+##
+root:*:0:0:System Administrator:/var/root:/bin/sh
 daemon:*:1:1:System Services:/var/root:/usr/bin/false
 nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false
 user:*:501:20:User:/var/empty:/bin/sh
