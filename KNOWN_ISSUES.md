@@ -184,9 +184,11 @@ work yet and what to expect when trying real macOS software.
   (base-tree files shadow them), placeholder `.keep` entries for
   `/private/tmp`, `/private/var/{tmp,empty,root}`, the root per-user temp
   directory `/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/{,T,C}`,
-  and `/tmp` aliases, clean-room virtual `/usr/share/file/magic` +
-  `magic.mgc` and `/usr/share/terminfo/*` entries (generated from the repo's
-  original clean-room sources), plus `/dev/fd`, `/dev/stdin|out|err`,
+  and `/tmp` aliases, virtual `/usr/share/file/magic` + `magic.mgc` and
+  `/usr/share/terminfo/*` entries (original source texts in
+  `crates/vfs/assets/`, compiled by `file` 5.41 and ncurses `tic`
+  6.6.20251230; see `crates/vfs/assets/THIRD_PARTY_NOTICES` and
+  `build-assets.ps1`), plus `/dev/fd`, `/dev/stdin|out|err`,
   `/dev/console`, `/dev/tty` and PTY nodes. `statfs`/`getattrlist` report
   Data-overlay paths under `/private/{var,etc,tmp}` on the writable
   `/System/Volumes/Data` volume (`/dev/disk3s5`) rather than the read-only

@@ -1,14 +1,12 @@
-//! Embedded clean-room compatibility data for synthetic guest files.
+//! Embedded compatibility data for synthetic guest files.
 //!
-//! * `/usr/share/file/magic` and its compiled `.mgc` are generated from the
-//!   original magic source kept beside the assets (`assets/file/magic`) by
-//!   running the guest's own `file -C` so the binary database version matches
-//!   the interpreter in the probe userland.
-//! * `/usr/share/terminfo/*` entries are compiled from the original capability
-//!   source in `assets/terminfo/terminfo.src` with the documented terminfo
-//!   format; they cover the common terminal names probed by libcurses tools.
-//!
-//! None of these bytes are copied from Apple's filesystem or binaries.
+//! The source texts in `assets/file/magic` and
+//! `assets/terminfo/terminfo.src` are original macsandbox sources. The compiled
+//! artifacts were generated from them by third-party tools (see
+//! `assets/THIRD_PARTY_NOTICES`): `magic.mgc` by `file` 5.41 (`file -C -m`),
+//! and the terminfo entries by ncurses `tic` 6.6.20251230 (`tic -x -o`).
+//! Rebuild both with `assets/build-assets.ps1`. No Apple filesystem/terminfo/
+//! magic database contents were copied.
 
 pub(crate) const FILE_MAGIC: &[u8] = include_bytes!("../assets/file/magic");
 pub(crate) const FILE_MAGIC_MGC: &[u8] = include_bytes!("../assets/file/magic.mgc");
