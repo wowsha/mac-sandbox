@@ -2,6 +2,8 @@
 //! cross-mapping coherence, offset mapping, permissions, partial promotion
 //! preserving neighbors, and named-section cleanup.
 
+#[cfg(windows)]
+use crate::sharedmem::MappedSection;
 use crate::sharedmem::{SharedSection, allocate_local_id, section_size};
 use crate::{GuestMemory, MemoryError, PAGE_READ, PAGE_WRITE};
 
@@ -98,6 +100,31 @@ fn promoted_block_and_mapped_view_share_physical_pages() {
     assert!(SharedSection::exists(section_id));
     drop(section);
     assert!(!SharedSection::exists(section_id));
+}
+
+#[cfg(windows)]
+#[test]
+fn mapped_section_host_view_reads_and_writes_existing_section() {
+    let id = allocate_local_id();
+    let size = section_size(0x4000).expect("section size");
+    let section = SharedSection::create(id, size).expect("create section");
+    {
+        let mut rw =
+            MappedSection::open_read_write(id, size as usize).expect("map read-write view");
+        assert_eq!(rw.id(), id);
+        assert_eq!(rw.len(), size as usize);
+        assert!(rw.is_writable());
+        rw.as_slice_mut()[..8].copy_from_slice(b"hostview");
+    }
+    let ro = MappedSection::open_read_only(id, size as usize).expect("map read-only view");
+    assert!(!ro.is_writable());
+    assert_eq!(&ro.as_slice()[..8], b"hostview");
+    assert!(MappedSection::open_read_only(id, 0).is_err());
+    assert!(MappedSection::open_read_only(id ^ 1, 0x1000).is_err());
+    drop(ro);
+    assert!(SharedSection::exists(id));
+    drop(section);
+    assert!(!SharedSection::exists(id));
 }
 
 #[test]

@@ -1634,6 +1634,14 @@ name = "macsandbox-fixture"
 version = "0.0.1"
 
 [[package]]
+name = "macsandbox-gpu"
+version = "0.0.1"
+dependencies = [
+ "macsandbox-iokit",
+ "macsandbox-kernel",
+]
+
+[[package]]
 name = "macsandbox-iokit"
 version = "0.0.1"
 

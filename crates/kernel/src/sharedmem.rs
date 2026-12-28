@@ -286,6 +286,142 @@ impl Drop for SharedSection {
     }
 }
 
+/// A host mapping of an existing shared-memory section.
+///
+/// This is the out-of-worker view used by host services such as the GPU/display
+/// sidecar: it opens a session-local section by object id, without mapping it
+/// into a guest address space. The mapping keeps its own section handle alive
+/// and unmaps the view on drop. No guest memory-validation rules apply to this
+/// host-side view.
+#[derive(Debug)]
+pub struct MappedSection {
+    id: u64,
+    len: usize,
+    writable: bool,
+    #[cfg(windows)]
+    _section: SharedSection,
+    #[cfg(windows)]
+    base: *const u8,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl MappedSection {
+    /// Maps the existing section `id` read-only with `size` bytes.
+    pub fn open_read_only(id: u64, size: usize) -> Result<Self, SharedMemError> {
+        Self::open_with_access(id, size, false)
+    }
+
+    /// Maps the existing section `id` read/write with `size` bytes.
+    pub fn open_read_write(id: u64, size: usize) -> Result<Self, SharedMemError> {
+        Self::open_with_access(id, size, true)
+    }
+
+    #[cfg(windows)]
+    fn open_with_access(id: u64, size: usize, writable: bool) -> Result<Self, SharedMemError> {
+        if size == 0 || size as u64 > MAX_SHARED_OBJECT_SIZE {
+            return Err(SharedMemError::InvalidSize(size as u64));
+        }
+        let section = SharedSection::open(id)?;
+        let access = if writable { FILE_MAP_WRITE } else { FILE_MAP_READ };
+        let view = unsafe {
+            MapViewOfFile(
+                section.handle() as *mut c_void,
+                access,
+                0,
+                0,
+                size,
+            )
+        };
+        if view.is_null() {
+            return Err(SharedMemError::Host {
+                id,
+                detail: format!(
+                    "MapViewOfFile failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        Ok(Self {
+            id,
+            len: size,
+            writable,
+            _section: section,
+            base: view as *const u8,
+        })
+    }
+
+    #[cfg(not(windows))]
+    fn open_with_access(id: u64, size: usize, _writable: bool) -> Result<Self, SharedMemError> {
+        if size == 0 || size as u64 > MAX_SHARED_OBJECT_SIZE {
+            return Err(SharedMemError::InvalidSize(size as u64));
+        }
+        Err(SharedMemError::Host {
+            id,
+            detail: "shared host sections are only implemented on Windows".to_string(),
+        })
+    }
+
+    /// Object id of the mapped section.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Mapped length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the mapping is empty (always false for a live mapping).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Whether this handle may mutate the mapped bytes.
+    pub fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Read-only view of the mapped bytes.
+    pub fn as_slice(&self) -> &[u8] {
+        #[cfg(windows)]
+        {
+            // SAFETY: the view was mapped for `len` bytes and lives as long as
+            // `self`; read-only access is always permitted.
+            unsafe { std::slice::from_raw_parts(self.base, self.len) }
+        }
+        #[cfg(not(windows))]
+        {
+            &[]
+        }
+    }
+
+    /// Writable view of the mapped bytes; panics in debug builds if this
+    /// mapping was opened read-only.
+    pub fn as_slice_mut(&mut self) -> &mut [u8] {
+        debug_assert!(self.writable, "mapped section is read-only");
+        #[cfg(windows)]
+        {
+            // SAFETY: the view was mapped for `len` bytes with write access
+            // when `writable` is true and lives as long as `self`.
+            unsafe { std::slice::from_raw_parts_mut(self.base as *mut u8, self.len) }
+        }
+        #[cfg(not(windows))]
+        {
+            &mut []
+        }
+    }
+}
+
+impl Drop for MappedSection {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            UnmapViewOfFile(self.base as *const c_void);
+        }
+    }
+}
+
 fn validate_section_size(size: u64) -> Result<(), SharedMemError> {
     if size == 0
         || size > MAX_SHARED_OBJECT_SIZE
@@ -316,6 +452,10 @@ const PAGE_READWRITE: u32 = 0x04;
 #[cfg(windows)]
 const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
 #[cfg(windows)]
+const FILE_MAP_READ: u32 = 0x0004;
+#[cfg(windows)]
+const FILE_MAP_WRITE: u32 = 0x0002;
+#[cfg(windows)]
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 #[cfg(windows)]
@@ -339,6 +479,14 @@ unsafe extern "system" {
     ) -> Handle;
     fn CloseHandle(h_object: Handle) -> i32;
     fn GetLastError() -> u32;
+    fn MapViewOfFile(
+        h_file_mapping: Handle,
+        dw_desired_access: u32,
+        dw_file_offset_high: u32,
+        dw_file_offset_low: u32,
+        dw_number_of_bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
 }
 
 #[cfg(windows)]
