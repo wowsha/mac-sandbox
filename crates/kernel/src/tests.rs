@@ -2457,13 +2457,18 @@ fn unimplemented_calls_are_counted_with_stable_names() {
     }
 
     // Known-but-unimplemented Mach traps use canonical trap names.
-    let (_, state) = call_mach(&mut kernel, MACH_IOKIT_USER_CLIENT, &[0; 8]);
-    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
-    assert!(!state.carry());
-    assert_eq!(
-        kernel.unimplemented_syscalls().get("iokit_user_client_trap"),
-        Some(&1)
-    );
+    for (trap, name) in [
+        (
+            MACH_CLOCK_SLEEP_TRAP,
+            "clock_sleep_trap",
+        ),
+        (MACH_IOKIT_USER_CLIENT, "iokit_user_client_trap"),
+    ] {
+        let (_, state) = call_mach(&mut kernel, trap, &[0; 8]);
+        assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+        assert!(!state.carry());
+        assert_eq!(kernel.unimplemented_syscalls().get(name), Some(&1));
+    }
 
     // map_with_linking_np now fails cleanly with EINVAL (no ENOSYS count).
     let (_, state) = call_bsd(&mut kernel, SYS_MAP_WITH_LINKING_NP, &[]);
@@ -3537,10 +3542,10 @@ fn getattrlistbulk_enumerates_entries_with_alignment_and_cookies() {
         SYS_GETATTRLISTBULK,
         &[3, alist, buf, 512, FSOPT_PACK_INVAL_ATTRS],
     );
-    assert_ok(&state, 3); // alpha + synthetic dev + sub
+    assert_ok(&state, 4); // synthetic Volumes + alpha + synthetic dev + sub
     let mut off = 0u64;
     let mut names = Vec::new();
-    for (expected_type, expected_tag) in [(1u32, 25u32), (2, 18), (2, 25)] {
+    for (expected_type, expected_tag) in [(2u32, 25u32), (1, 25), (2, 18), (2, 25)] {
         let len = read_u32_guest(&kernel, buf + off) as usize;
         assert!(
             len.is_multiple_of(8),
@@ -3571,7 +3576,12 @@ fn getattrlistbulk_enumerates_entries_with_alignment_and_cookies() {
     }
     assert_eq!(
         names,
-        vec!["alpha".to_string(), "dev".to_string(), "sub".to_string()]
+        vec![
+            "Volumes".to_string(),
+            "alpha".to_string(),
+            "dev".to_string(),
+            "sub".to_string()
+        ]
     );
 
     // At EOF the next call returns 0.

@@ -114,6 +114,9 @@ pub struct WorkerLaunchWire {
     /// Present for `fork`/`vfork` children: start from the parent's CPU and
     /// memory snapshot instead of a fresh dyld image.
     pub fork: Option<ForkLaunchWire>,
+    /// Serialized parent Mach port namespace for `fork` children (cached
+    /// port names in the copied memory must stay valid in the child kernel).
+    pub fork_port_state: Option<Vec<u8>>,
     pub stdio_redirects: [Option<i32>; 3],
     pub data_root: Option<String>,
     pub suspended: bool,
@@ -865,6 +868,11 @@ impl ProcessHost for RuntimeProcessHost {
         } else {
             None
         };
+        let fork_port_state = if is_fork {
+            Some(kernel.export_fork_port_state())
+        } else {
+            None
+        };
         let bootstrap_gid = if kernel.mach_node_id != 0 {
             kernel.ensure_task_bootstrap_port()
         } else {
@@ -878,6 +886,7 @@ impl ProcessHost for RuntimeProcessHost {
             shared_fds,
             broker: self.broker.clone(),
             fork,
+            fork_port_state,
             stdio_redirects,
             data_root,
             suspended,
@@ -1822,10 +1831,18 @@ pub fn encode_launch(launch: &WorkerLaunchWire) -> Vec<u8> {
     }
     // Additive trailing extension: older readers stop before this block.
     put_u32(&mut out, 0x4d41_4348); // "MACH"
-    put_u32(&mut out, 2);
+    put_u32(&mut out, 3);
     put_u64(&mut out, launch.bootstrap_gid);
     for gid in launch.registered_port_gids {
         put_u64(&mut out, gid);
+    }
+    match &launch.fork_port_state {
+        Some(state) => {
+            put_u8(&mut out, 1);
+            put_u32(&mut out, state.len() as u32);
+            out.extend_from_slice(state);
+        }
+        None => put_u8(&mut out, 0),
     }
     out
 }
@@ -1902,6 +1919,7 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
     }
     let mut bootstrap_gid = 0u64;
     let mut registered_port_gids = [0u64; 3];
+    let mut fork_port_state = None;
     if reader.remaining() >= 16 {
         let magic = reader.u32()?;
         let version = reader.u32()?;
@@ -1912,6 +1930,13 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
                     *gid = reader.u64()?;
                 }
             }
+            if version >= 3 && reader.bool()? {
+                let len = reader.u32()? as usize;
+                if len > 64 * 1024 * 1024 {
+                    return None;
+                }
+                fork_port_state = Some(reader.take(len)?.to_vec());
+            }
         }
     }
     Some(WorkerLaunchWire {
@@ -1921,6 +1946,7 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
         shared_fds,
         broker,
         fork,
+        fork_port_state,
         stdio_redirects,
         data_root,
         suspended,

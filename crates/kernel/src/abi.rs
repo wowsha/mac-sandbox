@@ -735,9 +735,37 @@ pub fn kern_return_name(kr: u64) -> &'static str {
 // Mach VM constants
 // ---------------------------------------------------------------------------
 
+pub const VM_PROT_NONE: u32 = 0;
 pub const VM_PROT_READ: u32 = 1;
 pub const VM_PROT_WRITE: u32 = 2;
 pub const VM_PROT_EXECUTE: u32 = 4;
+pub const VM_PROT_IS_MASK: u32 = 0x40;
+
+/// `mach_make_memory_entry_64` permission-word flags (`mach/memory_object_types.h`).
+pub const MAP_MEM_PROT_MASK: u32 = 0xFF;
+pub const MAP_MEM_LEDGER_TAGGED: u32 = 0x002000;
+pub const MAP_MEM_PURGABLE_KERNEL_ONLY: u32 = 0x004000;
+pub const MAP_MEM_GRAB_SECLUDED: u32 = 0x008000;
+pub const MAP_MEM_ONLY: u32 = 0x010000;
+pub const MAP_MEM_NAMED_CREATE: u32 = 0x020000;
+pub const MAP_MEM_PURGABLE: u32 = 0x040000;
+pub const MAP_MEM_NAMED_REUSE: u32 = 0x080000;
+pub const MAP_MEM_USE_DATA_ADDR: u32 = 0x100000;
+pub const MAP_MEM_VM_COPY: u32 = 0x200000;
+pub const MAP_MEM_VM_SHARE: u32 = 0x400000;
+pub const MAP_MEM_4K_DATA_ADDR: u32 = 0x800000;
+pub const MAP_MEM_FLAGS_MASK: u32 = 0x00FFFF00;
+pub const MAP_MEM_FLAGS_USER: u32 = MAP_MEM_LEDGER_TAGGED
+    | MAP_MEM_PURGABLE_KERNEL_ONLY
+    | MAP_MEM_GRAB_SECLUDED
+    | MAP_MEM_ONLY
+    | MAP_MEM_NAMED_CREATE
+    | MAP_MEM_PURGABLE
+    | MAP_MEM_NAMED_REUSE
+    | MAP_MEM_USE_DATA_ADDR
+    | MAP_MEM_VM_COPY
+    | MAP_MEM_VM_SHARE
+    | MAP_MEM_4K_DATA_ADDR;
 
 /// `VM_FLAGS_FIXED` is the absence of `VM_FLAGS_ANYWHERE`.
 pub const VM_FLAGS_FIXED: u64 = 0;

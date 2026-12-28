@@ -1338,7 +1338,7 @@ impl Kernel {
                 let Ok(pid) = i32::try_from(kev.ident) else {
                     return Err(ESRCH);
                 };
-                if pid != self.pid && pid != 1 && self.snapshot_for_pid(pid).is_none() {
+                if !self.proc_knote_target(kev.ident) && self.snapshot_for_pid(pid).is_none() {
                     return Err(ESRCH);
                 }
                 if kev.fflags & (NOTE_TRACK | NOTE_TRACKERR | NOTE_CHILD) != 0 {
@@ -1413,7 +1413,7 @@ impl Kernel {
                 let Ok(pid) = i32::try_from(kev.ident) else {
                     return Err(ESRCH);
                 };
-                if pid != self.pid && pid != 1 && self.snapshot_for_pid(pid).is_none() {
+                if !self.proc_knote_target(kev.ident) && self.snapshot_for_pid(pid).is_none() {
                     return Err(ESRCH);
                 }
             }
@@ -1456,6 +1456,24 @@ impl Kernel {
         }
         let _ = ctx;
         Ok(())
+    }
+
+    /// Whether `EVFILT_PROC` may attach to `ident`. Real XNU resolves the pid
+    /// through `proc_find()`, so any live process is watchable, not just the
+    /// caller. The sandbox process table may only mirror the current process,
+    /// so accept the synthetic parent (`self.ppid`, e.g. launchd pid 1 in a
+    /// standalone daemon launch) even when it has no materialized record.
+    fn proc_knote_target(&self, ident: u64) -> bool {
+        let Ok(pid) = i32::try_from(ident) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        pid == self.pid
+            || pid == 1
+            || self.processes.contains(pid)
+            || (self.ppid > 0 && pid == self.ppid)
     }
 
     /// Validates that `ident` is an open descriptor whose access mode suits
@@ -1648,6 +1666,20 @@ impl Kernel {
 
         if delete {
             let Some(idx) = idx else {
+                // SYNC_WAKE knotes are tracked as per-ident wake tokens in
+                // this model (they do not allocate a waiting knote).  Dropping
+                // one with END_OWNERSHIP consumes that token; report success
+                // just like removing the attached kqueue knote in XNU.
+                if cmd == NOTE_WL_SYNC_WAKE {
+                    let wl = kq.workloop.as_mut().unwrap();
+                    if let Some(count) = wl.sync_wakes.get_mut(&kev.ident) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            wl.sync_wakes.remove(&kev.ident);
+                        }
+                        return Ok(());
+                    }
+                }
                 if flags & EV_ADD != 0 {
                     return Ok(()); // workloop soft delete
                 }

@@ -541,14 +541,15 @@ fn fcntl_dupfd_on_console_slot_allocates_stdio_descriptor() {
 }
 
 #[test]
-fn mach_port_get_attributes_trap_and_mig_3218() {
-    // STUB(windowserver): libdispatch/QuartzCore asks for port limits via
-    // both the direct kernelrpc trap (-40) and the kobject MIG routine 3218.
+fn mach_port_get_attributes_trap_and_set_attributes_mig_3218() {
+    // libdispatch/QuartzCore query port limits via the direct kernelrpc trap
+    // (-40); kobject MIG routine 3218 is mach_port_set_attributes (mach_port.defs).
     let mut kernel = Kernel::new();
     kernel.set_process(1000, 1, "/sbin/parent");
     kernel.ports.set_node_id(1000);
     let buf = map_scratch(&mut kernel, 0x400);
     let port = kernel.ports.allocate_send_receive(PortKind::Generic);
+    assert!(kernel.ports.set_qlimit(port, 256));
     let info = buf + 0x100;
     let count = buf + 0x120;
     put(&mut kernel, info, &[0u8; 4]);
@@ -586,9 +587,8 @@ fn mach_port_get_attributes_trap_and_mig_3218() {
         0,
     );
     assert_eq!(state.x[0], MACH_MSG_SUCCESS);
-    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
     assert_eq!(read_i32_guest(&kernel, buf + 20), 3318);
     assert_eq!(read_i32_guest(&kernel, buf + 32), 0);
-    assert_eq!(read_u32_guest(&kernel, buf + 36), 1);
-    assert_eq!(read_u32_guest(&kernel, buf + 40), 256);
+    assert_eq!(kernel.ports.qlimit(port), Some(3));
 }

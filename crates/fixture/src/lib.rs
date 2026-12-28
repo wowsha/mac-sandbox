@@ -269,8 +269,12 @@ fn build_fork_macho(mode: ForkMode<'_>) -> Result<Vec<u8>, FixtureError> {
     push(&mut code, movz(16, 2, 0)); // SYS_fork
     push(&mut code, svc(0x80));
     bcond(&mut code, &mut fixes, 2, "fork_error"); // b.cs
-    cbz(&mut code, &mut fixes, 0, "child"); // child returns 0
+    // XNU arm64 fork ABI: both processes resume with x0 = child pid; the
+    // parent has x1 = 0 and the child has x1 = 1.
+    cbz(&mut code, &mut fixes, 1, "parent");
+    branch(&mut code, &mut fixes, "child");
     // Parent: wait4(0, sp, 0, NULL) until a child status arrives.
+    label(&mut labels, "parent", code.len());
     label(&mut labels, "wait", code.len());
     push(&mut code, movz(0, 0, 0));
     push(&mut code, 0x9100_03E1); // mov x1, sp
@@ -580,9 +584,12 @@ fn build_ipc_fork_macho(mode: IpcForkMode<'_>) -> Result<Vec<u8>, FixtureError> 
     push(&mut code, movz(16, 2, 0));
     push(&mut code, svc(0x80));
     bcond(&mut code, &mut fixes, 2, "error");
-    cbz(&mut code, &mut fixes, 0, "child");
+    // XNU arm64 fork ABI: parent has x1 = 0, child has x1 = 1.
+    cbz(&mut code, &mut fixes, 1, "parent");
+    branch(&mut code, &mut fixes, "child");
 
     // Parent.
+    label(&mut labels, "parent", code.len());
     if let IpcForkMode::UnixServer(_) = mode {
         // accept(listen_fd, NULL, NULL); retry on EAGAIN until the child
         // connects.

@@ -27,6 +27,7 @@ use macsandbox_kernel::bootstrap::{
     BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS,
     BOOTSTRAP_UNKNOWN_SERVICE,
 };
+use macsandbox_kernel::configd::{CONFIGD_SERVICE_NAME, CONFIGD_SYNTHETIC_GID, CONFIGD_SYNTHETIC_NODE};
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
     CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
@@ -2464,6 +2465,14 @@ fn handle_bootstrap_inner(
             return Some(ServiceEntry {
                 gid: macsandbox_kernel::dirhelper::DIRHELPER_SYNTHETIC_GID,
                 owner_node: macsandbox_kernel::dirhelper::DIRHELPER_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
+        if request.name == CONFIGD_SERVICE_NAME {
+            return Some(ServiceEntry {
+                gid: CONFIGD_SYNTHETIC_GID,
+                owner_node: CONFIGD_SYNTHETIC_NODE,
                 pid: 1,
                 checked_in: true,
             });

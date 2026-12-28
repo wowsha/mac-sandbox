@@ -69,6 +69,16 @@ const CODE_PTR_MASK: u64 = 0x0080_7FFF_FFFF_FFFF;
 /// `FAST_IS_RW_POINTER` marker (bit 63) and pointer tags across re-signing.
 const DATA_PTR_MASK: u64 = 0xFF80_7FFF_FFFF_FFFF;
 
+/// Mask for translating a guest data address to the underlying mapping:
+/// hardware TBI0 ignores bits 63:56 on user data accesses (TCR_EL1.B37=1,
+/// TBID0: data-only), so tagged ObjC/libdispatch pointers must still resolve.
+const DATA_ADDR_MASK: u64 = 0x00FF_FFFF_FFFF_FFFF;
+
+#[inline]
+fn data_addr(addr: u64) -> u64 {
+    addr & DATA_ADDR_MASK
+}
+
 /// Result of emulating one fallback instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmulateOutcome {
@@ -143,6 +153,7 @@ pub(crate) fn emulate(
 #[cfg(test)]
 fn read_sized(memory: &GuestMemory, addr: u64, size: u32) -> Result<u64, EmulateOutcome> {
     let bytes = 1usize << size;
+    let addr = data_addr(addr);
     let slice = memory
         .read_bytes(addr, bytes)
         .ok_or(EmulateOutcome::MemoryFault(addr))?;
@@ -161,6 +172,7 @@ fn write_sized(
     value: u64,
 ) -> Result<(), EmulateOutcome> {
     let bytes = 1usize << size;
+    let addr = data_addr(addr);
     let dst = memory
         .read_bytes_mut(addr, bytes)
         .ok_or(EmulateOutcome::MemoryFault(addr))?;
@@ -179,6 +191,7 @@ fn check_lse_range(
     required: u8,
 ) -> Result<(), EmulateOutcome> {
     debug_assert!(bytes.is_power_of_two());
+    let addr = data_addr(addr);
     if addr & (bytes as u64 - 1) != 0 {
         let block_start = addr & !15;
         let block_end = block_start
@@ -204,6 +217,7 @@ fn checked_ptr_rw(
     addr: u64,
     bytes: usize,
 ) -> Result<*mut u8, EmulateOutcome> {
+    let addr = data_addr(addr);
     check_lse_range(memory, addr, bytes, PAGE_READ | PAGE_WRITE)?;
     let slice = memory
         .read_bytes_mut(addr, bytes)
@@ -217,6 +231,7 @@ fn checked_ptr_ro(
     addr: u64,
     bytes: usize,
 ) -> Result<*const u8, EmulateOutcome> {
+    let addr = data_addr(addr);
     check_lse_range(memory, addr, bytes, PAGE_READ)?;
     let slice = memory
         .read_bytes(addr, bytes)
@@ -252,6 +267,7 @@ fn sign_extend(value: u64, bits: u32) -> i64 {
 /// guest bytes (matching the unaligned tolerance of unprivileged loads).
 fn lrcpc_load(memory: &mut GuestMemory, addr: u64, size: u32) -> Result<u64, EmulateOutcome> {
     let bytes = 1usize << size;
+    let addr = data_addr(addr);
     if addr & (bytes as u64 - 1) == 0 {
         let ptr = checked_ptr_ro(memory, addr, bytes)?;
         Ok(unsafe { lse_atomics::ldapr(ptr, size) })
@@ -276,6 +292,7 @@ fn lrcpc_store(
     value: u64,
 ) -> Result<(), EmulateOutcome> {
     let bytes = 1usize << size;
+    let addr = data_addr(addr);
     let value = value & mask_for(size);
     if addr & (bytes as u64 - 1) == 0 {
         check_lse_range(memory, addr, bytes, PAGE_WRITE)?;
@@ -414,10 +431,11 @@ fn emulate_inner(
         // LDRAA/LDRAB authenticate the base data pointer, then load the
         // addressed word unchanged.
         let authed = base & DATA_PTR_MASK;
-        let addr = authed.wrapping_add(offset) & TBI_ADDR_MASK;
+        let addr = authed.wrapping_add(offset);
+        let load_addr = data_addr(addr);
         let value = memory
-            .read_u64(addr)
-            .ok_or(EmulateOutcome::MemoryFault(addr))?;
+            .read_u64(load_addr)
+            .ok_or(EmulateOutcome::MemoryFault(load_addr))?;
         state.set_reg(t, value);
         if wback {
             if n == 31 {
@@ -2145,7 +2163,8 @@ mod tests {
         assert_eq!(state.pc, PC);
         assert_eq!(memory.read_bytes(edge, 1), Some(&[0xaa][..]));
 
-        // Wrapping base + negative offset faults on the wrapped address.
+        // Wrapping base + negative offset faults on the wrapped address; TBI
+        // ignores the top byte, so the effective fault address is 56-bit.
         let mut state = GuestState {
             pc: PC,
             ..Default::default()
@@ -2154,7 +2173,7 @@ mod tests {
         let word = enc_ldapur(2, 1, -1, 5, 1);
         assert_eq!(
             emulate(&mut state, &mut memory, word),
-            EmulateOutcome::MemoryFault(u64::MAX)
+            EmulateOutcome::MemoryFault(0x00ff_ffff_ffff_ffff)
         );
         assert_eq!(state.pc, PC);
 

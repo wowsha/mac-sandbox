@@ -39,6 +39,7 @@
 pub mod abi;
 pub mod bootstrap;
 pub mod cfprefs;
+pub mod configd;
 pub mod dirhelper;
 pub mod directory;
 pub mod identity;
@@ -144,6 +145,8 @@ mod tests_servicestack;
 mod itimer;
 #[cfg(test)]
 mod tests_launchdboot;
+#[cfg(test)]
+mod tests_daemonfix;
 mod thread;
 pub mod timebase;
 mod thread_mig;

@@ -564,6 +564,7 @@ impl Registry {
             ("AppleARMCPU", "IOService"),
             ("IOResources", "IOService"),
             ("IOPMrootDomain", "IOService"),
+            ("IOPowerConnection", "IORegistryEntry"),
             ("AppleSMC", "IOService"),
             ("AppleSEPManager", "IOService"),
             ("AppleCredentialManager", "IOService"),
@@ -1267,6 +1268,19 @@ impl Registry {
         );
         self.link_service(resources, root);
 
+        // The IOPower plane places power-management entries under the
+        // IOPowerConnection node (`IOPower:/IOPowerConnection/...`), which
+        // IOKit's IORegisterForSystemPower resolves by path.
+        let power_connection = self.add_entry(
+            "IOPowerConnection",
+            "IOPowerConnection",
+            dict(&[
+                ("IOClass", Value::String("IOPowerConnection".into())),
+                ("name", Value::String("IOPowerConnection".into())),
+            ]),
+        );
+        self.link(power_connection, IOPOWER_PLANE, Some(root));
+
         let pm_root = self.add_entry(
             "IOPMrootDomain",
             "IOPMrootDomain",
@@ -1311,7 +1325,8 @@ impl Registry {
                 ("LastCancelledPowerChange", Value::Integer(0)),
             ]),
         );
-        self.link_service(pm_root, resources);
+        self.link(pm_root, IOSERVICE_PLANE, Some(resources));
+        self.link(pm_root, IOPOWER_PLANE, Some(power_connection));
         self.set_user_client(pm_root, UserClientKind::Generic);
 
         let surface_root = self.add_entry(
@@ -1867,6 +1882,35 @@ mod tests {
             IOSERVICE_PLANE,
         );
         assert!(children.contains(&self_path));
+    }
+
+    #[test]
+    fn iopower_plane_resolves_root_domain_under_power_connection() {
+        let reg = Registry::apple_silicon();
+        let pm_root = reg
+            .entry_from_path("IOPower:/IOPowerConnection/IOPMrootDomain")
+            .expect("IOPower path resolves IOPMrootDomain");
+        assert_eq!(reg.entry(pm_root).unwrap().name, "IOPMrootDomain");
+        assert_eq!(
+            reg.path_in_plane(pm_root, IOPOWER_PLANE).as_deref(),
+            Some("IOPower:/IOPowerConnection/IOPMrootDomain")
+        );
+        assert_eq!(
+            reg.path_in_plane(pm_root, IOSERVICE_PLANE).as_deref(),
+            Some("IOService:/IOResources/IOPMrootDomain")
+        );
+        assert_eq!(
+            reg.entry_from_path("IOService:/IOResources/IOPMrootDomain"),
+            Some(pm_root)
+        );
+        let power_connection = reg
+            .entry_from_path("IOPower:/IOPowerConnection")
+            .expect("IOPowerConnection node");
+        assert_eq!(
+            reg.entry(power_connection).unwrap().class,
+            "IOPowerConnection"
+        );
+        assert!(reg.class_conforms("IOPowerConnection", "IORegistryEntry"));
     }
 
     #[test]

@@ -73,8 +73,10 @@ impl Kernel {
     /// pages, so later writes to the mapping never touch the file. The guest
     /// page size is 16 KiB: lengths are rounded up, `offset` and `MAP_FIXED`
     /// addresses must be 16 KiB aligned (`EINVAL`), and file bytes past EOF
-    /// read as zero. File-backed `MAP_SHARED` returns `ENOTSUP` (no
-    /// writeback).
+    /// read as zero. File-backed `MAP_SHARED` is accepted as the same
+    /// snapshot mapping (no writeback into the backing object): daemons such
+    /// as notifyd map their shm cache with `MAP_SHARED`, and failing the map
+    /// leaves them with MAP_FAILED.
     pub(crate) fn sys_mmap(&mut self, state: &mut GuestState) {
         let addr = state.x[0];
         let len = state.x[1];
@@ -97,12 +99,6 @@ impl Kernel {
             let has_private = flags & MAP_PRIVATE != 0;
             if !has_shared && !has_private {
                 return_error(state, EINVAL);
-                return;
-            }
-            if has_shared {
-                // File-backed MAP_SHARED would require writeback into the
-                // backing object; fail cleanly rather than silently copying.
-                return_error(state, ENOTSUP);
                 return;
             }
             if (offset as i64) < 0 || !offset.is_multiple_of(GUEST_PAGE_SIZE) {

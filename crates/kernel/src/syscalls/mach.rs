@@ -216,8 +216,8 @@ impl Kernel {
             MACH_PORT_ALLOCATE => self.mach_port_allocate(state),
             MACH_PORT_DEALLOCATE => self.mach_port_deallocate(state),
             MACH_PORT_MOD_REFS => self.mach_port_mod_refs(state),
-            // STUB(windowserver): libdispatch queries port attributes (qlimit)
-            // via the direct kernelrpc trap.
+            // libdispatch/QuartzCore query port attributes (qlimit) via the
+            // direct kernelrpc trap.
             MACH_PORT_GET_ATTRIBUTES => self.mach_port_get_attributes(state),
             MACH_PORT_MOVE_MEMBER => self.mach_port_set_op(state, 0),
             MACH_PORT_INSERT_RIGHT => self.mach_port_insert_right(state),
@@ -226,6 +226,8 @@ impl Kernel {
             MACH_PORT_CONSTRUCT => self.mach_port_construct(state),
             MACH_PORT_DESTRUCT => self.mach_port_destruct(state),
             MACH_PORT_TYPE => self.mach_port_type(state),
+            MACH_PORT_GUARD => self.mach_port_guard(state, false),
+            MACH_PORT_UNGUARD => self.mach_port_guard(state, true),
             MACH_PORT_REQUEST_NOTIFICATION => self.mach_port_request_notification(state),
             MACH_REPLY_PORT => {
                 let name = self.ports.allocate_receive(PortKind::ReplyPort);
@@ -374,48 +376,6 @@ impl Kernel {
         return_mach(state, kr);
     }
 
-    /// `_kernelrpc_mach_port_get_attributes_trap` (-40): `(task, name, flavor,
-    /// info*, info_count*)`.
-    ///
-    /// STUB(windowserver): libdispatch/QuartzCore query `MACH_PORT_LIMITS_INFO`
-    /// (flavor 1) right after creating a mach port; return a fixed qlimit.
-    fn mach_port_get_attributes(&mut self, state: &mut GuestState) {
-        if !self.is_self_task(state.x[0]) {
-            return_mach(state, KERN_INVALID_TASK);
-            return;
-        }
-        let name = state.x[1] as u32;
-        let flavor = state.x[2] as u32;
-        let info_ptr = state.x[3];
-        let count_ptr = state.x[4];
-        if name == MACH_PORT_NULL || !self.ports.is_valid(name) {
-            return_mach(state, KERN_INVALID_NAME);
-            return;
-        }
-        if flavor != 1 {
-            return_mach(state, KERN_INVALID_ARGUMENT);
-            return;
-        }
-        let requested = if count_ptr != 0 {
-            self.memory.read_u32(count_ptr).unwrap_or(1)
-        } else {
-            1
-        };
-        if requested < 1 || !self.memory.is_mapped(info_ptr, 4) {
-            return_mach(state, KERN_INVALID_ARGUMENT);
-            return;
-        }
-        if !write_u32(self, info_ptr, 256) {
-            return_mach(state, KERN_INVALID_ADDRESS);
-            return;
-        }
-        if count_ptr != 0 && !write_u32(self, count_ptr, 1) {
-            return_mach(state, KERN_INVALID_ADDRESS);
-            return;
-        }
-        return_mach(state, KERN_SUCCESS);
-    }
-
     /// `_kernelrpc_mach_port_mod_refs_trap` (-19): `(task, name, right, delta)`.
     fn mach_port_mod_refs(&mut self, state: &mut GuestState) {
         if !self.is_self_task(state.x[0]) {
@@ -495,6 +455,66 @@ impl Kernel {
         let kr = self
             .ports
             .destruct(state.x[1] as u32, state.x[2] as i32, state.x[3]);
+        return_mach(state, kr);
+    }
+
+    /// `_kernelrpc_mach_port_guard_trap` (-41): `(task, name, guard, strict)`;
+    /// `_kernelrpc_mach_port_unguard_trap` (-42): `(task, name, guard)`.
+    fn mach_port_guard(&mut self, state: &mut GuestState, unguard: bool) {
+        if !self.is_self_task(state.x[0]) {
+            return_mach(state, KERN_INVALID_TASK);
+            return;
+        }
+        let name = state.x[1] as u32;
+        let guard = state.x[2];
+        let kr = if unguard {
+            self.ports.unguard_port(name, guard)
+        } else {
+            self.ports.guard_port(name, guard)
+        };
+        return_mach(state, kr);
+    }
+
+    /// `_kernelrpc_mach_port_get_attributes_trap` (-40): `(task, name,
+    /// flavor, info*, count*)`. Models `MACH_PORT_LIMITS_INFO` (flavor 1),
+    /// used by libdispatch/IOKit to validate freshly allocated queue ports.
+    fn mach_port_get_attributes(&mut self, state: &mut GuestState) {
+        if !self.is_self_task(state.x[0]) {
+            return_mach(state, KERN_INVALID_TASK);
+            return;
+        }
+        let name = state.x[1] as u32;
+        let flavor = state.x[2] as u32;
+        let info_ptr = state.x[3];
+        let count_ptr = state.x[4];
+        if count_ptr == 0 || !self.memory.is_mapped(count_ptr, 4) {
+            return_mach(state, KERN_INVALID_ADDRESS);
+            return;
+        }
+        let count = self.memory.read_u32(count_ptr).unwrap_or(0);
+        let kr = if flavor != 1 {
+            KERN_INVALID_ARGUMENT
+        } else if count < 1 {
+            KERN_FAILURE
+        } else if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            if self.memory.write_u32(count_ptr, 0) {
+                KERN_SUCCESS
+            } else {
+                KERN_INVALID_ADDRESS
+            }
+        } else if let Some(qlimit) = self.ports.qlimit(name) {
+            if info_ptr == 0
+                || !self.memory.is_mapped(info_ptr, 4)
+                || !self.memory.write_u32(info_ptr, qlimit)
+                || !self.memory.write_u32(count_ptr, 1)
+            {
+                KERN_INVALID_ADDRESS
+            } else {
+                KERN_SUCCESS
+            }
+        } else {
+            KERN_INVALID_RIGHT
+        };
         return_mach(state, kr);
     }
 
@@ -1397,6 +1417,11 @@ impl Kernel {
         // STUB(windowserver): synthetic dirhelper service messages.
         let is_dirhelper = dest_gid == crate::dirhelper::DIRHELPER_SYNTHETIC_GID
             || owner == crate::dirhelper::DIRHELPER_SYNTHETIC_NODE;
+        let is_configd = matches!(
+            dest_gid,
+            crate::configd::CONFIGD_SYNTHETIC_GID
+                | crate::configd::CONFIGD_SESSION_SYNTHETIC_GID
+        );
         if owner == self.mach_node_id as u32
             && !is_bootstrap
             && !is_notify
@@ -1405,6 +1430,7 @@ impl Kernel {
             && !is_opendirectory
             && !is_security
             && !is_dirhelper
+            && !is_configd
         {
             return None;
         }
@@ -1492,6 +1518,15 @@ impl Kernel {
         // STUB(windowserver): synthetic `com.apple.bsd.dirhelper`.
         if is_dirhelper {
             return Some(self.try_synthetic_dirhelper_mig(h, &bytes, &parsed));
+        }
+        // Synthetic configd: SCDynamicStore clients resolve this service and
+        // send dynamic-store requests to it. Acknowledge them locally.
+        if matches!(
+            dest_gid,
+            crate::configd::CONFIGD_SYNTHETIC_GID
+                | crate::configd::CONFIGD_SESSION_SYNTHETIC_GID
+        ) {
+            return Some(self.try_synthetic_configd_mig(h, &bytes, dest_gid));
         }
         let PreparedDescriptors {
             metadata,
@@ -1623,6 +1658,53 @@ impl Kernel {
     /// Handles one raw Mach/MIG request addressed to the synthetic system
     /// logger service. The broker parses/extracts the payload into the shared
     /// ring buffer; a generic success reply unblocks reply-waiting clients.
+    fn try_synthetic_configd_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        _bytes: &[u8],
+        dest_gid: u64,
+    ) -> u64 {
+        if h.local == 0 || h.local == MACH_PORT_DEAD {
+            return KERN_SUCCESS;
+        }
+        if dest_gid == crate::configd::CONFIGD_SYNTHETIC_GID
+            && h.id == crate::configd::CONFIGD_MIG_CREATE_SESSION
+        {
+            // The create-session routine returns a MOVE_SEND descriptor for
+            // the per-store configd server port (and RetCode 0).
+            if let Ok(session_port) = self.ports.materialize_right_for_gid(
+                crate::configd::CONFIGD_SESSION_SYNTHETIC_GID,
+                MACH_MSG_TYPE_COPY_SEND,
+            ) {
+                let mut reply = vec![0u8; 52];
+                reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                reply[4..8].copy_from_slice(&52u32.to_le_bytes());
+                reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
+                reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+                reply[28..32].copy_from_slice(&session_port.to_le_bytes());
+                reply[36..40].copy_from_slice(&(0x11u32 << 16).to_le_bytes());
+                reply[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+                reply[48..52].copy_from_slice(&0u32.to_le_bytes());
+                self.enqueue_synthetic_system_reply(h.local, reply);
+                return KERN_SUCCESS;
+            }
+        }
+        if dest_gid == crate::configd::CONFIGD_SESSION_SYNTHETIC_GID && h.id == 0x4e39 {
+            // SCDynamicStore notification-key update reply: simple MIG reply
+            // with RetCode followed by the out status word.
+            let mut reply = vec![0u8; 40];
+            reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+            reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+            reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
+            reply[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+            self.enqueue_synthetic_system_reply(h.local, reply);
+            return KERN_SUCCESS;
+        }
+        let reply = crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes());
+        self.enqueue_synthetic_system_reply(h.local, reply);
+        KERN_SUCCESS
+    }
+
     fn try_synthetic_log_mig(&mut self, h: &MachMsgHeader, bytes: &[u8]) -> u64 {
         self.note_firehose_registration(bytes);
         // The firehose registration message itself is pure port descriptors
@@ -1951,6 +2033,71 @@ impl Kernel {
                 Some(crate::security_server::SECURITY_SYNTHETIC_GID)
             } else if crate::dirhelper::is_dirhelper_service(name) {
                 Some(crate::dirhelper::DIRHELPER_SYNTHETIC_GID)
+            } else if name == crate::configd::CONFIGD_SERVICE_NAME {
+                Some(crate::configd::CONFIGD_SYNTHETIC_GID)
+            } else {
+                None
+            };
+            let lookup_port = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE {
+                if let Some(gid) = synthetic_gid {
+                    self.ports.allocate_send_right_for_gid(gid).ok()
+                } else if !name.is_empty() {
+                    let scope_uid = request
+                        .as_ref()
+                        .and_then(|v| {
+                            v.get("uid")
+                                .and_then(crate::cfprefs::wire::Value::as_u64)
+                                .map(|uid| uid as u32)
+                                .or_else(|| {
+                                    let is_user = v
+                                        .get("type")
+                                        .and_then(crate::cfprefs::wire::Value::as_u64)
+                                        == Some(2);
+                                    if is_user {
+                                        v.get("handle")
+                                            .and_then(crate::cfprefs::wire::Value::as_u64)
+                                            .map(|handle| handle as u32)
+                                    } else {
+                                        None
+                                    }
+                                })
+                        })
+                        .unwrap_or_else(|| self.bootstrap_scope().uid);
+                    let flags = request
+                        .as_ref()
+                        .and_then(|v| v.get("flags"))
+                        .and_then(crate::cfprefs::wire::Value::as_u64)
+                        .unwrap_or(0);
+                    let target_pid = request
+                        .as_ref()
+                        .and_then(|v| v.get("targetpid"))
+                        .and_then(crate::cfprefs::wire::Value::as_i64)
+                        .unwrap_or(0) as i32;
+                    if self.has_mach_bridge() {
+                        let lookup = BootstrapRequest {
+                            op: BootstrapOp::LookUp,
+                            scope_uid,
+                            session_id: 0,
+                            name: name.to_string(),
+                            gid: 0,
+                            caller_pid: self.pid,
+                            target_pid,
+                            flags,
+                        };
+                        match self.bridge_bootstrap(lookup) {
+                            Some(response) if response.status == crate::bootstrap::BOOTSTRAP_SUCCESS && response.gid != 0 => self
+                                .ports
+                                .allocate_send_right_for_gid(response.gid)
+                                .ok(),
+                            _ => None,
+                        }
+                    } else {
+                        let scope = crate::bootstrap::BootstrapScope::new(scope_uid, 0);
+                        self.bootstrap.look_up(scope, name, &mut self.ports).ok()
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1965,8 +2112,7 @@ impl Kernel {
                 ),
             ];
             let reply = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE
-                && let Some(gid) = synthetic_gid
-                && let Ok(port_name) = self.ports.allocate_send_right_for_gid(gid)
+                && let Some(port_name) = lookup_port
             {
                 entries.push(("port".to_string(), crate::cfprefs::wire::Value::Port(0)));
                 let payload = crate::cfprefs::wire::encode_dictionary(&entries);
@@ -2796,6 +2942,7 @@ impl Kernel {
                 202 => self.complete_host_statistics(data, send_size, rcv_size, true),
                 205 => self.complete_host_get_io_main(data, send_size, rcv_size),
                 206 => self.complete_host_get_clock_service(data, send_size, rcv_size),
+                217 => self.complete_host_request_notification(data, send_size, rcv_size),
                 225 => self.complete_host_set_atm_diagnostic_flag(data, send_size, rcv_size),
                 408 => self.complete_host_get_clock_control(data, send_size, rcv_size),
                 1000 => self.complete_clock_get_time(remote, data, send_size, rcv_size),
@@ -2816,12 +2963,14 @@ impl Kernel {
                     Some(ok) => ok,
                     None => self.complete_task_info(data, send_size, rcv_size),
                 },
+                3218 => self.complete_mach_port_set_attributes(data, send_size, rcv_size),
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
                 414 => self.complete_simple_success_reply(data, rcv_size, 414),
                 412 => self.complete_host_get_special_port(data, send_size, rcv_size),
                 413 => self.complete_host_set_special_port(data, send_size, rcv_size),
+                425 => self.complete_host_kext_request(data, send_size, rcv_size),
                 415 => {
                     self.complete_host_get_exception_ports(data, send_size, rcv_size)
                 }
@@ -2836,8 +2985,6 @@ impl Kernel {
                     self.complete_mach_port_extract_right(remote, data, send_size, rcv_size)
                 }
                 3216 => self.complete_mach_port_set_seqno(data, send_size, rcv_size),
-                // STUB(windowserver): mach_port_get_attributes MIG kobject call.
-                3218 => self.complete_mach_port_get_attributes(data, send_size, rcv_size),
                 _ => {
                     // Unknown MIG routine: answer with a generic MIG error
                     // reply (MIG_BAD_ID) so the caller does not stall.
@@ -3457,6 +3604,65 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// Id 217: `host_request_notification(host, notify_type, notify_port)`.
+    /// The port descriptor supplies a send-once notification right; no host
+    /// notifications are generated in the sandbox, so acknowledge the request
+    /// with a simple MIG success reply.
+    fn complete_host_request_notification(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 52 || rcv_size < 36 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 52).map(|b| b.to_vec()) else {
+            return false;
+        };
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(217 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&req[40..48]); // NDR record
+        self.memory.write_bytes(data, &reply)
+    }
+
+    /// Id 425: `host_priv` `kext_request(host_priv, flags, request_data, ...)`.
+    ///
+    /// The sandbox has no kernel extensions.  A successful complex reply with
+    /// two empty OOL byte arrays (response/log), zero counts, and op_result
+    /// KERN_SUCCESS gives libtrace's loader-info query an empty result instead
+    /// of a MIG bad-id error.  Reply layout: header(24), desc_count(4), two
+    /// OOL descriptors(32), NDR(8), response_len(4), log_len(4), op_result(4).
+    fn complete_host_kext_request(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        const REPLY_SIZE: usize = 80;
+        if data == 0 || send_size < 60 || rcv_size < REPLY_SIZE as u32 {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 60).map(|b| b.to_vec()) else {
+            return false;
+        };
+        let mut reply = [0u8; REPLY_SIZE];
+        reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&(REPLY_SIZE as u32).to_le_bytes());
+        reply[20..24].copy_from_slice(&(425 + 100i32).to_le_bytes());
+        reply[24..28].copy_from_slice(&2u32.to_le_bytes());
+        // OOL descriptors: empty response_data and log_data arrays.
+        for off in [28usize, 44usize] {
+            reply[off + 9] = 1;
+            reply[off + 11] = crate::mach_bridge::MACH_MSG_DESC_OOL as u8;
+        }
+        reply[60..68].copy_from_slice(&req[44..52]); // NDR record
+        // response/log counts at 68..76 and op_result (KERN_SUCCESS) at 76..80.
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Synthesizes the complex `host_create_mach_voucher` reply (mach_host id
     /// 222): a fresh synthetic voucher send right.
     fn complete_host_create_mach_voucher(
@@ -3553,41 +3759,6 @@ impl Kernel {
         reply[20..24].copy_from_slice(&(3216 + 100i32).to_le_bytes());
         reply[24..32].copy_from_slice(&req[24..32]);
         reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
-        self.memory.write_bytes(data, &reply)
-    }
-
-    /// STUB(windowserver): `mach_port_get_attributes` (mach_port subsystem id
-    /// 3218, kobject call on a task port): `(name, flavor, count, ...)` after
-    /// the 8-byte NDR record. Only `MACH_PORT_LIMITS_INFO` (flavor 1) is
-    /// answered, with a fixed qlimit of 256 and out count 1.
-    fn complete_mach_port_get_attributes(
-        &mut self,
-        data: u64,
-        send_size: u32,
-        rcv_size: u32,
-    ) -> bool {
-        if data == 0 || send_size < 48 || rcv_size < 44 || !self.memory.is_mapped(data, 44) {
-            return false;
-        }
-        let Some(req) = self.memory.read_bytes(data, 48) else {
-            return false;
-        };
-        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
-        let flavor = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
-        if name == MACH_PORT_NULL || !self.ports.is_valid(name) {
-            return self.mig_simple_reply(data, rcv_size, 3218, KERN_INVALID_NAME);
-        }
-        if flavor != 1 {
-            return self.mig_simple_reply(data, rcv_size, 3218, KERN_INVALID_ARGUMENT);
-        }
-        let mut reply = [0u8; 44];
-        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
-        reply[4..8].copy_from_slice(&44u32.to_le_bytes());
-        reply[20..24].copy_from_slice(&(3218 + 100i32).to_le_bytes());
-        reply[24..32].copy_from_slice(&req[24..32]);
-        // RetCode 0 at 32..36, out count 1 at 36..40, qlimit 256 at 40..44.
-        reply[36..40].copy_from_slice(&1u32.to_le_bytes());
-        reply[40..44].copy_from_slice(&256u32.to_le_bytes());
         self.memory.write_bytes(data, &reply)
     }
 
@@ -3833,6 +4004,62 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// Handles `mach_port_set_attributes` (mach_port subsystem id 3218).
+    ///
+    /// WatchdogClient activates its watchdog endpoint by setting
+    /// `MACH_PORT_LIMITS_INFO` (flavor 1) on the receive right returned by
+    /// `bootstrap_check_in3`.  Request layout: header(24), NDR(8), name(4),
+    /// flavor(4), count(4), inline info array.  Reply layout: header(24),
+    /// NDR(8), RetCode(4) — a simple 36-byte MIG reply.
+    fn complete_mach_port_set_attributes(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 44 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 44) else {
+            return false;
+        };
+        let word = |off: usize| u32::from_le_bytes(req[off..off + 4].try_into().unwrap());
+        let name = word(32);
+        let flavor = word(36);
+        let count = word(40);
+        let ndr: [u8; 8] = req[24..32].try_into().unwrap();
+
+        let mut reply = [0u8; 36];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&36u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3218 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+
+        let ret = if flavor != 1 {
+            KERN_INVALID_ARGUMENT
+        } else if count < 1 {
+            KERN_FAILURE
+        } else if name == 0 || name == MACH_PORT_DEAD {
+            KERN_INVALID_RIGHT
+        } else if self.ports.receive_sources(name).is_ok() {
+            let qlimit = if send_size >= 48 && self.memory.is_mapped(data, 48) {
+                self.memory.read_u32(data + 44).unwrap_or(5)
+            } else {
+                5
+            };
+            if qlimit > MACH_PORT_QLIMIT_MAX {
+                KERN_INVALID_VALUE
+            } else {
+                self.ports.set_qlimit(name, qlimit);
+                KERN_SUCCESS
+            }
+        } else {
+            KERN_INVALID_RIGHT
+        };
+        reply[32..36].copy_from_slice(&(ret as u32).to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Handles the MIG `task_info` call (task subsystem id 3405).
     fn complete_task_info(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 40 {
@@ -3964,8 +4191,13 @@ impl Kernel {
     /// range in place, preserving permissions), so writes through the
     /// original range and every mapped entry are coherent immediately. A range
     /// that already lies in a shared object reuses that object and records its
-    /// offset. Bridges without shared-memory service keep the historical
-    /// eager-writeback behavior for in-process mock tests.
+    /// offset. `MAP_MEM_VM_COPY` allocates a new independent shared object with
+    /// a snapshot of the source bytes, `MAP_MEM_NAMED_CREATE` creates a new
+    /// zero-filled shared object, and the `MAP_MEM_*` flag set is validated
+    /// against XNU's `memory_object_types.h` mask. Bridges without shared-memory
+    /// service keep the historical eager-writeback behavior for in-process
+    /// mock tests (except explicit copy/named-create paths, which use local
+    /// shared sections).
     fn complete_mach_make_memory_entry_64(
         &mut self,
         data: u64,
@@ -3983,13 +4215,43 @@ impl Kernel {
         let mut ndr = [0u8; 8];
         ndr.copy_from_slice(&req[40..48]);
         let raw_permission = u32::from_le_bytes(req[64..68].try_into().unwrap());
+        let prot_raw = raw_permission & MAP_MEM_PROT_MASK;
+        let map_flags = raw_permission & MAP_MEM_FLAGS_MASK;
+        if map_flags & !MAP_MEM_FLAGS_USER != 0 {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_VALUE);
+        }
+        if map_flags & MAP_MEM_ONLY != 0 {
+            // MAP_MEM_ONLY requires a parent memory-entry handle and returns
+            // no object handle; parent entries are not modeled.
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        let named_create = map_flags & MAP_MEM_NAMED_CREATE != 0;
+        let vm_copy = map_flags & MAP_MEM_VM_COPY != 0;
+        let purgable = map_flags & MAP_MEM_PURGABLE != 0;
+        let purgable_kernel_only = map_flags & MAP_MEM_PURGABLE_KERNEL_ONLY != 0;
+        let prot = prot_raw & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
+        if purgable && (!named_create || prot & VM_PROT_WRITE == 0) {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        if purgable_kernel_only && !purgable {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        if map_flags & (MAP_MEM_USE_DATA_ADDR | MAP_MEM_4K_DATA_ADDR) != 0
+            && !address.is_multiple_of(GUEST_PAGE_SIZE)
+        {
+            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
+        }
+        // Shared host sections keep the low VM_PROT bits as the entry's allowed
+        // protections; MAP_MEM_* flags drive object creation/copy/share below.
+        let permission = prot;
+        let legacy_mock = !self.shared_memory_enabled && !named_create && !vm_copy;
 
-        if !self.shared_memory_enabled {
+        if legacy_mock {
             let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
             if let Some(gid) = self.ports.object_gid(port_name) {
                 self.shmem_exports.insert(gid, (address, size));
             }
-            if raw_permission & 7 != 0 {
+            if permission != 0 {
                 self.note_firehose_memory_entry(port_name, address, size);
             }
             let mut reply = [0u8; 56];
@@ -4004,15 +4266,6 @@ impl Kernel {
             return self.memory.write_bytes(data, &reply);
         }
 
-        // STUB(windowserver): callers (libdispatch firehose, log buffers)
-        // pass MAP_MEM_* flags (e.g. 0x400000 share, 0x200000 create) in the
-        // high bits of the permission word; only the low 3 bits are VM_PROT.
-        let raw_permission = raw_permission & 7;
-        let permission = if raw_permission == 0 {
-            VM_PROT_READ | VM_PROT_WRITE
-        } else {
-            raw_permission
-        };
         if size == 0 {
             return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
         }
@@ -4037,7 +4290,58 @@ impl Kernel {
             return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ADDRESS);
         }
 
-        let entry = if let Some(backing) = self.memory.shared_backing(aligned_start, entry_size_usize)
+        let entry = if named_create {
+            // MAP_MEM_NAMED_CREATE: create a fresh zero-filled VM object of
+            // the sanitized range size; the source contents are not copied.
+            match self.allocate_shared_object(entry_size) {
+                Ok((object_id, backing_size)) => SharedMemoryEntry {
+                    object_id,
+                    offset: 0,
+                    size: entry_size,
+                    backing_size,
+                    permission,
+                },
+                Err(kr) => return self.make_memory_entry_error(data, &ndr, kr),
+            }
+        } else if vm_copy {
+            // MAP_MEM_VM_COPY: snapshot the source range into a new independent
+            // shared object (writes on either side are isolated).
+            let Some(copy_bytes) = self.memory.read_bytes(aligned_start, entry_size_usize) else {
+                return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ADDRESS);
+            };
+            let copy_bytes = copy_bytes.to_vec();
+            let (object_id, backing_size) = match self.allocate_shared_object(entry_size) {
+                Ok(values) => values,
+                Err(kr) => return self.make_memory_entry_error(data, &ndr, kr),
+            };
+            let section = match self.open_shared_object(object_id, backing_size) {
+                Ok(section) => section,
+                Err(kr) => return self.make_memory_entry_error(data, &ndr, kr),
+            };
+            let tmp = match self.memory.map_shared_object_anywhere(
+                entry_size_usize,
+                GUEST_PAGE_SIZE,
+                section.handle(),
+                0,
+                backing_size,
+                object_id,
+            ) {
+                Ok(addr) => addr,
+                Err(_) => return self.make_memory_entry_error(data, &ndr, KERN_NO_SPACE),
+            };
+            let wrote = self.memory.write_bytes(tmp, &copy_bytes);
+            let _ = self.memory.unmap(tmp, entry_size_usize);
+            if !wrote {
+                return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ADDRESS);
+            }
+            SharedMemoryEntry {
+                object_id,
+                offset: 0,
+                size: entry_size,
+                backing_size,
+                permission,
+            }
+        } else if let Some(backing) = self.memory.shared_backing(aligned_start, entry_size_usize)
         {
             SharedMemoryEntry {
                 object_id: backing.object_id,
@@ -4049,6 +4353,8 @@ impl Kernel {
         } else if self.memory.is_sealed_mapping(aligned_start, entry_size_usize) {
             return self.make_memory_entry_error(data, &ndr, KERN_PROTECTION_FAILURE);
         } else {
+            // Default / MAP_MEM_VM_SHARE / MAP_MEM_NAMED_REUSE without a parent
+            // entry: promote and share the existing source pages.
             let Ok((block_base, block_len)) =
                 self.memory.shared_promotion_block(aligned_start, entry_size_usize)
             else {
@@ -4097,7 +4403,7 @@ impl Kernel {
             let _ = self.ports.consume_transfer(port_name, MACH_MSG_TYPE_MOVE_SEND, None);
             return self.make_memory_entry_error(data, &ndr, KERN_FAILURE);
         }
-        if raw_permission & 7 != 0 {
+        if permission != 0 {
             self.note_firehose_memory_entry(port_name, address, size);
         }
         let mut reply = [0u8; 56];

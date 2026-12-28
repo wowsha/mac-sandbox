@@ -35,6 +35,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::abi::*;
 use crate::mach_bridge::{MessageMetadata, OolPortRef};
 
+mod fork_snapshot;
+
 /// Synthetic name of the host port (`host_self_trap`, -29).
 pub const HOST_SELF_PORT: u32 = 0x0103;
 /// Synthetic name of the task port (`task_self_trap`, -28).
@@ -387,7 +389,7 @@ impl PortTable {
     }
 
     fn allocate_entry(&mut self, make_entry: impl FnOnce(u64) -> PortName, kind: PortKind) -> u32 {
-        let name = self.alloc_name();
+        let name = self.alloc_name_for_kind(kind);
         let object = self.new_object(kind, DEFAULT_QLIMIT);
         let entry = make_entry(object);
         self.entries.insert(name, entry);
@@ -397,6 +399,19 @@ impl PortTable {
     /// Allocates a fresh name with a receive right on a plain port.
     pub fn allocate(&mut self) -> u32 {
         self.allocate_receive(PortKind::Generic)
+    }
+
+    /// Thread port names are published as `__TSD_MACH_THREAD_SELF` and used
+    /// by libsystem_platform as the owner token for `os_unfair_lock` (it
+    /// expects the port-name low bits to be `3`, as in XNU).  Skip names that
+    /// do not have those low bits so unfair-lock ownership assertions hold.
+    fn alloc_name_for_kind(&mut self, kind: PortKind) -> u32 {
+        loop {
+            let name = self.alloc_name();
+            if kind != PortKind::Thread || (name & 3) == 3 {
+                return name;
+            }
+        }
     }
 
     /// Allocates a receive right of the given kind.
@@ -583,6 +598,66 @@ impl PortTable {
     /// True for host/task/thread/voucher/time service ports.
     pub fn is_kernel_service(&self, name: u32) -> bool {
         self.kind(name).is_some_and(PortKind::is_kernel_service)
+    }
+
+    /// Reads the receive queue limit of the object behind `name`.
+    pub fn qlimit(&self, name: u32) -> Option<u32> {
+        let entry = self.entries.get(&name)?;
+        if !entry.receive || entry.is_empty() {
+            return None;
+        }
+        let object = self.objects.get(&entry.object)?;
+        (!object.dead).then_some(object.qlimit)
+    }
+
+    /// Updates the receive queue limit of the object behind `name`.
+    pub fn set_qlimit(&mut self, name: u32, qlimit: u32) -> bool {
+        let Some(entry) = self.entries.get(&name) else {
+            return false;
+        };
+        let Some(object) = self.objects.get_mut(&entry.object) else {
+            return false;
+        };
+        object.qlimit = qlimit.clamp(0, MACH_PORT_QLIMIT_MAX);
+        true
+    }
+
+    /// `_kernelrpc_mach_port_guard_trap`: guard a receive right with `guard`.
+    pub fn guard_port(&mut self, name: u32, guard: u64) -> u64 {
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if !entry.receive {
+            return KERN_INVALID_RIGHT;
+        }
+        let Some(object) = self.objects.get_mut(&entry.object) else {
+            return KERN_INVALID_NAME;
+        };
+        if object.guarded && object.guard == guard {
+            return KERN_SUCCESS;
+        }
+        object.guarded = true;
+        object.guard = guard;
+        KERN_SUCCESS
+    }
+
+    /// `_kernelrpc_mach_port_unguard_trap`: remove a matching port guard.
+    pub fn unguard_port(&mut self, name: u32, guard: u64) -> u64 {
+        let Some(entry) = self.entries.get(&name).cloned() else {
+            return KERN_INVALID_NAME;
+        };
+        if !entry.receive {
+            return KERN_INVALID_RIGHT;
+        }
+        let Some(object) = self.objects.get_mut(&entry.object) else {
+            return KERN_INVALID_NAME;
+        };
+        if !object.guarded || object.guard != guard {
+            return KERN_INVALID_ARGUMENT;
+        }
+        object.guarded = false;
+        object.guard = 0;
+        KERN_SUCCESS
     }
 
     /// Stores an opaque context word on the object behind `name` (used for

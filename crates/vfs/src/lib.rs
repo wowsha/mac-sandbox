@@ -76,6 +76,8 @@ mod tests_net_broker;
 mod tests_net_tools;
 #[cfg(test)]
 mod tests_diskdevs;
+#[cfg(test)]
+mod tests_daemonfix;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1374,11 +1376,10 @@ impl Vfs {
                 continue;
             }
 
-            // Synthetic /Volumes and /Volumes/Shared directories while shared
-            // folders are configured. `/Volumes/Shared/<name>` must name a
-            // mounted share; interior components fall through to the share's
-            // host folder below.
-            if !self.shares.is_empty() && cur.first().map(String::as_str) == Some("Volumes") {
+            // `/Volumes` is always a synthetic mount-point directory, matching
+            // macOS. `/Volumes/Shared/<name>` is synthesized only while shared
+            // folders are configured; unknown shares are absent.
+            if cur.first().map(String::as_str) == Some("Volumes") {
                 match cur.len() {
                     1 => {
                         if pending.is_empty() {
@@ -1386,13 +1387,14 @@ impl Vfs {
                         }
                         continue;
                     }
+                    2 if self.shares.is_empty() => {}
                     2 if cur[1] == "Shared" => {
                         if pending.is_empty() {
                             break;
                         }
                         continue;
                     }
-                    3 if cur[1] == "Shared" => {
+                    3 if !self.shares.is_empty() && cur[1] == "Shared" => {
                         if !self.shares.iter().any(|s| s.name == cur[2]) {
                             return Err(err(ENOENT));
                         }
@@ -1574,9 +1576,9 @@ impl Vfs {
                 _ => Err(err(ENOTDIR)),
             };
         }
-        if !self.shares.is_empty()
-            && cur.first().map(String::as_str) == Some("Volumes")
-            && (cur.len() == 1 || (cur.len() == 2 && cur[1] == "Shared"))
+        if cur.first().map(String::as_str) == Some("Volumes")
+            && (cur.len() == 1
+                || (!self.shares.is_empty() && cur.len() == 2 && cur[1] == "Shared"))
         {
             return Ok(Resolved::VirtualDir {
                 guest: guest_string(&cur),
@@ -1756,8 +1758,9 @@ impl Vfs {
                 });
             }
             children.sort_by(|a, b| a.name.cmp(&b.name));
-        } else if !self.shares.is_empty() && guest == "/Volumes" {
-            // Any real entries in the base tree's /Volumes plus "Shared".
+        } else if guest == "/Volumes" {
+            // Any real entries in the base tree's /Volumes plus "Shared" when
+            // shared folders are configured.
             if let Ok(rd) = fs::read_dir(self.root.join("Volumes")) {
                 for ent in rd.flatten() {
                     let name = ent.file_name().to_string_lossy().into_owned();
@@ -1775,11 +1778,13 @@ impl Vfs {
                     });
                 }
             }
-            children.push(DirEntryItem {
-                ino: inode_of("/Volumes/Shared"),
-                name: "Shared".to_string(),
-                dtype: DT_DIR,
-            });
+            if !self.shares.is_empty() {
+                children.push(DirEntryItem {
+                    ino: inode_of("/Volumes/Shared"),
+                    name: "Shared".to_string(),
+                    dtype: DT_DIR,
+                });
+            }
             children.sort_by(|a, b| a.name.cmp(&b.name));
         } else {
             let candidates = self.host_candidates_for(comps);
@@ -1812,19 +1817,17 @@ impl Vfs {
                 }
             }
             if guest == "/" {
-                // /dev, an explicit persistent /private mount and /Volumes
-                // (with shares) are synthetic mount points. The automatic
-                // scratch overlay keeps the historic minimal root listing.
+                // /dev, an explicit persistent /private mount and /Volumes are
+                // synthetic mount points. The automatic scratch overlay keeps
+                // the historic minimal root listing otherwise.
                 names.retain(|n| n != "dev");
                 names.push("dev".to_string());
                 if self.data_root.is_some() && self.auto_data.is_none() {
                     names.retain(|n| n != "private");
                     names.push("private".to_string());
                 }
-                if !self.shares.is_empty() {
-                    names.retain(|n| n != "Volumes");
-                    names.push("Volumes".to_string());
-                }
+                names.retain(|n| n != "Volumes");
+                names.push("Volumes".to_string());
             }
             // Include bound socket entries directly under this directory.
             let socket_prefix = if guest == "/" {
@@ -1858,7 +1861,7 @@ impl Vfs {
                     continue;
                 }
                 let child_guest = join_guest(guest, &name);
-                if child_guest == "/dev" || (!self.shares.is_empty() && child_guest == "/Volumes") {
+                if child_guest == "/dev" || child_guest == "/Volumes" {
                     children.push(DirEntryItem {
                         ino: inode_of(&child_guest),
                         name,

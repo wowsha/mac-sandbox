@@ -937,10 +937,11 @@ fn cross_worker_xpc_request_reply_with_reply_and_voucher_rights() {
 }
 
 #[test]
-fn memory_entry_accepts_map_mem_share_and_create_flags() {
-    // STUB(windowserver): libdispatch's firehose/logging paths pass
-    // MAP_MEM_VM_SHARE (0x400000) and MAP_MEM_NAMED_CREATE-style flags
-    // (0x200000) in the permission field of mach_make_memory_entry_64.
+fn memory_entry_handles_map_mem_share_and_copy_flags() {
+    // libdispatch/WindowServer firehose/logging paths pass MAP_MEM_VM_SHARE
+    // (0x400000) and MAP_MEM_VM_COPY (0x200000) in the permission word of
+    // mach_make_memory_entry_64. Real semantics are tested against a shared
+    // broker in runtime/tests/tests_shared_memory.rs; this checks the mock path.
     let hub = Arc::new(Mutex::new(HubState::default()));
     let mut kernel = bridged_kernel(41, 1000, &hub);
     let size = 0x4000u64;

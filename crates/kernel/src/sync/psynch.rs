@@ -1504,4 +1504,37 @@ mod tests {
         );
         assert_eq!(kernel.sync.psynch.cvs[&cv2].preposts.len(), 0);
     }
+    #[test]
+    fn cvwait_packed_generation_does_not_compare_with_synthetic_cgen() {
+        // A signal bumps the synthetic cgen and records a prepost; a later
+        // cvwait with libpthread's packed lseq/Sseq generation must consume
+        // that prepost (not treat the packed value as stale and leave it).
+        let (mut kernel, base) = setup();
+        let cv = base;
+        let mutex = base + 0x100;
+        ok(
+            &call(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 0, 0, 1, 0]),
+            0,
+        );
+        ok(
+            &call(
+                &mut kernel,
+                SYS_PSYNCH_CVSIGNAL,
+                &[cv, 0, 0, 0, mutex, 0, 0, 0],
+            ),
+            0,
+        );
+        assert_eq!(kernel.sync.psynch.cvs[&cv].preposts.len(), 1);
+        let packed = 0x0000_0002_0000_0100u64;
+        ok(
+            &call(
+                &mut kernel,
+                SYS_PSYNCH_CVWAIT,
+                &[cv, packed, 0, mutex, 0, 0, 0, 0],
+            ),
+            0,
+        );
+        assert_eq!(kernel.sync.psynch.cvs[&cv].preposts.len(), 0);
+    }
+
 }

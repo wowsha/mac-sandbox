@@ -66,6 +66,25 @@ pub enum WaitKind {
     FdRead { fd: i32 },
     MachWaitUntil,
     WorkqPark,
+    WaitChild,
+}
+
+/// Arguments captured when `wait4`/`waitid` parks until a child changes
+/// state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWaitKind {
+    Wait4 {
+        pid_arg: i32,
+        status_ptr: u64,
+        options: i32,
+        rusage_ptr: u64,
+    },
+    WaitId {
+        idtype: i32,
+        id: i32,
+        infop: u64,
+        options: i32,
+    },
 }
 
 /// Lightweight description returned in [`SyscallOutcome::Blocked`] and
@@ -195,6 +214,7 @@ pub(crate) enum WaitContext {
     WorkqPark {
         worker_id: u64,
     },
+    WaitChild(ChildWaitKind),
 }
 
 #[derive(Debug, Clone)]
@@ -702,6 +722,7 @@ impl Kernel {
                 .workqueue
                 .worker(*worker_id)
                 .is_some_and(|w| w.state == crate::workqueue::WorkqWorkerState::Runnable),
+            WaitContext::WaitChild(kind) => self.wait_child_ready(kind),
         };
         if ready {
             return Some(WaitWake::Woken);
@@ -875,6 +896,9 @@ impl Kernel {
                     return;
                 }
                 crate::syscalls::return_value(state, 0);
+            }
+            WaitContext::WaitChild(kind) => {
+                self.resume_child_wait(*kind, wake, state);
             }
         }
     }

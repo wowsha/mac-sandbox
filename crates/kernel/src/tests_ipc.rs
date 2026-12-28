@@ -727,7 +727,14 @@ fn shm_open_ftruncate_mmap_and_unlink() {
         SYS_MMAP,
         &[0, 0x4000, 3, MAP_SHARED, fd, 0],
     );
-    assert_err(&state, ENOTSUP);
+    assert_ok(&state, state.x[0]);
+    let shared = state.x[0];
+    assert_eq!(
+        read_bytes_guest(&kernel, shared, 0x4000),
+        pattern[..0x4000].to_vec()
+    );
+    let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[shared, 0x4000]);
+    assert_ok(&state, 0);
     let (_, state) = call_bsd(
         &mut kernel,
         SYS_MMAP,

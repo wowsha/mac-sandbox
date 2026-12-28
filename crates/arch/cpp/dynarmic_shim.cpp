@@ -245,113 +245,113 @@ public:
     }
 
     std::uint8_t MemoryRead8(VAddr vaddr_in) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_READ);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 1, DYN_MEM_ACCESS_READ);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return 0;
         }
         std::uint8_t value = 0;
-        std::memcpy(&value, host_cptr(vaddr), 1);
+        std::memcpy(&value, host_cptr(addr), 1);
         return value;
     }
 
     std::uint16_t MemoryRead16(VAddr vaddr_in) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_READ);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 2, DYN_MEM_ACCESS_READ);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return 0;
         }
         std::uint16_t value = 0;
-        std::memcpy(&value, host_cptr(vaddr), 2);
+        std::memcpy(&value, host_cptr(addr), 2);
         return value;
     }
 
     std::uint32_t MemoryRead32(VAddr vaddr_in) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_READ);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 4, DYN_MEM_ACCESS_READ);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return 0;
         }
         std::uint32_t value = 0;
-        std::memcpy(&value, host_cptr(vaddr), 4);
+        std::memcpy(&value, host_cptr(addr), 4);
         return value;
     }
 
     std::uint64_t MemoryRead64(VAddr vaddr_in) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_READ);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 8, DYN_MEM_ACCESS_READ);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return 0;
         }
         std::uint64_t value = 0;
-        std::memcpy(&value, host_cptr(vaddr), 8);
+        std::memcpy(&value, host_cptr(addr), 8);
         return value;
     }
 
     Vector MemoryRead128(VAddr vaddr_in) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_READ);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 16, DYN_MEM_ACCESS_READ);
         Vector value{};
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return value;
         }
-        std::memcpy(value.data(), host_cptr(vaddr), 16);
+        std::memcpy(value.data(), host_cptr(addr), 16);
         return value;
     }
 
     void MemoryWrite8(VAddr vaddr_in, std::uint8_t value) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 1, DYN_MEM_ACCESS_WRITE);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 1, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return;
         }
-        std::memcpy(host_ptr(vaddr), &value, 1);
+        std::memcpy(host_ptr(addr), &value, 1);
     }
 
     void MemoryWrite16(VAddr vaddr_in, std::uint16_t value) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 2, DYN_MEM_ACCESS_WRITE);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 2, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return;
         }
-        std::memcpy(host_ptr(vaddr), &value, 2);
+        std::memcpy(host_ptr(addr), &value, 2);
     }
 
     void MemoryWrite32(VAddr vaddr_in, std::uint32_t value) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 4, DYN_MEM_ACCESS_WRITE);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 4, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return;
         }
-        std::memcpy(host_ptr(vaddr), &value, 4);
+        std::memcpy(host_ptr(addr), &value, 4);
     }
 
     void MemoryWrite64(VAddr vaddr_in, std::uint64_t value) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 8, DYN_MEM_ACCESS_WRITE);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 8, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return;
         }
-        std::memcpy(host_ptr(vaddr), &value, 8);
+        std::memcpy(host_ptr(addr), &value, 8);
     }
 
     void MemoryWrite128(VAddr vaddr_in, Vector value) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 16, DYN_MEM_ACCESS_WRITE);
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 16, DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return;
         }
-        std::memcpy(host_ptr(vaddr), value.data(), 16);
+        std::memcpy(host_ptr(addr), value.data(), 16);
     }
 
     // Exclusive stores: host atomic compare-exchange. They return true when
@@ -362,78 +362,78 @@ public:
 
     bool MemoryWriteExclusive8(VAddr vaddr_in, std::uint8_t value,
                                std::uint8_t expected) override {
-        VAddr vaddr = data_address(vaddr_in);
-        MemoryAccessGuard guard(this, vaddr, 1,
+        const VAddr addr = data_address(vaddr_in);
+        MemoryAccessGuard guard(this, addr, 1,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return false;
         }
-        return ExclusiveStore8(host_ptr(vaddr), expected, value);
+        return ExclusiveStore8(host_ptr(addr), expected, value);
     }
 
     bool MemoryWriteExclusive16(VAddr vaddr_in, std::uint16_t value,
                                 std::uint16_t expected) override {
-        VAddr vaddr = data_address(vaddr_in);
-        if ((vaddr & 1) != 0) {
-            RecordFault(vaddr);
+        const VAddr addr = data_address(vaddr_in);
+        if ((addr & 1) != 0) {
+            RecordFault(addr);
             return false;
         }
-        MemoryAccessGuard guard(this, vaddr, 2,
+        MemoryAccessGuard guard(this, addr, 2,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return false;
         }
-        return ExclusiveStore16(host_ptr(vaddr), expected, value);
+        return ExclusiveStore16(host_ptr(addr), expected, value);
     }
 
     bool MemoryWriteExclusive32(VAddr vaddr_in, std::uint32_t value,
                                 std::uint32_t expected) override {
-        VAddr vaddr = data_address(vaddr_in);
-        if ((vaddr & 3) != 0) {
-            RecordFault(vaddr);
+        const VAddr addr = data_address(vaddr_in);
+        if ((addr & 3) != 0) {
+            RecordFault(addr);
             return false;
         }
-        MemoryAccessGuard guard(this, vaddr, 4,
+        MemoryAccessGuard guard(this, addr, 4,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return false;
         }
-        return ExclusiveStore32(host_ptr(vaddr), expected, value);
+        return ExclusiveStore32(host_ptr(addr), expected, value);
     }
 
     bool MemoryWriteExclusive64(VAddr vaddr_in, std::uint64_t value,
                                 std::uint64_t expected) override {
-        VAddr vaddr = data_address(vaddr_in);
-        if ((vaddr & 7) != 0) {
-            RecordFault(vaddr);
+        const VAddr addr = data_address(vaddr_in);
+        if ((addr & 7) != 0) {
+            RecordFault(addr);
             return false;
         }
-        MemoryAccessGuard guard(this, vaddr, 8,
+        MemoryAccessGuard guard(this, addr, 8,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return false;
         }
-        return ExclusiveStore64(host_ptr(vaddr), expected, value);
+        return ExclusiveStore64(host_ptr(addr), expected, value);
     }
 
     bool MemoryWriteExclusive128(VAddr vaddr_in, Vector value,
                                  Vector expected) override {
-        VAddr vaddr = data_address(vaddr_in);
-        if ((vaddr & 15) != 0) {
-            RecordFault(vaddr);
+        const VAddr addr = data_address(vaddr_in);
+        if ((addr & 15) != 0) {
+            RecordFault(addr);
             return false;
         }
-        MemoryAccessGuard guard(this, vaddr, 16,
+        MemoryAccessGuard guard(this, addr, 16,
                                 DYN_MEM_ACCESS_READ | DYN_MEM_ACCESS_WRITE);
         if (!guard) {
-            RecordFault(vaddr);
+            RecordFault(addr);
             return false;
         }
-        return ExclusiveStore128(host_ptr(vaddr), expected[0], expected[1], value[0], value[1]);
+        return ExclusiveStore128(host_ptr(addr), expected[0], expected[1], value[0], value[1]);
     }
 
     // --- execution events -------------------------------------------------

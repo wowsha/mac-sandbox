@@ -61,8 +61,11 @@ fn fork_captures_child_cpu_state_with_zero_return_and_parent_pid() {
     let req = &spawns[0];
     assert_eq!(req.kind, SpawnKind::Fork);
     let child = req.fork_state.as_ref().expect("fork state captured");
-    assert_eq!(child.x[0], 0, "child fork return value is 0");
-    assert_eq!(child.x[1], 0);
+    // XNU arm64 thread_set_child: child resumes with x0 = its pid, x1 = 1
+    // (libsystem_kernel's __fork wrapper detects the child via x1, resets the
+    // getpid cache, and returns 0 to user code).
+    assert_eq!(child.x[0], 1001, "child fork return pid");
+    assert_eq!(child.x[1], 1, "child fork return flag");
     assert!(!child.carry());
     assert_eq!(child.pc, 0x1_0000_1234, "child resumes after the svc");
     assert_eq!(child.sp, 0x0001_6fdf_f000);

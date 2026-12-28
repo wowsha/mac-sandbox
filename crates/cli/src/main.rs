@@ -945,20 +945,29 @@ fn run_worker(
         }
         return ExitCode::FAILURE;
     }
+    if let Some(state) = &launch.fork_port_state
+        && !sandbox.kernel.import_fork_port_state(state)
+    {
+        eprintln!("[worker {pid}] invalid fork port namespace snapshot");
+        session.send_error(EIO);
+        return ExitCode::FAILURE;
+    }
 
     if let Some(endpoint) = &broker_endpoint {
         let node_id = std::process::id();
         match MachBridgeClient::connect(endpoint, node_id, pid) {
             Ok(client) => {
                 sandbox.kernel.set_mach_bridge(Box::new(client));
-                if launch.bootstrap_gid != 0 {
+                if launch.fork_port_state.is_none() {
+                    if launch.bootstrap_gid != 0 {
+                        sandbox
+                            .kernel
+                            .inherit_task_bootstrap_gid(launch.bootstrap_gid);
+                    }
                     sandbox
                         .kernel
-                        .inherit_task_bootstrap_gid(launch.bootstrap_gid);
+                        .inherit_registered_port_gids(launch.registered_port_gids);
                 }
-                sandbox
-                    .kernel
-                    .inherit_registered_port_gids(launch.registered_port_gids);
                 // Never leave a spawned child without TASK_BOOTSTRAP_PORT:
                 // reuse the inherited port, else bind launchd's published root
                 // bootstrap port, else create a private one.  A missing port

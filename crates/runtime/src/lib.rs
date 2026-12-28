@@ -42,6 +42,9 @@ mod tests_toolmatrix;
 #[cfg(test)]
 mod tests_foundationfix;
 
+#[cfg(test)]
+mod tests_daemonfix;
+
 pub use codesign::*;
 pub use commpage::*;
 pub use exec::*;

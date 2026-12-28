@@ -94,6 +94,7 @@ fn sample_launch() -> WorkerLaunchWire {
         suspended: true,
         bootstrap_gid: 0x1_0000_0007,
         registered_port_gids: [0x1_0000_0011, 0, 0x2_0000_0022],
+        fork_port_state: Some(vec![0x46, 0x4b, 0x50, 0x54, 1, 2, 3]),
     }
 }
 
@@ -136,6 +137,7 @@ fn launch_descriptor_wire_round_trip() {
         decoded.registered_port_gids,
         [0x1_0000_0011, 0, 0x2_0000_0022]
     );
+    assert_eq!(decoded.fork_port_state, launch.fork_port_state);
     assert!(decode_launch(b"junk").is_none());
 }
 

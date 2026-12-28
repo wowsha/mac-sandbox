@@ -787,3 +787,253 @@ fn iosurface_backing_is_shared_between_workers() {
     assert_eq!(read_bytes(&a, mapped_a + 0x200, 14), b"surface-from-B");
 }
 
+
+fn map_remote_entry(
+    owner: &Kernel,
+    target: &mut Kernel,
+    entry_port: u32,
+    size: u64,
+    cur_prot: u32,
+    max_prot: u32,
+) -> Result<u64, u32> {
+    let gid = owner.ports.object_gid(entry_port).expect("entry gid");
+    let remote = target
+        .ports
+        .materialize_right_for_gid(gid, MACH_MSG_TYPE_COPY_SEND)
+        .expect("remote send right");
+    map_memory_entry(
+        target,
+        remote,
+        size,
+        0,
+        VM_FLAGS_ANYWHERE,
+        cur_prot,
+        max_prot,
+    )
+}
+
+#[test]
+fn memory_entry_flags_follow_xnu_semantics() {
+    let broker = MachBroker::start().expect("broker");
+    let mut a = new_worker(&broker, 21, 201);
+    let mut b = new_worker(&broker, 22, 202);
+    let size = 0x4000u64;
+
+    // Unknown MAP_MEM bits are rejected (KERN_INVALID_VALUE), not masked.
+    let src = scratch(&mut a, size as usize);
+    write_bytes(&mut a, src, b"flag-source-data");
+    let err = make_memory_entry(&mut a, src, size, VM_PROT_READ | 0x0000_0100)
+        .expect_err("unknown flag must fail");
+    assert_eq!(err as u64, KERN_INVALID_VALUE);
+    let err = make_memory_entry(&mut a, src, size, VM_PROT_READ | MAP_MEM_ONLY)
+        .expect_err("MAP_MEM_ONLY requires parent entry");
+    assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
+    let err = make_memory_entry(
+        &mut a,
+        src,
+        size,
+        VM_PROT_READ | MAP_MEM_PURGABLE_KERNEL_ONLY,
+    )
+    .expect_err("kernel-only purgable requires purgable");
+    assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
+
+    // MAP_MEM_VM_SHARE shares the live source pages across workers.
+    let (share_port, out_size) = make_memory_entry(
+        &mut a,
+        src,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_SHARE,
+    )
+    .expect("VM_SHARE entry");
+    assert_eq!(out_size, size);
+    assert!(a.memory.shared_backing(src, size as usize).is_some());
+    let mapped = map_remote_entry(
+        &a,
+        &mut b,
+        share_port,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+    )
+    .expect("map VM_SHARE");
+    write_bytes(&mut a, src + 0x10, b"shared-A");
+    assert_eq!(read_bytes(&b, mapped + 0x10, 8), b"shared-A");
+    write_bytes(&mut b, mapped + 0x20, b"shared-B");
+    assert_eq!(read_bytes(&a, src + 0x20, 8), b"shared-B");
+
+    // VM_PROT_IS_MASK keeps only the requested protection bits; the mask bit
+    // itself is not stored as a permission, and mapping checks still apply.
+    let (mask_port, _) = make_memory_entry(
+        &mut a,
+        src,
+        size,
+        VM_PROT_READ | VM_PROT_IS_MASK | MAP_MEM_VM_SHARE,
+    )
+    .expect("IS_MASK entry");
+    let err = map_remote_entry(
+        &a,
+        &mut b,
+        mask_port,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+    )
+    .expect_err("masked entry must be read-only");
+    assert_eq!(err as u64, KERN_PROTECTION_FAILURE);
+    let mask_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        mask_port,
+        size,
+        VM_PROT_READ,
+        VM_PROT_READ,
+    )
+    .expect("read-only mapping of masked entry");
+    assert_eq!(read_bytes(&b, mask_mapped + 0x10, 8), b"shared-A");
+
+    // MAP_MEM_VM_COPY snapshots the source into a NEW independent object and
+    // leaves the source private (not promoted to shared memory).
+    let copy_src = scratch(&mut a, size as usize);
+    write_bytes(&mut a, copy_src, b"copy-original");
+    let (copy_port, _) = make_memory_entry(
+        &mut a,
+        copy_src,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_VM_COPY,
+    )
+    .expect("VM_COPY entry");
+    assert!(
+        a.memory.shared_backing(copy_src, size as usize).is_none(),
+        "VM_COPY must not promote/alias the source"
+    );
+    let copy_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        copy_port,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+    )
+    .expect("map VM_COPY");
+    assert_eq!(read_bytes(&b, copy_mapped, 13), b"copy-original");
+    write_bytes(&mut b, copy_mapped, b"copy-changed!");
+    assert_eq!(read_bytes(&a, copy_src, 13), b"copy-original");
+    write_bytes(&mut a, copy_src, b"source-changed");
+    assert_eq!(read_bytes(&b, copy_mapped, 13), b"copy-changed!");
+
+    // MAP_MEM_NAMED_CREATE creates a fresh zero-filled object; source data is
+    // not copied and the source stays private.
+    let named_src = scratch(&mut a, size as usize);
+    write_bytes(&mut a, named_src, b"named-source");
+    let (named_port, _) = make_memory_entry(
+        &mut a,
+        named_src,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE | MAP_MEM_NAMED_CREATE,
+    )
+    .expect("NAMED_CREATE entry");
+    assert!(a.memory.shared_backing(named_src, size as usize).is_none());
+    let named_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        named_port,
+        size,
+        VM_PROT_READ | VM_PROT_WRITE,
+        VM_PROT_READ | VM_PROT_WRITE,
+    )
+    .expect("map NAMED_CREATE");
+    assert_eq!(read_bytes(&b, named_mapped, 13), vec![0u8; 13]);
+    write_bytes(&mut b, named_mapped, b"named-output");
+    assert_eq!(read_bytes(&a, named_src, 12), b"named-source");
+
+    // Purgable is only valid with NAMED_CREATE and write permission.
+    let err = make_memory_entry(
+        &mut a,
+        named_src,
+        size,
+        VM_PROT_READ | MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE,
+    )
+    .expect_err("read-only purgable named create must fail");
+    assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
+    let (purgable_port, _) = make_memory_entry(
+        &mut a,
+        named_src,
+        size,
+        VM_PROT_READ
+            | VM_PROT_WRITE
+            | MAP_MEM_NAMED_CREATE
+            | MAP_MEM_PURGABLE
+            | MAP_MEM_PURGABLE_KERNEL_ONLY
+            | MAP_MEM_LEDGER_TAGGED
+            | MAP_MEM_GRAB_SECLUDED,
+    )
+    .expect("purgable named create");
+    let purgable_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        purgable_port,
+        size,
+        VM_PROT_READ,
+        VM_PROT_READ,
+    )
+    .expect("map purgable named create");
+    assert_eq!(read_bytes(&b, purgable_mapped, 8), vec![0u8; 8]);
+
+    // MAP_MEM_NAMED_REUSE without a parent falls through to the share path.
+    let reuse_src = scratch(&mut a, size as usize);
+    write_bytes(&mut a, reuse_src, b"reuse-data");
+    let (reuse_port, _) = make_memory_entry(
+        &mut a,
+        reuse_src,
+        size,
+        VM_PROT_READ | MAP_MEM_NAMED_REUSE,
+    )
+    .expect("NAMED_REUSE without parent");
+    assert!(a.memory.shared_backing(reuse_src, size as usize).is_some());
+    let reuse_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        reuse_port,
+        size,
+        VM_PROT_READ,
+        VM_PROT_READ,
+    )
+    .expect("map NAMED_REUSE");
+    assert_eq!(read_bytes(&b, reuse_mapped, 10), b"reuse-data");
+
+    // DATA_ADDR flags are accepted for page-aligned data offsets, and rejected
+    // for unaligned offsets in this backend (no partial data offset storage).
+    let (data_port, _) = make_memory_entry(
+        &mut a,
+        src,
+        size,
+        VM_PROT_READ | MAP_MEM_USE_DATA_ADDR | MAP_MEM_VM_SHARE,
+    )
+    .expect("aligned USE_DATA_ADDR");
+    let data_mapped = map_remote_entry(
+        &a,
+        &mut b,
+        data_port,
+        size,
+        VM_PROT_READ,
+        VM_PROT_READ,
+    )
+    .expect("map aligned USE_DATA_ADDR");
+    assert_eq!(read_bytes(&b, data_mapped + 0x10, 8), b"shared-A");
+    let err = make_memory_entry(
+        &mut a,
+        src + 0x100,
+        size - 0x100,
+        VM_PROT_READ | MAP_MEM_USE_DATA_ADDR | MAP_MEM_VM_SHARE,
+    )
+    .expect_err("unaligned USE_DATA_ADDR must fail");
+    assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
+    let err = make_memory_entry(
+        &mut a,
+        src + 0x100,
+        size - 0x100,
+        VM_PROT_READ | MAP_MEM_4K_DATA_ADDR | MAP_MEM_VM_SHARE,
+    )
+    .expect_err("unaligned 4K_DATA_ADDR must fail");
+    assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
+}

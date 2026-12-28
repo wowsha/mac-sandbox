@@ -24,7 +24,9 @@ use crate::bootstrap::{BOOTSTRAP_SUCCESS, BootstrapScope};
 use crate::mach_bridge::{BootstrapOp, BootstrapRequest};
 use crate::xpc_wire::{
     self, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
-    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_DOMAIN_LOOKUP_FDS,
+    XPC_ROUTINE_EVENT_STREAM,
+    XPC_ROUTINE_EVENT_STREAM_SUBSCRIBE, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
     XPC_ROUTINE_VPROCMGR_DETACH, XpcValue,
 };
 
@@ -99,6 +101,9 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER
             | XPC_ROUTINE_VPROCMGR_DETACH
+            | XPC_ROUTINE_EVENT_STREAM
+            | XPC_ROUTINE_EVENT_STREAM_SUBSCRIBE
+            | XPC_ROUTINE_DOMAIN_LOOKUP_FDS
     );
     if !handled {
         return None;
@@ -148,6 +153,51 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
         XPC_ROUTINE_BOOTSTRAP_LOOKUP | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER => {
             handle_lookup(kernel, &request)
         }
+        XPC_ROUTINE_EVENT_STREAM => {
+            // Event-stream registration reply expected by libxpc's event
+            // publisher: the pending `events` array and completion flag.
+            // Keep the legacy `subs` array too for libnotify callers.
+            let mut reply = XpcValue::dictionary();
+            reply.insert("events", XpcValue::Array(Vec::new()));
+            reply.insert("initial-load-completed", XpcValue::Bool(true));
+            reply.insert("subs", XpcValue::Array(Vec::new()));
+            reply
+        }
+        XPC_ROUTINE_EVENT_STREAM_SUBSCRIBE => {
+            // One-way publisher registration (`0x10000196` on the async base):
+            // no reply is expected; accept the subscription dictionary.
+            reply_empty()
+        }
+        XPC_ROUTINE_DOMAIN_LOOKUP_FDS => {
+            let flags = request.get("flags").and_then(|v| v.as_u64()).unwrap_or(0);
+            if flags & 0x20 != 0 {
+                // Socket-activation lookup expects `port` to be an array of
+                // file descriptors; no launchd sockets exist in the sandbox.
+                let mut reply = XpcValue::dictionary();
+                reply.insert("port", XpcValue::Array(Vec::new()));
+                reply
+            } else if let Some(name) = request_name(&request) {
+                // `xpc_connection_create_mach_service(... LISTENER)` asks
+                // launchd to check in the service and returns a Mach receive
+                // right in `port` (plus the non-launching flag).
+                let port = kernel.ports.allocate();
+                if port == MACH_PORT_NULL {
+                    reply_empty()
+                } else if kernel.bootstrap_check_in(&name, port)
+                    != crate::bootstrap::BOOTSTRAP_SUCCESS
+                {
+                    let _ = kernel.ports.deallocate(port);
+                    reply_empty()
+                } else {
+                    let mut reply = XpcValue::dictionary();
+                    reply.insert("port", XpcValue::MachRecv(Some(port)));
+                    reply.insert("non-launching", XpcValue::Bool(false));
+                    reply
+                }
+            } else {
+                reply_empty()
+            }
+        }
         XPC_ROUTINE_VPROCMGR_DETACH => {
             // A successful launchd detach reply is an ordinary dictionary; an
             // absent optional "exc-port" means the caller is already detached
@@ -158,6 +208,19 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
         _ => reply_empty(),
     };
 
+    if xpc_wire::is_async_xpc_pipe_message_id(msg_id) {
+        // One-way XPC pipe routine: consume transferred rights without
+        // enqueueing a reply the sender is not waiting for.
+        consume_request_rights(
+            kernel,
+            remote,
+            local,
+            remote_disp,
+            local_disp,
+            &inline_ports,
+        );
+        return Some(KERN_SUCCESS);
+    }
     let status = build_and_enqueue_reply(kernel, local, &reply);
     if status != KERN_SUCCESS {
         return Some(status);

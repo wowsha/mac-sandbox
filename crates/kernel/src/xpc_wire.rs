@@ -59,6 +59,8 @@ pub const XPC_SERIALIZATION_MAGIC: u32 = 0x4213_3742;
 pub const XPC_WIRE_VERSION: u32 = 5;
 /// Base added to XPC pipe routine ids on the wire.
 pub const XPC_MSGH_ID_BASE: u32 = 0x4000_0000;
+/// Base for one-way (no-reply) XPC pipe routines.
+pub const XPC_MSGH_ID_ASYNC_BASE: u32 = 0x1000_0000;
 /// XPC pipe replies use the fixed reply message id `0x20000000`.
 pub const XPC_REPLY_MSGH_ID: i32 = 0x2000_0000;
 /// Legacy MIG reply offset (`request_msgh_id + 100`) kept for diagnostics.
@@ -79,6 +81,20 @@ pub const XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER: i32 = 0xd1;
 /// `__vprocmgr_detach_from_console` (launchd session adoption request:
 /// `type`, `domain-port`, `handle`, `session` -> ordinary reply dictionary).
 pub const XPC_ROUTINE_VPROCMGR_DETACH: i32 = 0x338;
+
+/// XPC event-stream registration (`xpc_set_event_stream_handler`), carrying a
+/// `{"stream": "<name>"}` dictionary to the bootstrap pipe.
+pub const XPC_ROUTINE_EVENT_STREAM: i32 = 0x193;
+/// Async XPC event publisher registration (`xpc_pipe_routine_async`), sent on
+/// the one-way message-id base with the same `{"stream": "<name>"}` payload.
+pub const XPC_ROUTINE_EVENT_STREAM_SUBSCRIBE: i32 = 0x196;
+/// Modern libxpc domain/bootstrap service lookup (`launchd` control plane);
+/// carries a dictionary with `name` (plus handle/flags/type/lookup-handle).
+pub const XPC_ROUTINE_DOMAIN_LOOKUP: i32 = 0x324;
+/// XPC listener domain lookup (`xpc_connection_create_mach_service` listener);
+/// carries the same lookup dictionary and receives a `port` array of
+/// launchd-passed file descriptors.
+pub const XPC_ROUTINE_DOMAIN_LOOKUP_FDS: i32 = 0x325;
 
 pub const XPC_WIRE_NULL: u32 = 0x1000;
 pub const XPC_WIRE_BOOL: u32 = 0x2000;
@@ -941,9 +957,16 @@ pub fn build_reply_message_with_id(
     build_reply_from_encoded(body, ports, msg_id)
 }
 
-/// Returns true when `msg_id` is an XPC pipe message id (high bits base).
+/// Returns true when `msg_id` is an XPC pipe message id (either the two-way
+/// `0x40000000` base or the one-way `0x10000000` base).
 pub fn is_xpc_pipe_message_id(msg_id: i32) -> bool {
-    (msg_id as u32) & 0xff00_0000 == XPC_MSGH_ID_BASE
+    let base = (msg_id as u32) & 0xff00_0000;
+    base == XPC_MSGH_ID_BASE || base == XPC_MSGH_ID_ASYNC_BASE
+}
+
+/// Returns true when `msg_id` uses the one-way (no-reply) XPC message base.
+pub fn is_async_xpc_pipe_message_id(msg_id: i32) -> bool {
+    (msg_id as u32) & 0xff00_0000 == XPC_MSGH_ID_ASYNC_BASE
 }
 
 /// Extracts the routine index from an XPC pipe message id, if any.
