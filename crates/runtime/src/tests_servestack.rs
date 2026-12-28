@@ -139,3 +139,30 @@ fn broker_bootstrap_registry_lookup_and_cleanup_lifecycle() {
     assert_eq!(logged.status, BOOTSTRAP_SUCCESS);
     assert_eq!(logged.gid, SYSLOG_SYNTHETIC_GID);
 }
+
+#[test]
+fn broker_resolves_windowserver_helper_services_to_synthetic_endpoints() {
+    use macsandbox_kernel::window_services::{
+        BACKBOARD_HID_SERVICE_NAME, BACKBOARD_HID_SYNTHETIC_GID, HIDPREFS_SERVICE_NAME,
+        HIDPREFS_SYNTHETIC_GID, IOHID_EVENTS_SERVICE_NAME, IOHID_EVENTS_SYNTHETIC_GID,
+        TIMESYNC_SERVICE_NAME, TIMESYNC_SYNTHETIC_GID,
+    };
+    let broker = MachBroker::start().expect("start mach broker");
+    let endpoint = broker.endpoint();
+    let mut client = MachBridgeClient::connect(&endpoint, 43, 1003).expect("connect");
+    for (name, gid) in [
+        (TIMESYNC_SERVICE_NAME, TIMESYNC_SYNTHETIC_GID),
+        (HIDPREFS_SERVICE_NAME, HIDPREFS_SYNTHETIC_GID),
+        (IOHID_EVENTS_SERVICE_NAME, IOHID_EVENTS_SYNTHETIC_GID),
+        (BACKBOARD_HID_SERVICE_NAME, BACKBOARD_HID_SYNTHETIC_GID),
+    ] {
+        let response = client.bootstrap_call(bootstrap_request(
+            BootstrapOp::LookUp,
+            name,
+            0,
+            0,
+        ));
+        assert_eq!(response.status, BOOTSTRAP_SUCCESS, "lookup {name}");
+        assert_eq!(response.gid, gid, "gid for {name}");
+    }
+}

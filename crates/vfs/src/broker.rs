@@ -407,6 +407,9 @@ struct BrokerState {
     process_publishers: BTreeMap<i32, u64>,
     /// Pending cross-worker signal requests keyed by target pid.
     pending_signals: BTreeMap<i32, VecDeque<ProcessSignal>>,
+    /// Next guest PID candidate handed out by the broker-wide allocator so
+    /// children forked by different workers cannot reuse the same PID.
+    next_process_pid: i32,
     next_id: u64,
     next_shm_ino: u64,
 }
@@ -423,9 +426,35 @@ impl BrokerState {
             processes: BTreeMap::new(),
             process_publishers: BTreeMap::new(),
             pending_signals: BTreeMap::new(),
+            next_process_pid: 1000,
             next_id: 1,
             next_shm_ino: 0x5348_4d00_0000_0000,
         }
+    }
+
+    /// Allocates the next guest PID from the broker-wide sequence, skipping
+    /// PID 1 and currently published process PIDs. The sequence advances on
+    /// every allocation so concurrent workers cannot receive the same value
+    /// before either publishes a record.
+    fn allocate_process_pid(&mut self) -> i32 {
+        const PID_MIN: i32 = 2;
+        const PID_MAX: i32 = 99_998;
+        let mut candidate = self.next_process_pid.clamp(PID_MIN, PID_MAX);
+        for _ in 0..(PID_MAX - PID_MIN + 1) {
+            let free = !self.processes.contains_key(&candidate);
+            self.next_process_pid = if candidate >= PID_MAX {
+                PID_MIN
+            } else {
+                candidate + 1
+            };
+            if free {
+                return candidate;
+            }
+            candidate = self.next_process_pid;
+        }
+        // Table is saturated; the caller's kernel process table will reject
+        // the duplicate if it is still in use.
+        candidate
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -2127,6 +2156,7 @@ const OP_NET_GETSOCKOPT: u32 = 43;
 const OP_UNPUBLISH_PROCESS: u32 = 44;
 const OP_SEND_PROCESS_SIGNAL: u32 = 45;
 const OP_TAKE_PROCESS_SIGNALS: u32 = 46;
+const OP_ALLOCATE_PROCESS_PID: u32 = 47;
 
 fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> {
     let mut rd = Rd::new(req);
@@ -2382,6 +2412,11 @@ fn handle_request(state: &mut BrokerState, session: u64, req: &[u8]) -> Vec<u8> 
                 };
                 state.send_process_signal(req)?;
                 put_u32(&mut out, 0);
+            }
+            OP_ALLOCATE_PROCESS_PID => {
+                let pid = state.allocate_process_pid();
+                put_u32(&mut out, 0);
+                put_i32(&mut out, pid);
             }
             OP_TAKE_PROCESS_SIGNALS => {
                 let pid = rd.i32().ok_or_else(|| err(EINVAL))?;
@@ -3233,6 +3268,15 @@ impl BrokerClient {
         put_i32(&mut payload, req.sender_sid);
         put_u8(&mut payload, u8::from(req.privileged));
         self.call(&payload).map(|_| ())
+    }
+
+    /// Allocates the next broker-wide guest PID for a child process.
+    pub fn allocate_process_pid(&self) -> Result<i32, VfsError> {
+        let mut req = Vec::new();
+        put_u32(&mut req, OP_ALLOCATE_PROCESS_PID);
+        let resp = self.call(&req)?;
+        let mut rd = Rd::new(&resp);
+        rd.i32().ok_or_else(|| err(EIO))
     }
 
     /// Drains cross-worker signal requests queued for `pid`.

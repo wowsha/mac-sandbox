@@ -1351,6 +1351,13 @@ pub struct SpawnResult {
 /// start the child worker. Returning `Err(errno)` makes the calling syscall
 /// fail with that errno and rolls the child record back.
 pub trait ProcessHost {
+    /// Allocates a guest PID for a new child process. Hosts that share a
+    /// broker can return process-wide unique PIDs; `None` falls back to the
+    /// kernel's local process table.
+    fn allocate_pid(&mut self, _kernel: &mut Kernel) -> Option<i32> {
+        None
+    }
+
     fn spawn_child(
         &mut self,
         kernel: &mut Kernel,

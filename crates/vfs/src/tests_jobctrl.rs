@@ -116,3 +116,22 @@ fn signal_requests_are_queued_per_target_and_drained() {
     assert!(sender.send_process_signal(&request).is_err());
     assert!(target.take_process_signals(2000).unwrap().is_empty());
 }
+
+#[test]
+fn broker_allocates_unique_guest_pids_across_clients() {
+    let server = BrokerServer::start().expect("broker start");
+    let a = server.client().expect("client a");
+    let b = server.client().expect("client b");
+    let first = a.allocate_process_pid().unwrap();
+    let second = b.allocate_process_pid().unwrap();
+    assert_ne!(first, second);
+    assert!(first > 1 && second > 1);
+
+    // A published PID is skipped even if it is the next sequence candidate.
+    let reserved = a.allocate_process_pid().unwrap();
+    a.publish_process(reserved, b"reserved-record").unwrap();
+    let next = b.allocate_process_pid().unwrap();
+    assert_ne!(next, reserved);
+    assert_ne!(next, first);
+    assert_ne!(next, second);
+}

@@ -831,6 +831,13 @@ fn apply_self_signal(
 }
 
 impl ProcessHost for RuntimeProcessHost {
+    fn allocate_pid(&mut self, _kernel: &mut Kernel) -> Option<i32> {
+        self.broker_admin
+            .as_ref()?
+            .allocate_process_pid()
+            .ok()
+    }
+
     fn spawn_child(
         &mut self,
         kernel: &mut Kernel,

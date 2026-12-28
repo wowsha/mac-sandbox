@@ -144,6 +144,23 @@ fn c_string_in_slice(slice: &[u8]) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 impl Kernel {
+    /// Allocates a child PID, preferring the host/broker-wide allocator when
+    /// available and skipping PIDs already present in the local table.
+    fn allocate_child_pid(&mut self) -> Option<i32> {
+        for _ in 0..64 {
+            let mut host = self.process_host.take();
+            let candidate = host.as_mut().and_then(|h| h.allocate_pid(self));
+            self.process_host = host;
+            let Some(pid) = candidate else {
+                break;
+            };
+            if pid > 1 && pid != self.pid && !self.processes.contains(pid) {
+                return Some(pid);
+            }
+        }
+        self.processes.allocate_pid()
+    }
+
     /// `exit(1)` / `_exit(1)`: records the exit status, posts `SIGCHLD` to
     /// the parent record if present, and returns the runtime's exit outcome.
     pub(crate) fn sys_exit(&mut self, state: &mut GuestState) -> SyscallOutcome {
@@ -182,7 +199,7 @@ impl Kernel {
             .record(self.threads.current_tid())
             .map(|rec| rec.cthread_self)
             .unwrap_or(self.thread.cthread_self);
-        let Some(child_pid) = self.processes.allocate_pid() else {
+        let Some(child_pid) = self.allocate_child_pid() else {
             return Err(EAGAIN);
         };
         // XNU arm64 fork ABI (thread_set_child): the child resumes after the
@@ -414,7 +431,7 @@ impl Kernel {
     ) -> Result<i32, u64> {
         self.sync_current_process();
         let parent = self.current_process_snapshot();
-        let Some(child_pid) = self.processes.allocate_pid() else {
+        let Some(child_pid) = self.allocate_child_pid() else {
             return Err(EAGAIN);
         };
         let now_ns = self.elapsed_since_start().as_nanos().min(u64::MAX as u128) as u64;

@@ -54,6 +54,7 @@ mod ports;
 pub mod process;
 mod rng;
 pub mod security_server;
+pub mod window_services;
 pub mod signals;
 pub mod sharedmem;
 pub mod sync;

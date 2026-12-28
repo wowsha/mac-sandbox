@@ -1422,6 +1422,9 @@ impl Kernel {
             crate::configd::CONFIGD_SYNTHETIC_GID
                 | crate::configd::CONFIGD_SESSION_SYNTHETIC_GID
         );
+        // STUB(windowserver): synthetic display-timing/HID helper services.
+        let is_window_service = crate::window_services::service_node_for_gid(dest_gid).is_some()
+            || crate::window_services::is_window_service_node(owner);
         if owner == self.mach_node_id as u32
             && !is_bootstrap
             && !is_notify
@@ -1431,6 +1434,7 @@ impl Kernel {
             && !is_security
             && !is_dirhelper
             && !is_configd
+            && !is_window_service
         {
             return None;
         }
@@ -1527,6 +1531,10 @@ impl Kernel {
                 | crate::configd::CONFIGD_SESSION_SYNTHETIC_GID
         ) {
             return Some(self.try_synthetic_configd_mig(h, &bytes, dest_gid));
+        }
+        // STUB(windowserver): synthetic display-timing/HID helper services.
+        if is_window_service {
+            return Some(self.try_synthetic_window_service_mig(h, &bytes, &parsed, dest_gid, owner));
         }
         let PreparedDescriptors {
             metadata,
@@ -1960,6 +1968,51 @@ impl Kernel {
         KERN_SUCCESS
     }
 
+    /// STUB(windowserver): synthetic display-timing/HID helper service.
+    /// Accepts XPC peer connection check-ins and answers other requests with a
+    /// safe default dictionary so WindowServer does not stall on missing
+    /// helper daemons. This does not implement real display timing or HID.
+    fn try_synthetic_window_service_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+        dest_gid: u64,
+        owner: u32,
+    ) -> u64 {
+        let service_node = crate::window_services::service_node_for_gid(dest_gid)
+            .or_else(|| {
+                crate::window_services::is_window_service_node(owner).then_some(owner)
+            })
+            .unwrap_or(crate::window_services::TIMESYNC_SYNTHETIC_NODE);
+        if self.handle_synthetic_xpc_checkin(h, descriptors, service_node) {
+            return KERN_SUCCESS;
+        }
+        if std::env::var_os("MACSANDBOX_TRACE_SYNTHETIC").is_some() {
+            let n = bytes.len().min(160);
+            let hex: String = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+            let name = crate::window_services::service_name_for_node(service_node).unwrap_or("?");
+            eprintln!(
+                "[window-service] {name} pid={} id={:#x} bits={:#x} size={} local={:#x} bytes={hex}",
+                self.pid,
+                h.id,
+                h.bits,
+                bytes.len(),
+                h.local
+            );
+        }
+        if h.local == 0 || h.local == MACH_PORT_DEAD {
+            return KERN_SUCCESS;
+        }
+        if let Some(reply) = crate::window_services::default_xpc_reply(bytes) {
+            self.enqueue_synthetic_system_reply(h.local, reply);
+        } else {
+            let reply = crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes());
+            self.enqueue_synthetic_system_reply(h.local, reply);
+        }
+        KERN_SUCCESS
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_synthetic_bootstrap_mig(
         &mut self,
@@ -2036,7 +2089,7 @@ impl Kernel {
             } else if name == crate::configd::CONFIGD_SERVICE_NAME {
                 Some(crate::configd::CONFIGD_SYNTHETIC_GID)
             } else {
-                None
+                crate::window_services::service_gid_for_name(name)
             };
             let lookup_port = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE {
                 if let Some(gid) = synthetic_gid {

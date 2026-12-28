@@ -2469,6 +2469,19 @@ fn handle_bootstrap_inner(
                 checked_in: true,
             });
         }
+        // STUB(windowserver): display timing/HID helper services resolve to
+        // synthetic endpoints that answer connection setup and return safe
+        // default dictionaries instead of launchd unknown-service errors.
+        if let Some(gid) = macsandbox_kernel::window_services::service_gid_for_name(&request.name) {
+            let node = macsandbox_kernel::window_services::service_node_for_gid(gid)
+                .unwrap_or(macsandbox_kernel::window_services::TIMESYNC_SYNTHETIC_NODE);
+            return Some(ServiceEntry {
+                gid,
+                owner_node: node,
+                pid: 1,
+                checked_in: true,
+            });
+        }
         if request.name == CONFIGD_SERVICE_NAME {
             return Some(ServiceEntry {
                 gid: CONFIGD_SYNTHETIC_GID,
