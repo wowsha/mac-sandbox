@@ -146,9 +146,10 @@ fork+exec of external commands, `/usr/bin/sw_vers`, `id`/`groups`/`whoami`,
 `env`, `ps -ax`, `df -h`, real `/sbin/mount` listing, `notifyutil` state/post,
 `launchctl help`, `defaults write`/`read` persistence with a `--data-dir`,
 `plutil -lint`, `csrutil status`, `dscacheutil -q user/group`,
-`launchd --init` PID 1 startup and separate `launchctl version`/`list`
-control-plane calls. Full boot completion/early-daemon activation in minimal
-probe roots and remaining system services remain in progress - see
+`launchd --init` PID 1 startup with early-boot completion, LaunchDaemon/xpcproxy
+activation in the probe root, and separate `launchctl version`/`list`/`print`/
+`kickstart` control-plane calls. Full system boot, GUI/WindowServer services and
+remaining system services remain in progress - see
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Requirements
@@ -362,10 +363,12 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the full list and current
 limitations. Highlights:
 
 - Windows x86-64 host only; no Linux/macOS host support yet.
-- Full launchd boot/LaunchDaemon scanning/spawning and the `launchctl` XPC
-  control plane are still in progress; launchd can start as PID 1 and enter its
-  workloop, but daemon activation/MachServices/root bootstrap services
-  (`syslog`, directory, security) are incomplete.
+- `launchd --init` now completes early boot in the probe root (including
+  synthetic helper fallback for missing media helpers), exits on-demand mode,
+  launches LaunchDaemon/xpcproxy jobs and answers `launchctl print/kickstart`
+  over the shared bootstrap/XPC plane. Full system boot, global cross-worker
+  PID allocation, MachServices handoff for every GUI service and some
+  LaunchDaemon spawn attributes remain in progress.
 - Bootstrap/XPC services are synthetic and only partially implemented; many
   tools/daemons that require Apple system services or Foundation feature-flag
   data can block or crash.
@@ -414,12 +417,19 @@ limitations. Highlights:
 
 ## License
 
-- Everything in this repository is MIT-licensed (see `LICENSE`).
+- Repository code is MIT-licensed (see `LICENSE`) except where a file/package
+  explicitly carries another license.
+- `crates/gpu/src/display.rs` is derived from reims-vgpu under
+  LGPL-3.0-or-later; `macsandbox-gpu` is `MIT AND LGPL-3.0-or-later`, with
+  notices and full license texts under `third_party/reims-vgpu/` and the root
+  `THIRD_PARTY_NOTICES.md`.
 - `third_party/dynarmic` vendors the Eden fork of Dynarmic (0BSD, see
   `third_party/dynarmic/LICENSE.txt`) together with its bundled dependencies:
   fmt (MIT), mcl (MIT), unordered_dense (MIT), xbyak (MIT), Zydis + Zycore
   (MIT), biscuit (MIT) and oaknut (MIT). Each keeps its own license file in
   its directory; local macsandbox patches are part of the same vendored tree.
-- The planned GPU sidecar will be a separate LGPL-3.0-or-later process.
+- The planned full GPU sidecar will be a separate LGPL-3.0-or-later process;
+  the current `crates/gpu` software display slice is in-process and follows the
+  per-file LGPL marking above.
 - macOS, IPSW images, and Apple binaries remain the property of Apple and are
   never distributed here.

@@ -83,10 +83,9 @@ work yet and what to expect when trying real macOS software.
 - **Fork/exec:** `fork`/`vfork` spawn a separate host worker initialized from a
   full guest CPU/memory/object snapshot. There is no copy-on-write guest memory
   and snapshots are capped (1 GiB); `vfork` currently behaves as `fork` without
-  suspending the parent. The child starts at the post-fork return point with
-  `x0=0`; memory is isolated from the parent.
-- Fork snapshots preserve small sealed read-only cache runtime pages (for
-  example dyld's per-process `__TPRO_CONST` state), writable sealed cache data,
+  suspending the parent. Fork restores the XNU arm64 child ABI
+  (`x0 = child pid`, `x1 = 1`) and snapshots small sealed read-only cache runtime pages (for example dyld's
+  per-process `__TPRO_CONST` state), writable sealed cache data,
   VFS/broker handles, broker-backed pipes/sockets/shm, Mach bootstrap and the
   launchd registered-port stash gids. Arbitrary Mach port rights created
   before fork are not snapshotted into the child, and `SCM_RIGHTS` applies only
@@ -98,11 +97,13 @@ work yet and what to expect when trying real macOS software.
   clears pthread/workqueue registration state and supports shebang and
   flattened-symlink execution. LaunchDaemon activation still depends on the
   launchd job dictionary/remaining spawn attributes described below.
-- `wait4`/`waitid` remain non-blocking: with no ready event they return
-  `0` (or `ECHILD` when no matching children) and callers such as zsh poll;
-  stop/continue/WUNTRACED/WCONTINUED statuses are reported when events are
-  present. Remote orphans reparent to PID 1 in their own/published records, but
-  PID 1's local `wait4` cannot reap remote orphans it did not spawn.
+- `wait4`/`waitid` park (blocking waits enabled by the runtime scheduler) until
+  a matching child event or signal arrives; `WNOHANG` and callers without
+  blocking waits keep the legacy immediate `0`/`ECHILD` behavior. Stop,
+  continue, `WUNTRACED`/`WCONTINUED`/`WNOWAIT` and `siginfo` delivery are
+  reported when events are present. Remote orphans reparent to PID 1 in their
+  own/published records, but PID 1's local `wait4` cannot reap remote orphans
+  it did not spawn.
 - Kernel job control models sessions/process groups and cross-worker
   `kill`/`killpg`/signal routing through the VFS broker, TTY/PTY-generated
   signals, stop/continue transitions and parent control-channel EOF handling.
@@ -139,27 +140,39 @@ work yet and what to expect when trying real macOS software.
   `mach_vm_map`/4811. Export promotes/copies the initial source pages into a
   shared backing and remaps the source range; mappings in other workers share
   live pages with permissions/bounds/offset checks and cleanup on unmap/worker
-  death. Shared-backed OOL memory messages pass the shared object rather than
-  bytes. `IOSurfaceRoot` surfaces receive shared backing sized from geometry/
-  `IOSurfaceAllocSize`, expose `GET_MEMORY_ENTRY` (selector 9, also aliased
-  `CREATE_MACH_PORT`) as a memory-entry port, and share `SET_VALUE`/`GET_VALUE`
-  through the broker. Limitations: Linux backend is not implemented (returns
-  unsupported); fixed `mach_vm_map` with nonzero object offset requires
-  `(guest_addr - (offset % 64 KiB))` 64 KiB alignment; compressed/purgeable/
-  plane/lookup-by-name and post-create geometry changes on IOSurface return
-  `kIOReturnUnsupported`; no real GPU/WindowServer pixel consumer yet.
-- **launchd:** `launchd --init` starts as guest PID 1/root, sets up its
-  workloop, runs early boot tasks (with `/sbin/fsck` and a real `/sbin/mount`
-  present in the probe root), scans LaunchDaemons, and can launch `xpcproxy`
-  and shell/daemon jobs through SETEXEC and the shared bootstrap/XPC control
-  plane; `launchctl version`/`list`/`help` work from separate top-level
-  invocations sharing a `--data-dir`. A minimal probe root still lacks several
-  optional early boot helpers (`/usr/libexec/init_data_protection`,
-  `/usr/libexec/rc.temporaryDataVolume`, `/usr/libexec/usermanagerd`, etc.),
-  which are reported as missing/optional boot tasks; full boot completion,
-  early daemon service activation and some LaunchDaemon spawn attributes
-  remain in progress. Some configurations still hit the guest breakpoint
-  `objc_bp_assist_cfg_np: 1` (`JIT exception kind 8`).
+  death. `mach_make_memory_entry_64`/4817 validates XNU `VM_PROT`/`MAP_MEM_*`
+  flags instead of masking unknown bits: `MAP_MEM_VM_SHARE`/`NAMED_REUSE` share
+  the live source, `MAP_MEM_VM_COPY` snapshots into an independent object
+  without promoting the source, `MAP_MEM_NAMED_CREATE` creates a fresh zeroed
+  object, `MAP_MEM_ONLY` and unsupported purgable/data-address combinations
+  fail with the XNU errno, and `VM_PROT_IS_MASK` applies the requested
+  permission mask. Shared-backed OOL memory messages pass the shared object
+  rather than bytes. `IOSurfaceRoot` surfaces receive shared backing sized from
+  geometry/`IOSurfaceAllocSize`, expose `GET_MEMORY_ENTRY` (selector 9, also
+  aliased `CREATE_MACH_PORT`) as a memory-entry port, and share
+  `SET_VALUE`/`GET_VALUE` through the broker; `crates/gpu` provides validated
+  host views and software scanout/cursor/presentation over these sections.
+  Limitations: Linux backend is not implemented (returns unsupported); fixed
+  `mach_vm_map` with nonzero object offset requires `(guest_addr - (offset %
+  64 KiB))` 64 KiB alignment; compressed/plane/lookup-by-name and post-create
+  geometry changes on IOSurface return `kIOReturnUnsupported`; no real
+  GPU/WindowServer pixel consumer or Metal/IOGPU command translation yet.
+- **launchd:** `launchd --init` starts as guest PID 1/root, runs blocking boot
+  tasks to completion (missing `fsck_apfs`/`mount_apfs` helpers resolve to
+  `/usr/bin/true` while real root files take precedence), completes early boot
+  and exits bootstrap/on-demand modes in the probe root, scans LaunchDaemons,
+  launches `xpcproxy` and shell/daemon jobs through SETEXEC and the shared
+  bootstrap/XPC control plane, forwards `launch_msg("CheckIn")` to launchd,
+  and answers `launchctl version`/`list`/`print`/`kickstart`/`help` from
+  separate top-level invocations sharing a `--data-dir`. Cross-process
+  `csops_audittoken` returns remote DER entitlement blobs (read-only queries;
+  writes return `ENOTSUP`). Remaining gaps: full system boot is slow under
+  heavy probe-root daemon scans, per-worker child PID allocation can reuse
+  guest PIDs across concurrent workers, `xpcproxy` can log `could not exec: 0`
+  even when its job runs, many probe-root services lack executables, and some
+  LaunchDaemon spawn attributes/LaunchAgents/GUI activation are unverified.
+  Some configurations still hit the guest breakpoint `objc_bp_assist_cfg_np: 1`
+  (`JIT exception kind 8`).
 - **Networking:** loopback `127.0.0.1`/`::1` TCP and UDP are implemented and
   shared across host workers through the VFS broker (top-level invocations
   sharing a Data root join the same broker). Synthetic ICMP/ICMPv6 ping and
@@ -326,7 +339,8 @@ work yet and what to expect when trying real macOS software.
 - **Bootstrap/XPC service stack:** the clean-room `CPX@` XPC codec
   (`kernel/src/xpc_wire.rs`) and synthetic bootstrap handlers
   (`kernel/src/xpc_service.rs`) answer modern libxpc `launch_msg("CheckIn")`
-  (`0x40000064`) with a minimal response dictionary,
+  (`0x40000064`) with a minimal response dictionary (forwarded to real launchd
+  when it publishes the root bootstrap port),
   `bootstrap_check_in3` (`0x400000ce`) with a caller-namespace receive-right
   reply plus instance UUID, and `bootstrap_look_up3` (`0x400000cf`/`0xd1`)
   with broker-range lookup and a `MOVE_SEND` port reply; launchd's root
@@ -352,12 +366,14 @@ work yet and what to expect when trying real macOS software.
   XPC/MIG contracts; `/usr/bin/security` currently hits a guest memory fault
   during initialization before reaching SecurityServer.
   Standalone probing with `--standalone-bootstrap --uid 0 --gid 0` shows
-  `syslogd`, `notifyd`, `distnoted`, `securityd`, `opendirectoryd` and other
-  daemons can start and stay resident, with `syslogd`/`notifyd` passing
-  bootstrap CheckIn and `opendirectoryd`/`securityd` being served libinfo
-  requests. Known daemon gaps include `diskarbitrationd` guest exceptions
-  (`JIT exception kind 8`), `logd` exiting early, intermittent `notifyd`
-  faults and libdispatch/FeatureFlags issues in some early daemons; missing
+  `syslogd`, `notifyd`, `distnoted`, `securityd`, `opendirectoryd`,
+  `diskarbitrationd`, `configd` and `logd` can start and stay resident
+  (`mDNSResponder` stays alive at uid/gid 65 and intentionally exits 255 as
+  root), with `syslogd`/`notifyd` passing bootstrap CheckIn,
+  `opendirectoryd`/`securityd` serving libinfo requests, and configd using its
+  synthetic SCDynamicStore/session service. Known daemon gaps include
+  intermittent `notifyd` faults and libdispatch/FeatureFlags issues in some
+  early daemons; missing
   VFS files still commonly probed include `/etc/localtime`,
   `/var/db/timezone/zoneinfo/{UTC,posixrules}`, `/etc/asl.conf`,
   `/etc/asl/.noquota`, `/var/db/os_variant_override`, logging subsystem
@@ -457,15 +473,16 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   the broker log ring/file (`[os_log] ... hello`); `/usr/bin/log help` exits
   with usage instead of hanging (`log show/stream` not implemented).
 - Standalone daemon harness (`--standalone-bootstrap --uid 0 --gid 0`):
-  `syslogd`, `notifyd`, `distnoted`, `securityd`, `opendirectoryd`,
-  `diskarbitrationd`, `runningboardd`, `configd`, `mDNSResponder`, `powerd`,
-  `launchservicesd`, `logd`, `aslmanager` and `lsd` start in short probes;
-  `syslogd`/`notifyd` pass synthetic bootstrap CheckIn, and
-  `opendirectoryd`/`securityd` stay resident with libinfo requests served.
-  `diskarbitrationd` still hits a guest exception, `logd` can exit early,
-  intermittent `notifyd` faults and configd/libdispatch/FeatureFlags issues
-  remain, and `xpcproxy` exits 66 when run directly because it must be
-  launched by launchd with job argv/env and a bootstrap port leading to PID 1.
+  `syslogd`, `notifyd`, `diskarbitrationd`, `configd`, `logd`, `distnoted`,
+  `securityd`, `opendirectoryd`, `runningboardd`, `mDNSResponder`, `powerd`,
+  `launchservicesd`, `aslmanager` and `lsd` start in short probes;
+  `syslogd`/`notifyd` pass synthetic bootstrap CheckIn, `logd`/`notifyd`/
+  `diskarbitrationd`/`configd` stay alive, `mDNSResponder` stays alive at
+  uid/gid 65 (exits 255 as root by design), and `opendirectoryd`/`securityd`
+  stay resident with libinfo requests served. Intermittent `notifyd` faults
+  and configd/libdispatch/FeatureFlags issues remain, and `xpcproxy` exits 66
+  when run directly because it must be launched by launchd with job argv/env
+  and a bootstrap port leading to PID 1.
 - `codesign -dv --verbose=4 /bin/ls` — loads real embedded signature/XML
   entitlements, passes csrctl/csops/Sandbox/AMFI probes, then blocks waiting
   for a Mach/XPC reply.
@@ -473,28 +490,32 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   enabled.` after loading the real signature and completing security probes.
 - WindowServer (`--standalone-bootstrap -daemon`, minimal probe root) - reaches
   its dispatcher event loop with no unimplemented syscall/MIG reports and no
-  guest exception after minimal labeled stubs: synthetic
-  `com.apple.bsd.dirhelper`/`0xb872` reply; effective-root `set*gid` checks;
-  `mach_port_get_attributes`/3218 (qlimit 256); OSData
+  guest exception after labeled synthetic stubs: `com.apple.bsd.dirhelper`/
+  `0xb872` reply; effective-root `set*gid` checks; `mach_port_get_attributes`
+  trap and kobject MIG `3218` set-attributes (qlimit 256); OSData
   `device_type`/`compatible` plus a `display-subsystem` child on
-  `IODeviceTree:/arm-io`; masking non-VM_PROT flag bits in
-  `mach_make_memory_entry_64` (4817, with shared backing); and
-  `psynch_cvwait` prepost-generation handling. Remaining WindowServer
-  contracts: launchd/MachServices handoff for its plist services,
-  `com.apple.timesync.expositor`/`hidpreferenceshelper`/`iohideventsystem`,
-  real display/timing/IOMobileFramebuffer user-client methods, and
-  IOSurface/GPU/Metal/compositor requests (not reached).
-- `launchd --init` - starts as PID 1, runs early boot tasks, scans
-  LaunchDaemons, stays alive and answers separate `launchctl version`/`list`/
-  `help` over the shared bootstrap/XPC control plane. Full boot completion and
-  LaunchDaemon/early-daemon activation in minimal probe roots remain in
-  progress (see Runtime section above).
+  `IODeviceTree:/arm-io`; real XNU `MAP_MEM_*`/`VM_PROT_IS_MASK` flag handling
+  in `mach_make_memory_entry_64` (4817, shared backing); and `psynch_cvwait`
+  packed-generation/prepost handling. `crates/gpu` adds a host-side software
+  display/IOSurface presentation and display-pipe slice over the shared
+  backing. Remaining WindowServer contracts: launchd/MachServices handoff for
+  its plist services, `com.apple.timesync.expositor`/`hidpreferenceshelper`/
+  `iohideventsystem`, real display/timing/IOMobileFramebuffer user-client
+  methods, and IOSurface/GPU/Metal/compositor requests (not reached).
+- `launchd --init` (probe root, fresh data dir) - starts as PID 1, runs early
+  boot tasks to `Early boot complete`, exits bootstrap/on-demand modes, launches
+  a LaunchDaemon via `xpcproxy` (marker written) and answers separate
+  `launchctl print system/<job>` and `launchctl kickstart -k system/<job>`
+  over the shared bootstrap/XPC control plane; `launchctl version`/`list`/`help`
+  also work. Full system boot remains slow, and several optional probe-root
+  helpers/services are unavailable (see Runtime section above).
 
 Longer-term gaps:
 
-- LaunchDaemon job activation, `xpcproxy`/extended spawn attributes, full
-  job-export CheckIn dictionaries, MachServices check-in/lookup/handoff,
-  KeepAlive/on-demand lifecycle and remaining `launchctl load/kickstart/print`
+- Global cross-worker guest PID allocation, `xpcproxy`/remaining extended spawn
+  attributes, full job-export CheckIn dictionaries, MachServices check-in/
+  lookup/handoff for GUI services, KeepAlive/on-demand lifecycle, boot-speed
+  cleanup for large probe-root job scans, and remaining `launchctl load`
   service operations.
 - System service stack: deeper OpenDirectory/local directory queries,
   SecurityServer/keychain/authorization policies, task-events/distributed
@@ -502,9 +523,11 @@ Longer-term gaps:
   needed by early daemons.
 - Real daemon binaries are not included in the repository; a minimal probe root
   may omit many `/sbin`/`/usr/libexec` helpers and plist-referenced resources.
-- GUI/desktop stack (WindowServer, CoreGraphics/CoreAnimation, Metal/GPU) and
-  host integration bridges (clipboard, audio, USB, camera, shared folders
-  write) are far future work.
+- GUI/desktop stack (WindowServer clients/compositor, CoreGraphics/CoreAnimation,
+  IOMobileFramebuffer/display-pipe user clients, timesync/HID/backboard,
+  Metal/IOGPU) and host integration bridges (clipboard, audio, USB, camera,
+  shared folders write) remain future work beyond the current host software
+  display slice.
 
 ## Build and Dynarmic
 
