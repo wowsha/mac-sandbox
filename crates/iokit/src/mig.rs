@@ -31,6 +31,7 @@ use crate::events::{
     PendingNotification, PowerEvent, build_interest_notification_message,
     build_matching_notification_message,
 };
+use crate::iogpu::{self, IoGpuCall, IoGpuMapping, IoGpuState};
 use crate::plist::{self, Dictionary, Value};
 use crate::profile::PlatformIdentity;
 use crate::registry::{IODEVICETREE_PLANE, IOSERVICE_PLANE, Registry, UserClientKind};
@@ -328,6 +329,7 @@ pub struct Iokit {
     pending_ool: BTreeMap<u64, Vec<u8>>,
     next_ool_address: u64,
     pending_surface_memory_entries: Vec<SurfaceMemoryEntry>,
+    iogpu: IoGpuState,
     pending_notifications: VecDeque<PendingNotification>,
     smc_overrides: BTreeMap<String, Vec<u8>>,
     next_periodic_ns: u64,
@@ -366,10 +368,11 @@ impl Iokit {
             next_connection_id: 1,
             next_notification_id: 1,
             next_surface_id: 1,
-            next_map_address: 0x9000_0000_0000,
+            next_map_address: iogpu::MAPPING_BASE,
             pending_ool: BTreeMap::new(),
             next_ool_address: 0x7000_0000_0000,
             pending_surface_memory_entries: Vec::new(),
+            iogpu: IoGpuState::new(),
             pending_notifications: VecDeque::new(),
             smc_overrides: BTreeMap::new(),
             next_periodic_ns: PERIODIC_NOTIFICATION_INTERVAL_NS,
@@ -441,6 +444,53 @@ impl Iokit {
     pub fn clear_surfaces(&mut self) {
         self.surfaces.clear();
         self.pending_surface_memory_entries.clear();
+    }
+
+    /// Synthetic IOGPU accelerator state (resources, queues, stamps).
+    pub fn iogpu(&self) -> &IoGpuState {
+        &self.iogpu
+    }
+
+    /// IOGPU resources still waiting for a shared-memory backing object.
+    pub fn iogpu_resources_needing_backing(&self) -> Vec<(u32, u64)> {
+        self.iogpu.resources_needing_backing()
+    }
+
+    /// Attaches a shared-memory backing object to an IOGPU resource.
+    pub fn set_iogpu_resource_backing(
+        &mut self,
+        resource_id: u32,
+        object_id: u64,
+        backing_size: u64,
+    ) -> bool {
+        self.iogpu
+            .set_resource_backing(resource_id, object_id, backing_size)
+    }
+
+    /// Logical size of the IOGPU stamp page while it still needs backing.
+    pub fn iogpu_stamps_needing_backing(&self) -> Option<u64> {
+        self.iogpu.stamps_needing_backing()
+    }
+
+    /// Attaches a shared-memory backing object to the IOGPU stamp page.
+    pub fn set_iogpu_stamps_backing(&mut self, object_id: u64, backing_size: u64) -> bool {
+        self.iogpu.set_stamps_backing(object_id, backing_size)
+    }
+
+    /// Emits IOGPU shared mappings whose backing has just been attached.
+    pub fn take_iogpu_mappings(&mut self) -> Vec<IoGpuMapping> {
+        self.iogpu.take_mappings()
+    }
+
+    /// Advances an IOGPU stamp slot and returns the metadata needed to write
+    /// the shared stamp page.
+    pub fn signal_iogpu_stamp(&mut self, index: u32) -> Option<iogpu::IoGpuStampUpdate> {
+        self.iogpu.signal_stamp(index)
+    }
+
+    /// Completes the oldest queued synthetic IOGPU submission.
+    pub fn complete_iogpu_next_submission(&mut self) -> Option<iogpu::IoGpuSubmission> {
+        self.iogpu.complete_next_submission()
     }
 
     /// Connection count (diagnostics).
@@ -760,6 +810,7 @@ impl Iokit {
             UserClientKind::AppleMobileFileIntegrity => "AppleMobileFileIntegrityUserClient",
             UserClientKind::IoSurfaceRoot => "IOSurfaceRootUserClient",
             UserClientKind::IoHidSystem => "IOHIDSystemUserClient",
+            UserClientKind::IoGpuDevice => iogpu::USER_CLIENT_CLASS,
         }
     }
 
@@ -2229,7 +2280,13 @@ impl Iokit {
             return simple_error(id, KERN_FAILURE);
         };
         let mut r = Reader::new(data);
-        let _connect_type = r.u32();
+        let connect_type = r.u32().unwrap_or(0);
+        if kind == UserClientKind::IoGpuDevice {
+            let subtype = connect_type & 0xffff;
+            if subtype != 0 && subtype != iogpu::DEVICE_USER_CLIENT_TYPE {
+                return simple_error(id, KIORETURN_BAD_ARGUMENT);
+            }
+        }
         if r.take(8).is_none() {
             return simple_error(id, KERN_FAILURE);
         }
@@ -2323,17 +2380,41 @@ impl Iokit {
     }
 
     fn io_connect_map_memory(&mut self, id: u32, remote: u32, req: &Request<'_>) -> Vec<u8> {
-        if self.lookup_connection(remote).is_none() {
+        let Some(conn_id) = self.lookup_connection(remote) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
-        }
+        };
         let Some((_h, data)) = req.header_and_inline() else {
             return simple_error(id, KERN_FAILURE);
         };
         let mut r = Reader::new(data);
-        let _memory_type = r.u32().unwrap_or(0);
+        let memory_type = r.u32().unwrap_or(0);
         let address_in = r.u32().unwrap_or(0);
         let size_in = r.u32().unwrap_or(0);
-        let _flags = r.u32().unwrap_or(0);
+        let flags = r.u32().unwrap_or(0);
+        let is_iogpu = self
+            .connections
+            .get(&conn_id)
+            .is_some_and(|conn| conn.client == UserClientKind::IoGpuDevice);
+        if is_iogpu {
+            let permission = if flags & 3 == 0 {
+                0
+            } else {
+                flags & 3
+            };
+            let (address, size) = match self.iogpu.map_resource(
+                memory_type,
+                u64::from(address_in),
+                u64::from(size_in),
+                permission,
+            ) {
+                Ok(mapping) => mapping,
+                Err(err) => return simple_error(id, err),
+            };
+            let mut ud = Vec::with_capacity(8);
+            put_u32(&mut ud, address as u32);
+            put_u32(&mut ud, size as u32);
+            return simple_ok(id, &ud);
+        }
         let aligned_size = if size_in == 0 {
             0x4000
         } else {
@@ -2358,17 +2439,41 @@ impl Iokit {
         remote: u32,
         req: &Request<'_>,
     ) -> Vec<u8> {
-        if self.lookup_connection(remote).is_none() {
+        let Some(conn_id) = self.lookup_connection(remote) else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
-        }
+        };
         let Some((_h, data)) = req.header_and_inline() else {
             return simple_error(id, KERN_FAILURE);
         };
         let mut r = Reader::new(data);
-        let _memory_type = r.u32().unwrap_or(0);
+        let memory_type = r.u32().unwrap_or(0);
         let address_in = r.u64().unwrap_or(0);
         let size_in = r.u64().unwrap_or(0);
-        let _flags = r.u32().unwrap_or(0);
+        let flags = r.u32().unwrap_or(0);
+        let is_iogpu = self
+            .connections
+            .get(&conn_id)
+            .is_some_and(|conn| conn.client == UserClientKind::IoGpuDevice);
+        if is_iogpu {
+            let permission = if flags & 3 == 0 {
+                0
+            } else {
+                flags & 3
+            };
+            let (address, size) = match self.iogpu.map_resource(
+                memory_type,
+                address_in,
+                size_in,
+                permission,
+            ) {
+                Ok(mapping) => mapping,
+                Err(err) => return simple_error(id, err),
+            };
+            let mut ud = Vec::with_capacity(16);
+            put_u64(&mut ud, address);
+            put_u64(&mut ud, size);
+            return simple_ok(id, &ud);
+        }
         let aligned_size = if size_in == 0 {
             0x4000
         } else {
@@ -2429,7 +2534,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, service_id, &call) {
+        match self.dispatch_client(kind, service_id, conn_id, &call) {
             Ok(output) => {
                 let ports: Vec<OutDesc> = output
                     .ports
@@ -2519,7 +2624,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, service_id, &call) {
+        match self.dispatch_client(kind, service_id, conn_id, &call) {
             Ok(output) => {
                 let ports: Vec<OutDesc> = output
                     .ports
@@ -2605,7 +2710,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, service_id, &call) {
+        match self.dispatch_client(kind, service_id, conn_id, &call) {
             Ok(output) if !output.ports.is_empty() => {
                 let ports: Vec<OutDesc> = output
                     .ports
@@ -2707,7 +2812,7 @@ impl Iokit {
         else {
             return simple_error(id, KIORETURN_BAD_ARGUMENT);
         };
-        match self.dispatch_client(kind, service_id, &call) {
+        match self.dispatch_client(kind, service_id, conn_id, &call) {
             Ok(output) => match variant {
                 0 => {
                     let scalar = clamp_scalar(output.scalar, 16);
@@ -2858,6 +2963,7 @@ impl Iokit {
         &mut self,
         kind: UserClientKind,
         service_id: u64,
+        conn_id: u64,
         call: &MethodCall,
     ) -> Result<MethodOutput, u32> {
         match kind {
@@ -2902,7 +3008,30 @@ impl Iokit {
             }),
             UserClientKind::AppleSmc => self.dispatch_smc(call),
             UserClientKind::IoSurfaceRoot => self.dispatch_iosurface(call),
+            UserClientKind::IoGpuDevice => self.dispatch_iogpu(conn_id, call),
         }
+    }
+
+    fn dispatch_iogpu(
+        &mut self,
+        conn_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        let output = self.iogpu.handle_call(
+            conn_id,
+            &IoGpuCall {
+                selector: call.selector,
+                scalar_input: &call.scalar_input,
+                inband_input: &call.inband_input,
+                inband_output_capacity: call.inband_output_capacity,
+                scalar_output_capacity: call.scalar_output_capacity,
+            },
+        )?;
+        Ok(MethodOutput {
+            scalar: output.scalar,
+            inband: output.inband,
+            ..Default::default()
+        })
     }
 
     fn dispatch_root_domain(

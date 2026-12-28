@@ -4736,19 +4736,21 @@ impl Kernel {
                 }
             }
         }
-        let (mut reply, ool_blobs) = if let Some(bridged) =
+        let (mut reply, ool_blobs, mappings) = if let Some(bridged) =
             self.bridge_iokit_call(crate::mach_bridge::IokitMigRequest {
                 request: request.clone(),
                 port_bindings,
                 ool_inputs: ool_inputs.clone(),
             }) {
-            (bridged.reply, bridged.ool_blobs)
+            (bridged.reply, bridged.ool_blobs, bridged.mappings)
         } else {
             let reply = self.iokit.handle_mig_with_ool(&request, &ool_inputs);
             let blobs = self.iokit.take_ool_blobs();
             self.ensure_local_iokit_surface_backings();
-            (reply, blobs)
+            let mappings = self.iokit.take_iogpu_mappings();
+            (reply, blobs, mappings)
         };
+        self.apply_iogpu_mappings(&mappings);
         self.drain_local_iokit_notifications();
         if self.trace && trace_detail_enabled() {
             let len = reply.len().min(128);

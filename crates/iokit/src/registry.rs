@@ -30,6 +30,7 @@ pub enum UserClientKind {
     AppleMobileFileIntegrity,
     IoSurfaceRoot,
     IoHidSystem,
+    IoGpuDevice,
 }
 
 /// One registry entry (an IOKit service or registry node).
@@ -602,6 +603,10 @@ impl Registry {
             ("IOHIDSystemUserClient", "IOUserClient"),
             ("RootDomainUserClient", "IOUserClient"),
             ("ApplePMGRUserClient", "IOUserClient"),
+            ("IOAccelerator", "IOService"),
+            ("IOGPU", "IOAccelerator"),
+            ("MacSandboxAccelerator", "IOGPU"),
+            ("IOGPUDeviceUserClient", "IOUserClient"),
             ("IOIterator", "IORegistryEntry"),
             ("IOSemaphore", "IORegistryEntry"),
             ("IOSurface", "IORegistryEntry"),
@@ -1253,6 +1258,58 @@ impl Registry {
             dict(&[("IOClass", Value::String("AppleCLCD".into()))]),
         );
         self.link_service(clcd, framebuffer);
+
+        // STUB(metal/iogpu): synthetic accelerator service for Metal's
+        // IOServiceMatching("IOAccelerator") discovery. It advertises a
+        // custom plug-in contract (MetalPluginName/MetalPluginClassName) and
+        // an IOGPUDeviceUserClient; it does not provide rendering.
+        let accelerator = self.add_entry(
+            "MacSandboxGPU",
+            crate::iogpu::ACCEL_CLASS,
+            dict(&[
+                ("IOClass", Value::String(crate::iogpu::ACCEL_CLASS.into())),
+                ("IOProviderClass", Value::String("AppleARMIODevice".into())),
+                ("IONameMatch", Value::String("macsandbox,gpu".into())),
+                ("IOMatchCategory", Value::String("IOAccelerator".into())),
+                (
+                    "IOUserClientClass",
+                    Value::String(crate::iogpu::USER_CLIENT_CLASS.into()),
+                ),
+                (
+                    "MetalPluginName",
+                    Value::String(crate::iogpu::METAL_PLUGIN_NAME.into()),
+                ),
+                (
+                    "MetalPluginClassName",
+                    Value::String(crate::iogpu::METAL_PLUGIN_CLASS.into()),
+                ),
+                ("name", Value::String("MacSandboxGPU".into())),
+                ("model", Value::String("MacSandbox Virtual GPU".into())),
+                (
+                    "CFBundleIdentifier",
+                    Value::String("org.macsandbox.driver.MacSandboxGPU".into()),
+                ),
+                (
+                    "compatible",
+                    Value::Data(b"macsandbox,gpu".to_vec()),
+                ),
+            ]),
+        );
+        self.link_service(accelerator, arm_io);
+        self.set_user_client(accelerator, UserClientKind::IoGpuDevice);
+
+        let gpu_dt = self.add_entry(
+            "gpu",
+            "IODeviceTree",
+            dict(&[
+                ("name", Value::String("gpu".into())),
+                ("device_type", Value::Data(b"gpu".to_vec())),
+                ("IOClass", Value::String(crate::iogpu::ACCEL_CLASS.into())),
+                ("compatible", Value::Data(b"macsandbox,gpu".to_vec())),
+                ("reg", Value::Data(vec![0; 16])),
+            ]),
+        );
+        self.link_device_tree(gpu_dt, arm_io_dt);
 
         let resources = self.add_entry(
             "IOResources",

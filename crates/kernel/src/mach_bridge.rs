@@ -315,11 +315,13 @@ pub struct IokitMigRequest {
 }
 
 /// IOKit MIG reply plus the out-of-line blobs referenced by pseudo addresses
-/// in the reply's OOL descriptors.
+/// in the reply's OOL descriptors and any shared mappings the kernel worker
+/// should install for the caller (STUB(metal/iogpu)).
 #[derive(Debug, Clone, Default)]
 pub struct IokitMigReply {
     pub reply: Vec<u8>,
     pub ool_blobs: Vec<(u64, Vec<u8>)>,
+    pub mappings: Vec<macsandbox_iokit::IoGpuMapping>,
 }
 
 /// One notification-center RPC sent from a worker kernel to the shared
@@ -969,6 +971,7 @@ impl crate::Kernel {
                 },
             );
         }
+        self.ensure_local_iogpu_backings();
     }
 
     /// Applies shared-memory writeback bytes to local exported regions.

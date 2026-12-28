@@ -756,6 +756,15 @@ fn encode_iokit_reply(reply: &IokitMigReply) -> Vec<u8> {
         out.u64(*address);
         out.bytes(blob);
     }
+    out.u32(reply.mappings.len() as u32);
+    for mapping in &reply.mappings {
+        out.u64(mapping.address);
+        out.u64(mapping.size);
+        out.u64(mapping.backing_size);
+        out.u64(mapping.object_id);
+        out.u64(mapping.offset);
+        out.u32(mapping.permission);
+    }
     out.0
 }
 
@@ -772,7 +781,26 @@ fn decode_iokit_reply(data: &[u8]) -> Option<IokitMigReply> {
         let blob = inp.bytes()?;
         ool_blobs.push((address, blob));
     }
-    Some(IokitMigReply { reply, ool_blobs })
+    let mapping_count = inp.u32()? as usize;
+    if mapping_count > 4096 {
+        return None;
+    }
+    let mut mappings = Vec::with_capacity(mapping_count);
+    for _ in 0..mapping_count {
+        mappings.push(macsandbox_iokit::IoGpuMapping {
+            address: inp.u64()?,
+            size: inp.u64()?,
+            backing_size: inp.u64()?,
+            object_id: inp.u64()?,
+            offset: inp.u64()?,
+            permission: inp.u32()?,
+        });
+    }
+    Some(IokitMigReply {
+        reply,
+        ool_blobs,
+        mappings,
+    })
 }
 
 fn encode_notify_request(req: &NotifyRpcRequest) -> Vec<u8> {
@@ -1418,10 +1446,14 @@ impl BrokerState {
         }
     }
 
-    /// Allocates host backing for surfaces created by the shared IOKit state
-    /// and registers any synthetic surface memory-entry ports returned by the
-    /// last IOKit call.
-    fn ensure_iokit_shared_state(&mut self, owner_node: u32) {
+    /// Allocates host backing for surfaces and synthetic IOGPU resources
+    /// created by the shared IOKit state, registers any surface memory-entry
+    /// ports, and returns the IOGPU mappings the requesting worker should
+    /// install into its guest address space.
+    fn ensure_iokit_shared_state(
+        &mut self,
+        owner_node: u32,
+    ) -> Vec<macsandbox_iokit::IoGpuMapping> {
         let missing = self.iokit.surfaces_needing_backing();
         for (surface_id, logical_size) in missing {
             let logical_size = logical_size.max(1);
@@ -1454,6 +1486,28 @@ impl BrokerState {
                 0,
             );
         }
+        // STUB(metal/iogpu): shared backing for accelerator resources and the
+        // event/stamp page, allocated from the same broker section store.
+        let missing_resources = self.iokit.iogpu_resources_needing_backing();
+        for (resource_id, logical_size) in missing_resources {
+            let logical_size = logical_size.max(1);
+            let Ok((object_id, backing_size)) = self.shared_memory.allocate(logical_size, owner_node)
+            else {
+                continue;
+            };
+            let _ = self.iokit.set_iogpu_resource_backing(
+                resource_id,
+                object_id,
+                backing_size,
+            );
+        }
+        if let Some(logical_size) = self.iokit.iogpu_stamps_needing_backing() {
+            let logical_size = logical_size.max(1);
+            if let Ok((object_id, backing_size)) = self.shared_memory.allocate(logical_size, owner_node) {
+                let _ = self.iokit.set_iogpu_stamps_backing(object_id, backing_size);
+            }
+        }
+        self.iokit.take_iogpu_mappings()
     }
 
     /// Releases shared-memory metadata owned by a dead worker.
@@ -2071,7 +2125,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     send_resp(&writer, req_id, 1, &[]);
                     continue;
                 };
-                let (reply, ool_blobs) = {
+                let (reply, ool_blobs, mappings) = {
                     let mut state = match state.lock() {
                         Ok(s) => s,
                         Err(_) => break,
@@ -2081,11 +2135,15 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                         .iokit
                         .handle_mig_with_ool(&rewritten, &request.ool_inputs);
                     let ool_blobs = state.iokit.take_ool_blobs();
-                    state.ensure_iokit_shared_state(sender_node);
+                    let mappings = state.ensure_iokit_shared_state(sender_node);
                     state.deliver_iokit_notifications();
-                    (reply, ool_blobs)
+                    (reply, ool_blobs, mappings)
                 };
-                let encoded = encode_iokit_reply(&IokitMigReply { reply, ool_blobs });
+                let encoded = encode_iokit_reply(&IokitMigReply {
+                    reply,
+                    ool_blobs,
+                    mappings,
+                });
                 send_resp(&writer, req_id, 0, &encoded);
             }
             TAG_NOTIFY => {

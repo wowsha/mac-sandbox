@@ -73,7 +73,11 @@ impl MachBridge for MockIokitBridge {
         shared.wake_bindings.push(request.port_bindings.len());
         let reply = shared.iokit.handle_mig(&request.request);
         let ool_blobs = shared.iokit.take_ool_blobs();
-        Some(IokitMigReply { reply, ool_blobs })
+        Some(IokitMigReply {
+            reply,
+            ool_blobs,
+            ..Default::default()
+        })
     }
 
     fn poll_events(&mut self) -> Vec<BridgeEvent> {

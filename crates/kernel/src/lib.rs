@@ -45,6 +45,7 @@ pub mod directory;
 pub mod identity;
 pub mod limits;
 pub mod mach_bridge;
+mod iogpu;
 mod iokit_notify;
 pub mod memory;
 mod names;
@@ -83,6 +84,8 @@ mod tests_memory_security;
 mod tests_memory_threads;
 #[cfg(test)]
 mod tests_mach_bridge;
+#[cfg(test)]
+mod tests_iogpu;
 #[cfg(test)]
 mod tests_iokit_bridge;
 #[cfg(test)]

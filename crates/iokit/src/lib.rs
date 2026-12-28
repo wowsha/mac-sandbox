@@ -13,6 +13,7 @@
 //! with [`Iokit::take_ool_blobs`] and substitutes a real guest allocation.
 
 pub mod events;
+pub mod iogpu;
 pub mod mig;
 pub mod plist;
 pub mod profile;
@@ -28,6 +29,12 @@ pub use events::{
     KIO_MESSAGE_SYSTEM_WILL_POWER_ON, KIO_MESSAGE_SYSTEM_WILL_SLEEP, OS_NOTIFICATION_MESSAGE_ID,
     PERIODIC_NOTIFICATION_INTERVAL_NS, PendingNotification, PowerEvent,
     build_interest_notification_message, build_matching_notification_message,
+};
+pub use iogpu::{
+    ACCEL_CLASS, ACCEL_NAME, DEVICE_USER_CLIENT_TYPE, IoGpuCall, IoGpuEvent, IoGpuMapping,
+    IoGpuOutput, IoGpuQueue, IoGpuResource, IoGpuStampUpdate, IoGpuStamps, IoGpuState,
+    IoGpuSubmission, METAL_PLUGIN_CLASS, METAL_PLUGIN_NAME, NUM_STAMPS, STAMP_STEP,
+    USER_CLIENT_CLASS,
 };
 pub use mig::{
     IOKIT_MIG_FIRST, IOKIT_MIG_LAST, IOKIT_PORT_BASE, IOKIT_SERVER_VERSION, Iokit,
