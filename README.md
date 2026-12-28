@@ -366,9 +366,10 @@ limitations. Highlights:
 - `launchd --init` now completes early boot in the probe root (including
   synthetic helper fallback for missing media helpers), exits on-demand mode,
   launches LaunchDaemon/xpcproxy jobs and answers `launchctl print/kickstart`
-  over the shared bootstrap/XPC plane. Full system boot, global cross-worker
-  PID allocation, MachServices handoff for every GUI service and some
-  LaunchDaemon spawn attributes remain in progress.
+  over the shared bootstrap/XPC plane; spawned workers use a broker-wide guest
+  PID allocator. Full system boot, top-level PID reservation, MachServices
+  handoff for every GUI service and some LaunchDaemon spawn attributes remain
+  in progress.
 - Bootstrap/XPC services are synthetic and only partially implemented; many
   tools/daemons that require Apple system services or Foundation feature-flag
   data can block or crash.

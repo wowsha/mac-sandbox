@@ -166,11 +166,14 @@ work yet and what to expect when trying real macOS software.
   and answers `launchctl version`/`list`/`print`/`kickstart`/`help` from
   separate top-level invocations sharing a `--data-dir`. Cross-process
   `csops_audittoken` returns remote DER entitlement blobs (read-only queries;
-  writes return `ENOTSUP`). Remaining gaps: full system boot is slow under
-  heavy probe-root daemon scans, per-worker child PID allocation can reuse
-  guest PIDs across concurrent workers, `xpcproxy` can log `could not exec: 0`
-  even when its job runs, many probe-root services lack executables, and some
-  LaunchDaemon spawn attributes/LaunchAgents/GUI activation are unverified.
+  writes return `ENOTSUP`). Child processes spawned by workers allocate guest
+  PIDs through a broker-wide sequence (skipping published PIDs), preventing
+  the cross-worker child PID reuse seen during daemon scans. Remaining gaps:
+  full system boot is slow under heavy probe-root daemon scans, top-level
+  invocations still use a default guest PID unless `--pid` is given,
+  `xpcproxy` can log `could not exec: 0` even when its job runs, many probe-root
+  services lack executables, and some LaunchDaemon spawn
+  attributes/LaunchAgents/GUI activation are unverified.
   Some configurations still hit the guest breakpoint `objc_bp_assist_cfg_np: 1`
   (`JIT exception kind 8`).
 - **Networking:** loopback `127.0.0.1`/`::1` TCP and UDP are implemented and
@@ -501,7 +504,12 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   backing. Remaining WindowServer contracts: launchd/MachServices handoff for
   its plist services, `com.apple.timesync.expositor`/`hidpreferenceshelper`/
   `iohideventsystem`, real display/timing/IOMobileFramebuffer user-client
-  methods, and IOSurface/GPU/Metal/compositor requests (not reached).
+  methods, and IOSurface/GPU/Metal/compositor requests (not reached). The
+  synthetic helper group (`com.apple.timesync.expositor`,
+  `com.apple.hidpreferenceshelper`, `com.apple.iohideventsystem`, BackBoard HID)
+  now resolves to broker-listed synthetic endpoints that accept XPC peer
+  check-ins and return safe default dictionaries; real display-timing and HID
+  semantics remain stubs.
 - `launchd --init` (probe root, fresh data dir) - starts as PID 1, runs early
   boot tasks to `Early boot complete`, exits bootstrap/on-demand modes, launches
   a LaunchDaemon via `xpcproxy` (marker written) and answers separate
@@ -512,7 +520,7 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
 
 Longer-term gaps:
 
-- Global cross-worker guest PID allocation, `xpcproxy`/remaining extended spawn
+- Top-level guest PID reservation, `xpcproxy`/remaining extended spawn
   attributes, full job-export CheckIn dictionaries, MachServices check-in/
   lookup/handoff for GUI services, KeepAlive/on-demand lifecycle, boot-speed
   cleanup for large probe-root job scans, and remaining `launchctl load`
