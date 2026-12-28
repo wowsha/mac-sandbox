@@ -259,6 +259,18 @@ fn dev_alias_target(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Fallback guest path for a missing system filesystem-check/mount helper.
+/// The synthetic root has no real block volume, so resolving missing
+/// `/sbin/fsck_apfs` or `/sbin/mount_apfs` to the guest's no-op `/usr/bin/true`
+/// lets the launchd boot tasks finish successfully once wait4 reports their
+/// exit status.
+fn synthetic_missing_helper_alias(guest: &str) -> Option<&'static str> {
+    match guest {
+        "/sbin/fsck_apfs" | "/sbin/mount_apfs" => Some("/usr/bin/true"),
+        _ => None,
+    }
+}
+
 /// Masks access bits on an fdesc stat snapshot to match the backing open
 /// descriptor's access mode (XNU's fdesc_attr behavior).
 fn mask_fdesc_mode(st: &mut Stat64, flags: i32) {
@@ -1497,6 +1509,21 @@ impl Vfs {
                     if pending.is_empty() {
                         break;
                     }
+                    continue;
+                }
+                if let Some(target) = synthetic_missing_helper_alias(&guest) {
+                    // The synthetic root has no real APFS volume to check or
+                    // mount; probe roots may ship /sbin/fsck and /sbin/mount
+                    // without the vendor fsck_apfs/mount_apfs helpers. Resolve
+                    // those helpers to the guest's no-op true(1) so the launchd
+                    // boot tasks can complete after blocking wait4 observes
+                    // their status.
+                    cur.clear();
+                    pending = target
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
                     continue;
                 }
                 return Err(err(ENOENT));

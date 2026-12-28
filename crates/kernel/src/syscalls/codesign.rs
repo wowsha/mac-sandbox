@@ -46,6 +46,160 @@ impl Kernel {
             };
             let token_pid = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
             let token_version = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+
+            let target_pid = if pid == 0 { self.pid } else { pid };
+            if target_pid < 0 {
+                return_error(state, ESRCH);
+                return;
+            }
+            if target_pid != self.pid {
+                // Cross-process query: launchd authorizes launchctl and
+                // daemons by reading their entitlement blob through
+                // csops_audittoken(pid, ..., caller_audit_token). Resolve the
+                // target's published process record and validate the supplied
+                // audit token against its pid/pidversion.
+                let Some(rec) = self.snapshot_for_pid(target_pid) else {
+                    return_error(state, ESRCH);
+                    return;
+                };
+                if token_pid != target_pid as u32 || token_version != rec.audit.pidversion {
+                    return_error(state, ESRCH);
+                    return;
+                }
+                let snapshot = rec.code_sign.clone();
+                let identity = snapshot.to_identity_state();
+                let result: Result<(), u64> = match ops {
+                    CS_OPS_STATUS => {
+                        if useraddr != 0
+                            && !self.memory.write_u32(useraddr, snapshot.cs_flags)
+                        {
+                            Err(EFAULT)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    CS_OPS_PIDOFFSET => {
+                        if useraddr == 0 || !self.memory.write_u64(useraddr, 0) {
+                            Err(EFAULT)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    CS_OPS_PIDPATH => {
+                        let path = rec.exec_path.as_bytes();
+                        if usersize as usize <= path.len() {
+                            Err(ERANGE)
+                        } else if useraddr == 0 {
+                            Err(EFAULT)
+                        } else {
+                            let mut out = path.to_vec();
+                            out.push(0);
+                            while out.len() < usersize as usize {
+                                out.push(0);
+                            }
+                            if self.memory.write_bytes(useraddr, &out) {
+                                Ok(())
+                            } else {
+                                Err(EFAULT)
+                            }
+                        }
+                    }
+                    CS_OPS_CDHASH => {
+                        if usersize != CS_CDHASH_LEN as u64 {
+                            Err(EINVAL)
+                        } else if useraddr == 0 {
+                            Err(EFAULT)
+                        } else {
+                            let digest = snapshot
+                                .code_signature
+                                .as_ref()
+                                .map(|meta| meta.cdhash)
+                                .unwrap_or_else(|| {
+                                    self.synthetic_cdhash_for(target_pid, &rec.exec_path)
+                                });
+                            if self.memory.write_bytes(useraddr, &digest) {
+                                Ok(())
+                            } else {
+                                Err(EFAULT)
+                            }
+                        }
+                    }
+                    CS_OPS_CDHASH_WITH_INFO => {
+                        if usersize != (CS_CDHASH_LEN + 1) as u64 {
+                            Err(EINVAL)
+                        } else if useraddr == 0 {
+                            Err(EFAULT)
+                        } else {
+                            let digest = snapshot
+                                .code_signature
+                                .as_ref()
+                                .map(|meta| meta.cdhash)
+                                .unwrap_or_else(|| {
+                                    self.synthetic_cdhash_for(target_pid, &rec.exec_path)
+                                });
+                            let hash_type = snapshot
+                                .code_signature
+                                .as_ref()
+                                .map_or(0, |meta| meta.cdhash_type);
+                            let mut out = [0u8; CS_CDHASH_LEN + 1];
+                            out[..CS_CDHASH_LEN].copy_from_slice(&digest);
+                            out[CS_CDHASH_LEN] = hash_type;
+                            if self.memory.write_bytes(useraddr, &out) {
+                                Ok(())
+                            } else {
+                                Err(EFAULT)
+                            }
+                        }
+                    }
+                    CS_OPS_ENTITLEMENTS_BLOB => {
+                        let blob = identity.entitlements_blob();
+                        copy_blob_out(self, useraddr, usersize, Some(&blob))
+                    }
+                    CS_OPS_DER_ENTITLEMENTS_BLOB => {
+                        let blob = snapshot
+                            .code_signature
+                            .as_ref()
+                            .and_then(|meta| meta.der_entitlements.as_deref())
+                            .filter(|payload| !payload.is_empty())
+                            .map(|payload| {
+                                crate::identity::cs_generic_blob(
+                                    crate::identity::CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+                                    payload,
+                                )
+                            });
+                        copy_blob_out(self, useraddr, usersize, blob.as_deref())
+                    }
+                    CS_OPS_BLOB => {
+                        let blob = identity.code_signature_blob();
+                        copy_blob_out(self, useraddr, usersize, Some(&blob))
+                    }
+                    CS_OPS_IDENTITY => match identity.signing_identifier() {
+                        Some(id) => copy_identity_out(self, useraddr, usersize, &id),
+                        None => Err(ENOENT),
+                    },
+                    CS_OPS_TEAMID => match identity.team_identifier() {
+                        Some(id) => copy_identity_out(self, useraddr, usersize, &id),
+                        None => Err(ENOENT),
+                    },
+                    CS_OPS_VALIDATION_CATEGORY => {
+                        if useraddr == 0
+                            || !self
+                                .memory
+                                .write_u32(useraddr, snapshot.validation_category)
+                        {
+                            Err(EFAULT)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => Err(ENOTSUP),
+                };
+                match result {
+                    Ok(()) => return_value(state, 0),
+                    Err(e) => return_error(state, e),
+                }
+                return;
+            }
             if token_pid != self.pid as u32 || token_version != crate::identity::PID_VERSION {
                 return_error(state, ESRCH);
                 return;
@@ -208,11 +362,12 @@ impl Kernel {
                 copy_blob_out(self, useraddr, usersize, Some(&blob))
             }
             CS_OPS_DER_ENTITLEMENTS_BLOB => {
-                // No DER entitlements are attached. Returning the old
-                // zero-length generic-blob header keeps libsystem_secinit /
-                // libxpc on the plain path; advertising the minimal empty DER
-                // sequence made macOS 27's startup walk into a dyld
-                // introspection loop with no bootstrap/XPC server present.
+                // Self queries keep the historical zero-length header:
+                // advertising a DER blob to the current process makes
+                // macOS 27 startup walk into a dyld/libxpc introspection
+                // loop. Cross-process callers (launchd authorizing launchctl
+                // and daemons through csops_audittoken) get the real DER
+                // payload in the remote branch above.
                 copy_blob_out(self, useraddr, usersize, None)
             }
             CS_OPS_BLOB => {

@@ -82,6 +82,24 @@ fn read_all(vfs: &mut Vfs, path: &str) -> Vec<u8> {
     out
 }
 
+#[test]
+fn missing_apfs_helpers_fall_back_to_guest_true_only_when_absent() {
+    let fx = Fixture::new();
+    fx.write_base("usr/bin/true", b"true-binary");
+    fx.write_base("sbin/keep", b"");
+    let mut vfs = fx.vfs();
+
+    // Missing fsck_apfs/mount_apfs resolve to the sandbox no-op true(1).
+    assert_eq!(read_all(&mut vfs, "/sbin/fsck_apfs"), b"true-binary");
+    assert_eq!(read_all(&mut vfs, "/sbin/mount_apfs"), b"true-binary");
+    assert_eq!(err_of(vfs.open("/sbin/other_helper", O_RDONLY)), ENOENT);
+
+    // A real helper in the userland tree shadows the synthetic fallback.
+    fx.write_base("sbin/fsck_apfs", b"vendor-helper");
+    assert_eq!(read_all(&mut vfs, "/sbin/fsck_apfs"), b"vendor-helper");
+    assert_eq!(read_all(&mut vfs, "/sbin/mount_apfs"), b"true-binary");
+}
+
 fn entry_names(buf: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut off = 0usize;

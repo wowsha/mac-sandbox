@@ -532,6 +532,10 @@ pub struct ProcessRecord {
 
     // Security/shared-table references.
     pub audit: AuditRef,
+    /// Code-signing identity snapshot (used by cross-process
+    /// `csops_audittoken` queries and published through the supervisor
+    /// broker).
+    pub code_sign: crate::identity::CodeSignSnapshot,
     pub persona_id: u32,
     pub coalition_id: u64,
     /// Mach task port name in this task's own port namespace
@@ -603,6 +607,7 @@ impl ProcessRecord {
             children: BTreeSet::new(),
             thread_ids: BTreeSet::from([1]),
             audit: AuditRef::default(),
+            code_sign: crate::identity::CodeSignSnapshot::default(),
             persona_id: crate::identity::DEFAULT_PERSONA_ID,
             coalition_id: crate::identity::DEFAULT_COALITION_ID,
             task_port: TASK_SELF_PORT,
@@ -751,6 +756,7 @@ impl ProcessRecord {
         self.fds.cwd = self.cwd.clone();
         self.fds.root = self.root.clone();
         self.signals = kernel.signals.clone();
+        self.code_sign = kernel.code_sign_snapshot();
         self.thread_ids = kernel
             .threads
             .records()
@@ -2075,6 +2081,7 @@ impl Kernel {
             rec.pgid = published.pgid;
             rec.sid = published.sid;
             rec.controlling_tty = published.controlling_tty.clone();
+            rec.code_sign = published.code_sign.clone();
         }
     }
 

@@ -1299,7 +1299,38 @@ impl Kernel {
             .collect()
     }
 
-    fn wait4_scan(
+    fn wait4_matches(rec: &ProcessRecord, parent_pid: i32, parent_pgid: i32, pid_arg: i32) -> bool {
+        if rec.ppid != parent_pid {
+            return false;
+        }
+        if pid_arg > 0 {
+            rec.pid == pid_arg
+        } else if pid_arg == 0 {
+            rec.pgid == parent_pgid
+        } else if pid_arg == -1 {
+            true
+        } else {
+            rec.pgid == pid_arg.unsigned_abs() as i32
+        }
+    }
+
+    fn wait4_event(rec: &ProcessRecord, options: i32) -> Option<ChildEvent> {
+        if let Some(ev) = Self::child_event_of(rec) {
+            Some(ev)
+        } else if rec.state == ProcessState::Stopped
+            && rec.stop_signal.is_some()
+            && !rec.stop_reported
+            && options & WUNTRACED != 0
+        {
+            Some(ChildEvent::Stopped(rec.stop_signal.unwrap_or(0)))
+        } else if rec.continued && options & WCONTINUED != 0 {
+            Some(ChildEvent::Continued)
+        } else {
+            None
+        }
+    }
+
+    fn scan_wait4(
         &mut self,
         pid_arg: i32,
         options: i32,
@@ -1310,52 +1341,97 @@ impl Kernel {
         let mut nfound = 0usize;
         let mut ready: Option<(ProcessRecord, ChildEvent)> = None;
         for rec in children {
-            if rec.ppid != parent_pid {
-                continue;
-            }
-            let matches = if pid_arg > 0 {
-                rec.pid == pid_arg
-            } else if pid_arg == 0 {
-                rec.pgid == parent_pgid
-            } else if pid_arg == -1 {
-                true
-            } else {
-                rec.pgid == pid_arg.unsigned_abs() as i32
-            };
-            if !matches {
+            if !Self::wait4_matches(&rec, parent_pid, parent_pgid, pid_arg) {
                 continue;
             }
             nfound += 1;
             if ready.is_some() {
                 continue;
             }
-            let event = if let Some(ev) = Self::child_event_of(&rec) {
-                Some(ev)
-            } else if rec.state == ProcessState::Stopped
-                && rec.stop_signal.is_some()
-                && !rec.stop_reported
-                && options & WUNTRACED != 0
-            {
-                Some(ChildEvent::Stopped(rec.stop_signal.unwrap_or(0)))
-            } else if rec.continued && options & WCONTINUED != 0 {
-                Some(ChildEvent::Continued)
-            } else {
-                None
-            };
-            if let Some(ev) = event {
-                ready = Some((rec, ev));
+            if let Some(event) = Self::wait4_event(&rec, options) {
+                ready = Some((rec, event));
             }
         }
         (nfound, ready)
     }
 
-    fn finish_wait4(
+    fn waitid_matches(idtype: i32, id: i32, rec: &ProcessRecord) -> bool {
+        match idtype {
+            P_ALL => true,
+            P_PID => rec.pid == id,
+            P_PGID => rec.pgid == id,
+            _ => false,
+        }
+    }
+
+    fn waitid_event(rec: &ProcessRecord, options: i32) -> Option<ChildEvent> {
+        if rec.state == ProcessState::Zombie && rec.exit.is_some() {
+            if options & WEXITED != 0 {
+                Self::child_event_of(rec)
+            } else {
+                None
+            }
+        } else if rec.state == ProcessState::Stopped
+            && options & WSTOPPED != 0
+            && !rec.stop_reported
+        {
+            Some(ChildEvent::Stopped(rec.stop_signal.unwrap_or(0)))
+        } else if rec.continued && options & WCONTINUED != 0 {
+            Some(ChildEvent::Continued)
+        } else {
+            None
+        }
+    }
+
+    fn scan_waitid(
         &mut self,
-        state: &mut GuestState,
+        idtype: i32,
+        id: i32,
+        options: i32,
+    ) -> (usize, Option<(ProcessRecord, ChildEvent)>) {
+        let parent_pid = self.pid;
+        let children = self.current_children();
+        let mut nfound = 0usize;
+        let mut ready: Option<(ProcessRecord, ChildEvent)> = None;
+        for rec in children {
+            if rec.ppid != parent_pid || !Self::waitid_matches(idtype, id, &rec) {
+                continue;
+            }
+            nfound += 1;
+            if ready.is_some() {
+                continue;
+            }
+            if let Some(event) = Self::waitid_event(&rec, options) {
+                ready = Some((rec, event));
+            }
+        }
+        (nfound, ready)
+    }
+
+    /// Readiness check used by `eval_wait` for a blocked wait4/waitid.
+    pub(crate) fn child_wait_condition_ready(
+        &mut self,
+        ctx: &crate::wait::ChildExitWaitCtx,
+    ) -> bool {
+        use crate::wait::ChildWaitKind;
+        let (nfound, ready) = match ctx.kind {
+            ChildWaitKind::Wait4 {
+                pid_arg, options, ..
+            } => self.scan_wait4(pid_arg, options),
+            ChildWaitKind::WaitId {
+                idtype, id, options, ..
+            } => self.scan_waitid(idtype, id, options),
+        };
+        nfound == 0 || ready.is_some()
+    }
+
+    fn deliver_wait4_result(
+        &mut self,
         child: ProcessRecord,
         event: ChildEvent,
         status_ptr: u64,
         rusage_ptr: u64,
+        state: &mut GuestState,
     ) {
         // Validate output pointers before consuming the event.
         if status_ptr != 0 && !self.memory.is_mapped(status_ptr, 4) {
@@ -1403,149 +1479,13 @@ impl Kernel {
         return_value(state, child_pid as u64);
     }
 
-    /// `wait4(7)` / `wait4_nocancel(400)`: `(pid, int *status, int options,
-    /// struct rusage *rusage)`. Blocks when blocking waits are enabled and
-    /// matching children exist; otherwise returns `0` for no ready child and
-    /// `ECHILD` when none match.
-    pub(crate) fn sys_wait4(&mut self, state: &mut GuestState) {
-        let pid_arg = state.x[0] as i32;
-        let status_ptr = state.x[1];
-        let options = state.x[2] as i32;
-        let rusage_ptr = state.x[3];
-        if pid_arg == i32::MIN {
-            return_error(state, EINVAL);
-            return;
-        }
-        let (nfound, ready) = self.wait4_scan(pid_arg, options);
-        if nfound == 0 {
-            return_error(state, ECHILD);
-            return;
-        }
-        if let Some((child, event)) = ready {
-            self.finish_wait4(state, child, event, status_ptr, rusage_ptr);
-            return;
-        }
-        if options & WNOHANG == 0
-            && self.request_block(
-                crate::wait::WaitKind::WaitChild,
-                None,
-                crate::wait::WaitContext::WaitChild(crate::wait::ChildWaitKind::Wait4 {
-                    pid_arg,
-                    status_ptr,
-                    options,
-                    rusage_ptr,
-                }),
-            )
-        {
-            return_value(state, 0);
-            return;
-        }
-        return_value(state, 0);
-    }
-
-    pub(crate) fn complete_wait4_wait(
+    fn deliver_waitid_result(
         &mut self,
-        state: &mut GuestState,
-        pid_arg: i32,
-        status_ptr: u64,
-        options: i32,
-        rusage_ptr: u64,
-    ) {
-        let (nfound, ready) = self.wait4_scan(pid_arg, options);
-        if nfound == 0 {
-            return_error(state, ECHILD);
-            return;
-        }
-        match ready {
-            Some((child, event)) => {
-                self.finish_wait4(state, child, event, status_ptr, rusage_ptr);
-            }
-            None => return_value(state, 0),
-        }
-    }
-
-    fn reap_child(&mut self, child_pid: i32) {
-        let parent_pid = self.pid;
-        let child = self.processes.remove_record(child_pid);
-        if let Some(child) = child
-            && let Some(parent) = self.processes.get_mut(parent_pid)
-        {
-            parent.children_rusage.add(&child.rusage);
-        }
-        self.notify_host_child_reaped(child_pid);
-        self.sync_current_process();
-        // XNU conformance: when a blocked SIGCHLD is pending and no children
-        // remain, clear the pending SIGCHLD bit.
-        if self.signals.mask & sigmask(crate::signals::SIGCHLD) != 0 {
-            let no_children = self
-                .processes
-                .get(parent_pid)
-                .map(|r| r.children.is_empty())
-                .unwrap_or(true);
-            if no_children {
-                self.signals.clear_pending(crate::signals::SIGCHLD);
-                self.sync_current_process();
-            }
-        }
-    }
-
-    fn waitid_scan(
-        &mut self,
-        idtype: i32,
-        id: i32,
-        options: i32,
-    ) -> (usize, Option<(ProcessRecord, ChildEvent)>) {
-        let parent_pid = self.pid;
-        let children = self.current_children();
-        let mut nfound = 0usize;
-        let mut ready: Option<(ProcessRecord, ChildEvent)> = None;
-        for rec in children {
-            if rec.ppid != parent_pid {
-                continue;
-            }
-            let matches = match idtype {
-                P_ALL => true,
-                P_PID => rec.pid == id,
-                P_PGID => rec.pgid == id,
-                _ => false,
-            };
-            if !matches {
-                continue;
-            }
-            nfound += 1;
-            if ready.is_some() {
-                continue;
-            }
-            let event = if rec.state == ProcessState::Zombie && rec.exit.is_some() {
-                if options & WEXITED != 0 {
-                    Self::child_event_of(&rec)
-                } else {
-                    None
-                }
-            } else if rec.state == ProcessState::Stopped
-                && options & WSTOPPED != 0
-                && !rec.stop_reported
-            {
-                Some(ChildEvent::Stopped(rec.stop_signal.unwrap_or(0)))
-            } else if rec.continued && options & WCONTINUED != 0 {
-                Some(ChildEvent::Continued)
-            } else {
-                None
-            };
-            if let Some(ev) = event {
-                ready = Some((rec, ev));
-            }
-        }
-        (nfound, ready)
-    }
-
-    fn finish_waitid(
-        &mut self,
-        state: &mut GuestState,
         child: ProcessRecord,
         event: ChildEvent,
         infop: u64,
         options: i32,
+        state: &mut GuestState,
     ) {
         let (code, status) = event.sigchld_code_status();
         let info = SigInfo {
@@ -1589,8 +1529,138 @@ impl Kernel {
         return_value(state, 0);
     }
 
+    /// Resumes a blocked wait4/waitid after the scheduler wakes this thread.
+    pub(crate) fn resume_child_wait(
+        &mut self,
+        ctx: &crate::wait::ChildExitWaitCtx,
+        wake: crate::wait::WaitWake,
+        state: &mut GuestState,
+    ) {
+        use crate::wait::{ChildWaitKind, WaitWake};
+        if wake != WaitWake::Woken {
+            return_error(state, EINTR);
+            return;
+        }
+        match ctx.kind {
+            ChildWaitKind::Wait4 {
+                pid_arg,
+                options,
+                status_ptr,
+                rusage_ptr,
+            } => {
+                let (nfound, ready) = self.scan_wait4(pid_arg, options);
+                if nfound == 0 {
+                    return_error(state, ECHILD);
+                    return;
+                }
+                let Some((child, event)) = ready else {
+                    return_error(state, EINTR);
+                    return;
+                };
+                self.deliver_wait4_result(child, event, status_ptr, rusage_ptr, state);
+            }
+            ChildWaitKind::WaitId {
+                idtype,
+                id,
+                infop,
+                options,
+            } => {
+                let (nfound, ready) = self.scan_waitid(idtype, id, options);
+                if nfound == 0 {
+                    return_error(state, ECHILD);
+                    return;
+                }
+                let Some((child, event)) = ready else {
+                    return_error(state, EINTR);
+                    return;
+                };
+                self.deliver_waitid_result(child, event, infop, options, state);
+            }
+        }
+    }
+
+    /// `wait4(7)` / `wait4_nocancel(400)`: `(pid, int *status, int options,
+    /// struct rusage *rusage)`. Blocks until a matching child changes state
+    /// when blocking waits are enabled and `WNOHANG` is not set; otherwise the
+    /// historical non-blocking convention returns `0` when matching children
+    /// exist but none is ready and `ECHILD` when none match.
+    pub(crate) fn sys_wait4(&mut self, state: &mut GuestState) {
+        let pid_arg = state.x[0] as i32;
+        let status_ptr = state.x[1];
+        let options = state.x[2] as i32;
+        let rusage_ptr = state.x[3];
+        if pid_arg == i32::MIN {
+            return_error(state, EINVAL);
+            return;
+        }
+        let (nfound, ready) = self.scan_wait4(pid_arg, options);
+        if nfound == 0 {
+            return_error(state, ECHILD);
+            return;
+        }
+        if let Some((child, event)) = ready {
+            self.deliver_wait4_result(child, event, status_ptr, rusage_ptr, state);
+            return;
+        }
+        if options & WNOHANG != 0 || !self.blocking_enabled {
+            return_value(state, 0);
+            return;
+        }
+        if status_ptr != 0 && !self.memory.is_mapped(status_ptr, 4) {
+            return_error(state, EFAULT);
+            return;
+        }
+        if rusage_ptr != 0 && !self.memory.is_mapped(rusage_ptr, Rusage::SIZE) {
+            return_error(state, EFAULT);
+            return;
+        }
+        let ctx = crate::wait::ChildExitWaitCtx {
+            kind: crate::wait::ChildWaitKind::Wait4 {
+                pid_arg,
+                options,
+                status_ptr,
+                rusage_ptr,
+            },
+        };
+        if self.request_block(
+            crate::wait::WaitKind::ChildExit { pid_arg },
+            None,
+            crate::wait::WaitContext::ChildExit(ctx),
+        ) {
+            return_value(state, 0);
+            return;
+        }
+        return_value(state, 0);
+    }
+
+    fn reap_child(&mut self, child_pid: i32) {
+        let parent_pid = self.pid;
+        let child = self.processes.remove_record(child_pid);
+        if let Some(child) = child
+            && let Some(parent) = self.processes.get_mut(parent_pid)
+        {
+            parent.children_rusage.add(&child.rusage);
+        }
+        self.notify_host_child_reaped(child_pid);
+        self.sync_current_process();
+        // XNU conformance: when a blocked SIGCHLD is pending and no children
+        // remain, clear the pending SIGCHLD bit.
+        if self.signals.mask & sigmask(crate::signals::SIGCHLD) != 0 {
+            let no_children = self
+                .processes
+                .get(parent_pid)
+                .map(|r| r.children.is_empty())
+                .unwrap_or(true);
+            if no_children {
+                self.signals.clear_pending(crate::signals::SIGCHLD);
+                self.sync_current_process();
+            }
+        }
+    }
+
     /// `waitid(173)` / `waitid_nocancel(416)`: `(idtype_t idtype, id_t id,
-    /// siginfo_t *infop, int options)`.
+    /// siginfo_t *infop, int options)`. Blocks until a matching child changes
+    /// state when blocking waits are enabled and `WNOHANG` is not set.
     pub(crate) fn sys_waitid(&mut self, state: &mut GuestState) {
         let idtype = state.x[0] as i32;
         let id = state.x[1] as u32 as i32;
@@ -1613,95 +1683,40 @@ impl Kernel {
                 return;
             }
         }
-        let (nfound, ready) = self.waitid_scan(idtype, id, options);
+        let (nfound, ready) = self.scan_waitid(idtype, id, options);
         if nfound == 0 {
             return_error(state, ECHILD);
             return;
         }
         if let Some((child, event)) = ready {
-            self.finish_waitid(state, child, event, infop, options);
+            self.deliver_waitid_result(child, event, infop, options, state);
             return;
         }
-        if options & WNOHANG == 0
-            && self.request_block(
-                crate::wait::WaitKind::WaitChild,
-                None,
-                crate::wait::WaitContext::WaitChild(crate::wait::ChildWaitKind::WaitId {
-                    idtype,
-                    id,
-                    infop,
-                    options,
-                }),
-            )
-        {
+        if options & WNOHANG != 0 || !self.blocking_enabled {
             return_value(state, 0);
             return;
         }
-        return_value(state, 0);
-    }
-
-    pub(crate) fn complete_waitid_wait(
-        &mut self,
-        state: &mut GuestState,
-        idtype: i32,
-        id: i32,
-        infop: u64,
-        options: i32,
-    ) {
-        let (nfound, ready) = self.waitid_scan(idtype, id, options);
-        if nfound == 0 {
-            return_error(state, ECHILD);
+        if infop == 0 || !self.memory.is_mapped(infop, SINFO_SIZE) {
+            return_error(state, EFAULT);
             return;
         }
-        match ready {
-            Some((child, event)) => {
-                self.finish_waitid(state, child, event, infop, options);
-            }
-            None => return_value(state, 0),
-        }
-    }
-
-    /// Re-evaluates a blocked `wait4`/`waitid` against the child table.
-    pub(crate) fn wait_child_ready(&mut self, kind: &crate::wait::ChildWaitKind) -> bool {
-        match kind {
-            crate::wait::ChildWaitKind::Wait4 {
-                pid_arg, options, ..
-            } => *pid_arg != i32::MIN && self.wait4_scan(*pid_arg, *options).1.is_some(),
-            crate::wait::ChildWaitKind::WaitId {
-                idtype,
-                id,
-                options,
-                ..
-            } => self.waitid_scan(*idtype, *id, *options).1.is_some(),
-        }
-    }
-
-    /// Resumes a blocked `wait4`/`waitid` once a child event or signal woke
-    /// the caller.
-    pub(crate) fn resume_child_wait(
-        &mut self,
-        kind: crate::wait::ChildWaitKind,
-        wake: crate::wait::WaitWake,
-        state: &mut GuestState,
-    ) {
-        if wake != crate::wait::WaitWake::Woken {
-            return_error(state, EINTR);
-            return;
-        }
-        match kind {
-            crate::wait::ChildWaitKind::Wait4 {
-                pid_arg,
-                status_ptr,
-                options,
-                rusage_ptr,
-            } => self.complete_wait4_wait(state, pid_arg, status_ptr, options, rusage_ptr),
-            crate::wait::ChildWaitKind::WaitId {
+        let ctx = crate::wait::ChildExitWaitCtx {
+            kind: crate::wait::ChildWaitKind::WaitId {
                 idtype,
                 id,
                 infop,
                 options,
-            } => self.complete_waitid_wait(state, idtype, id, infop, options),
+            },
+        };
+        if self.request_block(
+            crate::wait::WaitKind::ChildExit { pid_arg: id },
+            None,
+            crate::wait::WaitContext::ChildExit(ctx),
+        ) {
+            return_value(state, 0);
+            return;
         }
+        return_value(state, 0);
     }
 
     // -----------------------------------------------------------------------

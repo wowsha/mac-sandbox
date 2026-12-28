@@ -384,6 +384,7 @@ impl TestRegistry {
 struct TestBridge {
     node: u64,
     registry: Arc<Mutex<TestRegistry>>,
+    root_bootstrap_gid: Option<u64>,
 }
 
 impl MachBridge for TestBridge {
@@ -485,6 +486,10 @@ impl MachBridge for TestBridge {
             .services
             .retain(|_, (service_gid, _)| *service_gid != gid);
     }
+
+    fn root_bootstrap_gid(&mut self) -> Option<u64> {
+        self.root_bootstrap_gid
+    }
 }
 
 fn new_test_kernel(node: u64, pid: i32) -> (Kernel, Arc<Mutex<TestRegistry>>) {
@@ -501,6 +506,7 @@ fn new_test_kernel_with_registry(
     kernel.set_mach_bridge(Box::new(TestBridge {
         node,
         registry: Arc::clone(&registry),
+        root_bootstrap_gid: None,
     }));
     kernel.install_standalone_bootstrap_ports();
     let bootstrap = kernel.registered_ports[0];
@@ -510,6 +516,23 @@ fn new_test_kernel_with_registry(
         .ports
         .insert_right(bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
     (kernel, registry)
+}
+
+fn new_test_kernel_with_root_bootstrap(node: u64, pid: i32) -> Kernel {
+    let registry = Arc::new(Mutex::new(TestRegistry::default()));
+    let mut kernel = Kernel::new();
+    kernel.set_process(pid, 1, "/usr/libexec/xpcproxy");
+    kernel.set_mach_bridge(Box::new(TestBridge {
+        node,
+        registry,
+        root_bootstrap_gid: Some((node << 32) | 0x1234),
+    }));
+    kernel.install_standalone_bootstrap_ports();
+    let bootstrap = kernel.registered_ports[0];
+    let _ = kernel
+        .ports
+        .insert_right(bootstrap, bootstrap, MACH_MSG_TYPE_MAKE_SEND);
+    kernel
 }
 
 fn set_header(buf: &mut [u8], bits: u32, size: u32, remote: u32, local: u32, id: i32) {
@@ -660,6 +683,83 @@ fn xpc_vprocmgr_detach_returns_empty_success_dictionary() {
         .expect("detach reply dictionary");
     // An absent optional "exc-port" is success for nohup's detach helper.
     assert!(response.is_empty());
+}
+
+#[test]
+fn xpc_checkin_is_forwarded_to_published_root_bootstrap() {
+    let request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("request", XpcValue::String("CheckIn".to_string())),
+        ("type", XpcValue::Uint64(7)),
+    ]);
+    let (payload, out_ports) = xpc_wire::encode_message_body(&request).expect("encode CheckIn");
+    assert!(out_ports.is_empty());
+    let msg_id = 0x4000_0000i32 | XPC_ROUTINE_LAUNCH_MSG_CHECKIN;
+    let bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8);
+
+    // With a published launchd root bootstrap, legacy launch_msg("CheckIn")
+    // must fall through to the cross-worker forwarder instead of receiving
+    // the synthetic standalone acknowledgment.
+    let mut kernel = new_test_kernel_with_root_bootstrap(7, 1000);
+    let bootstrap = kernel.registered_ports[0];
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let mut msg = vec![0u8; 24 + payload.len()];
+    let msg_len = msg.len() as u32;
+    set_header(&mut msg, bits, msg_len, bootstrap, reply_port, msg_id);
+    msg[24..].copy_from_slice(&payload);
+    let result = crate::xpc_service::try_synthetic_bootstrap_xpc_message(
+        &mut kernel,
+        msg_id,
+        bits,
+        bootstrap,
+        reply_port,
+        &msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE,
+    );
+    assert!(
+        result.is_none(),
+        "CheckIn with real launchd root bootstrap must not be synthesized"
+    );
+    let rcv_buf = map_scratch(&mut kernel, 256);
+    assert_eq!(
+        kernel.receive_message(
+            reply_port,
+            rcv_buf,
+            256,
+            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+            0,
+            false,
+            false,
+        ),
+        MACH_RCV_TIMED_OUT
+    );
+
+    // Without a published launchd root bootstrap the standalone synthetic
+    // acknowledgment is unchanged.
+    let (mut standalone, _registry) = new_test_kernel(7, 1000);
+    let bootstrap = standalone.registered_ports[0];
+    let reply_port = standalone.ports.allocate_receive(PortKind::Generic);
+    let mut msg = vec![0u8; 24 + payload.len()];
+    let msg_len = msg.len() as u32;
+    set_header(&mut msg, bits, msg_len, bootstrap, reply_port, msg_id);
+    msg[24..].copy_from_slice(&payload);
+    let result = crate::xpc_service::try_synthetic_bootstrap_xpc_message(
+        &mut standalone,
+        msg_id,
+        bits,
+        bootstrap,
+        reply_port,
+        &msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE,
+    );
+    assert_eq!(result, Some(KERN_SUCCESS));
+    let rcv_buf = map_scratch(&mut standalone, 256);
+    assert_eq!(
+        standalone.receive_message(reply_port, rcv_buf, 256, MACH_RCV_MSG, 0, false, false),
+        MACH_MSG_SUCCESS
+    );
 }
 
 #[test]

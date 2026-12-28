@@ -61,6 +61,53 @@ pub struct CodeSignatureMetadata {
     pub raw_signature: Option<Vec<u8>>,
 }
 
+/// Compact snapshot of a process's code-signing identity that can travel in
+/// cross-process process records. It carries the fields another task needs to
+/// answer `csops_audittoken` queries (entitlements for launchd request
+/// authorization, observable `cs_flags`, identity/team ids, cdhash metadata).
+/// The raw signature superblob is intentionally omitted to keep process
+/// publications small; local code-signing queries still use the full
+/// [`CodeSignatureMetadata`] held by [`IdentityState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeSignSnapshot {
+    pub cs_flags: u32,
+    pub validation_category: u32,
+    pub signing_id: String,
+    pub team_id: String,
+    pub code_signature: Option<CodeSignatureMetadata>,
+    pub synthetic_entitlements: Vec<String>,
+    pub debug_entitled: bool,
+}
+
+impl Default for CodeSignSnapshot {
+    fn default() -> Self {
+        Self {
+            cs_flags: crate::abi::DEFAULT_CS_FLAGS,
+            validation_category: 1, // CS_VALIDATION_CATEGORY_PLATFORM
+            signing_id: SYNTHETIC_SIGNING_ID.to_string(),
+            team_id: SYNTHETIC_TEAM_ID.to_string(),
+            code_signature: None,
+            synthetic_entitlements: Vec::new(),
+            debug_entitled: false,
+        }
+    }
+}
+
+impl CodeSignSnapshot {
+    /// Reconstructs a lightweight [`IdentityState`] view used to answer
+    /// read-only code-signing queries against a published remote process.
+    pub fn to_identity_state(&self) -> IdentityState {
+        let mut state = IdentityState::new();
+        state.debug_entitled = self.debug_entitled;
+        state.validation_category = self.validation_category;
+        state.signing_id = self.signing_id.clone();
+        state.team_id = self.team_id.clone();
+        state.code_signature = self.code_signature.clone();
+        state.synthetic_entitlements = self.synthetic_entitlements.iter().cloned().collect();
+        state
+    }
+}
+
 /// Audit token value count (`audit_token_t.val[8]`).
 pub const AUDIT_TOKEN_VAL_COUNT: usize = 8;
 /// `AU_DEFAUDITID`: no audit user id assigned yet.

@@ -351,6 +351,12 @@ impl Kernel {
     /// Deterministic pseudo-hash for the synthetic code directory hash: FNV-1a
     /// over pid and executable path, expanded to 20 bytes.
     pub(crate) fn synthetic_cdhash(&self) -> [u8; CS_CDHASH_LEN] {
+        self.synthetic_cdhash_for(self.pid, &self.exec_path)
+    }
+
+    /// Deterministic synthetic cdhash for an arbitrary pid/executable path
+    /// (used by cross-process `csops` fallbacks).
+    pub(crate) fn synthetic_cdhash_for(&self, pid: i32, exec_path: &str) -> [u8; CS_CDHASH_LEN] {
         let mut state: u64 = 0xcbf2_9ce4_8422_2325;
         let mut mix = |bytes: &[u8]| {
             for &b in bytes {
@@ -358,8 +364,8 @@ impl Kernel {
                 state = state.wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        mix(&self.pid.to_le_bytes());
-        mix(self.exec_path.as_bytes());
+        mix(&pid.to_le_bytes());
+        mix(exec_path.as_bytes());
         let mut out = [0u8; CS_CDHASH_LEN];
         let mut x = state;
         for chunk in out.chunks_mut(8) {

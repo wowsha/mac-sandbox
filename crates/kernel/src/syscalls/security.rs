@@ -77,6 +77,30 @@ impl Kernel {
         self.identity.clear_code_signature();
     }
 
+    /// Returns a compact code-signing snapshot of this process for the process
+    /// record published to other workers. The raw signature superblob is
+    /// dropped to keep publications small.
+    pub fn code_sign_snapshot(&self) -> crate::identity::CodeSignSnapshot {
+        let code_signature = self.identity.code_signature.clone().map(|mut meta| {
+            meta.raw_signature = None;
+            meta
+        });
+        crate::identity::CodeSignSnapshot {
+            cs_flags: self.cs_flags,
+            validation_category: self.identity.validation_category,
+            signing_id: self.identity.signing_id.clone(),
+            team_id: self.identity.team_id.clone(),
+            code_signature,
+            synthetic_entitlements: self
+                .identity
+                .synthetic_entitlements
+                .iter()
+                .cloned()
+                .collect(),
+            debug_entitled: self.identity.debug_entitled,
+        }
+    }
+
     /// Replaces the synthetic boolean entitlement keys merged into
     /// `CS_OPS_ENTITLEMENTS_BLOB`.
     pub fn set_synthetic_entitlements<I, S>(&mut self, keys: I)

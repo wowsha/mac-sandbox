@@ -5,8 +5,27 @@ use macsandbox_arch::GuestState;
 use crate::abi::*;
 use crate::identity::*;
 use crate::ports::TASK_SELF_PORT;
+use crate::process::{ProcessHost, ProcessRecord, SpawnRequest, SpawnResult};
 use crate::syscalls::ext_abi as eabi;
 use crate::*;
+
+struct PublishedHost {
+    published: Vec<ProcessRecord>,
+}
+
+impl ProcessHost for PublishedHost {
+    fn spawn_child(
+        &mut self,
+        _kernel: &mut Kernel,
+        _request: SpawnRequest,
+    ) -> Result<SpawnResult, u64> {
+        Err(ENOSYS)
+    }
+
+    fn published_processes(&self) -> Vec<ProcessRecord> {
+        self.published.clone()
+    }
+}
 
 fn call_bsd(kernel: &mut Kernel, number: u16, args: &[u64]) -> GuestState {
     let mut state = GuestState::default();
@@ -187,6 +206,138 @@ fn code_signature_metadata_drives_csops_and_task_ports() {
         u32::from_le_bytes(read_bytes_guest(&kernel, out, 4).try_into().unwrap()),
         TASK_SELF_PORT
     );
+}
+
+#[test]
+fn csops_audittoken_reads_remote_code_sign_snapshot_and_der_entitlements() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/sbin/launchd");
+    let xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<plist version=\"1.0\"><dict>",
+        "<key>com.apple.private.xpc.service-attach</key><true/>",
+        "</dict></plist>\n"
+    );
+    let der = vec![0x30, 0x06, 0x30, 0x04, 0x04, 0x02, 0x01, 0x02];
+    let mut target = ProcessRecord::new(2000, 1, "/bin/launchctl");
+    target.audit.pidversion = 7;
+    target.code_sign = CodeSignSnapshot {
+        cs_flags: CS_VALID | CS_PLATFORM_BINARY | eabi::CS_RESTRICT,
+        validation_category: CS_VALIDATION_CATEGORY_PLATFORM,
+        signing_id: "com.apple.launchctl".to_string(),
+        team_id: "TEAMREMOTE".to_string(),
+        code_signature: Some(CodeSignatureMetadata {
+            cdhash: [0x33; SIGNATURE_CDHASH_LEN],
+            cdhash_type: 2,
+            identifier: Some("com.apple.launchctl".to_string()),
+            team_id: Some("TEAMREMOTE".to_string()),
+            entitlements_xml: Some(xml.as_bytes().to_vec()),
+            der_entitlements: Some(der.clone()),
+            code_directory_flags: eabi::CS_RESTRICT,
+            platform: 1,
+            exec_segment_flags: 0,
+            raw_signature: None,
+        }),
+        synthetic_entitlements: Vec::new(),
+        debug_entitled: false,
+    };
+    kernel.set_process_host(Box::new(PublishedHost {
+        published: vec![target],
+    }));
+    let buf = map_scratch(&mut kernel, 0x2000);
+    let token = map_scratch(&mut kernel, 0x100);
+    let mut tbytes = [0u8; 32];
+    tbytes[20..24].copy_from_slice(&2000u32.to_le_bytes());
+    tbytes[28..32].copy_from_slice(&7u32.to_le_bytes());
+    write_guest(&mut kernel, token, &tbytes);
+
+    let audittoken = |kernel: &mut Kernel, ops: u32, size: u64, token: u64| {
+        call_bsd(
+            kernel,
+            SYS_CSOPS_AUDITTOKEN,
+            &[2000, ops as u64, buf, size, token],
+        )
+    };
+
+    // The remote DER entitlement payload is returned as a generic blob even
+    // though local self-queries keep returning the empty zero header.
+    write_guest(&mut kernel, buf, &[0xAA; 0x100]);
+    let state = audittoken(&mut kernel, CS_OPS_DER_ENTITLEMENTS_BLOB, 0x100, token);
+    assert_ok(&state, 0);
+    let blob = read_bytes_guest(&kernel, buf, 8 + der.len());
+    assert_eq!(
+        u32::from_be_bytes([blob[0], blob[1], blob[2], blob[3]]),
+        CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
+    );
+    assert_eq!(
+        u32::from_be_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize,
+        8 + der.len()
+    );
+    assert_eq!(&blob[8..], &der[..]);
+    let state = audittoken(&mut kernel, CS_OPS_DER_ENTITLEMENTS_BLOB, 8, token);
+    assert_err(&state, ERANGE);
+
+    // XML entitlements and identity fields come from the snapshot.
+    write_guest(&mut kernel, buf, &[0u8; 1024]);
+    let state = audittoken(&mut kernel, CS_OPS_ENTITLEMENTS_BLOB, 1024, token);
+    assert_ok(&state, 0);
+    let ent = read_bytes_guest(&kernel, buf, 1024);
+    let total = u32::from_be_bytes([ent[4], ent[5], ent[6], ent[7]]) as usize;
+    let xml_out = String::from_utf8(ent[8..total].to_vec()).unwrap();
+    assert!(xml_out.contains("com.apple.private.xpc.service-attach"));
+    assert_eq!(
+        read_identity_from_audittoken(&mut kernel, CS_OPS_IDENTITY, buf, token),
+        "com.apple.launchctl"
+    );
+    let state = audittoken(&mut kernel, CS_OPS_STATUS, 4, token);
+    assert_ok(&state, 0);
+    assert_eq!(
+        read_bytes_guest(&kernel, buf, 4),
+        (CS_VALID | CS_PLATFORM_BINARY | eabi::CS_RESTRICT).to_le_bytes()
+    );
+    let state = audittoken(&mut kernel, eabi::CS_OPS_PIDPATH, 128, token);
+    assert_ok(&state, 0);
+    let path = read_bytes_guest(&kernel, buf, "/bin/launchctl".len() + 1);
+    assert_eq!(&path[.."/bin/launchctl".len()], b"/bin/launchctl");
+    assert_eq!(path["/bin/launchctl".len()], 0);
+    let state = audittoken(&mut kernel, CS_OPS_CDHASH, CS_CDHASH_LEN as u64, token);
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, buf, CS_CDHASH_LEN), [0x33; 20]);
+    let state = audittoken(&mut kernel, 99, 4, token);
+    assert_err(&state, ENOTSUP);
+
+    // Token pid/pidversion must match the target's published record.
+    let mut bad = tbytes;
+    bad[28..32].copy_from_slice(&8u32.to_le_bytes());
+    let bad_token = map_scratch(&mut kernel, 0x100);
+    write_guest(&mut kernel, bad_token, &bad);
+    let state = audittoken(&mut kernel, CS_OPS_STATUS, 4, bad_token);
+    assert_err(&state, ESRCH);
+    let state = call_bsd(
+        &mut kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[2001, CS_OPS_STATUS as u64, buf, 4, token],
+    );
+    assert_err(&state, ESRCH);
+}
+
+fn read_identity_from_audittoken(
+    kernel: &mut Kernel,
+    ops: u32,
+    buf: u64,
+    token: u64,
+) -> String {
+    write_guest(kernel, buf, &[0u8; 128]);
+    let state = call_bsd(
+        kernel,
+        SYS_CSOPS_AUDITTOKEN,
+        &[2000, ops as u64, buf, 128, token],
+    );
+    assert_ok(&state, 0);
+    let hdr = read_bytes_guest(kernel, buf, 8);
+    let total = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let payload = read_bytes_guest(kernel, buf + 8, total - 8);
+    String::from_utf8(payload[..payload.len() - 1].to_vec()).unwrap()
 }
 
 #[test]

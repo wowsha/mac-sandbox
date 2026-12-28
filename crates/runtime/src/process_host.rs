@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use macsandbox_arch::GuestState;
+use macsandbox_kernel::identity::{CodeSignSnapshot, CodeSignatureMetadata};
 use macsandbox_kernel::process::{
     AuditRef, ChildEvent, ExitStatus, FdOwnership, FdTableOwner, ProcessRecord, ProcessState,
     SpawnFileAction, SpawnKind, SpawnRequest, SpawnResult,
@@ -1285,6 +1286,22 @@ impl<'a> WireReader<'a> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let len = self.u32()? as usize;
+        if len > 16 * 1024 * 1024 {
+            return None;
+        }
+        Some(self.take(len)?.to_vec())
+    }
+
+    fn opt_bytes(&mut self) -> Option<Option<Vec<u8>>> {
+        if self.bool()? {
+            Some(Some(self.bytes()?))
+        } else {
+            Some(None)
+        }
+    }
+
     fn i64(&mut self) -> Option<i64> {
         Some(i64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
@@ -1402,6 +1419,82 @@ fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
     }
 }
 
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    put_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+fn put_opt_bytes(out: &mut Vec<u8>, bytes: &Option<Vec<u8>>) {
+    match bytes {
+        Some(v) => {
+            put_u8(out, 1);
+            put_bytes(out, v);
+        }
+        None => put_u8(out, 0),
+    }
+}
+
+fn encode_code_sign(out: &mut Vec<u8>, cs: &CodeSignSnapshot) {
+    put_u32(out, cs.cs_flags);
+    put_u32(out, cs.validation_category);
+    put_string(out, &cs.signing_id);
+    put_string(out, &cs.team_id);
+    put_u8(out, u8::from(cs.debug_entitled));
+    put_strings(out, &cs.synthetic_entitlements);
+    match &cs.code_signature {
+        None => put_u8(out, 0),
+        Some(meta) => {
+            put_u8(out, 1);
+            out.extend_from_slice(&meta.cdhash);
+            put_u8(out, meta.cdhash_type);
+            put_opt_string(out, &meta.identifier);
+            put_opt_string(out, &meta.team_id);
+            put_opt_bytes(out, &meta.entitlements_xml);
+            put_opt_bytes(out, &meta.der_entitlements);
+            put_u32(out, meta.code_directory_flags);
+            put_u8(out, meta.platform);
+            put_u64(out, meta.exec_segment_flags);
+        }
+    }
+}
+
+fn decode_code_sign(reader: &mut WireReader) -> Option<CodeSignSnapshot> {
+    let cs_flags = reader.u32()?;
+    let validation_category = reader.u32()?;
+    let signing_id = reader.string()?;
+    let team_id = reader.string()?;
+    let debug_entitled = reader.bool()?;
+    let synthetic_entitlements = reader.strings()?;
+    let code_signature = if reader.bool()? {
+        let cdhash_bytes = reader.take(20)?;
+        let mut cdhash = [0u8; 20];
+        cdhash.copy_from_slice(cdhash_bytes);
+        Some(CodeSignatureMetadata {
+            cdhash,
+            cdhash_type: reader.u8()?,
+            identifier: reader.opt_string()?,
+            team_id: reader.opt_string()?,
+            entitlements_xml: reader.opt_bytes()?,
+            der_entitlements: reader.opt_bytes()?,
+            code_directory_flags: reader.u32()?,
+            platform: reader.u8()?,
+            exec_segment_flags: reader.u64()?,
+            raw_signature: None,
+        })
+    } else {
+        None
+    };
+    Some(CodeSignSnapshot {
+        cs_flags,
+        validation_category,
+        signing_id,
+        team_id,
+        code_signature,
+        synthetic_entitlements,
+        debug_entitled,
+    })
+}
+
 fn state_to_u8(state: ProcessState) -> u8 {
     match state {
         ProcessState::Runnable => 0,
@@ -1513,6 +1606,7 @@ fn encode_record(out: &mut Vec<u8>, rec: &ProcessRecord) {
     put_string(out, &rec.fds.root);
     put_u8(out, u8::from(rec.fds.cloexec_default));
     put_u8(out, u8::from(rec.fds.clofork_default));
+    encode_code_sign(out, &rec.code_sign);
 }
 
 fn decode_record(reader: &mut WireReader) -> Option<ProcessRecord> {
@@ -1581,6 +1675,7 @@ fn decode_record(reader: &mut WireReader) -> Option<ProcessRecord> {
     let fds_root = reader.string()?;
     let cloexec_default = reader.bool()?;
     let clofork_default = reader.bool()?;
+    let code_sign = decode_code_sign(reader)?;
 
     let mut rec = ProcessRecord::new(pid, ppid, exec_path.clone());
     rec.pgid = pgid;
@@ -1614,6 +1709,7 @@ fn decode_record(reader: &mut WireReader) -> Option<ProcessRecord> {
     rec.spawn_flags = spawn_flags;
     rec.is_init = is_init;
     rec.audit = audit;
+    rec.code_sign = code_sign;
     rec.persona_id = persona_id;
     rec.coalition_id = coalition_id;
     rec.task_port = task_port;

@@ -722,6 +722,89 @@ fn wait4_reaps_zombies_reports_status_rusage_and_never_blocks() {
 }
 
 #[test]
+fn wait4_blocks_for_child_exit_when_blocking_enabled() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    kernel.set_process(1000, 1, "/bin/parent");
+    let _log = MockHost::install(&mut kernel);
+    let child = fork_child(&mut kernel);
+    let buf = map_scratch(&mut kernel, 0x1000);
+
+    // A wait4 with a live child blocks instead of returning 0.
+    let (outcome, mut state) = call_bsd(
+        &mut kernel,
+        SYS_WAIT4,
+        &[child as u64, buf, 0, 0],
+    );
+    let info = match outcome {
+        SyscallOutcome::Blocked(info) => info,
+        other => panic!("expected Blocked, got {other:?}"),
+    };
+    assert_eq!(info.tid, 1);
+    assert_eq!(info.kind, WaitKind::ChildExit { pid_arg: child });
+    assert!(kernel.is_thread_blocked(1));
+    assert!(!kernel.has_ready_wait(1));
+    assert_eq!(kernel.wait_wake_reason(1), None);
+
+    // No child event yet: polling keeps the waiter parked.
+    kernel.poll_waits_now();
+    assert!(!kernel.has_ready_wait(1));
+
+    // Child exit wakes the waiter and the resumed wait reports/reaps it.
+    kernel
+        .report_child_status(child, ChildEvent::Exited(7))
+        .unwrap();
+    assert!(kernel.has_ready_wait(1));
+    assert_eq!(kernel.wait_wake_reason(1), Some(WaitWake::Woken));
+    let resumed = kernel.resume_blocked_thread(1, &mut state);
+    assert_eq!(resumed, Some(SyscallOutcome::Continue));
+    assert!(!state.carry());
+    assert_eq!(state.x[0], child as u64);
+    let status = read_i32_guest(&kernel, buf);
+    assert!(wait_status::exited(status));
+    assert_eq!(wait_status::exit_status(status), 7);
+    assert!(!kernel.processes.contains(child));
+    assert!(!kernel.is_thread_blocked(1));
+}
+
+#[test]
+fn waitid_blocks_for_child_exit_and_fills_siginfo_on_resume() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    kernel.set_process(1000, 1, "/bin/parent");
+    let _log = MockHost::install(&mut kernel);
+    let child = fork_child(&mut kernel);
+    let info_buf = map_scratch(&mut kernel, 0x1000);
+
+    let (outcome, mut state) = call_bsd(
+        &mut kernel,
+        SYS_WAITID,
+        &[P_PID as u64, child as u64, info_buf, WEXITED as u64],
+    );
+    let info = match outcome {
+        SyscallOutcome::Blocked(info) => info,
+        other => panic!("expected Blocked, got {other:?}"),
+    };
+    assert_eq!(info.kind, WaitKind::ChildExit { pid_arg: child });
+    assert!(kernel.is_thread_blocked(1));
+
+    kernel
+        .report_child_status(child, ChildEvent::Exited(9))
+        .unwrap();
+    assert!(kernel.has_ready_wait(1));
+    assert_eq!(kernel.wait_wake_reason(1), Some(WaitWake::Woken));
+    let resumed = kernel.resume_blocked_thread(1, &mut state);
+    assert_eq!(resumed, Some(SyscallOutcome::Continue));
+    assert!(!state.carry());
+    assert_eq!(state.x[0], 0);
+    assert_eq!(read_u32_guest(&kernel, info_buf), SIGCHLD);
+    assert_eq!(read_i32_guest(&kernel, info_buf + 8), CLD_EXITED);
+    assert_eq!(read_i32_guest(&kernel, info_buf + 12), child);
+    assert_eq!(read_i32_guest(&kernel, info_buf + 20), 9);
+    assert!(!kernel.processes.contains(child));
+}
+
+#[test]
 fn wait4_stopped_continued_and_signal_exit_status() {
     let mut kernel = Kernel::new();
     kernel.set_process(1000, 1, "/bin/parent");

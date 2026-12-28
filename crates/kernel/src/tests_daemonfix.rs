@@ -881,7 +881,7 @@ fn blocking_wait4_and_waitid_resume_on_child_exit() {
     let SyscallOutcome::Blocked(wait_info) = outcome else {
         panic!("wait4 did not block");
     };
-    assert_eq!(wait_info.kind, crate::wait::WaitKind::WaitChild);
+    assert_eq!(wait_info.kind, crate::wait::WaitKind::ChildExit { pid_arg: child });
     assert!(kernel.has_blocked_waits());
     assert_eq!(read_u32_guest(&kernel, status), 0xaaaa_aaaa);
 
@@ -906,7 +906,7 @@ fn blocking_wait4_and_waitid_resume_on_child_exit() {
     let SyscallOutcome::Blocked(wait_info) = outcome else {
         panic!("waitid did not block");
     };
-    assert_eq!(wait_info.kind, crate::wait::WaitKind::WaitChild);
+    assert_eq!(wait_info.kind, crate::wait::WaitKind::ChildExit { pid_arg: 0 });
     kernel
         .report_child_status(child2, ChildEvent::Exited(9))
         .expect("report second child exit");

@@ -94,6 +94,18 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
         return None;
     }
     let routine = xpc_wire::xpc_pipe_routine(msg_id)?;
+    // When a real launchd owns the root bootstrap port, forward the legacy
+    // `launch_msg("CheckIn")` request to it: launchd knows which job the
+    // caller (xpcproxy pid / audit token) belongs to and answers with the
+    // job-export dictionary (program, argv, environment, identity, ...).
+    // The synthetic acknowledgment below is only for standalone daemons
+    // with no launchd behind their bootstrap port.
+    if routine == XPC_ROUTINE_LAUNCH_MSG_CHECKIN
+        && kernel.has_mach_bridge()
+        && kernel.bridge_root_bootstrap_gid().is_some()
+    {
+        return None;
+    }
     let handled = matches!(
         routine,
         XPC_ROUTINE_LAUNCH_MSG_CHECKIN

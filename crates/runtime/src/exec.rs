@@ -35,7 +35,14 @@ pub fn guest_host_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
 /// e.g. `/usr/bin/tar` containing `bsdtar`).
 fn resolve_host_image_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
     let root = std::fs::canonicalize(userland).ok()?;
-    let mut path = std::fs::canonicalize(guest_host_path(userland, guest_path)?).ok()?;
+    let mut candidate = guest_host_path(userland, guest_path)?;
+    if !candidate.exists() && matches!(guest_path, "/sbin/fsck_apfs" | "/sbin/mount_apfs") {
+        // The synthetic root has no APFS volume or vendor fsck/mount helper;
+        // the launcher's fsck/mount boot tasks should complete successfully by
+        // running the guest no-op true(1) when a probe root omits them.
+        candidate = guest_host_path(userland, "/usr/bin/true")?;
+    }
+    let mut path = std::fs::canonicalize(candidate).ok()?;
     if !path.starts_with(&root) {
         return None;
     }

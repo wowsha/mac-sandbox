@@ -66,24 +66,9 @@ pub enum WaitKind {
     FdRead { fd: i32 },
     MachWaitUntil,
     WorkqPark,
-    WaitChild,
-}
-
-/// Arguments captured when `wait4`/`waitid` parks until a child changes
-/// state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ChildWaitKind {
-    Wait4 {
+    /// Blocking `wait4(2)` / `waitid(2)` waiting for a matching child event.
+    ChildExit {
         pid_arg: i32,
-        status_ptr: u64,
-        options: i32,
-        rusage_ptr: u64,
-    },
-    WaitId {
-        idtype: i32,
-        id: i32,
-        infop: u64,
-        options: i32,
     },
 }
 
@@ -151,6 +136,28 @@ pub(crate) struct PollWaitCtx {
     pub bytes: Vec<u8>,
 }
 
+/// Syscall shape to resume after a blocking wait for a child state change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildWaitKind {
+    Wait4 {
+        pid_arg: i32,
+        options: i32,
+        status_ptr: u64,
+        rusage_ptr: u64,
+    },
+    WaitId {
+        idtype: i32,
+        id: i32,
+        infop: u64,
+        options: i32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChildExitWaitCtx {
+    pub kind: ChildWaitKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PollWaitKind {
     Select(SelectWaitCtx),
@@ -214,7 +221,7 @@ pub(crate) enum WaitContext {
     WorkqPark {
         worker_id: u64,
     },
-    WaitChild(ChildWaitKind),
+    ChildExit(ChildExitWaitCtx),
 }
 
 #[derive(Debug, Clone)]
@@ -604,6 +611,13 @@ impl Kernel {
 
     fn eval_wait(&mut self, info: &WaitInfo, ctx: &WaitContext, now: u64) -> Option<WaitWake> {
         let tid = info.tid;
+        // A ready child result wins even if SIGCHLD (or another signal) is
+        // pending: wait4/waitid should report/reap the terminated child.
+        if let WaitContext::ChildExit(child) = ctx
+            && self.child_wait_condition_ready(child)
+        {
+            return Some(WaitWake::Woken);
+        }
         // Signals first (matches XNU's wait gate order).
         match &ctx {
             WaitContext::SignalSuspend { .. } => {
@@ -722,7 +736,7 @@ impl Kernel {
                 .workqueue
                 .worker(*worker_id)
                 .is_some_and(|w| w.state == crate::workqueue::WorkqWorkerState::Runnable),
-            WaitContext::WaitChild(kind) => self.wait_child_ready(kind),
+            WaitContext::ChildExit(child) => self.child_wait_condition_ready(child),
         };
         if ready {
             return Some(WaitWake::Woken);
@@ -897,8 +911,8 @@ impl Kernel {
                 }
                 crate::syscalls::return_value(state, 0);
             }
-            WaitContext::WaitChild(kind) => {
-                self.resume_child_wait(*kind, wake, state);
+            WaitContext::ChildExit(child) => {
+                self.resume_child_wait(child, wake, state);
             }
         }
     }
