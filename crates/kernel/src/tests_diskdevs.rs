@@ -10,7 +10,7 @@ use macsandbox_arch::GuestState;
 use macsandbox_vfs::abi as vabi;
 use macsandbox_vfs::abi::Stat64;
 use macsandbox_vfs::statfs::Statfs64;
-use macsandbox_vfs::{DiskDevice, ROOT_DEV, Vfs};
+use macsandbox_vfs::{DEVFS_DEV, DiskDevice, ROOT_DEV, Vfs, VolumeId};
 
 use crate::abi::*;
 use crate::syscalls::attrlist as attr;
@@ -144,7 +144,7 @@ fn disk_nodes_and_open_stat_ioctl() {
         let st = stat_path(&mut kernel, path.as_bytes()).unwrap();
         assert_eq!(st.st_mode & vabi::S_IFMT, vabi::S_IFBLK, "{path}");
         assert_eq!(st.st_rdev, dev.rdev(), "{path}");
-        assert_eq!(st.st_dev, ROOT_DEV);
+        assert_eq!(st.st_dev, DEVFS_DEV);
         assert_eq!(st.st_blksize, 4096);
         // fstatat64 of the same path agrees.
         let p = put_cstr(&mut kernel, path.as_bytes());
@@ -342,21 +342,30 @@ fn statfs_getfsstat_and_fstatfs_with_disks() {
     // The Data device capacity agrees with the record.
     assert_eq!(s.f_blocks, DiskDevice::Disk3s5.info().block_count);
 
-    // getfsstat(64) count and table remain root + devfs in mount order.
+    // getfsstat(64) table order: root, Data, devfs.
     for number in [SYS_GETFSSTAT, SYS_GETFSSTAT64] {
         let (_, out) = call_bsd(&mut kernel, number, &[0, 0, 2]);
-        assert_ok(&out, 2);
-        let (_, out) = call_bsd(&mut kernel, number, &[buf, (vabi::STATFS64_SIZE * 2) as u64, 0]);
-        assert_ok(&out, 2);
+        assert_ok(&out, 3);
+        let (_, out) = call_bsd(&mut kernel, number, &[buf, (vabi::STATFS64_SIZE * 3) as u64, 0]);
+        assert_ok(&out, 3);
         let root = Statfs64::decode(&read_guest(&kernel, buf, vabi::STATFS64_SIZE)).unwrap();
-        let dev = Statfs64::decode(&read_guest(
+        let data = Statfs64::decode(&read_guest(
             &kernel,
             buf + vabi::STATFS64_SIZE as u64,
             vabi::STATFS64_SIZE,
         ))
         .unwrap();
+        let dev = Statfs64::decode(&read_guest(
+            &kernel,
+            buf + (vabi::STATFS64_SIZE * 2) as u64,
+            vabi::STATFS64_SIZE,
+        ))
+        .unwrap();
         assert_eq!(&root.f_fstypename[..5], b"apfs\0");
         assert_eq!(&root.f_mntfromname[..15], b"/dev/disk3s1s1\0");
+        assert_eq!(&data.f_mntfromname[..13], b"/dev/disk3s5\0");
+        assert_eq!(&data.f_mntonname[..21], b"/System/Volumes/Data\0");
+        assert_eq!(data.f_fsid, [ROOT_DEV as u32 + 2, 0]);
         assert_eq!(&dev.f_fstypename[..6], b"devfs\0");
         let (_, out) = call_bsd(&mut kernel, number, &[buf, vabi::STATFS64_SIZE as u64, 0]);
         assert_ok(&out, 1);
@@ -499,4 +508,143 @@ fn volume_getattrlist_and_block_objtype() {
     let out_bytes = read_guest(&kernel, buf, total);
     assert!(out_bytes.windows(6).any(|w| w == b"devfs\0"));
     assert!(out_bytes.windows(6).any(|w| w == b"devfs\0"));
+}
+
+#[test]
+fn data_mount_view_volume_attributes_and_firmlinks() {
+    let fx = Fixture::new();
+    let mut kernel = fx.kernel();
+    kernel.euid = 0;
+    let alist = map_scratch(&mut kernel, 64);
+    let buf = map_scratch(&mut kernel, 1024);
+    let statbuf = map_scratch(&mut kernel, 256);
+
+    // Synthetic /System/Volumes and Data mount point metadata.
+    let data = stat_path(&mut kernel, b"/System/Volumes/Data").unwrap();
+    assert_eq!(data.st_mode & vabi::S_IFMT, vabi::S_IFDIR);
+    assert_eq!(data.st_dev, macsandbox_vfs::DATA_DEV);
+    assert_eq!(data.st_ino, macsandbox_vfs::inode_of("/System/Volumes/Data"));
+    let vols = stat_path(&mut kernel, b"/System/Volumes").unwrap();
+    assert_eq!(vols.st_mode & vabi::S_IFMT, vabi::S_IFDIR);
+    assert_eq!(vols.st_dev, ROOT_DEV);
+    assert_eq!(stat_path(&mut kernel, b"/System/Volumes/Missing").unwrap_err(), ENOENT);
+
+    // Data volume attributes match the shared VolumeInfo table.
+    let data_info = VolumeId::Data.info();
+    let root_info = VolumeId::System.info();
+    let vol = attr::ATTR_VOL_FSTYPENAME
+        | attr::ATTR_VOL_FSTYPE
+        | attr::ATTR_VOL_NAME
+        | attr::ATTR_VOL_MOUNTPOINT
+        | attr::ATTR_VOL_MOUNTFLAGS
+        | attr::ATTR_VOL_MOUNTEDDEVICE
+        | attr::ATTR_VOL_SIZE
+        | attr::ATTR_VOL_SPACEFREE
+        | attr::ATTR_VOL_SPACEUSED
+        | attr::ATTR_VOL_IOBLOCKSIZE
+        | attr::ATTR_VOL_UUID
+        | attr::ATTR_VOL_FSSUBTYPE;
+    let datap = put_cstr(&mut kernel, b"/System/Volumes/Data");
+    write_attrlist(&mut kernel, alist, attr::ATTR_CMN_RETURNED_ATTRS, vol);
+    let (_, out) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[datap, alist, buf, 1024, 0]);
+    assert_ok(&out, 0);
+    let total = u32::from_le_bytes(read_guest(&kernel, buf, 4).try_into().unwrap()) as usize;
+    let out_bytes = read_guest(&kernel, buf, total);
+    assert!(out_bytes.windows(5).any(|w| w == b"apfs\0"));
+    assert!(out_bytes.windows(21).any(|w| w == b"/System/Volumes/Data\0"));
+    assert!(out_bytes.windows(13).any(|w| w == b"/dev/disk3s5\0"));
+    assert!(out_bytes.windows(5).any(|w| w == b"Data\0"));
+    assert!(!out_bytes.windows(13).any(|w| w == b"Macintosh HD\0"));
+    assert!(
+        out_bytes
+            .windows(16)
+            .any(|w| w == data_info.uuid),
+        "Data UUID missing"
+    );
+    assert!(
+        !out_bytes.windows(16).any(|w| w == root_info.uuid),
+        "root UUID leaked into Data volume attrs"
+    );
+    assert!(
+        out_bytes
+            .windows(8)
+            .any(|w| w == data_info.size_bytes().to_le_bytes()),
+        "Data capacity missing"
+    );
+    assert!(
+        out_bytes
+            .windows(4)
+            .any(|w| w == data_info.flags.to_le_bytes()),
+        "Data mount flags missing"
+    );
+    let returned_vol = u32::from_le_bytes(read_guest(&kernel, buf + 8, 4).try_into().unwrap());
+    assert_eq!(returned_vol & vol, vol);
+
+    // Directory mountstatus marks the Data mount point.
+    write_attrlist(
+        &mut kernel,
+        alist,
+        attr::ATTR_CMN_RETURNED_ATTRS,
+        0,
+    );
+    let mut bytes = [0u8; 24];
+    bytes[0..2].copy_from_slice(&5u16.to_le_bytes());
+    bytes[4..8].copy_from_slice(&attr::ATTR_CMN_RETURNED_ATTRS.to_le_bytes());
+    bytes[12..16].copy_from_slice(&attr::ATTR_DIR_MOUNTSTATUS.to_le_bytes());
+    write_guest(&mut kernel, alist, &bytes);
+    let (_, out) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[datap, alist, buf, 1024, 0]);
+    assert_ok(&out, 0);
+    assert_eq!(
+        u32::from_le_bytes(read_guest(&kernel, buf + 24, 4).try_into().unwrap()),
+        1
+    );
+
+    // Data-overlay file written through the /Users firmlink.
+    let p_user = put_cstr(&mut kernel, b"/Users/tester/note.txt");
+    let (_, out) = call_bsd(
+        &mut kernel,
+        SYS_OPEN,
+        &[
+            p_user,
+            (vabi::O_WRONLY | vabi::O_CREAT | vabi::O_TRUNC) as u64,
+            0o644,
+        ],
+    );
+    assert_ok(&out, 3);
+    let msg = map_scratch(&mut kernel, 64);
+    write_guest(&mut kernel, msg, b"hello-data");
+    let (_, out) = call_bsd(&mut kernel, SYS_WRITE, &[3, msg, 10]);
+    assert_ok(&out, 10);
+    let (_, out) = call_bsd(&mut kernel, SYS_CLOSE, &[3]);
+    assert_ok(&out, 0);
+    let st = stat_path(&mut kernel, b"/Users/tester/note.txt").unwrap();
+    assert_eq!(st.st_dev, macsandbox_vfs::DATA_DEV);
+    let p_view = put_cstr(&mut kernel, b"/System/Volumes/Data/Users/tester/note.txt");
+    let (_, out) = call_bsd(&mut kernel, SYS_STAT64, &[p_view, statbuf]);
+    assert_ok(&out, 0);
+    let view_st = Stat64::decode(&read_guest(&kernel, statbuf, vabi::STAT64_SIZE)).unwrap();
+    assert_eq!(view_st.st_ino, st.st_ino);
+    assert_eq!(view_st.st_dev, macsandbox_vfs::DATA_DEV);
+
+    // getattrlist on the firmlinked file reports Data FSID/DEVID/volume.
+    let common = attr::ATTR_CMN_RETURNED_ATTRS | attr::ATTR_CMN_DEVID | attr::ATTR_CMN_FSID;
+    write_attrlist(&mut kernel, alist, common, attr::ATTR_VOL_FSTYPENAME);
+    let (_, out) = call_bsd(&mut kernel, SYS_GETATTRLIST, &[p_user, alist, buf, 1024, 0]);
+    assert_ok(&out, 0);
+    let bytes = read_guest(&kernel, buf, 34);
+    let devid = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+    let fsid = u32::from_le_bytes(bytes[28..32].try_into().unwrap());
+    assert_eq!(devid, macsandbox_vfs::DATA_DEV as u32);
+    assert_eq!(fsid, macsandbox_vfs::DATA_DEV as u32);
+
+    // Mount/unmount on the synthetic Data mount point.
+    let datap = put_cstr(&mut kernel, b"/System/Volumes/Data");
+    let mnt = put_cstr(&mut kernel, b"apfs");
+    let (_, out) = call_bsd(&mut kernel, SYS_MOUNT, &[mnt, datap, 0, 0]);
+    assert_ok(&out, 0);
+    let dir_fd = open_fd(&mut kernel, b"/System/Volumes/Data", (vabi::O_RDONLY | vabi::O_DIRECTORY) as u64);
+    let (_, out) = call_bsd(&mut kernel, SYS_FUNMOUNT, &[dir_fd as u64, 0]);
+    assert_err(&out, EBUSY);
+    let (_, out) = call_bsd(&mut kernel, SYS_CLOSE, &[dir_fd as u64]);
+    assert_ok(&out, 0);
 }

@@ -86,7 +86,7 @@ fn disk_nodes_stat_metadata_and_listing() {
         let st = vfs.stat(&path).unwrap_or_else(|e| panic!("stat {path}: {e:?}"));
         assert_eq!(st.st_mode & S_IFMT, S_IFBLK, "{path} mode {:o}", st.st_mode);
         assert_eq!(st.st_rdev, dev.rdev(), "{path} rdev");
-        assert_eq!(st.st_dev, crate::ROOT_DEV);
+        assert_eq!(st.st_dev, crate::DEVFS_DEV);
         assert_eq!(st.st_blksize, 4096);
         assert_eq!(st.st_nlink, 1);
         assert_eq!(st.st_ino, crate::inode_of(&path));
@@ -382,16 +382,14 @@ fn statfs_table_includes_root_data_and_devfs() {
     vfs.close(pr).unwrap();
     vfs.close(pw).unwrap();
 
-    // Default mount order stays root then devfs; extended view adds Data.
+    // Mount order is root, Data, then devfs; the compatibility alias agrees.
     let mounts = vfs.mounts(owner);
-    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts.len(), 3);
     assert_eq!(&mounts[0].f_mntonname[..2], b"/\0");
-    assert_eq!(&mounts[1].f_mntonname[..4], b"/dev");
+    assert_eq!(&mounts[1].f_mntonname[..21], b"/System/Volumes/Data\0");
+    assert_eq!(&mounts[2].f_mntonname[..4], b"/dev");
     let extended = vfs.mounts_with_data(owner);
-    assert_eq!(extended.len(), 3);
-    assert_eq!(&extended[0].f_mntonname[..2], b"/\0");
-    assert_eq!(&extended[1].f_mntonname[..21], b"/System/Volumes/Data\0");
-    assert_eq!(&extended[2].f_mntonname[..4], b"/dev");
+    assert_eq!(extended, mounts);
 }
 
 #[test]

@@ -557,9 +557,11 @@ fn statfs_records_encode_decode_and_mounts() {
     vfs.close(q).unwrap();
 
     let mounts = vfs.mounts(501);
-    assert_eq!(mounts.len(), 2);
+    assert_eq!(mounts.len(), 3);
     assert_eq!(mounts[0], root);
-    assert_eq!(cstr(&mounts[1].f_fstypename), "devfs");
+    assert_eq!(cstr(&mounts[1].f_fstypename), "apfs");
+    assert_eq!(cstr(&mounts[1].f_mntonname), "/System/Volumes/Data");
+    assert_eq!(cstr(&mounts[2].f_fstypename), "devfs");
 }
 
 #[test]

@@ -1,15 +1,16 @@
 //! Persistent per-sandbox writable Data-volume overlay.
 //!
 //! Guest Data-volume paths (`/private/var`, `/private/etc`, `/private/tmp`
-//! and the `/var`, `/etc`, `/tmp` aliases) map to a caller-supplied host
-//! data directory using the real macOS Data layout (`<data>/private/...`).
-//! The base system tree stays strictly read-only; `/private/etc` reads
-//! through to the base tree's `etc` directory when the data directory does
-//! not contain the file yet, and writes create (copy-up) files under the
-//! data directory. A hidden `.macsandbox-vfs` sidecar inside the data
-//! directory stores guest ownership/mode/times/flags and extended
-//! attributes so they survive VFS recreation and work on hosts without
-//! Unix metadata (Windows).
+//! and the `/var`, `/etc`, `/tmp` aliases, plus firmlink roots such as
+//! `/Users`, `/Library`, `/Applications`, `/opt`, `/cores`, `/mnt` and
+//! `/usr/local`) map to a caller-supplied host data directory using the real
+//! macOS Data layout (`<data>/private/...`, `<data>/Users/...`, ...).
+//! The base system tree stays strictly read-only; firmlinked files read
+//! through to the base tree when the data directory does not contain the
+//! object yet, and writes create (copy-up) files under the data directory.
+//! A hidden `.macsandbox-vfs` sidecar inside the data directory stores guest
+//! ownership/mode/times/flags and extended attributes so they survive VFS
+//! recreation and work on hosts without Unix metadata (Windows).
 
 use std::fs;
 use std::io;
@@ -36,9 +37,6 @@ const META_ATIME: u32 = 1 << 4;
 const META_MTIME: u32 = 1 << 5;
 const META_BTIME: u32 = 1 << 6;
 const META_CTIME: u32 = 1 << 7;
-
-/// Canonical Data-volume component prefixes (after alias normalization).
-pub(crate) const DATA_PREFIXES: [&str; 3] = ["var", "etc", "tmp"];
 
 /// A lexical guest path that lands inside the writable Data overlay.
 #[derive(Debug, Clone)]
@@ -223,25 +221,24 @@ impl Vfs {
     // -- path canonicalization and host mapping -----------------------------
 
     /// Rewrites root Data-volume aliases in place: `/var`, `/etc`, `/tmp`
-    /// become `/private/<name>` and `/System/Volumes/Data` strips to the
-    /// guest root view. Called after every component push so `..` and
-    /// symlink targets see the canonical guest namespace.
+    /// become `/private/<name>`.  The `/System/Volumes/Data` mount boundary is
+    /// handled by the resolver so the mount point itself stays visible while
+    /// descendants cross into the Data-root namespace.
     pub(crate) fn normalize_guest_alias(cur: &mut Vec<String>) {
-        if cur.len() == 1 {
-            match cur[0].as_str() {
-                "var" | "etc" | "tmp" => {
-                    let name = cur[0].clone();
-                    *cur = vec!["private".to_string(), name];
-                }
-                _ => {}
-            }
-        } else if cur.len() == 3 && cur[0] == "System" && cur[1] == "Volumes" && cur[2] == "Data" {
-            cur.clear();
+        if cur.len() == 1
+            && matches!(cur[0].as_str(), "var" | "etc" | "tmp")
+        {
+            let name = cur[0].clone();
+            *cur = vec!["private".to_string(), name];
         }
     }
 
     pub(crate) fn is_data_comps(comps: &[String]) -> bool {
-        comps.len() >= 2 && comps[0] == "private" && DATA_PREFIXES.contains(&comps[1].as_str())
+        Self::data_mount_depth(comps).is_some()
+    }
+
+    pub(crate) fn data_mount_depth(comps: &[String]) -> Option<usize> {
+        crate::volume::data_root_depth(comps)
     }
 
     pub(crate) fn is_etc_comps(comps: &[String]) -> bool {
@@ -262,9 +259,8 @@ impl Vfs {
     }
 
     /// Candidate `(host_path, writable_overlay)` pairs for canonical guest
-    /// components, in shadowing order: data overlay first, then for
-    /// `/private/etc` the read-only base-tree fallbacks `private/etc/...`
-    /// and `etc/...`.
+    /// components, in shadowing order: data overlay first, then read-only
+    /// base-tree fallbacks (including `/private/etc` -> `<base>/etc`).
     pub(crate) fn host_candidates_for(&self, comps: &[String]) -> Vec<(PathBuf, bool)> {
         if let Some(root_len) = self.share_root_len(comps) {
             let share = self.shares.iter().find(|s| s.name == comps[2]);
@@ -284,38 +280,48 @@ impl Vfs {
         }
         if let Some(primary) = self.data_host_path(comps) {
             let mut out = vec![(primary, true)];
+            let mut push_base = |path: PathBuf| {
+                if !out.iter().any(|(p, _)| p == &path) {
+                    out.push((path, false));
+                }
+            };
             if Self::is_etc_comps(comps) {
                 let mut base_private = self.root.clone();
                 for c in comps {
                     base_private.push(c);
                 }
-                if !out.iter().any(|(p, _)| p == &base_private) {
-                    out.push((base_private, false));
-                }
+                push_base(base_private);
                 let mut base_etc = self.root.join("etc");
                 for c in &comps[2..] {
                     base_etc.push(c);
                 }
-                if !out.iter().any(|(p, _)| p == &base_etc) {
-                    out.push((base_etc, false));
+                push_base(base_etc);
+            } else if Self::is_data_comps(comps) {
+                let mut base = self.root.clone();
+                for c in comps {
+                    base.push(c);
                 }
+                push_base(base);
             }
             return out;
         }
         if self.data_root.is_none() && Self::is_data_comps(comps) {
-            // Strictly read-only mount: expose any base-tree alias folders.
+            // Strictly read-only mount: expose any base-tree firmlink/target
+            // folders without creating a writable overlay.
             let mut out = Vec::new();
             let mut direct = self.root.clone();
             for c in comps {
                 direct.push(c);
             }
             out.push((direct, false));
-            let mut alias = self.root.join(&comps[1]);
-            for c in &comps[2..] {
-                alias.push(c);
-            }
-            if !out.iter().any(|(p, _)| p == &alias) {
-                out.push((alias, false));
+            if Self::is_etc_comps(comps) {
+                let mut alias = self.root.join("etc");
+                for c in &comps[2..] {
+                    alias.push(c);
+                }
+                if !out.iter().any(|(p, _)| p == &alias) {
+                    out.push((alias, false));
+                }
             }
             return out;
         }
@@ -357,6 +363,9 @@ impl Vfs {
                 continue;
             }
             Self::validate_component(part)?;
+            if cur.len() == 3 && cur[0] == "System" && cur[1] == "Volumes" && cur[2] == "Data" {
+                cur.clear();
+            }
             cur.push(part.to_string());
             Self::normalize_guest_alias(&mut cur);
         }
@@ -364,7 +373,9 @@ impl Vfs {
     }
 
     /// Lexical Data-overlay target for `path`, when a data root is attached
-    /// and the canonical path lies under `/private/{var,etc,tmp}`.
+    /// and the canonical path lies under a Data-volume firmlink root
+    /// (`/private/{var,etc,tmp}`, `/Users`, `/Library`, `/Applications`,
+    /// `/opt`, `/cores`, `/mnt`, `/usr/local`).
     pub(crate) fn data_target_for_comps(&self, comps: &[String]) -> Option<DataTarget> {
         let data = self.data_root.as_ref()?;
         if !Self::is_data_comps(comps) {
@@ -397,13 +408,7 @@ impl Vfs {
 
     /// True when a canonical guest path is writable via the data overlay.
     pub fn guest_path_writable(&self, guest: &str) -> bool {
-        self.data_root.is_some()
-            && (guest == "/private/var"
-                || guest.starts_with("/private/var/")
-                || guest == "/private/etc"
-                || guest.starts_with("/private/etc/")
-                || guest == "/private/tmp"
-                || guest.starts_with("/private/tmp/"))
+        self.data_root.is_some() && crate::volume::is_data_volume_guest(guest)
     }
 
     /// Creates all `comps` below the data root as real directories, refusing
@@ -442,7 +447,10 @@ impl Vfs {
     }
 
     pub(crate) fn ensure_data_parent_of_target(&self, target: &DataTarget) -> Result<(), VfsError> {
-        if target.comps.len() <= 1 {
+        let Some(root_depth) = Self::data_mount_depth(&target.comps) else {
+            return Err(err(EROFS));
+        };
+        if target.comps.len() <= root_depth {
             return Err(err(EROFS));
         }
         self.ensure_data_parents(&target.comps[..target.comps.len() - 1])
@@ -835,8 +843,9 @@ impl Vfs {
         }
     }
 
-    /// Copies a base-tree `/private/etc` regular file into the data overlay
-    /// before a write/truncate so the write lands in the writable volume.
+    /// Copies a base-tree read-through file (for example `/private/etc/...`
+    /// or a firmlink target under `/Library`) into the data overlay before a
+    /// write/truncate so the write lands in the writable Data volume.
     pub(crate) fn copy_up_etc_if_needed(&self, resolved: &Resolved) -> Result<bool, VfsError> {
         let Resolved::Host {
             host,
@@ -849,9 +858,6 @@ impl Vfs {
         else {
             return Ok(false);
         };
-        if !(guest == "/private/etc" || guest.starts_with("/private/etc/")) {
-            return Ok(false);
-        }
         if self.data_root.is_none() {
             return Ok(false);
         }
@@ -859,6 +865,9 @@ impl Vfs {
             return Ok(false);
         }
         let comps = Self::split_guest(guest);
+        if Self::data_mount_depth(&comps).is_none() {
+            return Ok(false);
+        }
         let Some(target) = self.data_target_for_comps(&comps) else {
             return Ok(false);
         };
@@ -923,7 +932,10 @@ impl Vfs {
         let Some(target) = self.data_target_for_base(&base, path)? else {
             return Err(err(EROFS));
         };
-        if target.comps.len() < 3 {
+        let Some(root_depth) = Self::data_mount_depth(&target.comps) else {
+            return Err(err(EROFS));
+        };
+        if target.comps.len() <= root_depth {
             return Err(err(EROFS));
         }
         if let Some(name) = target.comps.last() {
@@ -1557,7 +1569,10 @@ impl Vfs {
             return Err(err(EINVAL));
         };
         Self::validate_component(leaf)?;
-        if target.comps.len() < 3 {
+        let Some(root_depth) = Self::data_mount_depth(&target.comps) else {
+            return Err(err(EROFS));
+        };
+        if target.comps.len() <= root_depth {
             return Err(err(EROFS));
         }
         match self.resolve(&dst_base, dst_path, false, false) {

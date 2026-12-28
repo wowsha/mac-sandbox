@@ -821,15 +821,26 @@ pub const MNT_DONTBROWSE: u32 = 0x0010_0000;
 pub const MNT_JOURNALED: u32 = 0x0080_0000;
 pub const MNT_NOATIME: u32 = 0x1000_0000;
 
-/// Flags reported for the synthetic read-only APFS root volume.
-pub const ROOT_MOUNT_FLAGS: u32 =
-    MNT_RDONLY | MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_ROOTFS | MNT_DOVOLFS;
+/// Flags reported for the synthetic read-only sealed APFS root volume.
+pub const ROOT_MOUNT_FLAGS: u32 = MNT_RDONLY
+    | MNT_NOSUID
+    | MNT_NODEV
+    | MNT_LOCAL
+    | MNT_ROOTFS
+    | MNT_DOVOLFS
+    | MNT_JOURNALED;
 
 /// Flags reported for the synthetic devfs mount at `/dev`.
-pub const DEVFS_MOUNT_FLAGS: u32 = MNT_RDONLY | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS;
+pub const DEVFS_MOUNT_FLAGS: u32 =
+    MNT_RDONLY | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS | MNT_DONTBROWSE;
 
 /// Flags reported for the synthetic Data volume at `/System/Volumes/Data`.
-pub const DATA_MOUNT_FLAGS: u32 = MNT_NOSUID | MNT_NODEV | MNT_LOCAL | MNT_DOVOLFS | MNT_JOURNALED;
+pub const DATA_MOUNT_FLAGS: u32 = MNT_NOSUID
+    | MNT_NODEV
+    | MNT_LOCAL
+    | MNT_DOVOLFS
+    | MNT_DONTBROWSE
+    | MNT_JOURNALED;
 
 pub const STATFS64_SIZE: usize = 2168;
 

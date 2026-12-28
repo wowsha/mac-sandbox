@@ -36,10 +36,19 @@ pub fn guest_host_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
 fn resolve_host_image_path(userland: &Path, guest_path: &str) -> Option<PathBuf> {
     let root = std::fs::canonicalize(userland).ok()?;
     let mut candidate = guest_host_path(userland, guest_path)?;
-    if !candidate.exists() && matches!(guest_path, "/sbin/fsck_apfs" | "/sbin/mount_apfs") {
-        // The synthetic root has no APFS volume or vendor fsck/mount helper;
-        // the launcher's fsck/mount boot tasks should complete successfully by
-        // running the guest no-op true(1) when a probe root omits them.
+    if !candidate.exists()
+        && matches!(
+            guest_path,
+            "/sbin/fsck_apfs"
+                | "/sbin/mount_apfs"
+                | "/System/Library/Filesystems/apfs.fs/Contents/Resources/fsck_apfs"
+                | "/System/Library/Filesystems/apfs.fs/Contents/Resources/mount_apfs"
+        )
+    {
+        // The synthetic APFS volumes are clean and already mounted. When a
+        // probe root omits Apple's vendor check/mount helpers, execute the
+        // guest's no-op true(1) image so the boot tasks observe successful
+        // synthetic status instead of failing; real helpers always win.
         candidate = guest_host_path(userland, "/usr/bin/true")?;
     }
     let mut path = std::fs::canonicalize(candidate).ok()?;

@@ -1032,7 +1032,7 @@ fn statfs_family_kernel() {
     // getfsstat(64): count semantics and buffer truncation.
     for number in [SYS_GETFSSTAT, SYS_GETFSSTAT64] {
         let st = call_bsd(&mut kernel, number, &[0, 0, 2u64]).1;
-        assert_ok(&st, 2);
+        assert_ok(&st, 3);
         let st = call_bsd(&mut kernel, number, &[buf, 0, 0]).1;
         assert_ok(&st, 0);
         let st = call_bsd(&mut kernel, number, &[buf, 2168, 0]).1;
@@ -1042,11 +1042,16 @@ fn statfs_family_kernel() {
         let st = call_bsd(&mut kernel, number, &[buf, (2168 * 2) as u64, 0]).1;
         assert_ok(&st, 2);
         let root = Statfs64::decode(&read_bytes_guest(&kernel, buf, 2168)).unwrap();
-        let devm = Statfs64::decode(&read_bytes_guest(&kernel, buf + 2168, 2168)).unwrap();
+        let data = Statfs64::decode(&read_bytes_guest(&kernel, buf + 2168, 2168)).unwrap();
         assert_eq!(&root.f_fstypename[..5], b"apfs\0");
+        assert_eq!(&root.f_mntfromname[..15], b"/dev/disk3s1s1\0");
+        assert_eq!(&data.f_mntfromname[..13], b"/dev/disk3s5\0");
+        let st = call_bsd(&mut kernel, number, &[buf, (2168 * 3) as u64, 0]).1;
+        assert_ok(&st, 3);
+        let devm = Statfs64::decode(&read_bytes_guest(&kernel, buf + 2168 * 2, 2168)).unwrap();
         assert_eq!(&devm.f_fstypename[..6], b"devfs\0");
         let st = call_bsd(&mut kernel, number, &[buf, (2168 * 4) as u64, 0]).1;
-        assert_ok(&st, 2);
+        assert_ok(&st, 3);
         let st = call_bsd(&mut kernel, number, &[buf, (-1i64) as u64, 0]).1;
         assert_err(&st, EINVAL);
         let st = call_bsd(&mut kernel, number, &[0x10, 2168, 0]).1;

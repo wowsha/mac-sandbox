@@ -4634,7 +4634,7 @@ fn writable_tmp_overlay_basics_while_system_tree_is_erofs() {
     let st = read_stat64_guest(&kernel, statbuf);
     assert_eq!(st.st_mode & vabi::S_IFMT, vabi::S_IFREG);
     assert_eq!(st.st_size, 9);
-    assert_eq!(st.st_dev, macsandbox_vfs::ROOT_DEV);
+    assert_eq!(st.st_dev, macsandbox_vfs::DATA_DEV);
     assert_eq!(st.st_ino, macsandbox_vfs::inode_of("/private/tmp/new.txt"));
 
     // /private/tmp is the same overlay file.

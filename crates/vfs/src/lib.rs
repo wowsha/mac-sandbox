@@ -44,6 +44,7 @@ mod poll;
 mod socket;
 pub mod statfs;
 mod virtual_assets;
+pub mod volume;
 mod virtual_files;
 pub mod xattr;
 
@@ -51,6 +52,7 @@ pub use poll::{FdPollKind, PIPE_CAPACITY};
 pub use data::{CreationMeta, MetaPatch};
 pub use disk::{DiskDevice, DiskInfo};
 pub use net::{NetAddr, NetPoll, NetSocketOps};
+pub use volume::{VolumeId, VolumeInfo, is_data_volume_guest, volume_for_guest};
 
 #[cfg(test)]
 mod tests;
@@ -78,6 +80,8 @@ mod tests_net_tools;
 mod tests_diskdevs;
 #[cfg(test)]
 mod tests_daemonfix;
+#[cfg(test)]
+mod tests_volumes;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -92,7 +96,7 @@ use macsandbox_policy::Policy;
 
 use crate::abi::*;
 use crate::broker::{BrokerClient, ClaimedHandle, ClaimedKind};
-use crate::data::{DATA_PREFIXES, SIDECAR_MARKER};
+use crate::data::SIDECAR_MARKER;
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
 use crate::socket::{DgramState, SocketNode};
 use crate::virtual_files as vfiles;
@@ -114,8 +118,12 @@ pub const FIRST_FD: i32 = 3;
 /// Per-process descriptor cap used for allocation (matches the classic
 /// Darwin hard-ish table size used by the sandbox).
 pub const MAX_OPEN_FDS: i32 = 1024;
-/// Synthetic device id reported in `st_dev` for the read-only tree.
+/// Synthetic device id reported in `st_dev` for the read-only system volume.
 pub const ROOT_DEV: i32 = 0x0100_0001;
+/// Synthetic device id reported in `st_dev` for the `/dev` devfs mount.
+pub const DEVFS_DEV: i32 = ROOT_DEV + 1;
+/// Synthetic device id reported in `st_dev` for the writable Data volume.
+pub const DATA_DEV: i32 = ROOT_DEV + 2;
 /// Maximum number of symlinks followed while resolving one path.
 pub const MAX_SYMLINK_DEPTH: usize = 40;
 /// Nominal block size reported in `st_blksize` and used for `st_blocks`.
@@ -259,14 +267,21 @@ fn dev_alias_target(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Fallback guest path for a missing system filesystem-check/mount helper.
-/// The synthetic root has no real block volume, so resolving missing
-/// `/sbin/fsck_apfs` or `/sbin/mount_apfs` to the guest's no-op `/usr/bin/true`
-/// lets the launchd boot tasks finish successfully once wait4 reports their
-/// exit status.
+/// Fallback host image for a missing system filesystem-check/mount helper.
+/// The synthetic APFS volumes are clean and already mounted, so when a
+/// userland tree lacks Apple's vendor `fsck_apfs`/`mount_apfs` helpers these
+/// paths resolve to the guest's no-op `true(1)` image while keeping the
+/// requested helper guest path and executable metadata.  Real helper binaries
+/// in the extracted tree always take precedence; no destructive writes are
+/// performed against the synthetic read-only media.
 fn synthetic_missing_helper_alias(guest: &str) -> Option<&'static str> {
     match guest {
-        "/sbin/fsck_apfs" | "/sbin/mount_apfs" => Some("/usr/bin/true"),
+        "/sbin/fsck_apfs"
+        | "/sbin/mount_apfs"
+        | "/System/Library/Filesystems/apfs.fs/Contents/Resources/fsck_apfs"
+        | "/System/Library/Filesystems/apfs.fs/Contents/Resources/mount_apfs" => {
+            Some("/usr/bin/true")
+        }
         _ => None,
     }
 }
@@ -1248,6 +1263,21 @@ impl Vfs {
         p
     }
 
+    /// Host path + metadata for a synthetic missing-helper fallback image
+    /// (for example `/usr/bin/true`), if present as a regular file in the
+    /// base tree.
+    fn helper_fallback_host(&self, guest: &str) -> Option<(PathBuf, fs::Metadata)> {
+        let comps = Self::split_guest(guest);
+        for (host, _) in self.host_candidates_for(&comps) {
+            if let Ok(meta) = fs::symlink_metadata(&host)
+                && meta.file_type().is_file()
+            {
+                return Some((host, meta));
+            }
+        }
+        None
+    }
+
     fn base_from_dirfd(&self, dirfd: i32, path: &str) -> Result<Vec<String>, VfsError> {
         if path.starts_with('/') {
             return Ok(Vec::new());
@@ -1369,23 +1399,39 @@ impl Vfs {
                 cur.pop();
                 continue;
             }
+            // Crossing out of the `/System/Volumes/Data` mount point into its
+            // root moves into the Data-root view (the canonical guest root
+            // namespace).  `..` above is processed before this crossing, so
+            // `/System/Volumes/Data/..` correctly yields `/System/Volumes`.
+            if cur.len() == 3 && cur[0] == "System" && cur[1] == "Volumes" && cur[2] == "Data" {
+                cur.clear();
+            }
             Self::validate_component(&comp)?;
             cur.push(comp);
             Self::normalize_guest_alias(&mut cur);
 
-            // Synthetic /System/Volumes/Data view: skip host lookups for the
-            // intermediate components even when the base tree lacks /System.
-            if (cur.len() == 1
+            // Synthetic `/System/Volumes` mount directory and the Data
+            // mount point itself bypass host lookups so the namespace exists
+            // even when the extracted tree lacks `/System/Volumes`.
+            if cur.len() == 3 && cur[0] == "System" && cur[1] == "Volumes" && cur[2] == "Data" {
+                if pending.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            if cur.len() == 1
                 && cur[0] == "System"
-                && pending.len() >= 2
-                && pending[0] == "Volumes"
-                && pending[1] == "Data")
-                || (cur.len() == 2
-                    && cur[0] == "System"
-                    && cur[1] == "Volumes"
-                    && pending.front().map(String::as_str) == Some("Data"))
+                && pending.front().map(String::as_str) == Some("Volumes")
             {
                 continue;
+            }
+            if cur.len() == 2 && cur[0] == "System" && cur[1] == "Volumes" {
+                if pending.is_empty() {
+                    break;
+                }
+                if pending.front().map(String::as_str) == Some("Data") {
+                    continue;
+                }
             }
 
             // `/Volumes` is always a synthetic mount-point directory, matching
@@ -1511,20 +1557,22 @@ impl Vfs {
                     }
                     continue;
                 }
-                if let Some(target) = synthetic_missing_helper_alias(&guest) {
-                    // The synthetic root has no real APFS volume to check or
-                    // mount; probe roots may ship /sbin/fsck and /sbin/mount
-                    // without the vendor fsck_apfs/mount_apfs helpers. Resolve
-                    // those helpers to the guest's no-op true(1) so the launchd
-                    // boot tasks can complete after blocking wait4 observes
-                    // their status.
-                    cur.clear();
-                    pending = target
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    continue;
+                if let Some(target) = synthetic_missing_helper_alias(&guest)
+                    && let Some((alias_host, alias_meta)) =
+                        self.helper_fallback_host(target)
+                {
+                    // Keep the helper's requested guest path/inode while
+                    // backing reads with the no-op helper image.
+                    if pending.is_empty() {
+                        return Ok(Resolved::Host {
+                            host: alias_host,
+                            guest,
+                            meta: alias_meta,
+                            kind: HostKind::File,
+                            overlay: false,
+                        });
+                    }
+                    return Err(err(ENOTDIR));
                 }
                 return Err(err(ENOENT));
             };
@@ -1603,6 +1651,13 @@ impl Vfs {
                 _ => Err(err(ENOTDIR)),
             };
         }
+        if (cur.len() == 2 && cur[0] == "System" && cur[1] == "Volumes")
+            || (cur.len() == 3 && cur[0] == "System" && cur[1] == "Volumes" && cur[2] == "Data")
+        {
+            return Ok(Resolved::VirtualDir {
+                guest: guest_string(&cur),
+            });
+        }
         if cur.first().map(String::as_str) == Some("Volumes")
             && (cur.len() == 1
                 || (!self.shares.is_empty() && cur.len() == 2 && cur[1] == "Shared"))
@@ -1666,7 +1721,7 @@ impl Vfs {
                 ..
             } => self.host_stat(guest, meta, *kind, *overlay),
             Resolved::Dev { kind, guest } => Stat64 {
-                st_dev: ROOT_DEV,
+                st_dev: DEVFS_DEV,
                 st_mode: if kind.is_block() {
                     S_IFBLK | 0o660
                 } else if kind.is_raw_disk() {
@@ -1681,7 +1736,7 @@ impl Vfs {
                 ..Default::default()
             },
             Resolved::DevPts { id, guest } => Stat64 {
-                st_dev: ROOT_DEV,
+                st_dev: DEVFS_DEV,
                 st_mode: S_IFCHR | 0o620,
                 st_nlink: 1,
                 st_ino: inode_of(guest),
@@ -1734,7 +1789,78 @@ impl Vfs {
         });
 
         let mut children: Vec<DirEntryItem> = Vec::new();
-        if guest == "/dev" {
+        if guest == "/System/Volumes" {
+            // The synthetic APFS volume mount directory. Keep any real
+            // base-tree entries as well as the modeled Data mount point.
+            let mut names: Vec<(String, u8)> = vec![("Data".to_string(), DT_DIR)];
+            if let Ok(rd) = fs::read_dir(self.root.join("System").join("Volumes")) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name == "." || name == ".." || name == "Data" {
+                        continue;
+                    }
+                    let dtype = fs::symlink_metadata(ent.path())
+                        .map(|meta| dtype_from_meta(&meta))
+                        .unwrap_or(DT_UNKNOWN);
+                    names.push((name, dtype));
+                }
+            }
+            names.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, dtype) in names {
+                let child_guest = format!("/System/Volumes/{name}");
+                children.push(DirEntryItem {
+                    ino: inode_of(&child_guest),
+                    name,
+                    dtype,
+                });
+            }
+        } else if guest == "/System/Volumes/Data" {
+            // Data-volume root view: persistent Data-root entries merged with
+            // read-only system-root entries (the Data namespace mirrors the
+            // guest root through firmlinks).
+            let mut names: BTreeMap<String, u8> = BTreeMap::new();
+            if let Some(data) = &self.data_root
+                && let Ok(rd) = fs::read_dir(data)
+            {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name == "." || name == ".." || name == SIDECAR_MARKER {
+                        continue;
+                    }
+                    let dtype = fs::symlink_metadata(ent.path())
+                        .map(|meta| dtype_from_meta(&meta))
+                        .unwrap_or(DT_UNKNOWN);
+                    names.insert(name, dtype);
+                }
+            }
+            if let Ok(rd) = fs::read_dir(&self.root) {
+                for ent in rd.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    if name == "." || name == ".." || name == "dev" || name == "Volumes" {
+                        continue;
+                    }
+                    names
+                        .entry(name)
+                        .or_insert_with(|| {
+                            fs::symlink_metadata(ent.path())
+                                .map(|meta| dtype_from_meta(&meta))
+                                .unwrap_or(DT_UNKNOWN)
+                        });
+                }
+            }
+            for (name, dtype) in names {
+                let linked = format!("/System/Volumes/Data/{name}");
+                let canonical = self
+                    .resolve(&[], &linked, false, false)
+                    .map(|r| resolved_guest(&r).to_string())
+                    .unwrap_or(linked);
+                children.push(DirEntryItem {
+                    ino: inode_of(&canonical),
+                    name,
+                    dtype,
+                });
+            }
+        } else if guest == "/dev" {
             let mut names: Vec<(String, u8)> = DevKind::SORTED
                 .iter()
                 .map(|dev| {
@@ -1855,6 +1981,25 @@ impl Vfs {
                 }
                 names.retain(|n| n != "Volumes");
                 names.push("Volumes".to_string());
+                if self.auto_data.is_none()
+                    && let Some(data) = &self.data_root
+                {
+                    for root in crate::volume::DATA_FIRMLINK_ROOTS {
+                        if data.join(root).is_dir() && !names.iter().any(|n| n == root) {
+                            names.push(root.to_string());
+                        }
+                    }
+                }
+            }
+            if guest == "/usr"
+                && self.auto_data.is_none()
+                && self
+                    .data_root
+                    .as_ref()
+                    .is_some_and(|data| data.join("usr/local").is_dir())
+                && !names.iter().any(|n| n == "local")
+            {
+                names.push("local".to_string());
             }
             // Include bound socket entries directly under this directory.
             let socket_prefix = if guest == "/" {
@@ -1918,6 +2063,31 @@ impl Vfs {
                         dtype = DT_REG;
                     } else if vfiles::is_dir(&child_guest) {
                         dtype = DT_DIR;
+                    } else if let Ok(resolved) = self.resolve(&[], &child_guest, false, false) {
+                        dtype = match resolved {
+                            Resolved::Host { kind, .. } => match kind {
+                                HostKind::File => DT_REG,
+                                HostKind::Dir => DT_DIR,
+                                HostKind::Symlink => DT_LNK,
+                                HostKind::Other => DT_UNKNOWN,
+                            },
+                            Resolved::Dev { kind, .. } => {
+                                if kind.is_block() {
+                                    DT_BLK
+                                } else {
+                                    DT_CHR
+                                }
+                            }
+                            Resolved::DevDir { .. }
+                            | Resolved::DevFdDir { .. }
+                            | Resolved::DevPtsDir { .. }
+                            | Resolved::VirtualDir { .. } => DT_DIR,
+                            Resolved::DevSymlink { .. } => DT_LNK,
+                            Resolved::DevFd { .. } => DT_UNKNOWN,
+                            Resolved::VirtualFile { .. } => DT_REG,
+                            Resolved::DevPts { .. } => DT_CHR,
+                            Resolved::Socket { .. } => DT_SOCK,
+                        };
                     }
                 }
                 children.push(DirEntryItem {
@@ -4186,6 +4356,11 @@ impl Vfs {
                 return Some(dir.to_string());
             }
         }
+        for path in ["/System/Volumes", "/System/Volumes/Data"] {
+            if ino == inode_of(path) {
+                return Some(path.to_string());
+            }
+        }
         if self.data_root.is_some() && ino == inode_of("/private") {
             return Some("/private".to_string());
         }
@@ -4205,20 +4380,15 @@ impl Vfs {
                 let Ok(rd) = fs::read_dir(host) else {
                     return None;
                 };
-                let mut entries: Vec<fs::DirEntry> = rd.filter_map(Result::ok).collect();
+                let mut entries: Vec<fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
                 entries.sort_by_key(|ent| ent.file_name());
                 for ent in entries {
                     let name = ent.file_name().to_string_lossy().into_owned();
                     if name == "." || name == ".." || name == SIDECAR_MARKER {
                         continue;
                     }
-                    if rel.is_empty() && name != "private" {
-                        continue;
-                    }
                     rel.push(name);
-                    let visible = rel.len() >= 2
-                        && rel[0] == "private"
-                        && DATA_PREFIXES.contains(&rel[1].as_str());
+                    let visible = crate::volume::data_root_depth(rel).is_some();
                     if visible {
                         let guest = format!("/{}", rel.join("/"));
                         if inode_of(&guest) == ino {
@@ -4696,6 +4866,13 @@ fn prepare_data_root(root: &Path) -> io::Result<()> {
         "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T",
         "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C",
         "private/etc",
+        "Applications",
+        "Library",
+        "Users",
+        "cores",
+        "mnt",
+        "opt",
+        "usr/local",
     ] {
         fs::create_dir_all(root.join(rel))?;
     }
@@ -4796,7 +4973,7 @@ fn system_time_parts(t: Option<SystemTime>) -> (i64, i64) {
 
 fn synthetic_symlink_stat(guest: &str, target_len: usize) -> Stat64 {
     Stat64 {
-        st_dev: ROOT_DEV,
+        st_dev: crate::volume::volume_for_guest(guest).info().dev_id,
         st_mode: S_IFLNK | 0o755,
         st_nlink: 1,
         st_ino: inode_of(guest),
@@ -4810,7 +4987,7 @@ fn synthetic_symlink_stat(guest: &str, target_len: usize) -> Stat64 {
 fn virtual_file_stat(guest: &str, len: usize) -> Stat64 {
     let size = len as i64;
     Stat64 {
-        st_dev: ROOT_DEV,
+        st_dev: crate::volume::volume_for_guest(guest).info().dev_id,
         st_mode: S_IFREG | 0o644,
         st_nlink: 1,
         st_ino: inode_of(guest),
@@ -4823,7 +5000,7 @@ fn virtual_file_stat(guest: &str, len: usize) -> Stat64 {
 
 fn synthetic_dir_stat(guest: &str) -> Stat64 {
     Stat64 {
-        st_dev: ROOT_DEV,
+        st_dev: crate::volume::volume_for_guest(guest).info().dev_id,
         st_mode: S_IFDIR | 0o755,
         st_nlink: 2,
         st_ino: inode_of(guest),
@@ -5086,7 +5263,7 @@ fn stat_from_host(guest: &str, meta: &fs::Metadata, kind: HostKind) -> Stat64 {
         size.saturating_add(511) / 512
     };
     Stat64 {
-        st_dev: ROOT_DEV,
+        st_dev: crate::volume::volume_for_guest(guest).info().dev_id,
         st_mode: host_type_bits(meta, kind) | host_perms(meta, kind, guest),
         st_nlink: if kind == HostKind::Dir { 2 } else { 1 },
         st_ino: inode_of(guest),

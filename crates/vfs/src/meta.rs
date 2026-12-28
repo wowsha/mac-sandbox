@@ -235,7 +235,21 @@ impl Vfs {
     fn is_mount_root(guest: &str) -> bool {
         matches!(
             guest,
-            "/" | "/dev" | "/private/var" | "/private/etc" | "/private/tmp"
+            "/"
+                | "/dev"
+                | "/private"
+                | "/private/var"
+                | "/private/etc"
+                | "/private/tmp"
+                | "/System/Volumes"
+                | "/System/Volumes/Data"
+                | "/Applications"
+                | "/Library"
+                | "/Users"
+                | "/cores"
+                | "/mnt"
+                | "/opt"
+                | "/usr/local"
         )
     }
 

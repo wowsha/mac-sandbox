@@ -7,6 +7,7 @@
 //! never query the host file system.
 
 use crate::abi::*;
+use crate::volume::{VolumeId, volume_for_guest};
 use crate::{Resolved, Vfs, VfsError};
 
 fn err(errno: u64) -> VfsError {
@@ -78,64 +79,44 @@ impl Default for Statfs64 {
 }
 
 impl Statfs64 {
-    /// Synthetic read-only APFS root volume.
-    pub fn root(owner: u32) -> Self {
+    /// Record for one synthetic volume from the shared [`VolumeInfo`] table.
+    pub fn for_volume(volume: VolumeId, owner: u32) -> Self {
+        let info = volume.info();
         let mut s = Self {
-            f_blocks: 16_000_000,
-            f_bfree: 8_000_000,
-            f_bavail: 8_000_000,
-            f_files: 1_000_000,
-            f_ffree: 500_000,
-            f_fsid: [crate::ROOT_DEV as u32, 0],
+            f_bsize: info.block_size,
+            f_iosize: info.block_size as i32,
+            f_blocks: info.block_count,
+            f_bfree: info.free_blocks,
+            f_bavail: info.free_blocks,
+            f_files: info.file_count,
+            f_ffree: info.free_file_count,
+            f_fsid: info.fsid_words(),
             f_owner: owner,
-            f_type: 0x1a,
-            f_flags: ROOT_MOUNT_FLAGS,
+            f_type: info.fs_type,
+            f_flags: info.flags,
+            f_fssubtype: 0,
+            f_flags_ext: info.mount_ext_flags,
             ..Default::default()
         };
-        put_cstr(&mut s.f_fstypename, "apfs");
-        put_cstr(&mut s.f_mntonname, "/");
-        put_cstr(&mut s.f_mntfromname, "/dev/disk3s1s1");
+        put_cstr(&mut s.f_fstypename, info.fs_type_name);
+        put_cstr(&mut s.f_mntonname, info.mount_point);
+        put_cstr(&mut s.f_mntfromname, info.device);
         s
+    }
+
+    /// Synthetic read-only APFS root volume.
+    pub fn root(owner: u32) -> Self {
+        Self::for_volume(VolumeId::System, owner)
     }
 
     /// Synthetic APFS Data volume at `/System/Volumes/Data`.
     pub fn data(owner: u32) -> Self {
-        let mut s = Self {
-            f_blocks: 16_000_000,
-            f_bfree: 8_000_000,
-            f_bavail: 8_000_000,
-            f_files: 1_000_000,
-            f_ffree: 500_000,
-            f_fsid: [crate::ROOT_DEV as u32 + 2, 0],
-            f_owner: owner,
-            f_type: 0x1a,
-            f_flags: DATA_MOUNT_FLAGS,
-            ..Default::default()
-        };
-        put_cstr(&mut s.f_fstypename, "apfs");
-        put_cstr(&mut s.f_mntonname, "/System/Volumes/Data");
-        put_cstr(&mut s.f_mntfromname, "/dev/disk3s5");
-        s
+        Self::for_volume(VolumeId::Data, owner)
     }
 
     /// Synthetic devfs mount at `/dev`.
     pub fn devfs(owner: u32) -> Self {
-        let mut s = Self {
-            f_blocks: 0,
-            f_bfree: 0,
-            f_bavail: 0,
-            f_files: 1024,
-            f_ffree: 1024,
-            f_fsid: [crate::ROOT_DEV as u32 + 1, 0],
-            f_owner: owner,
-            f_type: 0x1a,
-            f_flags: DEVFS_MOUNT_FLAGS,
-            ..Default::default()
-        };
-        put_cstr(&mut s.f_fstypename, "devfs");
-        put_cstr(&mut s.f_mntonname, "/dev");
-        put_cstr(&mut s.f_mntfromname, "devfs");
-        s
+        Self::for_volume(VolumeId::Devfs, owner)
     }
 
     /// Serializes the record in Darwin LP64 little-endian layout.
@@ -207,11 +188,7 @@ impl Statfs64 {
 
 impl Vfs {
     fn mount_for_guest_path(&self, guest: &str, owner: u32) -> Statfs64 {
-        if guest == "/dev" || guest.starts_with("/dev/") {
-            Statfs64::devfs(owner)
-        } else {
-            Statfs64::root(owner)
-        }
+        Statfs64::for_volume(volume_for_guest(guest), owner)
     }
 
     /// True when `path` names the synthetic Data volume mount point or a path
@@ -225,16 +202,12 @@ impl Vfs {
         trimmed == "/System/Volumes/Data" || trimmed.starts_with("/System/Volumes/Data/")
     }
 
-    /// True when a canonical guest path is firmlinked onto the writable Data
-    /// volume (`/private/var`, `/private/etc`, `/private/tmp`).
+    /// True when a canonical guest path lives on the synthetic Data volume:
+    /// the `/System/Volumes/Data` mount view and the firmlink roots
+    /// (`/private/{var,etc,tmp}`, `/Users`, `/Library`, `/Applications`,
+    /// `/opt`, `/cores`, `/mnt`, `/usr/local`).
     pub fn guest_path_on_data_volume(&self, guest: &str) -> bool {
-        self.data_root.is_some()
-            && (guest == "/private/var"
-                || guest.starts_with("/private/var/")
-                || guest == "/private/etc"
-                || guest.starts_with("/private/etc/")
-                || guest == "/private/tmp"
-                || guest.starts_with("/private/tmp/"))
+        crate::volume::is_data_volume_guest(guest)
     }
 
     /// `statfs(path)`: synthetic mount record for the resolved path.
@@ -255,7 +228,7 @@ impl Vfs {
             | Resolved::VirtualDir { guest }
             | Resolved::Socket { guest } => guest.as_str(),
         };
-        if data_mount || self.guest_path_on_data_volume(guest) {
+        if data_mount {
             return Ok(Statfs64::data(owner));
         }
         Ok(self.mount_for_guest_path(guest, owner))
@@ -274,19 +247,19 @@ impl Vfs {
         Ok(self.mount_for_guest_path(&of.guest_path, owner))
     }
 
-    /// All mounted synthetic file systems, in mount order (`/` then `/dev`).
+    /// All mounted synthetic file systems in table order: `/`,
+    /// `/System/Volumes/Data`, `/dev`.
     pub fn mounts(&self, owner: u32) -> Vec<Statfs64> {
-        vec![Statfs64::root(owner), Statfs64::devfs(owner)]
+        VolumeId::ALL
+            .iter()
+            .map(|id| Statfs64::for_volume(*id, owner))
+            .collect()
     }
 
-    /// All synthetic mounts including the Data volume (`/`, `/System/Volumes/Data`,
-    /// `/dev`).
+    /// Backwards-compatible alias for [`Self::mounts`]; the Data volume is
+    /// always part of the synthetic mount table.
     pub fn mounts_with_data(&self, owner: u32) -> Vec<Statfs64> {
-        vec![
-            Statfs64::root(owner),
-            Statfs64::data(owner),
-            Statfs64::devfs(owner),
-        ]
+        self.mounts(owner)
     }
 
     /// `mount(type, dir, flags, data)` for the fixed synthetic mount table.

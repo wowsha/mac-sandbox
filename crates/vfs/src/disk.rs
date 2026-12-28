@@ -112,6 +112,33 @@ impl DiskDevice {
             Self::Disk3s1s1 => (16_000_000, "Macintosh HD", "apfs"),
             Self::Disk3s5 => (16_000_000, "Data", "apfs"),
         };
+        let (volume_role, role_code, volume_uuid) = match self {
+            Self::Disk0 | Self::Disk3 => (None, 0, None),
+            Self::Disk0s1 | Self::Disk0s1s1 => (
+                Some("System"),
+                0x0001,
+                Some([
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x01,
+                ]),
+            ),
+            Self::Disk3s1 => (
+                Some("System"),
+                0x0001,
+                Some([
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x03,
+                ]),
+            ),
+            Self::Disk3s1s1 => {
+                let v = crate::volume::VolumeId::System.info();
+                (Some(v.role), v.role_code, Some(v.uuid))
+            }
+            Self::Disk3s5 => {
+                let v = crate::volume::VolumeId::Data.info();
+                (Some(v.role), v.role_code, Some(v.uuid))
+            }
+        };
         DiskInfo {
             device: self,
             unit: self.unit(),
@@ -120,6 +147,9 @@ impl DiskDevice {
             block_count,
             volume_name,
             fs_type,
+            volume_role,
+            role_code,
+            volume_uuid,
             writable: false,
             removable: false,
             solid_state: true,
@@ -144,6 +174,12 @@ pub struct DiskInfo {
     pub volume_name: &'static str,
     /// Filesystem type (`"apfs"` for volumes, empty for whole media).
     pub fs_type: &'static str,
+    /// APFS/diskarbitration volume role (`System`, `Data`, ...).
+    pub volume_role: Option<&'static str>,
+    /// Raw APFS `apfs_role` value (0 for non-volume media).
+    pub role_code: u16,
+    /// 16-byte volume UUID matching `ATTR_VOL_UUID` for mounted volumes.
+    pub volume_uuid: Option<[u8; 16]>,
     /// Synthetic media never accepts writes.
     pub writable: bool,
     /// Fixed internal media, never ejectable.
@@ -163,6 +199,19 @@ impl DiskInfo {
     /// True when the media represents an APFS volume (has a filesystem).
     pub const fn is_volume(&self) -> bool {
         !self.fs_type.is_empty()
+    }
+
+    /// Canonical 8-4-4-4-12 UUID string for a volume, if present.
+    pub fn uuid_string(&self) -> Option<String> {
+        let uuid = self.volume_uuid?;
+        let mut out = String::with_capacity(36);
+        for (i, b) in uuid.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out.push('-');
+            }
+            out.push_str(&format!("{b:02x}"));
+        }
+        Some(out)
     }
 }
 
@@ -198,5 +247,26 @@ mod tests {
         assert_eq!(DiskDevice::Disk3s1s1.unit(), 3);
         assert_eq!(DiskDevice::Disk0.unit(), 0);
         assert_eq!(DiskDevice::from_name("disk9"), None);
+
+        // Volume metadata matches the shared mounted-volume table.
+        let root_info = DiskDevice::Disk3s1s1.info();
+        assert_eq!(root_info.volume_role, Some("System"));
+        assert_eq!(root_info.role_code, 0x1);
+        assert_eq!(
+            root_info.volume_uuid,
+            Some(crate::volume::VolumeId::System.info().uuid)
+        );
+        let data_info = DiskDevice::Disk3s5.info();
+        assert_eq!(data_info.volume_role, Some("Data"));
+        assert_eq!(data_info.role_code, 0x40);
+        assert_eq!(
+            data_info.volume_uuid,
+            Some(crate::volume::VolumeId::Data.info().uuid)
+        );
+        assert_eq!(
+            data_info.uuid_string().as_deref(),
+            Some("00000000-0000-4000-8000-000000000005")
+        );
+        assert_eq!(DiskDevice::Disk0.info().volume_role, None);
     }
 }

@@ -58,6 +58,8 @@ fn real_df_and_mount_report_synthetic_disks() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("/dev/disk3s1s1"), "df output: {text}");
+    assert!(text.contains("/dev/disk3s5"), "df output: {text}");
+    assert!(text.contains("/System/Volumes/Data"), "df output: {text}");
     assert!(text.contains("devfs"), "df output: {text}");
     assert!(text.contains("/dev"), "df output: {text}");
 
@@ -80,5 +82,40 @@ fn real_df_and_mount_report_synthetic_disks() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("/dev/disk3s1s1 on /"), "mount output: {text}");
+    assert!(
+        text.contains("/dev/disk3s5 on /System/Volumes/Data"),
+        "mount output: {text}"
+    );
     assert!(text.contains("devfs on /dev"), "mount output: {text}");
+
+    // The Data mount point is a real synthetic directory view.
+    let ls = Path::new(PROBE_ROOT).join("bin/ls");
+    let out = run_guest(&ls, &["/System/Volumes"]);
+    assert!(
+        out.status.success(),
+        "ls /System/Volumes failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Data"), "ls /System/Volumes output: {text}");
+}
+
+#[test]
+fn real_fsck_scans_synthetic_apfs_volume() {
+    if !probe_available() {
+        eprintln!("skipping: probe userland/dyld cache not available");
+        return;
+    }
+    let fsck = Path::new(PROBE_ROOT).join("sbin/fsck");
+    if !fsck.is_file() {
+        eprintln!("skipping: probe root has no /sbin/fsck");
+        return;
+    }
+    let out = run_guest(&fsck, &["-n"]);
+    assert!(
+        out.status.success(),
+        "fsck -n failed: status={:?} stderr={}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

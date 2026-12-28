@@ -11,7 +11,7 @@
 
 use macsandbox_arch::GuestState;
 use macsandbox_vfs::abi as vabi;
-use macsandbox_vfs::{ROOT_DEV, inode_of};
+use macsandbox_vfs::{Vfs, VolumeId, VolumeInfo, inode_of, volume_for_guest};
 
 use super::{return_error, return_value};
 use crate::Kernel;
@@ -304,12 +304,16 @@ struct ObjInfo<'a> {
     parent_path: &'a str,
     stat: vabi::Stat64,
     overlay: bool,
-    data_volume: bool,
+    volume: VolumeId,
     finder_info: [u8; 32],
     dir_entry_count: u32,
 }
 
 impl ObjInfo<'_> {
+    fn volume_info(&self) -> &'static VolumeInfo {
+        self.volume.info()
+    }
+
     fn vtype(&self) -> u32 {
         match self.stat.st_mode & vabi::S_IFMT {
             vabi::S_IFREG => VREG,
@@ -328,7 +332,7 @@ impl ObjInfo<'_> {
     }
 
     fn objtag(&self) -> u32 {
-        if self.guest_path == "/dev" || self.guest_path.starts_with("/dev/") {
+        if self.volume == VolumeId::Devfs {
             VT_DEVFS
         } else {
             VT_APFS
@@ -393,19 +397,11 @@ fn pack_common(
         actual.common |= ATTR_CMN_NAME;
     }
     if common & ATTR_CMN_DEVID != 0 {
-        p.push4(ROOT_DEV as u32);
+        p.push4(obj.volume_info().dev_id as u32);
         actual.common |= ATTR_CMN_DEVID;
     }
     if common & ATTR_CMN_FSID != 0 {
-        let mut bytes = [0u8; 8];
-        let dev = if obj.data_volume {
-            (ROOT_DEV + 2) as u32
-        } else {
-            ROOT_DEV as u32
-        };
-        bytes[0..4].copy_from_slice(&dev.to_le_bytes());
-        bytes[4..8].copy_from_slice(&0u32.to_le_bytes());
-        p.push_bytes(&bytes);
+        p.push_bytes(&obj.volume_info().fsid_bytes());
         actual.common |= ATTR_CMN_FSID;
     }
     if common & ATTR_CMN_OBJTYPE != 0 {
@@ -520,7 +516,14 @@ fn pack_dir(p: &mut Packer, dir: u32, obj: &ObjInfo<'_>, actual: &mut AttributeS
         actual.dir |= ATTR_DIR_ENTRYCOUNT;
     }
     if dir & ATTR_DIR_MOUNTSTATUS != 0 {
-        let status = if obj.guest_path == "/" { 1 } else { 0 };
+        let status = if matches!(
+            obj.guest_path,
+            "/" | "/dev" | "/System/Volumes/Data"
+        ) {
+            1
+        } else {
+            0
+        };
         p.push4(status);
         actual.dir |= ATTR_DIR_MOUNTSTATUS;
     }
@@ -608,13 +611,11 @@ fn pack_fork(p: &mut Packer, fork: u32, obj: &ObjInfo<'_>, actual: &mut Attribut
         actual.fork |= ATTR_CMNEXT_NOFIRMLINKPATH;
     }
     if fork & ATTR_CMNEXT_REALDEVID != 0 {
-        p.push4(ROOT_DEV as u32);
+        p.push4(obj.volume_info().dev_id as u32);
         actual.fork |= ATTR_CMNEXT_REALDEVID;
     }
     if fork & ATTR_CMNEXT_REALFSID != 0 {
-        let mut bytes = [0u8; 8];
-        bytes[0..4].copy_from_slice(&ROOT_DEV.to_le_bytes());
-        p.push_bytes(&bytes);
+        p.push_bytes(&obj.volume_info().fsid_bytes());
         actual.fork |= ATTR_CMNEXT_REALFSID;
     }
     if fork & ATTR_CMNEXT_CLONEID != 0 {
@@ -649,42 +650,32 @@ fn pack_volume(
 ) {
     pack_common(p, al.common, obj, actual, report_full, pack_invalid);
     let vol = al.vol;
-    let devfs = obj.guest_path == "/dev" || obj.guest_path.starts_with("/dev/");
-    let data = obj.data_volume && !devfs;
-    let (block_size, blocks, free_blocks, files, free_files, dir_count) = if devfs {
-        (4096u64, 0u64, 0u64, 1024u64, 1024u64, 16u32)
-    } else {
-        (
-            4096u64,
-            16_000_000u64,
-            8_000_000u64,
-            1_000_000u64,
-            500_000u64,
-            100_000u32,
-        )
-    };
+    let info = obj.volume_info();
+    let block_size = info.block_size as u64;
+    let files = info.file_count;
+    let free_files = info.free_file_count;
     if vol & ATTR_VOL_FSTYPE != 0 {
-        p.push4(0x1a);
+        p.push4(info.fs_type);
         actual.vol |= ATTR_VOL_FSTYPE;
     }
     if vol & ATTR_VOL_SIGNATURE != 0 {
-        p.push4(0x4244);
+        p.push4(info.signature);
         actual.vol |= ATTR_VOL_SIGNATURE;
     }
     if vol & ATTR_VOL_SIZE != 0 {
-        p.push8(block_size * blocks);
+        p.push8(info.size_bytes());
         actual.vol |= ATTR_VOL_SIZE;
     }
     if vol & ATTR_VOL_SPACEFREE != 0 {
-        p.push8(block_size * free_blocks);
+        p.push8(info.free_bytes());
         actual.vol |= ATTR_VOL_SPACEFREE;
     }
     if vol & ATTR_VOL_SPACEAVAIL != 0 {
-        p.push8(block_size * free_blocks);
+        p.push8(info.free_bytes());
         actual.vol |= ATTR_VOL_SPACEAVAIL;
     }
     if vol & ATTR_VOL_SPACEUSED != 0 {
-        p.push8(block_size * (blocks - free_blocks));
+        p.push8(info.used_bytes());
         actual.vol |= ATTR_VOL_SPACEUSED;
     }
     if vol & ATTR_VOL_MINALLOCATION != 0 {
@@ -696,7 +687,7 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_ALLOCATIONCLUMP;
     }
     if vol & ATTR_VOL_IOBLOCKSIZE != 0 {
-        p.push4(block_size as u32);
+        p.push4(info.block_size);
         actual.vol |= ATTR_VOL_IOBLOCKSIZE;
     }
     if vol & ATTR_VOL_OBJCOUNT != 0 {
@@ -704,11 +695,11 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_OBJCOUNT;
     }
     if vol & ATTR_VOL_FILECOUNT != 0 {
-        p.push4((files - free_files) as u32);
+        p.push4(files.saturating_sub(free_files) as u32);
         actual.vol |= ATTR_VOL_FILECOUNT;
     }
     if vol & ATTR_VOL_DIRCOUNT != 0 {
-        p.push4(dir_count);
+        p.push4(info.dir_count);
         actual.vol |= ATTR_VOL_DIRCOUNT;
     }
     if vol & ATTR_VOL_MAXOBJCOUNT != 0 {
@@ -716,47 +707,28 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_MAXOBJCOUNT;
     }
     if vol & ATTR_VOL_MOUNTPOINT != 0 {
-        p.push_string(if devfs {
-            "/dev"
-        } else if data {
-            "/System/Volumes/Data"
-        } else {
-            "/"
-        });
+        p.push_string(info.mount_point);
         actual.vol |= ATTR_VOL_MOUNTPOINT;
     }
     if vol & ATTR_VOL_NAME != 0 {
-        p.push_string(if devfs {
-            "dev"
-        } else if data {
-            "Macintosh HD - Data"
-        } else {
-            "Macintosh HD"
-        });
+        p.push_string(info.name);
         actual.vol |= ATTR_VOL_NAME;
     }
     if vol & ATTR_VOL_MOUNTFLAGS != 0 {
-        p.push4(if devfs {
-            vabi::DEVFS_MOUNT_FLAGS
-        } else if data {
-            vabi::DATA_MOUNT_FLAGS
-        } else {
-            vabi::ROOT_MOUNT_FLAGS
-        });
+        p.push4(info.flags);
         actual.vol |= ATTR_VOL_MOUNTFLAGS;
     }
     if vol & ATTR_VOL_MOUNTEDDEVICE != 0 {
-        p.push_string(if devfs {
-            "devfs"
-        } else if data {
-            "/dev/disk3s5"
-        } else {
-            "/dev/disk3s1s1"
-        });
+        p.push_string(info.device);
         actual.vol |= ATTR_VOL_MOUNTEDDEVICE;
     }
     if vol & ATTR_VOL_ENCODINGSUSED != 0 {
-        p.push8(u64::MAX);
+        let encodings = if info.id == VolumeId::Devfs {
+            0
+        } else {
+            u64::MAX
+        };
+        p.push8(encodings);
         actual.vol |= ATTR_VOL_ENCODINGSUSED;
     }
     if vol & ATTR_VOL_CAPABILITIES != 0 {
@@ -797,21 +769,11 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_CAPABILITIES;
     }
     if vol & ATTR_VOL_UUID != 0 {
-        if devfs {
-            p.push16([
-                0x4d, 0x61, 0x63, 0x73, 0x61, 0x6e, 0x64, 0x62, 0x6f, 0x78, 0x44, 0x65, 0x76, 0x66,
-                0x73, 0x21,
-            ]);
-        } else {
-            p.push16([
-                0x4d, 0x61, 0x63, 0x73, 0x61, 0x6e, 0x64, 0x62, 0x6f, 0x78, 0x56, 0x6f, 0x6c, 0x55,
-                0x49, 0x44,
-            ]);
-        }
+        p.push16(info.uuid);
         actual.vol |= ATTR_VOL_UUID;
     }
     if vol & ATTR_VOL_MOUNTEXTFLAGS != 0 {
-        p.push4(0);
+        p.push4(info.mount_ext_flags);
         actual.vol |= ATTR_VOL_MOUNTEXTFLAGS;
     }
     if vol & ATTR_VOL_QUOTA_SIZE != 0 {
@@ -835,7 +797,7 @@ fn pack_volume(
         actual.vol |= ATTR_VOL_ATTRIBUTES;
     }
     if vol & ATTR_VOL_FSTYPENAME != 0 {
-        p.push_string(if devfs { "devfs" } else { "apfs" });
+        p.push_string(info.fs_type_name);
         actual.vol |= ATTR_VOL_FSTYPENAME;
     }
     if vol & ATTR_VOL_FSSUBTYPE != 0 {
@@ -1016,17 +978,18 @@ impl Kernel {
             .vfs
             .as_ref()
             .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
-        let data_volume = self.vfs.as_ref().is_some_and(|vfs| {
-            vfs.guest_path_on_data_volume(&path_stat.guest_path)
-                || macsandbox_vfs::Vfs::is_data_mount_path(&path)
-        });
+        let volume = if Vfs::is_data_mount_path(&path) {
+            VolumeId::Data
+        } else {
+            volume_for_guest(&path_stat.guest_path)
+        };
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
-            data_volume,
+            volume,
             finder_info: self
                 .vfs
                 .as_ref()
@@ -1117,17 +1080,14 @@ impl Kernel {
             .vfs
             .as_ref()
             .is_some_and(|vfs| vfs.guest_path_writable(&path_stat.guest_path));
-        let data_volume = self
-            .vfs
-            .as_ref()
-            .is_some_and(|vfs| vfs.guest_path_on_data_volume(&path_stat.guest_path));
+        let volume = volume_for_guest(&path_stat.guest_path);
         let obj = ObjInfo {
             name: if al.vol != 0 { "/" } else { &name },
             guest_path: &path_stat.guest_path,
             parent_path: &parent_path,
             stat: path_stat.stat,
             overlay,
-            data_volume,
+            volume,
             finder_info: self
                 .vfs
                 .as_ref()
@@ -1215,17 +1175,14 @@ impl Kernel {
                 .vfs
                 .as_ref()
                 .is_some_and(|vfs| vfs.guest_path_writable(&entry.guest_path));
-            let data_volume = self
-                .vfs
-                .as_ref()
-                .is_some_and(|vfs| vfs.guest_path_on_data_volume(&entry.guest_path));
+            let volume = volume_for_guest(&entry.guest_path);
             let obj = ObjInfo {
                 name: &entry.name,
                 guest_path: &entry.guest_path,
                 parent_path: &entry.parent_path,
                 stat: entry.stat,
                 overlay,
-                data_volume,
+                volume,
                 finder_info: self
                     .vfs
                     .as_ref()
