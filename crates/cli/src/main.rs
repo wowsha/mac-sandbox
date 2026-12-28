@@ -28,16 +28,17 @@ use macsandbox_kernel::{ChildEvent, EINVAL, EIO, ENOENT, ExitStatus, ProcessStat
 use macsandbox_loader::MachO;
 use macsandbox_loader::dyld_cache::load_cache_layout;
 use macsandbox_policy::Policy;
+use macsandbox_runtime::display_sidecar::CaptureFormat;
 use macsandbox_runtime::{
-    LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig, RunError,
-    RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
+    FrameOutput, LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig,
+    RunError, RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
     apply_macho_code_signature, load_guest_macho, map_cache_layout,
     prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
     read_guest_image, resolve_exec_launch, worker_connect,
 };
 use macsandbox_vfs::{ROOT_DEV, Vfs, inode_of};
 
-const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] [--standalone-bootstrap] [--cfprefsd] <path-to-main> [args...]";
+const USAGE: &str = "usage:\n  macsandbox-run [--trace] [--network on|off] [--config <config.toml>] <image.macho>\n  macsandbox-run --userland <os-root> --cache-dir <dyld-dir> [--arch arm64e] [--trace] [--network on|off] [--config <config.toml>] [--data-dir <dir>] [--init | --pid <n>] [--ppid <n>] [--uid <n>] [--gid <n>] [--standalone-bootstrap] [--cfprefsd] [--display-capture <dir>] [--display-capture-format ppm|png] [--display-capture-keep <n>] <path-to-main> [args...]";
 
 /// Environment marker used while retrying in a fresh host address-space layout.
 const RELAYOUT_ENV: &str = "MACSANDBOX_RELAYOUT_ATTEMPTS";
@@ -168,6 +169,11 @@ struct Options {
     data_dir: Option<PathBuf>,
     network: Option<bool>,
     identity: ResolvedIdentity,
+    /// Opt-in headless display frame capture directory for the broker-hosted
+    /// display sidecar (never written unless set).
+    display_capture: Option<PathBuf>,
+    display_capture_format: CaptureFormat,
+    display_capture_keep: Option<usize>,
     positional: Vec<String>,
 }
 
@@ -189,6 +195,9 @@ where
     let mut data_dir = None;
     let mut network = None;
     let mut identity = IdentityOptions::default();
+    let mut display_capture = None;
+    let mut display_capture_format = CaptureFormat::Ppm;
+    let mut display_capture_keep = None;
     let mut positional = Vec::new();
     let mut guest_args = false;
     let mut args = args.into_iter();
@@ -242,6 +251,36 @@ where
                         return Err(format!("--network must be on or off (got {other:?})"));
                     }
                 });
+            }
+            "--display-capture" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--display-capture requires a directory".to_string())?;
+                display_capture = Some(PathBuf::from(value));
+            }
+            "--display-capture-format" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--display-capture-format requires ppm or png".to_string())?;
+                display_capture_format = match value.as_str() {
+                    "ppm" => CaptureFormat::Ppm,
+                    "png" => CaptureFormat::Png,
+                    other => {
+                        return Err(format!(
+                            "--display-capture-format must be ppm or png (got {other:?})"
+                        ));
+                    }
+                };
+            }
+            "--display-capture-keep" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--display-capture-keep requires a count".to_string())?;
+                display_capture_keep = Some(value.parse::<usize>().map_err(|_| {
+                    format!(
+                        "--display-capture-keep requires a non-negative integer (got {value:?})"
+                    )
+                })?);
             }
             "--init" => identity.init = true,
             "--pid" => {
@@ -308,6 +347,9 @@ where
         data_dir,
         network,
         identity: identity.resolve()?,
+        display_capture,
+        display_capture_format,
+        display_capture_keep,
         positional,
     })
 }
@@ -574,8 +616,15 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     // mappings are in place, so its host threads cannot collide with them.
     // Top-level invocations sharing a Data root (launchd + separate launchctl)
     // join the same broker through a discovery file.
+    let display_capture = options.display_capture.as_ref().map(|dir| {
+        let mut output = FrameOutput::new(dir, options.display_capture_format);
+        if let Some(keep) = options.display_capture_keep {
+            output = output.with_kept_frames(keep);
+        }
+        output
+    });
     let (keep_mach_broker, mach_endpoint, mach_endpoint_guard) =
-        start_or_join_mach_broker(data_dir.as_deref());
+        start_or_join_mach_broker(data_dir.as_deref(), display_capture);
     let _keep_mach_broker = keep_mach_broker;
     let _keep_mach_endpoint_guard = mach_endpoint_guard;
     if let Some(endpoint) = &mach_endpoint {
@@ -1119,6 +1168,7 @@ fn read_mach_endpoint(path: &Path) -> Option<MachBrokerEndpoint> {
 /// bootstrap services and port gids).
 fn start_or_join_mach_broker(
     data_root: Option<&Path>,
+    display_capture: Option<FrameOutput>,
 ) -> (
     Option<Arc<MachBroker>>,
     Option<MachBrokerEndpoint>,
@@ -1133,9 +1183,15 @@ fn start_or_join_mach_broker(
         && let Some(endpoint) = read_mach_endpoint(path)
         && std::net::TcpStream::connect(&endpoint.addr).is_ok()
     {
+        if display_capture.is_some() {
+            eprintln!(
+                "macsandbox-run: warning: --display-capture applies only when this process \
+                 hosts the Mach broker; ignoring for the already-running broker"
+            );
+        }
         return (None, Some(endpoint), None);
     }
-    match MachBroker::start_with_data_root(data_root.map(Path::to_path_buf)) {
+    match MachBroker::start_with_display_capture(data_root.map(Path::to_path_buf), display_capture) {
         Ok(broker) => {
             let endpoint = broker.endpoint();
             let guard = file.and_then(|path| {
@@ -1197,3 +1253,5 @@ mod tests_pid1;
 mod tests_net_cli;
 #[cfg(test)]
 mod tests_cfprefsd;
+#[cfg(test)]
+mod tests_display_capture;

@@ -17,19 +17,23 @@
 //!   or presented surfaces into host frames with scaling, cursor overlay and
 //!   panel-power handling;
 //! - [`pipe`]: the display-pipe transaction/completion queue a synthetic
-//!   compositor user client and the host presenter share.
+//!   compositor user client and the host presenter share;
+//! - [`capture`]: bounded host frame ring plus dependency-free PPM/PNG
+//!   encoders for headless frame capture.
 //!
 //! The crate is deliberately independent of QEMU, Vulkan/Metal, and guest
 //! kernel extensions: reims-vgpu's own PCI device, guest kext/Metal bundle and
 //! metal2vulkan runtime are not usable by this userland-only sandbox, but its
 //! display policy and existing macsandbox shared memory are.
 
+pub mod capture;
 pub mod display;
 pub mod pipe;
 pub mod presenter;
 pub mod shared;
 pub mod surface;
 
+pub use capture::{CaptureFormat, CapturedFrame, FrameRing, encode_frame, encode_png, encode_ppm};
 pub use display::{
     CursorImage, DISPLAYS_MAX, Mode, SCANOUT_BYTES_PER_PIXEL, SCANOUT_SPAN, Scanout, ScanoutRoom,
     straight_rgba,

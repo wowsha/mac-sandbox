@@ -47,6 +47,11 @@ use macsandbox_kernel::syslog::{
     self, LOG_KIND_MACH, LogRecord, LogStore, SYSLOG_SYNTHETIC_GID, SYSLOG_SYNTHETIC_NODE,
 };
 
+use crate::display_sidecar::{
+    CursorImage, CursorState, DEFAULT_DISPLAY_MODE, DisplaySidecar, FrameOutput, Mode,
+    PresentResult, RefreshOutcome, Scanout, SidecarError,
+};
+
 /// Environment variable naming a host file that receives one line per
 /// captured syslog/os_log record (append mode; read by the broker root).
 pub const LOG_FILE_ENV: &str = "MACSANDBOX_LOG_FILE";
@@ -1384,6 +1389,10 @@ struct BrokerState {
     security: crate::security_server::SecurityService,
     /// Broker-hosted cross-process shared memory objects and entry metadata.
     shared_memory: SharedMemoryBroker,
+    /// STUB(display-sidecar): host display consumer/presenter state.
+    /// `STUB(windowserver)`'s synthetic display-pipe user client will forward
+    /// begin/submit/refresh through this sidecar once the IOKit wiring lands.
+    display: DisplaySidecar,
 }
 
 impl BrokerState {
@@ -1510,6 +1519,14 @@ impl BrokerState {
         self.iokit.take_iogpu_mappings()
     }
 
+    /// STUB(display-sidecar): feeds the live IOSurface metadata and
+    /// broker-allocated shared-section ids into the host display sidecar.
+    fn sync_display_surfaces(&mut self) -> usize {
+        let surfaces: Vec<macsandbox_iokit::Surface> =
+            self.iokit.surfaces().values().cloned().collect();
+        self.display.replace_surfaces(surfaces)
+    }
+
     /// Releases shared-memory metadata owned by a dead worker.
     fn release_shared_for_node(&mut self, node: u32) {
         let surface_ids: Vec<u64> = self
@@ -1611,6 +1628,15 @@ impl MachBroker {
     /// Like [`Self::start`], but configures the broker-hosted preference
     /// store to persist plists under the given Data-volume root.
     pub fn start_with_data_root(data_root: Option<std::path::PathBuf>) -> Result<Self, u64> {
+        Self::start_with_display_capture(data_root, None)
+    }
+
+    /// Like [`Self::start_with_data_root`], and optionally enables opt-in
+    /// host frame capture on the broker-hosted display sidecar.
+    pub fn start_with_display_capture(
+        data_root: Option<std::path::PathBuf>,
+        display_capture: Option<FrameOutput>,
+    ) -> Result<Self, u64> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| macsandbox_kernel::EIO)?;
         let addr = listener
             .local_addr()
@@ -1630,6 +1656,10 @@ impl MachBroker {
         let log_stderr = std::env::var(LOG_STDERR_ENV)
             .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
             .unwrap_or(false);
+        let mut display = DisplaySidecar::new(DEFAULT_DISPLAY_MODE);
+        if let Some(capture) = display_capture {
+            display.set_output(Some(capture));
+        }
         let state = Arc::new(Mutex::new(BrokerState {
             token: token.clone(),
             conns: BTreeMap::new(),
@@ -1649,6 +1679,7 @@ impl MachBroker {
             opendirectory: crate::opendirectory::OpenDirectoryService::new(),
             security: crate::security_server::SecurityService::new(),
             shared_memory: SharedMemoryBroker::new(),
+            display,
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -1757,6 +1788,207 @@ impl MachBroker {
             .lock()
             .map(|state| state.shared_memory.entry_count())
             .unwrap_or(0)
+    }
+
+    /// Snapshot of every broker-hosted synthetic `IOSurface`'s metadata,
+    /// including its backing `shm_id`/size once the broker has allocated it.
+    pub fn iokit_surfaces(&self) -> Vec<macsandbox_iokit::Surface> {
+        self.state
+            .lock()
+            .map(|state| state.iokit.surfaces().values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Metadata for one broker-hosted synthetic `IOSurface`.
+    pub fn iokit_surface(&self, id: u64) -> Option<macsandbox_iokit::Surface> {
+        self.state
+            .lock()
+            .ok()?
+            .iokit
+            .surfaces()
+            .get(&id)
+            .cloned()
+    }
+
+    /// Refreshes the broker-hosted display sidecar's IOSurface metadata and
+    /// shared-section ids from the live `IOSurfaceRoot` state. Returns the
+    /// number of surfaces known to the sidecar afterwards.
+    pub fn display_sync_surfaces(&self) -> usize {
+        let Ok(mut state) = self.state.lock() else {
+            return 0;
+        };
+        state.sync_display_surfaces()
+    }
+
+    /// Sets the broker-hosted display sidecar's mode.
+    pub fn display_set_mode(&self, mode: Mode) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.set_mode(mode);
+        Ok(())
+    }
+
+    /// Current broker-hosted display mode.
+    pub fn display_mode(&self) -> Result<Mode, SidecarError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.mode())
+    }
+
+    /// Sets broker-hosted display panel power.
+    pub fn display_set_panel_power(&self, on: bool) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.set_panel_power(on);
+        Ok(())
+    }
+
+    /// Whether the broker-hosted display panel is powered on.
+    pub fn display_panel_on(&self) -> Result<bool, SidecarError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.panel_on())
+    }
+
+    /// Sets or clears the broker-hosted display's guest scanout.
+    pub fn display_set_scanout(&self, scanout: Option<Scanout>) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.set_scanout(scanout);
+        Ok(())
+    }
+
+    /// Sets or removes the broker-hosted display cursor image.
+    pub fn display_set_cursor_image(
+        &self,
+        image: Option<CursorImage>,
+    ) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.set_cursor_image(image)
+    }
+
+    /// Installs a premultiplied BGRA cursor image on the broker-hosted display.
+    pub fn display_set_cursor_bgra(
+        &self,
+        width: u32,
+        height: u32,
+        hot_spot: (u32, u32),
+        bgra_premultiplied: &[u8],
+    ) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state
+            .display
+            .set_cursor_bgra(width, height, hot_spot, bgra_premultiplied)
+    }
+
+    /// Moves the broker-hosted display cursor and updates its visibility.
+    pub fn display_move_cursor(
+        &self,
+        x: i32,
+        y: i32,
+        visible: bool,
+    ) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.move_cursor(x, y, visible);
+        Ok(())
+    }
+
+    /// Current broker-hosted display cursor state, if visible with an image.
+    pub fn display_cursor(&self) -> Result<Option<CursorState>, SidecarError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.cursor())
+    }
+
+    /// Begins a display-pipe transaction on the broker-hosted sidecar and
+    /// returns its id.
+    pub fn display_begin_transaction(&self) -> Result<u32, SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.begin_transaction())
+    }
+
+    /// Submits a broker-hosted display-pipe transaction.
+    pub fn display_submit_transaction(
+        &self,
+        id: u32,
+        surface: Option<u64>,
+        cookie: u64,
+    ) -> Result<(), SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.display.submit_transaction(id, surface, cookie)
+    }
+
+    /// Advances one broker-hosted display refresh: completes transactions,
+    /// composes the presented surface and feeds the frame ring/capture output.
+    pub fn display_refresh(
+        &self,
+        output: Option<(u32, u32)>,
+    ) -> Result<RefreshOutcome, SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.sync_display_surfaces();
+        state.display.refresh(output)
+    }
+
+    /// Composes/presents the broker-hosted sidecar's current frame without
+    /// completing display-pipe transactions.
+    pub fn display_present(
+        &self,
+        output: Option<(u32, u32)>,
+    ) -> Result<PresentResult, SidecarError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        state.sync_display_surfaces();
+        state.display.present(output)
+    }
+
+    /// Sequence number of the most recent broker-hosted display frame.
+    pub fn display_frame_sequence(&self) -> Result<u64, SidecarError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.frame_sequence())
+    }
+
+    /// Snapshot of the broker-hosted bounded host frame ring.
+    pub fn display_frame_ring(&self) -> Result<macsandbox_gpu::FrameRing, SidecarError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| SidecarError::Unavailable)?;
+        Ok(state.display.frame_ring().clone())
     }
 
     /// Number of worker nodes still tracked as log contributors.

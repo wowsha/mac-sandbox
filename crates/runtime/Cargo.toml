@@ -10,6 +10,7 @@ macsandbox-kernel = { workspace = true }
 macsandbox-loader = { workspace = true }
 macsandbox-vfs = { workspace = true }
 macsandbox-iokit = { workspace = true }
+macsandbox-gpu = { workspace = true }
 
 [dev-dependencies]
 macsandbox-fixture = { workspace = true }

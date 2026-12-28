@@ -14,6 +14,7 @@ pub mod codesign;
 pub mod cfprefs;
 pub mod commpage;
 mod counter;
+pub mod display_sidecar;
 pub mod exec;
 pub mod lse_atomics;
 pub mod mach_broker;
@@ -47,6 +48,10 @@ mod tests_daemonfix;
 
 pub use codesign::*;
 pub use commpage::*;
+pub use display_sidecar::{
+    DEFAULT_DISPLAY_MODE, DisplaySidecar, FrameOutput, PresentResult, RefreshOutcome, SidecarError,
+    SurfaceSource, SurfaceTable,
+};
 pub use exec::*;
 pub use mach_broker::*;
 pub use process_host::*;
