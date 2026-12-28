@@ -2781,3 +2781,32 @@ fn posix_spawn_setexec_applies_port_and_file_actions() {
     assert!(!kernel.vfs.as_ref().unwrap().is_open(extra_fd));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn effective_uid_zero_grants_setgid_privilege() {
+    // STUB(windowserver): WindowServer drops euid/egid to its service uid,
+    // restores euid 0 (saved uid), then switches egid. Group credential
+    // changes must be authorized by effective uid 0, not effective gid.
+    let mut k = Kernel::new();
+    k.configure_init_process("/sbin/launchd");
+    let (_, state) = call_bsd(&mut k, SYS_SETEGID, &[88]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut k, SYS_SETEUID, &[88]);
+    assert_ok(&state, 0);
+    assert_eq!((k.uid, k.euid, k.svuid), (0, 88, 0));
+    assert_eq!((k.gid, k.egid, k.svgid), (0, 88, 0));
+    let (_, state) = call_bsd(&mut k, SYS_SETEUID, &[0]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut k, SYS_SETEGID, &[80]);
+    assert_ok(&state, 0);
+    assert_eq!(k.egid, 80);
+    // setregid(127) with a fresh real gid also needs effective uid 0.
+    let (_, state) = call_bsd(&mut k, SYS_SETREGID, &[20, 21]);
+    assert_ok(&state, 0);
+    assert_eq!((k.gid, k.egid, k.svgid), (20, 21, 21));
+    // Once euid is non-root again, an unrelated gid is denied.
+    let (_, state) = call_bsd(&mut k, SYS_SETEUID, &[88]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut k, SYS_SETEGID, &[1234]);
+    assert_err(&state, EPERM);
+}

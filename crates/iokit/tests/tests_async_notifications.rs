@@ -536,10 +536,19 @@ fn platform_registry_surface_for_early_daemons() {
         let entry = io.registry.entry(id).unwrap();
         assert_eq!(entry.class, class, "class of {path}");
         assert!(entry.properties.contains_key("compatible"));
-        assert!(matches!(
-            entry.properties.get("compatible"),
-            Some(Value::Array(_))
-        ));
+        // STUB(windowserver): device-tree arm-io children expose OSData
+        // compatible (for IOMobileFramebuffer); other DT nodes keep arrays.
+        if path.starts_with("IODeviceTree:/arm-io/") {
+            assert!(matches!(
+                entry.properties.get("compatible"),
+                Some(Value::Data(_))
+            ));
+        } else {
+            assert!(matches!(
+                entry.properties.get("compatible"),
+                Some(Value::Array(_))
+            ));
+        }
         if entry.properties.contains_key("reg") {
             assert!(matches!(entry.properties.get("reg"), Some(Value::Data(_))));
         }

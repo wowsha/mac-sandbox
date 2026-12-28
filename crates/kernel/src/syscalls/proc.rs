@@ -86,7 +86,10 @@ impl Kernel {
     pub(crate) fn sys_setgid(&mut self, state: &mut GuestState) {
         let gid = state.x[0] as u32;
         let before = (self.gid, self.egid, self.svgid);
-        if self.egid == 0 {
+        // STUB(windowserver): group-id privilege follows effective uid 0
+        // (kauth_cred_issuser), not the effective gid. WindowServer drops
+        // euid/egid to its own uid, restores euid 0, then calls setegid.
+        if self.euid == 0 {
             self.gid = gid;
             self.egid = gid;
             self.svgid = gid;
@@ -104,7 +107,8 @@ impl Kernel {
     pub(crate) fn sys_setegid(&mut self, state: &mut GuestState) {
         let egid = state.x[0] as u32;
         let before = self.egid;
-        if self.egid == 0 || egid == self.gid || egid == self.egid || egid == self.svgid {
+        // STUB(windowserver): effective uid 0 may set any effective gid.
+        if self.euid == 0 || egid == self.gid || egid == self.egid || egid == self.svgid {
             self.egid = egid;
             self.after_credential_change(before != self.egid);
             return_value(state, 0);
@@ -123,7 +127,8 @@ impl Kernel {
         let new_gid = if rgid == u32::MAX { old_gid } else { rgid };
         let new_egid = if egid == u32::MAX { old_egid } else { egid };
 
-        let allowed = old_egid == 0
+        // STUB(windowserver): effective uid 0 may set any real/effective gid.
+        let allowed = self.euid == 0
             || ((new_gid == old_gid || new_gid == old_egid)
                 && (new_egid == old_gid || new_egid == old_egid || new_egid == old_svgid));
         if !allowed {

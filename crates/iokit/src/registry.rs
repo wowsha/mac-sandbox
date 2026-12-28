@@ -776,15 +776,16 @@ impl Registry {
             "arm-io",
             "IODeviceTree",
             dict(&[
-                ("device_type", Value::String("arm-io".into())),
+                // STUB(windowserver): IOMobileFramebuffer's display enumeration
+                // calls CFDataGetBytes on device-tree `device_type`/`compatible`
+                // values; real device-tree values are OSData, so model the
+                // arm-io children as data to avoid NSString selector faults.
+                ("device_type", Value::Data(b"arm-io".to_vec())),
                 ("name", Value::String("arm-io".into())),
                 ("IOClass", Value::String("AppleARMIODevice".into())),
                 (
                     "compatible",
-                    Value::Array(vec![
-                        Value::String("arm-io".into()),
-                        Value::String("apple,arm-io".into()),
-                    ]),
+                    Value::Data(b"arm-io\0apple,arm-io".to_vec()),
                 ),
                 ("ranges", Value::Data(Vec::new())),
                 ("#address-cells", Value::Integer(2)),
@@ -808,15 +809,14 @@ impl Registry {
             "pmgr",
             "ApplePMGR",
             dict(&[
-                ("device_type", Value::String("pmgr".into())),
+                // STUB(windowserver): OSData device_type/compatible for the
+                // IOMobileFramebuffer arm-io child scan.
+                ("device_type", Value::Data(b"pmgr".to_vec())),
                 ("name", Value::String("pmgr".into())),
                 ("IOClass", Value::String("ApplePMGR".into())),
                 (
                     "compatible",
-                    Value::Array(vec![
-                        Value::String("apple,pmgr".into()),
-                        Value::String("arm-io-pmgr".into()),
-                    ]),
+                    Value::Data(b"apple,pmgr\0arm-io-pmgr".to_vec()),
                 ),
                 ("#clock-cells", Value::Integer(1)),
                 (
@@ -841,11 +841,13 @@ impl Registry {
                 cls,
                 dict(&[
                     ("name", Value::String(name.into())),
-                    ("device_type", Value::String(dev_type.into())),
+                    // STUB(windowserver): OSData device_type/compatible for
+                    // arm-io device-tree children (IOMFB child scan).
+                    ("device_type", Value::Data(dev_type.as_bytes().to_vec())),
                     ("IOClass", Value::String(cls.into())),
                     (
                         "compatible",
-                        Value::Array(vec![Value::String(compatible.into())]),
+                        Value::Data(compatible.as_bytes().to_vec()),
                     ),
                     ("reg", Value::Data(vec![0; 16])),
                     ("interrupts", Value::Data(vec![0; 8])),
@@ -884,11 +886,13 @@ impl Registry {
                 cls,
                 dict(&[
                     ("name", Value::String(name.into())),
-                    ("device_type", Value::String(dev_type.into())),
+                    // STUB(windowserver): OSData device-tree property types
+                    // for the arm-io child scan (see above).
+                    ("device_type", Value::Data(dev_type.as_bytes().to_vec())),
                     ("IOClass", Value::String(cls.into())),
                     (
                         "compatible",
-                        Value::Array(vec![Value::String(compatible.into())]),
+                        Value::Data(compatible.as_bytes().to_vec()),
                     ),
                     ("reg", Value::Data(vec![0; 16])),
                     ("interrupts", Value::Data(vec![0; 8])),
@@ -897,6 +901,26 @@ impl Registry {
             );
             self.link_device_tree(node, arm_io_dt);
         }
+
+        // STUB(windowserver): IOMobileFramebuffer enumerates children of
+        // /arm-io and counts those whose device_type OSData is
+        // "display-subsystem" (or "ext-display-subsystem"). Provide one
+        // synthetic display-subsystem child so display_count_of_type sees a
+        // display instead of zero.
+        let display_subsystem = self.add_entry(
+            "display-subsystem",
+            "IODeviceTree",
+            dict(&[
+                ("name", Value::String("display-subsystem".into())),
+                (
+                    "device_type",
+                    Value::Data(b"display-subsystem".to_vec()),
+                ),
+                ("IOClass", Value::String("AppleARMIODevice".into())),
+                ("compatible", Value::Data(b"display-subsystem".to_vec())),
+            ]),
+        );
+        self.link_device_tree(display_subsystem, arm_io_dt);
 
         // IOService tree: platform expert, arm-io device, resources.
         let armpe = self.add_entry(

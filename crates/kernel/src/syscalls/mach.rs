@@ -216,6 +216,9 @@ impl Kernel {
             MACH_PORT_ALLOCATE => self.mach_port_allocate(state),
             MACH_PORT_DEALLOCATE => self.mach_port_deallocate(state),
             MACH_PORT_MOD_REFS => self.mach_port_mod_refs(state),
+            // STUB(windowserver): libdispatch queries port attributes (qlimit)
+            // via the direct kernelrpc trap.
+            MACH_PORT_GET_ATTRIBUTES => self.mach_port_get_attributes(state),
             MACH_PORT_MOVE_MEMBER => self.mach_port_set_op(state, 0),
             MACH_PORT_INSERT_RIGHT => self.mach_port_insert_right(state),
             MACH_PORT_INSERT_MEMBER => self.mach_port_set_op(state, 1),
@@ -369,6 +372,48 @@ impl Kernel {
         }
         let kr = self.ports.deallocate(state.x[1] as u32);
         return_mach(state, kr);
+    }
+
+    /// `_kernelrpc_mach_port_get_attributes_trap` (-40): `(task, name, flavor,
+    /// info*, info_count*)`.
+    ///
+    /// STUB(windowserver): libdispatch/QuartzCore query `MACH_PORT_LIMITS_INFO`
+    /// (flavor 1) right after creating a mach port; return a fixed qlimit.
+    fn mach_port_get_attributes(&mut self, state: &mut GuestState) {
+        if !self.is_self_task(state.x[0]) {
+            return_mach(state, KERN_INVALID_TASK);
+            return;
+        }
+        let name = state.x[1] as u32;
+        let flavor = state.x[2] as u32;
+        let info_ptr = state.x[3];
+        let count_ptr = state.x[4];
+        if name == MACH_PORT_NULL || !self.ports.is_valid(name) {
+            return_mach(state, KERN_INVALID_NAME);
+            return;
+        }
+        if flavor != 1 {
+            return_mach(state, KERN_INVALID_ARGUMENT);
+            return;
+        }
+        let requested = if count_ptr != 0 {
+            self.memory.read_u32(count_ptr).unwrap_or(1)
+        } else {
+            1
+        };
+        if requested < 1 || !self.memory.is_mapped(info_ptr, 4) {
+            return_mach(state, KERN_INVALID_ARGUMENT);
+            return;
+        }
+        if !write_u32(self, info_ptr, 256) {
+            return_mach(state, KERN_INVALID_ADDRESS);
+            return;
+        }
+        if count_ptr != 0 && !write_u32(self, count_ptr, 1) {
+            return_mach(state, KERN_INVALID_ADDRESS);
+            return;
+        }
+        return_mach(state, KERN_SUCCESS);
     }
 
     /// `_kernelrpc_mach_port_mod_refs_trap` (-19): `(task, name, right, delta)`.
@@ -1349,6 +1394,9 @@ impl Kernel {
             || owner == crate::directory::OPENDIRECTORY_SYNTHETIC_NODE;
         let is_security = dest_gid == crate::security_server::SECURITY_SYNTHETIC_GID
             || owner == crate::security_server::SECURITY_SYNTHETIC_NODE;
+        // STUB(windowserver): synthetic dirhelper service messages.
+        let is_dirhelper = dest_gid == crate::dirhelper::DIRHELPER_SYNTHETIC_GID
+            || owner == crate::dirhelper::DIRHELPER_SYNTHETIC_NODE;
         if owner == self.mach_node_id as u32
             && !is_bootstrap
             && !is_notify
@@ -1356,6 +1404,7 @@ impl Kernel {
             && !is_cfprefs
             && !is_opendirectory
             && !is_security
+            && !is_dirhelper
         {
             return None;
         }
@@ -1439,6 +1488,10 @@ impl Kernel {
         }
         if is_security {
             return Some(self.try_synthetic_security_mig(h, &bytes, &parsed));
+        }
+        // STUB(windowserver): synthetic `com.apple.bsd.dirhelper`.
+        if is_dirhelper {
+            return Some(self.try_synthetic_dirhelper_mig(h, &bytes, &parsed));
         }
         let PreparedDescriptors {
             metadata,
@@ -1768,6 +1821,63 @@ impl Kernel {
         KERN_SUCCESS
     }
 
+    /// STUB(windowserver): synthetic `com.apple.bsd.dirhelper` service.
+    /// libsystem resolves this bootstrap name and sends its per-user
+    /// directory helper requests here instead of launching `/usr/libexec/dirhelper`.
+    fn try_synthetic_dirhelper_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        if self.handle_synthetic_xpc_checkin(
+            h,
+            descriptors,
+            crate::dirhelper::DIRHELPER_SYNTHETIC_NODE,
+        ) {
+            return KERN_SUCCESS;
+        }
+        if self.trace && trace_detail_enabled() {
+            let n = bytes.len().min(96);
+            let hex: String = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+            trace_detail(format_args!(
+                "dirhelper id={:#x} bits={:#x} size={} local={:#x} descs={} bytes={hex}",
+                h.id,
+                h.bits,
+                bytes.len(),
+                h.local,
+                descriptors.len()
+            ));
+        }
+        if h.local == 0 || h.local == MACH_PORT_DEAD {
+            return MACH_SEND_INVALID_REPLY;
+        }
+        // STUB(windowserver): acknowledge the per-user directory request with
+        // a fixed guest temp path.  Reply shape follows the caller's MIG
+        // out-parameter layout: header(24) + NDR(8) + status(4) + field(4) +
+        // path_len(4) + NUL-terminated path (4-byte aligned) + trailing u32.
+        let path = format!("{}/", crate::dirhelper::DIRHELPER_TEMP_DIR);
+        let mut path_bytes = path.into_bytes();
+        path_bytes.push(0);
+        let path_len = path_bytes.len() as u32;
+        while path_bytes.len() % 4 != 0 {
+            path_bytes.push(0);
+        }
+        let size = 48 + path_bytes.len();
+        let mut reply = vec![0u8; size];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+        reply[20..24].copy_from_slice(&(h.id.wrapping_add(100)).to_le_bytes());
+        // NDR at 24..32 (mig_vers/flags 0, int_rep little-endian 1).
+        reply[28..32].copy_from_slice(&1u32.to_le_bytes());
+        // status = 0 at 32..36, auxiliary field 0 at 36..40.
+        reply[40..44].copy_from_slice(&path_len.to_le_bytes());
+        reply[44..44 + path_bytes.len()].copy_from_slice(&path_bytes);
+        // Trailing out value stays zero.
+        self.enqueue_synthetic_system_reply(h.local, reply);
+        KERN_SUCCESS
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_synthetic_bootstrap_mig(
         &mut self,
@@ -1839,6 +1949,8 @@ impl Kernel {
                 Some(crate::directory::OPENDIRECTORY_SYNTHETIC_GID)
             } else if crate::security_server::is_security_service(name) {
                 Some(crate::security_server::SECURITY_SYNTHETIC_GID)
+            } else if crate::dirhelper::is_dirhelper_service(name) {
+                Some(crate::dirhelper::DIRHELPER_SYNTHETIC_GID)
             } else {
                 None
             };
@@ -2724,6 +2836,8 @@ impl Kernel {
                     self.complete_mach_port_extract_right(remote, data, send_size, rcv_size)
                 }
                 3216 => self.complete_mach_port_set_seqno(data, send_size, rcv_size),
+                // STUB(windowserver): mach_port_get_attributes MIG kobject call.
+                3218 => self.complete_mach_port_get_attributes(data, send_size, rcv_size),
                 _ => {
                     // Unknown MIG routine: answer with a generic MIG error
                     // reply (MIG_BAD_ID) so the caller does not stall.
@@ -3442,6 +3556,41 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// STUB(windowserver): `mach_port_get_attributes` (mach_port subsystem id
+    /// 3218, kobject call on a task port): `(name, flavor, count, ...)` after
+    /// the 8-byte NDR record. Only `MACH_PORT_LIMITS_INFO` (flavor 1) is
+    /// answered, with a fixed qlimit of 256 and out count 1.
+    fn complete_mach_port_get_attributes(
+        &mut self,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 48 || rcv_size < 44 || !self.memory.is_mapped(data, 44) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 48) else {
+            return false;
+        };
+        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let flavor = u32::from_le_bytes([req[36], req[37], req[38], req[39]]);
+        if name == MACH_PORT_NULL || !self.ports.is_valid(name) {
+            return self.mig_simple_reply(data, rcv_size, 3218, KERN_INVALID_NAME);
+        }
+        if flavor != 1 {
+            return self.mig_simple_reply(data, rcv_size, 3218, KERN_INVALID_ARGUMENT);
+        }
+        let mut reply = [0u8; 44];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&44u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3218 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&req[24..32]);
+        // RetCode 0 at 32..36, out count 1 at 36..40, qlimit 256 at 40..44.
+        reply[36..40].copy_from_slice(&1u32.to_le_bytes());
+        reply[40..44].copy_from_slice(&256u32.to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     fn complete_simple_success_reply(&mut self, data: u64, rcv_size: u32, request_id: i32) -> bool {
         if data == 0 || rcv_size < 36 {
             return false;
@@ -3855,13 +4004,14 @@ impl Kernel {
             return self.memory.write_bytes(data, &reply);
         }
 
-        if raw_permission & !7 != 0 {
-            return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);
-        }
+        // STUB(windowserver): callers (libdispatch firehose, log buffers)
+        // pass MAP_MEM_* flags (e.g. 0x400000 share, 0x200000 create) in the
+        // high bits of the permission word; only the low 3 bits are VM_PROT.
+        let raw_permission = raw_permission & 7;
         let permission = if raw_permission == 0 {
             VM_PROT_READ | VM_PROT_WRITE
         } else {
-            raw_permission & 7
+            raw_permission
         };
         if size == 0 {
             return self.make_memory_entry_error(data, &ndr, KERN_INVALID_ARGUMENT);

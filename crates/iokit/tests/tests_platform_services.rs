@@ -380,3 +380,52 @@ fn interest_notification_registration_and_conformance() {
     let reply = io.handle_mig(&simple_request(2801, service, &body));
     assert_eq!(u32::from_le_bytes(reply[36..40].try_into().unwrap()), 1);
 }
+
+#[test]
+fn arm_io_device_tree_uses_data_for_display_enumeration() {
+    // STUB(windowserver): IOMobileFramebuffer reads device_type/compatible
+    // from arm-io and its children as OSData and scans for a
+    // "display-subsystem" child.
+    let io = Iokit::new();
+    let arm_io = io
+        .registry
+        .entry_from_path("IODeviceTree:/arm-io")
+        .expect("arm-io");
+    let props = &io.registry.entry(arm_io).unwrap().properties;
+    assert_eq!(
+        props.get("device_type").and_then(Value::as_data),
+        Some(&b"arm-io"[..])
+    );
+    assert_eq!(
+        props.get("compatible").and_then(Value::as_data),
+        Some(&b"arm-io\0apple,arm-io"[..])
+    );
+
+    let pmgr = io
+        .registry
+        .entry_from_path("IODeviceTree:/arm-io/pmgr")
+        .expect("pmgr");
+    assert_eq!(
+        io.registry
+            .entry(pmgr)
+            .unwrap()
+            .properties
+            .get("device_type")
+            .and_then(Value::as_data),
+        Some(&b"pmgr"[..])
+    );
+
+    let display = io
+        .registry
+        .entry_from_path("IODeviceTree:/arm-io/display-subsystem")
+        .expect("display-subsystem child");
+    let display_props = &io.registry.entry(display).unwrap().properties;
+    assert_eq!(
+        display_props.get("device_type").and_then(Value::as_data),
+        Some(&b"display-subsystem"[..])
+    );
+    assert_eq!(
+        display_props.get("compatible").and_then(Value::as_data),
+        Some(&b"display-subsystem"[..])
+    );
+}

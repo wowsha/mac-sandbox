@@ -2458,6 +2458,16 @@ fn handle_bootstrap_inner(
                 checked_in: true,
             });
         }
+        // STUB(windowserver): `com.apple.bsd.dirhelper` resolves to the
+        // kernel-answered synthetic temporary-directory helper.
+        if macsandbox_kernel::dirhelper::is_dirhelper_service(&request.name) {
+            return Some(ServiceEntry {
+                gid: macsandbox_kernel::dirhelper::DIRHELPER_SYNTHETIC_GID,
+                owner_node: macsandbox_kernel::dirhelper::DIRHELPER_SYNTHETIC_NODE,
+                pid: 1,
+                checked_in: true,
+            });
+        }
         let system = ServiceKey {
             uid: 0,
             session_id: 0,

@@ -436,22 +436,16 @@ impl Kernel {
             return;
         }
 
-        // Unlock-before-locker/generation protocol: if the caller observed an
-        // older condition-variable generation, a signal/broadcast happened in
-        // the race window and must not be lost.
-        let stale_gen = {
-            let cvst = self.sync.psynch.cvs.entry(cv).or_default();
-            cvlsgen != 0 && cvlsgen != cvst.cgen
-        };
-        if stale_gen {
-            reacquire_mutex_after_cv(self, mutex, tid);
-            super::super::syscalls::return_value(state, 0);
-            return;
-        }
+        // STUB(windowserver): real libpthread passes `cvlsgen` as the packed
+        // user-space lseq/Sseq counters (`(scnt << 32) | lcnt`), not the
+        // kernel's synthetic `cgen`; comparing them made every wait look
+        // stale and return 0 immediately (spinning WindowServer's waiters).
+        // Rely on the prepost records below for pre-wait wakeups.
+        let _ = cvlsgen;
 
         // Consume a preposted signal if one arrived before this waiter.
         let prepost = {
-            let cvst = self.sync.psynch.cvs.get_mut(&cv).unwrap();
+            let cvst = self.sync.psynch.cvs.entry(cv).or_default();
             if let Some(pos) = cvst.preposts.iter().position(|p| p.prepocnt > 0) {
                 let p = &mut cvst.preposts[pos];
                 p.prepocnt -= 1;
@@ -1464,5 +1458,50 @@ mod tests {
             EINTR,
         );
         assert!(kernel.sync.psynch.rwlocks[&rw].waiters.is_empty());
+    }
+
+    #[test]
+    fn cvwait_accepts_packed_libpthread_cvlsgen() {
+        // STUB(windowserver): libpthread passes cvlsgen as packed user-space
+        // lseq/Sseq counters; it must not read as a stale generation and
+        // return immediately on the first wait.
+        let (mut kernel, base) = setup();
+        let cv = base;
+        let mutex = base + 0x100;
+        ok(
+            &call(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 0, 0, 1, 0]),
+            0,
+        );
+        let packed = 0x0000_0001_0000_0100u64;
+        err(
+            &call(
+                &mut kernel,
+                SYS_PSYNCH_CVWAIT,
+                &[cv, packed, 0, mutex, 0, 0, 0, 0],
+            ),
+            EAGAIN,
+        );
+        assert_eq!(kernel.sync.psynch.cvs[&cv].waiters.len(), 1);
+
+        // A preposted signal still wakes a waiter using the packed value.
+        let cv2 = base + 0x200;
+        ok(
+            &call(
+                &mut kernel,
+                SYS_PSYNCH_CVSIGNAL,
+                &[cv2, 0, 0, 0, mutex, 0, 1, 0],
+            ),
+            0,
+        );
+        assert_eq!(kernel.sync.psynch.cvs[&cv2].preposts.len(), 1);
+        ok(
+            &call(
+                &mut kernel,
+                SYS_PSYNCH_CVWAIT,
+                &[cv2, packed, 0, mutex, 0, 0, 0, 0],
+            ),
+            0,
+        );
+        assert_eq!(kernel.sync.psynch.cvs[&cv2].preposts.len(), 0);
     }
 }

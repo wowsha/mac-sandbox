@@ -2457,18 +2457,13 @@ fn unimplemented_calls_are_counted_with_stable_names() {
     }
 
     // Known-but-unimplemented Mach traps use canonical trap names.
-    for (trap, name) in [
-        (
-            MACH_PORT_GET_ATTRIBUTES,
-            "_kernelrpc_mach_port_get_attributes_trap",
-        ),
-        (MACH_IOKIT_USER_CLIENT, "iokit_user_client_trap"),
-    ] {
-        let (_, state) = call_mach(&mut kernel, trap, &[0; 8]);
-        assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
-        assert!(!state.carry());
-        assert_eq!(kernel.unimplemented_syscalls().get(name), Some(&1));
-    }
+    let (_, state) = call_mach(&mut kernel, MACH_IOKIT_USER_CLIENT, &[0; 8]);
+    assert_eq!(state.x[0], KERN_INVALID_ARGUMENT);
+    assert!(!state.carry());
+    assert_eq!(
+        kernel.unimplemented_syscalls().get("iokit_user_client_trap"),
+        Some(&1)
+    );
 
     // map_with_linking_np now fails cleanly with EINVAL (no ENOSYS count).
     let (_, state) = call_bsd(&mut kernel, SYS_MAP_WITH_LINKING_NP, &[]);
@@ -2478,7 +2473,7 @@ fn unimplemented_calls_are_counted_with_stable_names() {
     let report = kernel.format_unimplemented_report();
     assert!(report.contains("open: 1\n"));
     assert!(report.contains("bsd#999: 2\n"));
-    assert!(kernel.unimplemented_total() >= 8);
+    assert!(kernel.unimplemented_total() >= 7);
 }
 
 // ---------------------------------------------------------------------------

@@ -935,3 +935,88 @@ fn cross_worker_xpc_request_reply_with_reply_and_voucher_rights() {
         b"pong"
     );
 }
+
+#[test]
+fn memory_entry_accepts_map_mem_share_and_create_flags() {
+    // STUB(windowserver): libdispatch's firehose/logging paths pass
+    // MAP_MEM_VM_SHARE (0x400000) and MAP_MEM_NAMED_CREATE-style flags
+    // (0x200000) in the permission field of mach_make_memory_entry_64.
+    let hub = Arc::new(Mutex::new(HubState::default()));
+    let mut kernel = bridged_kernel(41, 1000, &hub);
+    let size = 0x4000u64;
+    for raw_permission in [VM_PROT_READ | 0x0040_0000, VM_PROT_READ | 0x0020_0000] {
+        let src = scratch(&mut kernel, size as usize);
+        let mut request = [0u8; 68];
+        request[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        request[48..56].copy_from_slice(&size.to_le_bytes());
+        request[56..64].copy_from_slice(&src.to_le_bytes());
+        request[64..68].copy_from_slice(&raw_permission.to_le_bytes());
+        let req_addr = scratch(&mut kernel, 0x200);
+        write_guest(&mut kernel, req_addr, &request);
+        let st = mach2_call(
+            &mut kernel,
+            req_addr,
+            68,
+            64,
+            MACH_MSGH_BITS_COMPLEX | MACH_MSG_TYPE_COPY_SEND,
+            TASK_SELF_PORT,
+            4817,
+            1,
+        );
+        assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+        assert_eq!(read_u32_guest(&kernel, req_addr + 4), 56);
+        assert_eq!(read_u32_guest(&kernel, req_addr + 48), size as u32);
+        let entry_port = read_u32_guest(&kernel, req_addr + 28);
+        assert_ne!(entry_port, MACH_PORT_NULL);
+        assert_eq!(
+            kernel.ports.kind(entry_port),
+            Some(PortKind::MemoryEntry)
+        );
+    }
+}
+
+#[test]
+fn synthetic_dirhelper_replies_with_temp_path() {
+    // STUB(windowserver): synthetic com.apple.bsd.dirhelper answers the
+    // libsystem directory-helper request with a guest temp path.
+    let hub = Arc::new(Mutex::new(HubState::default()));
+    let mut kernel = bridged_kernel(43, 1000, &hub);
+    let dir_port = kernel
+        .ports
+        .allocate_send_right_for_gid(crate::dirhelper::DIRHELPER_SYNTHETIC_GID)
+        .expect("dirhelper send right");
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let send_buf = scratch(&mut kernel, 0x400);
+    let rcv_buf = scratch(&mut kernel, 0x400);
+    let mut raw = vec![0u8; 68];
+    raw[0..4].copy_from_slice(&0x0000_1513u32.to_le_bytes());
+    raw[4..8].copy_from_slice(&68u32.to_le_bytes());
+    raw[8..12].copy_from_slice(&dir_port.to_le_bytes());
+    raw[12..16].copy_from_slice(&reply_port.to_le_bytes());
+    raw[20..24].copy_from_slice(&0xb872u32.to_le_bytes());
+    write_guest(&mut kernel, send_buf, &raw);
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[send_buf, MACH_SEND_MSG, 68, 0, 0, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv_buf, MACH_RCV_MSG, 0, 0x400, u64::from(reply_port), 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, rcv_buf), 0x1200);
+    assert_eq!(read_u32_guest(&kernel, rcv_buf + 20), 0xb8d6);
+    assert_eq!(read_u32_guest(&kernel, rcv_buf + 32), 0);
+    let path_len = read_u32_guest(&kernel, rcv_buf + 40) as usize;
+    assert_eq!(read_u32_guest(&kernel, rcv_buf + 4) as usize, 48 + path_len.div_ceil(4) * 4);
+    let path = kernel
+        .memory
+        .read_bytes(rcv_buf + 44, path_len)
+        .expect("dirhelper path");
+    let path = String::from_utf8_lossy(path);
+    assert!(path.starts_with("/private/var/tmp/windowserver/"));
+    assert!(path.ends_with('\0'));
+}

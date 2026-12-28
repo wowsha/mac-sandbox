@@ -39,6 +39,7 @@
 pub mod abi;
 pub mod bootstrap;
 pub mod cfprefs;
+pub mod dirhelper;
 pub mod directory;
 pub mod identity;
 pub mod limits;

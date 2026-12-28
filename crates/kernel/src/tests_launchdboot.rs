@@ -539,3 +539,56 @@ fn fcntl_dupfd_on_console_slot_allocates_stdio_descriptor() {
     assert_ok(&state, 3);
     assert!(kernel.vfs.as_ref().unwrap().is_open(3));
 }
+
+#[test]
+fn mach_port_get_attributes_trap_and_mig_3218() {
+    // STUB(windowserver): libdispatch/QuartzCore asks for port limits via
+    // both the direct kernelrpc trap (-40) and the kobject MIG routine 3218.
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/sbin/parent");
+    kernel.ports.set_node_id(1000);
+    let buf = map_scratch(&mut kernel, 0x400);
+    let port = kernel.ports.allocate_send_receive(PortKind::Generic);
+    let info = buf + 0x100;
+    let count = buf + 0x120;
+    put(&mut kernel, info, &[0u8; 4]);
+    put(&mut kernel, count, &1u32.to_le_bytes());
+
+    let state = call_mach(
+        &mut kernel,
+        MACH_PORT_GET_ATTRIBUTES,
+        &[
+            u64::from(crate::ports::TASK_SELF_PORT),
+            u64::from(port),
+            1,
+            info,
+            count,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, info), 256);
+    assert_eq!(read_u32_guest(&kernel, count), 1);
+
+    put(&mut kernel, buf, &[0u8; 0x100]);
+    put(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    put(&mut kernel, buf + 32, &port.to_le_bytes());
+    put(&mut kernel, buf + 36, &1u32.to_le_bytes());
+    put(&mut kernel, buf + 40, &1u32.to_le_bytes());
+    put(&mut kernel, buf + 44, &3u32.to_le_bytes());
+    let state = kobject_call(
+        &mut kernel,
+        buf,
+        48,
+        44,
+        crate::ports::TASK_SELF_PORT,
+        3218,
+        false,
+        0,
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_i32_guest(&kernel, buf + 20), 3318);
+    assert_eq!(read_i32_guest(&kernel, buf + 32), 0);
+    assert_eq!(read_u32_guest(&kernel, buf + 36), 1);
+    assert_eq!(read_u32_guest(&kernel, buf + 40), 256);
+}
