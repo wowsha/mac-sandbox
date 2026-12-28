@@ -509,11 +509,15 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   in `mach_make_memory_entry_64` (4817, shared backing); and `psynch_cvwait`
   packed-generation/prepost handling. `crates/gpu` adds a host-side software
   display/IOSurface presentation and display-pipe slice over the shared
-  backing. Remaining WindowServer contracts: launchd/MachServices handoff for
+  backing; the broker-hosted display sidecar (`runtime/src/display_sidecar.rs`)
+  consumes IOSurface metadata/live shared pixels, maintains display/pipe state,
+  bounds/captures frames and can write opt-in `--display-capture` PPM/PNG output.
+  Remaining WindowServer contracts: launchd/MachServices handoff for
   its plist services, `com.apple.timesync.expositor`/`hidpreferenceshelper`/
   `iohideventsystem`, real display/timing/IOMobileFramebuffer user-client
-  methods, and IOSurface/GPU/Metal/compositor requests (not reached). The
-  synthetic helper group (`com.apple.timesync.expositor`,
+  methods, and IOSurface/GPU/Metal/compositor requests (not reached); the
+  synthetic IOMobileFramebuffer/display-pipe methods are not yet wired to the
+  display sidecar. The synthetic helper group (`com.apple.timesync.expositor`,
   `com.apple.hidpreferenceshelper`, `com.apple.iohideventsystem`, BackBoard HID)
   now resolves to broker-listed synthetic endpoints that accept XPC peer
   check-ins and return safe default dictionaries; real display-timing and HID

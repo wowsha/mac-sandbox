@@ -137,7 +137,9 @@ download the IPSW from Apple with your consent).
   tools.
 - **Launchers/CLI:** `macsandbox-run` supports `--userland`, `--cache-dir`,
   `--data-dir`, `--network on|off`, `--config`, `--init`/`--pid`/`--ppid`/
-  `--uid`/`--gid`, `--trace`, and automatic host-address relayout retries.
+  `--uid`/`--gid`, `--trace`, automatic host-address relayout retries, and
+  opt-in display capture `--display-capture <dir>` /
+  `--display-capture-format ppm|png` / `--display-capture-keep <n>`.
 
 Verified on the current merged kernel with an extracted macOS 27.3 arm64
 system image and dyld cache: `/bin/ls -l /`, `/bin/date`,
