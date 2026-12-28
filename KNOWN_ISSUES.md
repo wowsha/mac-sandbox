@@ -124,16 +124,30 @@ work yet and what to expect when trying real macOS software.
   receive trailers (sender seqno/security/context/MAC + canonical audit
   tokens), normalized receiver dispositions (`ipc_object_copyin_type`),
   freshly materialized reply/voucher rights, send/receive dispositions, port
-  sets/dead names, OOL memory (eager copy, 16 MiB cap, receiver-side mapping,
+  sets/dead names, OOL memory (shared-backed zero-copy object transfer on
+  Windows; eager copy + 16 MiB cap for non-shared OOL, receiver-side mapping,
   `MACH_RCV_LARGE` requeue) and OOL port arrays across workers, plus reply
   ports, node death cleanup and `MACH_NOTIFY_DEAD_NAME`/`NO_SENDERS`
   notifications (`PORT_DESTROYED` notification delivery is not implemented).
   Dynamic port names preserve XNU's `3 mod 4` low-bit generation invariant.
   `MACH_SEND_TRAILER` is accepted but ignored; sender security tokens are the
   synthetic constant `{0,1}` (audit tokens carry synthetic pid/uid/audit
-  state); OOL payloads are copied into broker metadata (no zero-copy), and
-  scatter/vector auxiliary payloads are not implemented. Broker frames are
-  capped at 64 MiB and OOL payloads at 16 MiB.
+  state); scatter/vector auxiliary payloads are not implemented. Broker frames
+  are capped at 64 MiB; eager OOL payloads remain capped at 16 MiB.
+- **Cross-process shared memory:** on Windows, broker-allocated named sections
+  (`Local\macsandbox-shm-v1-<id>`) back `mach_make_memory_entry_64`/4817 and
+  `mach_vm_map`/4811. Export promotes/copies the initial source pages into a
+  shared backing and remaps the source range; mappings in other workers share
+  live pages with permissions/bounds/offset checks and cleanup on unmap/worker
+  death. Shared-backed OOL memory messages pass the shared object rather than
+  bytes. `IOSurfaceRoot` surfaces receive shared backing sized from geometry/
+  `IOSurfaceAllocSize`, expose `GET_MEMORY_ENTRY` (selector 9, also aliased
+  `CREATE_MACH_PORT`) as a memory-entry port, and share `SET_VALUE`/`GET_VALUE`
+  through the broker. Limitations: Linux backend is not implemented (returns
+  unsupported); fixed `mach_vm_map` with nonzero object offset requires
+  `(guest_addr - (offset % 64 KiB))` 64 KiB alignment; compressed/purgeable/
+  plane/lookup-by-name and post-create geometry changes on IOSurface return
+  `kIOReturnUnsupported`; no real GPU/WindowServer pixel consumer yet.
 - **launchd:** `launchd --init` starts as guest PID 1/root, sets up its
   workloop, runs early boot tasks (with `/sbin/fsck` and a real `/sbin/mount`
   present in the probe root), scans LaunchDaemons, and can launch `xpcproxy`
