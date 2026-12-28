@@ -51,7 +51,13 @@ download the IPSW from Apple with your consent).
   gids, rights/dispositions/port sets/dead names, bootstrap registry,
   receive trailers with sender audit tokens, OOL memory and OOL port arrays,
   reply ports, voucher/reply materialization, synthetic bootstrap MIG and
-  libxpc direct-bootstrap path). launchd's bootstrap/XPC control plane works
+  libxpc direct-bootstrap path). Broker-registered Windows shared-memory
+  sections back Mach memory entries (`mach_make_memory_entry_64`/MIG 4817,
+  `mach_vm_map`/MIG 4811) so mappings in different host workers share live
+  pages without copy/writeback; shared-backed OOL memory messages transfer
+  the object instead of copying and bypass the eager 16 MiB cap. IOSurface
+  objects receive shared backing and a memory-entry selector for direct
+  cross-worker surface mapping. launchd's bootstrap/XPC control plane works
   across top-level workers: PID 1 publishes its root bootstrap port, launchd
   answers `launchctl` list/version/print/help over XPC, scans LaunchDaemons
   and spawns `xpcproxy`/daemons through the SETEXEC spawn path, with dynamic
