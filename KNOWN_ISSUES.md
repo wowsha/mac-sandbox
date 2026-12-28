@@ -471,6 +471,19 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   for a Mach/XPC reply.
 - `csrutil status` - exit 0, prints `System Integrity Protection status:
   enabled.` after loading the real signature and completing security probes.
+- WindowServer (`--standalone-bootstrap -daemon`, minimal probe root) - reaches
+  its dispatcher event loop with no unimplemented syscall/MIG reports and no
+  guest exception after minimal labeled stubs: synthetic
+  `com.apple.bsd.dirhelper`/`0xb872` reply; effective-root `set*gid` checks;
+  `mach_port_get_attributes`/3218 (qlimit 256); OSData
+  `device_type`/`compatible` plus a `display-subsystem` child on
+  `IODeviceTree:/arm-io`; masking non-VM_PROT flag bits in
+  `mach_make_memory_entry_64` (4817, with shared backing); and
+  `psynch_cvwait` prepost-generation handling. Remaining WindowServer
+  contracts: launchd/MachServices handoff for its plist services,
+  `com.apple.timesync.expositor`/`hidpreferenceshelper`/`iohideventsystem`,
+  real display/timing/IOMobileFramebuffer user-client methods, and
+  IOSurface/GPU/Metal/compositor requests (not reached).
 - `launchd --init` - starts as PID 1, runs early boot tasks, scans
   LaunchDaemons, stays alive and answers separate `launchctl version`/`list`/
   `help` over the shared bootstrap/XPC control plane. Full boot completion and
