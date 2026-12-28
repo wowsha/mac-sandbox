@@ -204,8 +204,11 @@ work yet and what to expect when trying real macOS software.
   return `EROFS`). A persistent writable Data-root overlay (selected with
   `--data-dir`/config) stores guest scratch/system paths under a host Data
   directory with metadata sidecars for mode/owner/flags/atime/mtime/ctime/birth
-  time and xattrs (including `com.apple.FinderInfo`). Without a Data root the
-  scratch overlay is ephemeral.
+  time and xattrs (including `com.apple.FinderInfo`). Data-root firmlinks map
+  `/Users`, `/Applications`, `/Library`, `/opt`, `/cores`, `/mnt` and
+  `/usr/local` in addition to `/private/{var,etc,tmp}`; base-tree files in
+  firmlink roots are readable and copy up into the Data root on write. Without
+  a Data root the scratch overlay is ephemeral.
 - Virtual files provide `/System/Library/CoreServices/SystemVersion.plist`,
   `SystemVersionCompat.plist`, `/System/Library/xpc/WorkloadProperties.plist`,
   FeatureFlags `Profiles`/`Global`/`Unified` plists (exposing the synthetic
@@ -238,16 +241,23 @@ work yet and what to expect when trying real macOS software.
 - **Disks/volumes/mounts:** `/dev` provides synthetic read-only block `disk*`
   nodes and raw character `rdisk*` aliases (`disk0`, `disk0s1`, `disk0s1s1`,
   `disk3`, `disk3s1`, `disk3s1s1`, `disk3s5`) with zero-filled reads, `EROFS`
-  writes, and `DKIOC*` metadata ioctls. `statfs`/`df` expose APFS root plus
-  `devfs`, with `/System/Volumes/Data` exposed separately; `getfsstat` by
-  default lists root and devfs. `mount`/`unmount`/`funmount` are fixed-table
-  no-ops with sane errno handling; there is no dynamic mount table or real
-  APFS content (synthetic block media is empty, so real `fsck_apfs` would see
-  invalid media). Real `/sbin/mount` runs and prints the synthetic table;
-  `mount -P 1`/fsck boot helpers need the APFS filesystem bundle resources
-  (`apfs_boot_util`, `fsck_apfs`) present in the userland tree. Some probe
-  roots ship a tiny `/sbin/mount` bootstrap stub that faults before `_start`;
-  use a real extracted binary for mount testing.
+  writes, and `DKIOC*` metadata ioctls. A shared synthetic volume table gives
+  the APFS system root (`/dev/disk3s1s1`), writable Data volume
+  (`/dev/disk3s5`) and devfs distinct UUIDs/roles/capabilities/capacity/fsids,
+  matching the IOKit `Volume UUID`/role/size properties and `DiskInfo`.
+  `statfs`/`getattrlist` report volume-aware attributes; `df`, `/sbin/mount`
+  and `getfsstat` list root, `/System/Volumes/Data` (journaled, `nobrowse`) and
+  `/dev` in order. `/System/Volumes` is a synthetic directory listing `Data`,
+  and `/System/Volumes/Data` is a distinct mount point with mount-boundary
+  `..`/relative-path semantics (`readlink` returns `EINVAL`). `mount`/`unmount`/
+  `funmount` remain fixed-table operations with sane errno handling; there is
+  no dynamic mount table or real APFS content (synthetic block media is
+  zero-filled, so real `fsck_apfs` would see invalid media). When APFS
+  filesystem bundle helpers (`fsck_apfs`/`mount_apfs` and related paths) are
+  absent, their guest paths/inodes are preserved with a no-op fallback image;
+  synthetic volumes are treated as clean/pre-mounted read-only in that case.
+  Some probe roots ship a tiny `/sbin/mount` bootstrap stub that faults before
+  `_start`; use a real extracted binary for mount testing.
 - Extended `fcntl` commands, POSIX/OFD/flock locks, `statfs`/`fstatfs`/
   `getfsstat64`, rename flags and Darwin errno ordering are implemented or
   validated; many features remain limited stubs on the read-only tree.

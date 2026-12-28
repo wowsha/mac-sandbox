@@ -384,10 +384,12 @@ limitations. Highlights:
   host software display/IOSurface presentation slice in `crates/gpu`; no real
   drivers, framebuffers, HID/display timing implementation, WindowServer
   compositor, Metal driver plug-in or host GPU/Metal sidecar.
-- Filesystem: the base OS tree is read-only, the Data overlay has partial
-  metadata/xattr/ACL semantics, mounts/disks are synthetic (no real APFS
-  volume content), and many advanced VFS operations are copies or validation
-  stubs.
+- Filesystem: the base OS tree is read-only and a persistent writable Data
+  overlay backs `/System/Volumes/Data` and firmlink roots (`/Users`,
+  `/Applications`, `/Library`, `/private/{var,etc,tmp}`, ...); synthetic APFS
+  volume/media metadata, mount table and xattr/ACL handling are modeled, but
+  there is no real APFS volume content and many advanced VFS operations are
+  copies or validation stubs.
 - Code signing/AMFI/audit and sandbox policy are synthetic/permissive; no
   enforcement, trust cache or signing-key state.
 - Guest memory isolation is still being hardened/audited (see security warning
