@@ -275,11 +275,19 @@ work yet and what to expect when trying real macOS software.
   `kOSNotificationMessageID` Mach messages across workers with provider port
   descriptors and cleanup; power/clamshell/AC/battery/thermal/CPU-load events
   are synthetic on-demand broker APIs plus a 30-second periodic root-domain
-  tick. No real hardware drivers, framebuffers, HID, IOSurface, real power
-  source, or GPU/Metal sidecar; power-change allow/cancel requests do not gate
-  a real sleep transition; async IOConnect notification ports do not yet
-  receive separate async completion messages; registry is static unless
-  `notify_new_service` is called.
+  tick. A synthetic IOGPU accelerator contract is present: a
+  `MacSandboxGPU`/`IOGPUDeviceUserClient` service with `MetalPluginName`
+  properties, config/name/event-machine/device-info/new-queue/new-resource
+  selectors, shared resource and read-only stamp mappings, event expectations,
+  stamp signaling and a bounded synthetic submission/completion ledger. No
+  real Metal driver plug-in is loaded (that needs an arm64e Objective-C bundle
+  build/signing/trust path and the full Metal SPI device implementation), and
+  no GPU command execution occurs. Also no real hardware drivers/framebuffers,
+  HID/IOMobileFramebuffer methods, real power source, or host GPU/Metal
+  sidecar; power-change allow/cancel requests do not gate a real sleep
+  transition; async IOConnect notification ports do not yet receive separate
+  async completion messages; registry is static unless `notify_new_service` is
+  called.
 - **Code signing / AMFI / policy:** Mach-O embedded signatures are parsed
   (CodeDirectory/alternates, hash type, identifier, team id, flags/platform,
   XML entitlements, raw blobs; DER entitlements parsed/stored but not
@@ -509,7 +517,12 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   `com.apple.hidpreferenceshelper`, `com.apple.iohideventsystem`, BackBoard HID)
   now resolves to broker-listed synthetic endpoints that accept XPC peer
   check-ins and return safe default dictionaries; real display-timing and HID
-  semantics remain stubs.
+  semantics remain stubs. The synthetic IOGPU accelerator user client is in
+  place, but WindowServer currently stops before Metal/IOGPU discovery on
+  unimplemented `kobject_mig#3228` (`mach_port_get_context`) and, after a
+  temporary 3228 reply, a libdispatch guest fault; Snapintosh reports that
+  WindowServer waits 30 s for a Metal device and aborts without one, so full
+  bring-up still needs those earlier services plus a Metal device/plug-in path.
 - `launchd --init` (probe root, fresh data dir) - starts as PID 1, runs early
   boot tasks to `Early boot complete`, exits bootstrap/on-demand modes, launches
   a LaunchDaemon via `xpcproxy` (marker written) and answers separate

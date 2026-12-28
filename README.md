@@ -339,7 +339,8 @@ Notes:
 | `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing, embedded code-signature parsing |
 | `crates/kernel` | Darwin-compatible kernel layer: Mach ports/messages/vouchers/trailers/OOL, BSD syscalls, process/thread/workqueue/sync/signal state, wait engine, TTY/PTY, IOKit wiring, code-signing/audit, sandbox policy gates, timers, memory |
 | `crates/vfs` | sandboxed guest filesystem over host directories: read-only OS tree, Data-root overlay metadata, virtual system files, synthetic `/dev` and disk/volume/mount layer, shared folders, cross-worker VFS broker |
-| `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/async notification state |
+| `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/IOGPU/async notification state |
+| `crates/gpu` | host software display/IOSurface slice: display modes/scanout policy, BGRA surface views, cursor conversion, display-pipe transactions and software presentation |
 | `crates/policy` | sandbox capability rules, shared-folder validation, denial log |
 | `crates/cli` | `macsandbox-run` CLI (`--config`, `--data-dir`, `--network`, `--init`, `--trace`, ...) |
 | `crates/launcher` | egui launcher, settings wizard and Sandbox rules tab |
@@ -376,8 +377,11 @@ limitations. Highlights:
 - Networking is loopback-only (shared across workers via the broker); there
   is no host/external network, DNS resolver service, routing/NECP/control
   sockets or real interface hardware.
-- IOKit/GPU: synthetic registry/platform/power services only — no real
-  drivers, framebuffers, HID, IOSurface, WindowServer or GPU/Metal sidecar.
+- IOKit/GPU: synthetic registry/platform/power services, shared-backing
+  IOSurface objects, a synthetic IOGPU accelerator user-client contract and a
+  host software display/IOSurface presentation slice in `crates/gpu`; no real
+  drivers, framebuffers, HID/display timing implementation, WindowServer
+  compositor, Metal driver plug-in or host GPU/Metal sidecar.
 - Filesystem: the base OS tree is read-only, the Data overlay has partial
   metadata/xattr/ACL semantics, mounts/disks are synthetic (no real APFS
   volume content), and many advanced VFS operations are copies or validation
