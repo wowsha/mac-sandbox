@@ -45,13 +45,8 @@ use macsandbox_gpu::{
 use macsandbox_iokit::Surface;
 
 /// Default display mode used when a sidecar starts before the guest selects
-/// one (720p at 60 Hz, 1x scale).
-pub const DEFAULT_DISPLAY_MODE: Mode = Mode {
-    width: 1280,
-    height: 720,
-    refresh_mhz: 60_000,
-    scale_120ths: 120,
-};
+/// one: the fixed 1280x720 BGRA mode at 60 Hz, 1x scale.
+pub const DEFAULT_DISPLAY_MODE: Mode = macsandbox_gpu::FIXED_MODE_1280X720_BGRA;
 
 /// Default bounded in-memory host frame ring capacity.
 pub const DEFAULT_FRAME_RING_CAPACITY: usize = 4;

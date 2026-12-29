@@ -7,9 +7,8 @@
 //! nodes and a WindowServer stub that reaches its event loop. This crate adds
 //! the next portable host-side layer:
 //!
-//! - [`display`]: display mode policy, scanout-room geometry and cursor image
-//!   conversion derived from reims-vgpu under LGPL-3.0-or-later (see that
-//!   file's header and `third_party/reims-vgpu/NOTICE.md`);
+//! - [`display`]: the fixed 1280x720 BGRA display mode, scanout geometry and
+//!   cursor image conversion;
 //! - [`surface`]: validated BGRA8 surface geometry and pixel views;
 //! - [`shared`]: read-only host views of the existing cross-process IOSurface
 //!   shared-memory sections (`SharedSection` -> `MappedSection`);
@@ -22,9 +21,8 @@
 //!   encoders for headless frame capture.
 //!
 //! The crate is deliberately independent of QEMU, Vulkan/Metal, and guest
-//! kernel extensions: reims-vgpu's own PCI device, guest kext/Metal bundle and
-//! metal2vulkan runtime are not usable by this userland-only sandbox, but its
-//! display policy and existing macsandbox shared memory are.
+//! kernel extensions; it is a small in-process software display slice over the
+//! existing macsandbox shared memory.
 
 pub mod capture;
 pub mod display;
@@ -35,7 +33,7 @@ pub mod surface;
 
 pub use capture::{CaptureFormat, CapturedFrame, FrameRing, encode_frame, encode_png, encode_ppm};
 pub use display::{
-    CursorImage, DISPLAYS_MAX, Mode, SCANOUT_BYTES_PER_PIXEL, SCANOUT_SPAN, Scanout, ScanoutRoom,
+    CursorImage, FIXED_MODE_1280X720_BGRA, Mode, SCANOUT_BYTES_PER_PIXEL, SCANOUT_SPAN, Scanout,
     straight_rgba,
 };
 pub use pipe::{Completion, DisplayPipe, MAX_OUTSTANDING, PipeError, Transaction};

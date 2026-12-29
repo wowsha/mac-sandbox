@@ -342,7 +342,7 @@ Notes:
 | `crates/kernel` | Darwin-compatible kernel layer: Mach ports/messages/vouchers/trailers/OOL, BSD syscalls, process/thread/workqueue/sync/signal state, wait engine, TTY/PTY, IOKit wiring, code-signing/audit, sandbox policy gates, timers, memory |
 | `crates/vfs` | sandboxed guest filesystem over host directories: read-only OS tree, Data-root overlay metadata, virtual system files, synthetic `/dev` and disk/volume/mount layer, shared folders, cross-worker VFS broker |
 | `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/IOGPU/async notification state |
-| `crates/gpu` | host software display/IOSurface slice: display modes/scanout policy, BGRA surface views, cursor conversion, display-pipe transactions and software presentation |
+| `crates/gpu` | host software display/IOSurface slice: fixed 1280×720 BGRA mode, BGRA surface views, cursor conversion, display-pipe transactions and software presentation |
 | `crates/policy` | sandbox capability rules, shared-folder validation, denial log |
 | `crates/cli` | `macsandbox-run` CLI (`--config`, `--data-dir`, `--network`, `--init`, `--trace`, ...) |
 | `crates/launcher` | egui launcher, settings wizard and Sandbox rules tab |
@@ -428,19 +428,14 @@ limitations. Highlights:
 
 ## License
 
-- Repository code is MIT-licensed (see `LICENSE`) except where a file/package
-  explicitly carries another license.
-- `crates/gpu/src/display.rs` is derived from reims-vgpu under
-  LGPL-3.0-or-later; `macsandbox-gpu` is `MIT AND LGPL-3.0-or-later`, with
-  notices and full license texts under `third_party/reims-vgpu/` and the root
-  `THIRD_PARTY_NOTICES.md`.
+- Repository code, including the `crates/gpu` software display slice, is
+  MIT-licensed (see `LICENSE`) except where a third-party vendored file carries
+  its own license.
 - `third_party/dynarmic` vendors the Eden fork of Dynarmic (0BSD, see
   `third_party/dynarmic/LICENSE.txt`) together with its bundled dependencies:
   fmt (MIT), mcl (MIT), unordered_dense (MIT), xbyak (MIT), Zydis + Zycore
   (MIT), biscuit (MIT) and oaknut (MIT). Each keeps its own license file in
   its directory; local macsandbox patches are part of the same vendored tree.
-- The planned full GPU sidecar will be a separate LGPL-3.0-or-later process;
-  the current `crates/gpu` software display slice is in-process and follows the
-  per-file LGPL marking above.
+- See `THIRD_PARTY_NOTICES.md` for the third-party notice summary.
 - macOS, IPSW images, and Apple binaries remain the property of Apple and are
   never distributed here.

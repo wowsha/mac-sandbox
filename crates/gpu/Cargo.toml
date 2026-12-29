@@ -2,9 +2,9 @@
 name = "macsandbox-gpu"
 version.workspace = true
 edition.workspace = true
-license = "MIT AND LGPL-3.0-or-later"
+license = "MIT"
 rust-version.workspace = true
-description = "Host-side software display/GPU slice for macsandbox: display modes, IOSurface-backed scanout composition and present-pipe transactions"
+description = "Host-side software display/GPU slice for macsandbox: fixed 1280x720 BGRA mode, IOSurface-backed scanout composition and present-pipe transactions"
 
 [lib]
 name = "macsandbox_gpu"
