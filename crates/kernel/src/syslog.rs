@@ -34,6 +34,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const LOG_SERVICE_NAME: &str = "com.apple.system.logger";
 /// MIG routine id libdispatch uses for firehose registration with logd.
 pub const FIREHOSE_REGISTER_MIG_ID: i32 = 11600;
+/// Firehose synchronous push (`push_and_wait`).
+pub const FIREHOSE_PUSH_AND_WAIT_MIG_ID: i32 = 11601;
+/// Firehose one-way push (`push_async`).
+pub const FIREHOSE_PUSH_ASYNC_MIG_ID: i32 = 11602;
+/// Firehose logging-preferences query (`get_logging_prefs`).
+pub const FIREHOSE_GET_LOGGING_PREFS_MIG_ID: i32 = 11603;
+/// Firehose string requirement query (`should_send_strings`).
+pub const FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID: i32 = 11604;
 /// Additional ASL/bootstrap aliases resolved to the synthetic log service.
 pub const LOG_SERVICE_ALIASES: &[&str] = &[
     LOG_SERVICE_NAME,

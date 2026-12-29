@@ -155,6 +155,7 @@ struct PortObject {
     seqno: u32,
     dead: bool,
     guarded: bool,
+    strict_guard: bool,
     guard: u64,
     context: u64,
     /// Registered `MACH_NOTIFY_PORT_DESTROYED` request: `(notify name, notify object id)`.
@@ -181,6 +182,7 @@ impl PortObject {
             seqno: 0,
             dead: false,
             guarded: false,
+            strict_guard: false,
             guard: 0,
             context: 0,
             pd_notify: None,
@@ -514,11 +516,14 @@ impl PortTable {
         let name = self.alloc_name();
         let object = self.new_object(kind, limit);
         if let Some(obj) = self.objects.get_mut(&object) {
+            // XNU stores the context/guard word in ip_context; a guarded port
+            // reads back its guard via mach_port_get_context unless it is a
+            // strictly guarded port (which reports zero context).
+            obj.context = context;
             if let Some(guard) = bound {
                 obj.guarded = true;
                 obj.guard = guard;
-            } else {
-                obj.context = context;
+                obj.strict_guard = flags & MPO_STRICT != 0;
             }
         }
         self.entries.insert(
@@ -623,7 +628,7 @@ impl PortTable {
     }
 
     /// `_kernelrpc_mach_port_guard_trap`: guard a receive right with `guard`.
-    pub fn guard_port(&mut self, name: u32, guard: u64) -> u64 {
+    pub fn guard_port(&mut self, name: u32, guard: u64, strict: bool) -> u64 {
         let Some(entry) = self.entries.get(&name).cloned() else {
             return KERN_INVALID_NAME;
         };
@@ -634,10 +639,13 @@ impl PortTable {
             return KERN_INVALID_NAME;
         };
         if object.guarded && object.guard == guard {
+            object.strict_guard |= strict;
             return KERN_SUCCESS;
         }
         object.guarded = true;
+        object.strict_guard = strict;
         object.guard = guard;
+        object.context = guard;
         KERN_SUCCESS
     }
 
@@ -656,7 +664,9 @@ impl PortTable {
             return KERN_INVALID_ARGUMENT;
         }
         object.guarded = false;
+        object.strict_guard = false;
         object.guard = 0;
+        object.context = 0;
         KERN_SUCCESS
     }
 
@@ -671,6 +681,29 @@ impl PortTable {
         };
         object.context = context;
         true
+    }
+
+    /// `mach_port_get_context`: returns a receive right's context word.
+    /// Follows XNU's error contract: null/dead names and non-receive rights
+    /// are `KERN_INVALID_RIGHT`, while names not present in the space are
+    /// `KERN_INVALID_NAME`.
+    pub fn receive_context(&self, name: u32) -> Result<u64, u64> {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.dead_name > 0 || !entry.receive || entry.object == 0 {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(object) = self.objects.get(&entry.object) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if object.dead {
+            return Err(KERN_INVALID_NAME);
+        }
+        Ok(if object.strict_guard { 0 } else { object.context })
     }
 
     /// Reads the context word stored on the object behind `name`.
@@ -2183,6 +2216,7 @@ impl PortTable {
                 let object_id = entry.object;
                 if let Some(object) = self.objects.get_mut(&object_id) {
                     object.guarded = false;
+                    object.strict_guard = false;
                     object.guard = 0;
                     object.context = 0;
                 }

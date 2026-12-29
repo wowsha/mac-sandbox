@@ -14,7 +14,7 @@ use super::{PortKind, PortName, PortObject, PortTable};
 use crate::Kernel;
 
 const MAGIC: u32 = 0x464b_5054; // "FKPT"
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_COUNT: usize = 1_000_000;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
@@ -146,6 +146,7 @@ impl Kernel {
             put_u32(&mut out, object.seqno);
             put_u8(&mut out, u8::from(object.dead));
             put_u8(&mut out, u8::from(object.guarded));
+            put_u8(&mut out, u8::from(object.strict_guard));
             put_u64(&mut out, object.guard);
             put_u64(&mut out, object.context);
             put_u32(&mut out, object.members.len() as u32);
@@ -226,6 +227,7 @@ fn decode_full(
         let _ = reader.u8()?;
         let _ = reader.u32()?;
         let _ = reader.u32()?;
+        let _ = reader.u8()?;
         let _ = reader.u8()?;
         let _ = reader.u8()?;
         let _ = reader.u64()?;
@@ -318,6 +320,7 @@ fn decode_port_table(bytes: &[u8]) -> Option<PortTable> {
         let seqno = reader.u32()?;
         let dead = reader.bool()?;
         let guarded = reader.bool()?;
+        let strict_guard = reader.bool()?;
         let guard = reader.u64()?;
         let context = reader.u64()?;
         let member_count = reader.u32()? as usize;
@@ -339,6 +342,7 @@ fn decode_port_table(bytes: &[u8]) -> Option<PortTable> {
                 seqno,
                 dead,
                 guarded,
+                strict_guard,
                 guard,
                 context,
                 pd_notify: None,

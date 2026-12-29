@@ -546,11 +546,15 @@ Verified on the current merged tree (macOS 27.3 arm64 userland + dyld cache):
   now resolves to broker-listed synthetic endpoints that accept XPC peer
   check-ins and return safe default dictionaries; real display-timing and HID
   semantics remain stubs. The synthetic IOGPU accelerator user client is in
-  place, but WindowServer currently stops before Metal/IOGPU discovery on
-  unimplemented `kobject_mig#3228` (`mach_port_get_context`) and, after a
-  temporary 3228 reply, a libdispatch guest fault; Snapintosh reports that
+  place. `kobject_mig#3228` (`mach_port_get_context`) now returns receive-port
+  contexts with XNU guard/strict-guard semantics, synthetic logd serves the
+  firehose `push_and_wait`/`should_send_strings`/`get_logging_prefs` MIG reply
+  shapes, and `psynch_mutexdrop` accepts firstfit unlock drops without an
+  owner-mismatch EPERM. In a 35 s standalone probe WindowServer stays alive
+  without the prior libdispatch BUG / pthread wake abort, though libxpc debug
+  assertions and the lack of a Metal device remain; Snapintosh reports that
   WindowServer waits 30 s for a Metal device and aborts without one, so full
-  bring-up still needs those earlier services plus a Metal device/plug-in path.
+  bring-up still needs those services plus a Metal device/plug-in path.
 - `launchd --init` (probe root, fresh data dir) - starts as PID 1, runs early
   boot tasks to `Early boot complete`, exits bootstrap/on-demand modes, launches
   a LaunchDaemon via `xpcproxy` (marker written) and answers separate

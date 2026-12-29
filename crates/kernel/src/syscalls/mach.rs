@@ -467,10 +467,11 @@ impl Kernel {
         }
         let name = state.x[1] as u32;
         let guard = state.x[2];
+        let strict = state.x[3] != 0;
         let kr = if unguard {
             self.ports.unguard_port(name, guard)
         } else {
-            self.ports.guard_port(name, guard)
+            self.ports.guard_port(name, guard, strict)
         };
         return_mach(state, kr);
     }
@@ -1407,7 +1408,8 @@ impl Kernel {
             .unwrap_or_else(|| crate::ports::gid_node(dest_gid));
         let is_bootstrap = self.task_bootstrap_gid() == Some(dest_gid);
         let is_notify = dest_gid == crate::notify::NOTIFY_SYNTHETIC_GID;
-        let is_log = dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID;
+        let is_log = dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID
+            || owner == crate::syslog::SYSLOG_SYNTHETIC_NODE;
         let is_cfprefs = dest_gid == crate::cfprefs::CFPREFS_SYNTHETIC_GID
             || owner == crate::cfprefs::CFPREFS_SYNTHETIC_NODE;
         let is_opendirectory = dest_gid == crate::directory::OPENDIRECTORY_SYNTHETIC_GID
@@ -1503,8 +1505,8 @@ impl Kernel {
         // Synthetic system logger (`com.apple.system.logger`): forward the
         // raw Mach/MIG request to the shared broker-hosted log ring and
         // acknowledge two-way requests so callers never block.
-        if dest_gid == crate::syslog::SYSLOG_SYNTHETIC_GID {
-            return Some(self.try_synthetic_log_mig(h, &bytes));
+        if is_log {
+            return Some(self.try_synthetic_log_mig(h, &bytes, &parsed));
         }
         // Synthetic cfprefsd: forward the raw XPC wire message to the shared
         // broker-hosted preference store. Ports whose receive right was moved
@@ -1713,18 +1715,141 @@ impl Kernel {
         KERN_SUCCESS
     }
 
-    fn try_synthetic_log_mig(&mut self, h: &MachMsgHeader, bytes: &[u8]) -> u64 {
-        self.note_firehose_registration(bytes);
-        // The firehose registration message itself is pure port descriptors
-        // and binary metadata; actual log records arrive later in its shared
-        // buffer, so don't record the registration envelope.
-        if h.id != crate::syslog::FIREHOSE_REGISTER_MIG_ID {
+    fn try_synthetic_log_mig(
+        &mut self,
+        h: &MachMsgHeader,
+        bytes: &[u8],
+        descriptors: &[crate::mach_bridge::ParsedDescriptor],
+    ) -> u64 {
+        use crate::syslog::{
+            FIREHOSE_GET_LOGGING_PREFS_MIG_ID, FIREHOSE_PUSH_AND_WAIT_MIG_ID,
+            FIREHOSE_PUSH_ASYNC_MIG_ID, FIREHOSE_REGISTER_MIG_ID,
+            FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID, SYSLOG_SYNTHETIC_NODE,
+        };
+        let is_firehose = matches!(
+            h.id,
+            FIREHOSE_REGISTER_MIG_ID
+                | FIREHOSE_PUSH_AND_WAIT_MIG_ID
+                | FIREHOSE_PUSH_ASYNC_MIG_ID
+                | FIREHOSE_GET_LOGGING_PREFS_MIG_ID
+                | FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID
+        );
+        if h.id == FIREHOSE_REGISTER_MIG_ID {
+            self.note_firehose_registration(bytes);
+            // XNU's firehose_register moves the client's push-port receive
+            // rights to logd (the client keeps send rights) and consumes the
+            // moved memory-entry send rights. Redirect those receive rights
+            // to the synthetic logger node so later push/push-and-wait MIG
+            // calls are served here instead of being queued back to the
+            // client's own receive ports.
+            for desc in descriptors {
+                if !matches!(
+                    desc.kind,
+                    crate::mach_bridge::MACH_MSG_DESC_PORT
+                        | crate::mach_bridge::MACH_MSG_DESC_GUARDED_PORT
+                ) {
+                    continue;
+                }
+                match desc.disposition {
+                    crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE => {
+                        let _ = self.ports.consume_transfer(
+                            desc.name,
+                            crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE,
+                            Some(SYSLOG_SYNTHETIC_NODE),
+                        );
+                    }
+                    crate::abi::MACH_MSG_TYPE_MOVE_SEND
+                    | crate::abi::MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                        let _ = self.ports.consume_transfer(desc.name, desc.disposition, None);
+                    }
+                    _ => {}
+                }
+            }
+            return KERN_SUCCESS;
+        }
+        // Firehose push/prefs MIG traffic is binary metadata; only actual
+        // in-band log records (legacy ASL/Mach log requests) are captured.
+        if !is_firehose {
             self.capture_log_mach(bytes);
         }
-        if h.local != 0 && h.local != MACH_PORT_DEAD {
-            let reply = crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes());
-            self.enqueue_synthetic_system_reply(h.local, reply);
+        if h.local == 0 || h.local == MACH_PORT_DEAD {
+            return KERN_SUCCESS;
         }
+        let ndr: [u8; 8] = if bytes.len() >= 32 {
+            bytes[24..32].try_into().unwrap_or([0, 0, 0, 0, 1, 0, 0, 0])
+        } else {
+            [0, 0, 0, 0, 1, 0, 0, 0]
+        };
+        let reply: Vec<u8> = match h.id {
+            FIREHOSE_PUSH_AND_WAIT_MIG_ID => {
+                // RetCode + firehose_push_reply_t (two u64s at positions 0) +
+                // quarantined boolean; zero flushed positions leave the client
+                // ring accounting unchanged.
+                let mut reply = vec![0u8; 56];
+                reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+                reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
+                reply[24..32].copy_from_slice(&ndr);
+                reply
+            }
+            FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID => {
+                // RetCode + out boolean `strings_needed` (FALSE).
+                let mut reply = vec![0u8; 40];
+                reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+                reply[4..8].copy_from_slice(&40u32.to_le_bytes());
+                reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
+                reply[24..32].copy_from_slice(&ndr);
+                reply
+            }
+            FIREHOSE_GET_LOGGING_PREFS_MIG_ID => {
+                let prefs_size: u64 = 0x4000;
+                match self.allocate_shared_object(prefs_size) {
+                    Ok((object_id, backing_size)) => {
+                        let port_name = self.ports.allocate_send_right(PortKind::MemoryEntry);
+                        if let Some(gid) = self.ports.object_gid(port_name)
+                            && self.register_memory_entry(
+                                gid,
+                                crate::mach_bridge::SharedMemoryEntry {
+                                    object_id,
+                                    offset: 0,
+                                    size: prefs_size,
+                                    backing_size,
+                                    permission: crate::abi::VM_PROT_READ,
+                                },
+                            )
+                        {
+                            // Complex reply: descriptor count(4), one
+                            // MOVE_SEND port descriptor(12), NDR(8), out
+                            // memory size(8).
+                            let mut reply = vec![0u8; 56];
+                            reply[0..4].copy_from_slice(&0x8000_0012u32.to_le_bytes());
+                            reply[4..8].copy_from_slice(&56u32.to_le_bytes());
+                            reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
+                            reply[24..28].copy_from_slice(&1u32.to_le_bytes());
+                            reply[28..32].copy_from_slice(&port_name.to_le_bytes());
+                            reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+                            reply[40..48].copy_from_slice(&ndr);
+                            reply[48..56].copy_from_slice(&prefs_size.to_le_bytes());
+                            reply
+                        } else {
+                            let _ = self.ports.consume_transfer(
+                                port_name,
+                                crate::abi::MACH_MSG_TYPE_MOVE_SEND,
+                                None,
+                            );
+                            crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes())
+                        }
+                    }
+                    Err(_) => crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes()),
+                }
+            }
+            FIREHOSE_PUSH_ASYNC_MIG_ID => {
+                // One-way simpleroutine; no reply.
+                return KERN_SUCCESS;
+            }
+            _ => crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes()),
+        };
+        self.enqueue_synthetic_system_reply(h.local, reply);
         KERN_SUCCESS
     }
 
@@ -3017,6 +3142,9 @@ impl Kernel {
                     None => self.complete_task_info(data, send_size, rcv_size),
                 },
                 3218 => self.complete_mach_port_set_attributes(data, send_size, rcv_size),
+                3228 => {
+                    self.complete_mach_port_get_context(remote, data, send_size, rcv_size)
+                }
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
@@ -4113,6 +4241,45 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 
+    /// `mach_port_get_context` (mach_port subsystem id 3228): kobject MIG
+    /// call on a task-port space, request `(name: mach_port_name_t)` after
+    /// the NDR record, reply `RetCode` plus the receive right's 64-bit
+    /// context at offset 36 (`mach_vm_address_t`/`mach_port_context_t`).
+    fn complete_mach_port_get_context(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 36 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 36) else {
+            return false;
+        };
+        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let ndr: [u8; 8] = req[24..32].try_into().unwrap();
+        if remote != TASK_SELF_PORT {
+            return self.mig_simple_reply(data, rcv_size, 3228, KERN_INVALID_ARGUMENT);
+        }
+        let context = match self.ports.receive_context(name) {
+            Ok(context) => context,
+            Err(kr) => return self.mig_simple_reply(data, rcv_size, 3228, kr),
+        };
+        if rcv_size < 44 || !self.memory.is_mapped(data, 44) {
+            return false;
+        }
+        let mut reply = [0u8; 44];
+        reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
+        reply[4..8].copy_from_slice(&44u32.to_le_bytes());
+        reply[20..24].copy_from_slice(&(3228 + 100i32).to_le_bytes());
+        reply[24..32].copy_from_slice(&ndr);
+        reply[32..36].copy_from_slice(&(KERN_SUCCESS as u32).to_le_bytes());
+        reply[36..44].copy_from_slice(&context.to_le_bytes());
+        self.memory.write_bytes(data, &reply)
+    }
+
     /// Handles the MIG `task_info` call (task subsystem id 3405).
     fn complete_task_info(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
         if data == 0 || send_size < 40 {
@@ -4842,3 +5009,147 @@ impl Kernel {
         self.memory.write_bytes(data, &reply)
     }
 }
+
+#[cfg(test)]
+mod firehose_tests {
+    use super::*;
+    use crate::abi::{
+        MACH_MSG_TYPE_MOVE_RECEIVE, MACH_MSG_TYPE_MOVE_SEND, MPO_CONTEXT_AS_GUARD,
+        MPO_INSERT_SEND_RIGHT,
+    };
+    use crate::mach_bridge::{MACH_MSG_DESC_PORT, ParsedDescriptor};
+
+    fn log_header(id: i32, local: u32) -> MachMsgHeader {
+        MachMsgHeader {
+            bits: MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8),
+            size: 24,
+            remote: 0,
+            local,
+            voucher: 0,
+            id,
+        }
+    }
+
+    fn descriptor(name: u32, disposition: u32) -> ParsedDescriptor {
+        ParsedDescriptor {
+            offset: 28,
+            descriptor_offset: 24,
+            name,
+            disposition,
+            kind: MACH_MSG_DESC_PORT,
+            guarded_context: None,
+            guard_flags: 0,
+            address: 0,
+            size: 0,
+            count: 0,
+            deallocate: false,
+            copy: 0,
+        }
+    }
+
+    #[test]
+    fn firehose_register_moves_push_port_to_synthetic_logger() {
+        let mut kernel = Kernel::new();
+        kernel.ports.set_node_id(1000);
+        let port = kernel.ports.construct_port(
+            MPO_CONTEXT_AS_GUARD | MPO_INSERT_SEND_RIGHT,
+            1,
+            0x1234_5678,
+        );
+        assert!(kernel.ports.has_receive(port));
+        assert!(kernel.ports.has_send(port));
+        let object_id = kernel.ports.object_id_for_name(port).expect("object id");
+        let h = log_header(crate::syslog::FIREHOSE_REGISTER_MIG_ID, 0);
+        let descriptors = [descriptor(port, MACH_MSG_TYPE_MOVE_RECEIVE)];
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &descriptors),
+            KERN_SUCCESS
+        );
+        // The receive right moved to the synthetic logger node; the client
+        // keeps its send right so subsequent push MIG calls are routed to the
+        // synthetic logger handler. The guard/context is cleared by the move.
+        assert!(!kernel.ports.has_receive(port));
+        assert!(kernel.ports.has_send(port));
+        assert_eq!(
+            kernel.ports.object_owner_node(object_id),
+            Some(crate::syslog::SYSLOG_SYNTHETIC_NODE)
+        );
+        assert_eq!(kernel.ports.object_context(port), Some(0));
+
+        // A MOVE_SEND memory-entry style right is consumed from the client.
+        let moved = kernel.ports.construct_port(MPO_INSERT_SEND_RIGHT, 1, 0);
+        let h = log_header(crate::syslog::FIREHOSE_REGISTER_MIG_ID, 0);
+        let descriptors = [descriptor(moved, MACH_MSG_TYPE_MOVE_SEND)];
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &descriptors),
+            KERN_SUCCESS
+        );
+        assert!(!kernel.ports.has_send(moved));
+    }
+
+    #[test]
+    fn firehose_replies_have_mig_expected_shapes() {
+        let mut kernel = Kernel::new();
+        kernel.ports.set_node_id(1000);
+        let reply = kernel.ports.allocate_receive(PortKind::Generic);
+
+        // should_send_strings: RetCode + out boolean -> 40 bytes.
+        let h = log_header(crate::syslog::FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID, reply);
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &[]),
+            KERN_SUCCESS
+        );
+        let msg = kernel
+            .ports
+            .dequeue_message_for(reply)
+            .expect("should_send_strings reply");
+        assert_eq!(u32::from_le_bytes(msg.bytes[4..8].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(msg.bytes[20..24].try_into().unwrap()), 11704);
+        assert_eq!(u32::from_le_bytes(msg.bytes[32..36].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(msg.bytes[36..40].try_into().unwrap()), 0);
+
+        // push_and_wait: RetCode + 16-byte push_reply + boolean -> 56 bytes.
+        let h = log_header(crate::syslog::FIREHOSE_PUSH_AND_WAIT_MIG_ID, reply);
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &[]),
+            KERN_SUCCESS
+        );
+        let msg = kernel
+            .ports
+            .dequeue_message_for(reply)
+            .expect("push_and_wait reply");
+        assert_eq!(u32::from_le_bytes(msg.bytes[4..8].try_into().unwrap()), 56);
+        assert_eq!(i32::from_le_bytes(msg.bytes[20..24].try_into().unwrap()), 11701);
+        assert_eq!(u32::from_le_bytes(msg.bytes[32..36].try_into().unwrap()), 0);
+        assert_eq!(&msg.bytes[36..56], &[0u8; 20]);
+
+        // One-way push_async must not enqueue a reply.
+        let h = log_header(crate::syslog::FIREHOSE_PUSH_ASYNC_MIG_ID, reply);
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &[]),
+            KERN_SUCCESS
+        );
+        assert!(kernel.ports.dequeue_message_for(reply).is_none());
+
+        // get_logging_prefs: complex reply with a memory-entry port and size.
+        let h = log_header(crate::syslog::FIREHOSE_GET_LOGGING_PREFS_MIG_ID, reply);
+        assert_eq!(
+            kernel.try_synthetic_log_mig(&h, &[0u8; 24], &[]),
+            KERN_SUCCESS
+        );
+        let msg = kernel
+            .ports
+            .dequeue_message_for(reply)
+            .expect("get_logging_prefs reply");
+        assert_eq!(u32::from_le_bytes(msg.bytes[4..8].try_into().unwrap()), 56);
+        assert_eq!(i32::from_le_bytes(msg.bytes[20..24].try_into().unwrap()), 11703);
+        assert_eq!(u32::from_le_bytes(msg.bytes[24..28].try_into().unwrap()), 1);
+        let mem_port = u32::from_le_bytes(msg.bytes[28..32].try_into().unwrap());
+        assert!(kernel.ports.is_valid(mem_port));
+        assert_eq!(
+            u64::from_le_bytes(msg.bytes[48..56].try_into().unwrap()),
+            0x4000
+        );
+    }
+}
+

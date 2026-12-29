@@ -329,13 +329,12 @@ impl Kernel {
         if !self.psynch_addr(state, addr) {
             return;
         }
+        let _ = tid;
         let mutex = self.sync.psynch.mutexes.entry(addr).or_default();
-        if let Some(owner) = mutex.owner
-            && owner != tid
-        {
-            super::super::syscalls::return_error(state, EPERM);
-            return;
-        }
+        // XNU's psynch_mutexdrop is a contended-unlock wake/sequence update;
+        // it does not reject a drop based on cached ownership. Fast-path
+        // firstfit lock stealing can change the owner in user space, and
+        // libpthread intentionally passes tid=0 when calling mutexdrop.
         mutex.owner = None;
         mutex.ugen = mutex.ugen.wrapping_add(1);
         mutex.total_drops = mutex.total_drops.saturating_add(1);
@@ -1064,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn mutex_owner_mismatch_and_deadlock() {
+    fn mutex_deadlock_and_invalid_addresses() {
         let (mut kernel, mutex) = setup();
         ok(
             &call(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 0, 0, 1, 0]),
@@ -1075,12 +1074,15 @@ mod tests {
             &call(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 1, 0, 1, 0]),
             EDEADLK,
         );
-        // Different thread dropping a mutex owned by 1 -> EPERM.
+        // psynch_mutexdrop is a contended unlock wake: libpthread passes
+        // tid=0 (or a different tid after firstfit lock stealing), and XNU
+        // accepts it instead of returning EPERM.
         kernel.thread.thread_id = 2;
-        err(
-            &call(&mut kernel, SYS_PSYNCH_MUTEXDROP, &[mutex, 1, 0, 2, 0]),
-            EPERM,
+        ok(
+            &call(&mut kernel, SYS_PSYNCH_MUTEXDROP, &[mutex, 1, 0, 0, 0]),
+            0,
         );
+        assert_eq!(kernel.sync.psynch.mutexes[&mutex].owner, None);
         // Invalid addresses.
         kernel.thread.thread_id = 1;
         err(

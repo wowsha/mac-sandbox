@@ -384,6 +384,99 @@ fn mach_port_set_attributes_accepts_limits_for_receive_right() {
     assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_INVALID_ARGUMENT as u32);
 }
 
+
+#[test]
+fn mach_port_get_context_mig_3228_returns_receive_context_and_validates_rights() {
+    let mut kernel = Kernel::new();
+    kernel.ports.set_node_id(1000);
+    let buf = map_scratch(&mut kernel, 0x400);
+    let context = 0x1122_3344_5566_7788u64;
+    let port = kernel.ports.construct_port(0, 0, context);
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, port);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf), 0x12);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_u32_guest(&kernel, buf + 20), 3328);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_SUCCESS as u32);
+    let got = u64::from_le_bytes(read_bytes_guest(&kernel, buf + 36, 8).try_into().unwrap());
+    assert_eq!(got, context);
+
+    // A non-strict guard stores the guard as the readable context; a
+    // strictly guarded port reports an empty context (XNU semantics).
+    let guarded = kernel.ports.construct_port(
+        crate::abi::MPO_CONTEXT_AS_GUARD,
+        0,
+        0xdead_beef_cafe_babe,
+    );
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, guarded);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_SUCCESS as u32);
+    assert_eq!(
+        u64::from_le_bytes(read_bytes_guest(&kernel, buf + 36, 8).try_into().unwrap()),
+        0xdead_beef_cafe_babe
+    );
+    let strict = kernel.ports.construct_port(
+        crate::abi::MPO_CONTEXT_AS_GUARD | crate::abi::MPO_STRICT,
+        0,
+        0xfeed_face_1234_5678,
+    );
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, strict);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_SUCCESS as u32);
+    assert_eq!(read_bytes_guest(&kernel, buf + 36, 8), [0u8; 8]);
+
+    // A receive right with default context reports zero.
+    let plain = kernel.ports.allocate_receive(PortKind::Generic);
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, plain);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_SUCCESS as u32);
+    assert_eq!(read_bytes_guest(&kernel, buf + 36, 8), [0u8; 8]);
+
+    // Null/dead names and send-only rights are invalid rights.
+    for bad in [MACH_PORT_NULL, MACH_PORT_DEAD, kernel.ports.allocate_send_right(PortKind::Generic)] {
+        write_guest(&mut kernel, buf, &[0u8; 64]);
+        write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+        write_u32_guest(&mut kernel, buf + 32, bad);
+        let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+        assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+        assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
+        assert_eq!(read_u32_guest(&kernel, buf + 20), 3328);
+        assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_INVALID_RIGHT as u32);
+    }
+
+    // Unknown names are KERN_INVALID_NAME.
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, 0x00ff_00ff);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_INVALID_NAME as u32);
+
+    // The remote port must name the caller's task space.
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, port);
+    let state = send_kobject(&mut kernel, buf, HOST_SELF_PORT, 3228, 36, 44);
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_INVALID_ARGUMENT as u32);
+    assert_eq!(kernel.unimplemented_total(), 0);
+}
+
 // ---------------------------------------------------------------------------
 // fork port namespace snapshot (cached Mach port names survive fork)
 // ---------------------------------------------------------------------------
