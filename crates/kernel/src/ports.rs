@@ -706,6 +706,30 @@ impl PortTable {
         Ok(if object.strict_guard { 0 } else { object.context })
     }
 
+    /// `mach_port_set_context`: updates a receive right's context word.
+    pub fn set_receive_context(&mut self, name: u32, context: u64) -> Result<(), u64> {
+        if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(entry) = self.entries.get(&name) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if entry.dead_name > 0 || !entry.receive || entry.object == 0 {
+            return Err(KERN_INVALID_RIGHT);
+        }
+        let Some(object) = self.objects.get_mut(&entry.object) else {
+            return Err(KERN_INVALID_NAME);
+        };
+        if object.dead {
+            return Err(KERN_INVALID_NAME);
+        }
+        if object.strict_guard {
+            return Err(KERN_INVALID_ARGUMENT);
+        }
+        object.context = context;
+        Ok(())
+    }
+
     /// Reads the context word stored on the object behind `name`.
     pub fn object_context(&self, name: u32) -> Option<u64> {
         let entry = self.entries.get(&name)?;

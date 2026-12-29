@@ -342,6 +342,12 @@ pub struct Kernel {
     pub(crate) pending_block: Option<wait::WaitInfo>,
     /// Cached synthetic IOMain send right (`host_get_io_main`, id 205).
     pub(crate) io_main_port: Option<u32>,
+    /// Synthetic XPC connection reply ports registered in connection check-in
+    /// messages: `(service_node, request_port_name) -> reply_port_name`.
+    pub(crate) synthetic_xpc_reply_ports: BTreeMap<(u32, u32), u32>,
+    /// Synthetic XPC event replies scheduled for future delivery:
+    /// `(deadline_ns, reply_port_name, reply_message_bytes)`.
+    pub(crate) deferred_synthetic_replies: Vec<(u64, u32, Vec<u8>)>,
     /// Last `host_set_atm_diagnostic_flag` (id 225) value.
     pub(crate) atm_diagnostic_flag: u32,
     /// Kernel-local fallback log ring (used when no Mach broker is attached).
@@ -484,6 +490,8 @@ impl Kernel {
             blocking_enabled: false,
             pending_block: None,
             io_main_port: None,
+            synthetic_xpc_reply_ports: BTreeMap::new(),
+            deferred_synthetic_replies: Vec::new(),
             atm_diagnostic_flag: 0,
             log_store: crate::syslog::LogStore::new(),
             firehose: crate::syslog::FirehoseBuffers::default(),

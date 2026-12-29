@@ -415,6 +415,10 @@ pub struct OpenDirectoryRpcRequest {
 #[derive(Debug, Clone, Default)]
 pub struct OpenDirectoryRpcResponse {
     pub reply: Option<Vec<u8>>,
+    /// Additional XPC connection event messages associated with the same
+    /// request (for example streaming `ODQueryResponse` result records after
+    /// the initial `ODQueryCreateWithNode` acknowledgement).
+    pub follow_ups: Vec<Vec<u8>>,
     pub status: u32,
 }
 

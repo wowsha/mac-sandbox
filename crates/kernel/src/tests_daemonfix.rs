@@ -477,6 +477,61 @@ fn mach_port_get_context_mig_3228_returns_receive_context_and_validates_rights()
     assert_eq!(kernel.unimplemented_total(), 0);
 }
 
+#[test]
+fn kobject_mach_port_context_get_and_set_replies() {
+    let mut kernel = Kernel::new();
+    let port = kernel.ports.allocate_receive(PortKind::Generic);
+    let buf = map_scratch(&mut kernel, 0x1000);
+
+    // mach_port_get_context (3228): header (24), NDR (8), name (4).
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, port);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 52);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf), 0x12);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_u32_guest(&kernel, buf + 20), 3328);
+    assert_eq!(
+        &read_bytes_guest(&kernel, buf + 24, 8),
+        &[0, 0, 0, 0, 1, 0, 0, 0]
+    );
+    assert_eq!(read_u32_guest(&kernel, buf + 32), 0, "RetCode");
+    assert_eq!(
+        &read_bytes_guest(&kernel, buf + 36, 8),
+        &[0u8; 8],
+        "synthetic port context"
+    );
+    assert_eq!(kernel.unimplemented_total(), 0);
+
+    // Unknown/zero port names fail cleanly with KERN_INVALID_NAME.
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, 0xdead);
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3228, 36, 52);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(
+        read_u32_guest(&kernel, buf + 32),
+        KERN_INVALID_NAME as u32
+    );
+
+    // mach_port_set_context (3229): header(24), NDR(8), name(4), context(8).
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    write_guest(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    write_u32_guest(&mut kernel, buf + 32, port);
+    write_guest(&mut kernel, buf + 36, &0x1234_5678u64.to_le_bytes());
+    let state = send_kobject(&mut kernel, buf, TASK_SELF_PORT, 3229, 44, 52);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
+    assert_eq!(read_u32_guest(&kernel, buf + 20), 3329);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), 0);
+    assert_eq!(
+        kernel.ports.receive_context(port),
+        Ok(0x1234_5678u64),
+        "set_context must persist the receive right's context"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // fork port namespace snapshot (cached Mach port names survive fork)
 // ---------------------------------------------------------------------------

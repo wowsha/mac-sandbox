@@ -443,9 +443,18 @@ impl Kernel {
         let target_tport = state.x[0] as u32;
         let pid = state.x[1] as i32;
         let t_ptr = state.x[2];
-        let result = if name_only {
-            // task_name_for_pid is still permission checked; same policy.
-            self.task_port_policy(target_tport, pid)
+        // `task_name_for_pid` for the calling process itself is permitted
+        // without the debugger entitlement on XNU; libraries such as
+        // IOHIDEventSystemClient rely on this to obtain a name-only task
+        // port.  Preserve the explicit TFP-deny policy and keep the stricter
+        // `task_for_pid` entitlement check unchanged.
+        let self_name_lookup = name_only
+            && target_tport == TASK_SELF_PORT
+            && pid != 0
+            && pid == self.pid
+            && !self.identity.task_for_pid_deny;
+        let result = if self_name_lookup {
+            Ok(TASK_SELF_PORT)
         } else {
             self.task_port_policy(target_tport, pid)
         };

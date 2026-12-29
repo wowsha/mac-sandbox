@@ -1265,9 +1265,15 @@ fn task_for_pid_policy_requires_debug_entitlement() {
     assert_eq!(state.x[0], KERN_FAILURE);
     assert!(!state.carry());
     assert_eq!(read_u32_guest(&kernel, out), 0);
-    // task_name_for_pid (-44) same.
+    // task_name_for_pid (-44) permits a name-only task port for self even
+    // without the debug entitlement (matching XNU), while non-self targets
+    // still follow the TFP policy.
     write_u32_guest(&mut kernel, out, 0xdead);
     let (_, state) = call_mach(&mut kernel, 44, &[TASK_SELF_PORT as u64, 1234, out]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, out), TASK_SELF_PORT);
+    write_u32_guest(&mut kernel, out, 0xdead);
+    let (_, state) = call_mach(&mut kernel, 44, &[TASK_SELF_PORT as u64, 999, out]);
     assert_eq!(state.x[0], KERN_FAILURE);
     assert_eq!(read_u32_guest(&kernel, out), 0);
     // BSD task_inspect_for_pid (538) / task_read_for_pid (539): EPERM, port 0.

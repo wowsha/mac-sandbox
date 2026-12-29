@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use macsandbox_iokit::plist::{self, Dictionary as PlistDictionary, Value as PlistValue};
 use macsandbox_kernel::mach_bridge::{OpenDirectoryRpcRequest, OpenDirectoryRpcResponse};
 use macsandbox_kernel::xpc_wire::{self, XpcValue};
 
@@ -96,6 +97,19 @@ pub struct OpenDirectoryService {
     nodes: BTreeMap<u32, u64>,
     queries: u64,
     unknown_queries: u64,
+    /// Pending synthetic OD API query descriptors (hex key -> query state).
+    api_queries: BTreeMap<Vec<u8>, ApiQuery>,
+    next_api_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ApiQuery {
+    record_type: String,
+    attribute: String,
+    match_type: i64,
+    query_values: Vec<String>,
+    max_results: usize,
+    returned: bool,
 }
 
 impl Default for OpenDirectoryService {
@@ -228,6 +242,8 @@ impl OpenDirectoryService {
             nodes: BTreeMap::new(),
             queries: 0,
             unknown_queries: 0,
+            api_queries: BTreeMap::new(),
+            next_api_id: 0,
         }
     }
 
@@ -335,7 +351,10 @@ impl OpenDirectoryService {
     }
 
     /// Handles one raw message from the synthetic OpenDirectory port.
-    pub fn handle_rpc(&mut self, request: OpenDirectoryRpcRequest) -> Option<OpenDirectoryRpcResponse> {
+    pub fn handle_rpc(
+        &mut self,
+        request: OpenDirectoryRpcRequest,
+    ) -> Option<OpenDirectoryRpcResponse> {
         self.nodes
             .entry(request.node)
             .and_modify(|count| *count = count.saturating_add(1))
@@ -353,6 +372,7 @@ impl OpenDirectoryService {
             self.unknown_queries = self.unknown_queries.saturating_add(1);
             return Some(OpenDirectoryRpcResponse {
                 reply: None,
+                follow_ups: Vec::new(),
                 status: 0,
             });
         };
@@ -360,30 +380,432 @@ impl OpenDirectoryService {
             Ok(value) => value,
             Err(_) => {
                 self.unknown_queries = self.unknown_queries.saturating_add(1);
-                if trace_enabled() {
-                    eprintln!(
-                        "[od] undecodable header={:#x} bytes={:02x?}",
-                        request.header_id,
-                        &request.bytes[..request.bytes.len().min(160)]
-                    );
-                }
                 return Some(OpenDirectoryRpcResponse {
                     reply: Some(reply_dictionary(XpcValue::dictionary())),
+                    follow_ups: Vec::new(),
                     status: 0,
                 });
             }
         };
-        if trace_enabled() {
-            eprintln!(
-                "[od] node={} pid={} uid={} header={:#x} dict={:?}",
-                request.node, request.pid, request.uid, request.header_id, decoded
-            );
+        if let Some(payload) = decoded.get("request").and_then(XpcValue::as_data) {
+            let mut messages = self.dispatch_api_rpc(&decoded, payload);
+            if messages.is_empty() {
+                messages.push(reply_dictionary(XpcValue::dictionary()));
+            }
+            let reply = messages.remove(0);
+            return Some(OpenDirectoryRpcResponse {
+                reply: Some(reply),
+                follow_ups: messages,
+                status: 0,
+            });
         }
         let value = self.dispatch_rpc(&request, &decoded);
         Some(OpenDirectoryRpcResponse {
             reply: Some(reply_dictionary(value)),
+            follow_ups: Vec::new(),
             status: 0,
         })
+    }
+
+    fn dispatch_api_rpc(&mut self, outer: &XpcValue, payload: &[u8]) -> Vec<Vec<u8>> {
+        let request = plist::parse(payload).ok();
+        let funcname = request
+            .as_ref()
+            .and_then(|value| value.get("funcname"))
+            .and_then(PlistValue::as_str)
+            .unwrap_or("");
+        let mut reply = self.dispatch_api_function(funcname, request.as_ref());
+        reply.insert(
+            "funcname".to_string(),
+            PlistValue::String(funcname.to_string()),
+        );
+
+        let mut primary_complete = true;
+        let mut follow_ups: Vec<(PlistDictionary, bool)> = Vec::new();
+        if funcname == "ODQueryCreateWithNode" {
+            // OpenDirectory query creation is an asynchronous transaction:
+            // acknowledge the query UUID with complete=false, then stream one
+            // ODQueryResponse per record (the last carries complete=true).
+            primary_complete = false;
+            let query_id = reply
+                .get("query")
+                .and_then(PlistValue::as_data)
+                .map(|data| data.to_vec());
+            if let Some(query_id) = query_id {
+                follow_ups = self.build_query_responses(&query_id);
+            }
+        }
+
+        let mut messages = Vec::new();
+        if let Some(message) = encode_api_reply_message(outer, primary_complete, &reply) {
+            messages.push(message);
+        }
+        for (follow_up, complete) in follow_ups {
+            if let Some(message) = encode_api_reply_message(outer, complete, &follow_up) {
+                messages.push(message);
+            }
+        }
+        messages
+    }
+
+    fn build_query_responses(&mut self, query_id: &[u8]) -> Vec<(PlistDictionary, bool)> {
+        let Some(query) = self.api_queries.get_mut(query_id) else {
+            return vec![(query_response_dict(query_id, None), true)];
+        };
+        query.returned = true;
+        let query = query.clone();
+        let record_type = query.record_type.clone();
+        let mut attrs_list: Vec<PlistDictionary> = Vec::new();
+        if record_type.contains("Users") {
+            for user in &self.users {
+                if query_matches(&query, &user.name) {
+                    attrs_list.push(self.user_attributes(user, &record_type));
+                }
+            }
+        } else if record_type.contains("Groups") {
+            for group in &self.groups {
+                if query_matches(&query, &group.name) {
+                    attrs_list.push(self.group_attributes(group, &record_type));
+                }
+            }
+        } else if record_type.contains("Hosts") || record_type.contains("Computers") {
+            for host in &self.hosts {
+                if query_matches(&query, &host.name) {
+                    attrs_list.push(self.host_attributes(host, &record_type));
+                }
+            }
+        }
+        if query.max_results > 0 {
+            attrs_list.truncate(query.max_results);
+        }
+        if attrs_list.is_empty() {
+            return vec![(query_response_dict(query_id, None), true)];
+        }
+        let count = attrs_list.len();
+        attrs_list
+            .into_iter()
+            .enumerate()
+            .map(|(i, attrs)| (query_response_dict(query_id, Some(attrs)), i + 1 == count))
+            .collect()
+    }
+
+    fn user_attributes(&self, user: &UserRecord, record_type: &str) -> PlistDictionary {
+        let mut attrs = PlistDictionary::new();
+        attrs.insert(
+            "dsAttrTypeStandard:RecordName".to_string(),
+            string_array(std::slice::from_ref(&user.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:RecordType".to_string(),
+            string_array(&[canonical_record_type(record_type, "Users")]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:GeneratedUID".to_string(),
+            PlistValue::Array(vec![PlistValue::Data(user.uuid.to_vec())]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaRecordName".to_string(),
+            string_array(std::slice::from_ref(&user.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaNodeLocation".to_string(),
+            string_array(&["/Local/Default".to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:UniqueID".to_string(),
+            string_array(&[user.uid.to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:PrimaryGroupID".to_string(),
+            string_array(&[user.gid.to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:RealName".to_string(),
+            string_array(std::slice::from_ref(&user.gecos)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:NFSHomeDirectory".to_string(),
+            string_array(std::slice::from_ref(&user.dir)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:UserShell".to_string(),
+            string_array(std::slice::from_ref(&user.shell)),
+        );
+        let memberships: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|group| group.members.iter().any(|member| member == &user.name))
+            .map(|group| group.name.clone())
+            .collect();
+        if !memberships.is_empty() {
+            attrs.insert(
+                "dsAttrTypeStandard:GroupMembership".to_string(),
+                string_array(&memberships),
+            );
+        }
+        attrs
+    }
+
+    fn group_attributes(&self, group: &GroupRecord, record_type: &str) -> PlistDictionary {
+        let mut attrs = PlistDictionary::new();
+        attrs.insert(
+            "dsAttrTypeStandard:RecordName".to_string(),
+            string_array(std::slice::from_ref(&group.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:RecordType".to_string(),
+            string_array(&[canonical_record_type(record_type, "Groups")]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:GeneratedUID".to_string(),
+            PlistValue::Array(vec![PlistValue::Data(group.uuid.to_vec())]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaRecordName".to_string(),
+            string_array(std::slice::from_ref(&group.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaNodeLocation".to_string(),
+            string_array(&["/Local/Default".to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:PrimaryGroupID".to_string(),
+            string_array(&[group.gid.to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:GroupMembership".to_string(),
+            string_array(&group.members),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:GroupMembers".to_string(),
+            string_array(&group.members),
+        );
+        attrs
+    }
+
+    fn host_attributes(&self, host: &HostRecord, record_type: &str) -> PlistDictionary {
+        let mut attrs = PlistDictionary::new();
+        attrs.insert(
+            "dsAttrTypeStandard:RecordName".to_string(),
+            string_array(std::slice::from_ref(&host.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:RecordType".to_string(),
+            string_array(&[canonical_record_type(record_type, "Hosts")]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaRecordName".to_string(),
+            string_array(std::slice::from_ref(&host.name)),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:AppleMetaNodeLocation".to_string(),
+            string_array(&["/Local/Default".to_string()]),
+        );
+        attrs.insert(
+            "dsAttrTypeStandard:IPAddress".to_string(),
+            string_array(std::slice::from_ref(&host.address)),
+        );
+        attrs
+    }
+
+    fn dispatch_api_function(
+        &mut self,
+        funcname: &str,
+        request: Option<&PlistValue>,
+    ) -> PlistDictionary {
+        let mut reply = PlistDictionary::new();
+        match funcname {
+            "ODSessionCreate" => {
+                reply.insert(
+                    "session".to_string(),
+                    PlistValue::Data(stable_uuid("session", "root").to_vec()),
+                );
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODSessionCopyNodeNames" => {
+                reply.insert(
+                    "array".to_string(),
+                    PlistValue::Array(vec![PlistValue::String("/Local/Default".to_string())]),
+                );
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCreateWithName" | "ODNodeCreateWithNameAndOptions" => {
+                let name = request
+                    .and_then(|value| value.get("node name"))
+                    .and_then(PlistValue::as_str)
+                    .unwrap_or("/Local/Default");
+                reply.insert(
+                    "node".to_string(),
+                    PlistValue::Data(stable_uuid("od-node", name).to_vec()),
+                );
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopySubnodeNames" => {
+                let name = request
+                    .and_then(|value| value.get("node name"))
+                    .and_then(PlistValue::as_str)
+                    .unwrap_or("/Local/Default");
+                let subnodes = if name == "/Local" || name == "/" {
+                    vec![PlistValue::String("/Local/Default".to_string())]
+                } else {
+                    Vec::new()
+                };
+                reply.insert("array".to_string(), PlistValue::Array(subnodes));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopySupportedRecordTypes" => {
+                reply.insert(
+                    "array".to_string(),
+                    PlistValue::Array(vec![
+                        PlistValue::String("dsRecTypeStandard:Users".to_string()),
+                        PlistValue::String("dsRecTypeStandard:Groups".to_string()),
+                    ]),
+                );
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopySupportedAttributes" => {
+                let record_type = request
+                    .and_then(|value| value.get("recordtype"))
+                    .and_then(PlistValue::as_str)
+                    .unwrap_or("");
+                let attrs = supported_attributes(record_type);
+                reply.insert(
+                    "array".to_string(),
+                    PlistValue::Array(
+                        attrs
+                            .into_iter()
+                            .map(|a| PlistValue::String(a.to_string()))
+                            .collect(),
+                    ),
+                );
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopyDetails" => {
+                let mut details = PlistDictionary::new();
+                let keys = request
+                    .and_then(|value| value.get("keys"))
+                    .and_then(PlistValue::as_array);
+                let defaults = vec![
+                    PlistValue::String("dsAttrTypeStandard:RecordType".to_string()),
+                    PlistValue::String("dsAttrTypeStandard:NodeName".to_string()),
+                ];
+                let requested = keys.unwrap_or(&defaults);
+                for key in requested {
+                    let Some(key) = key.as_str() else {
+                        continue;
+                    };
+                    let values = match key {
+                        "dsAttrTypeStandard:RecordType" => vec![
+                            PlistValue::String("dsRecTypeStandard:Users".to_string()),
+                            PlistValue::String("dsRecTypeStandard:Groups".to_string()),
+                            PlistValue::String("dsRecTypeStandard:Hosts".to_string()),
+                        ],
+                        "dsAttrTypeStandard:NodeName"
+                        | "dsAttrTypeStandard:AppleMetaNodeLocation" => {
+                            vec![PlistValue::String("/Local/Default".to_string())]
+                        }
+                        _ => Vec::new(),
+                    };
+                    if !values.is_empty() {
+                        details.insert(key.to_string(), PlistValue::Array(values));
+                    }
+                }
+                reply.insert("dictionary".to_string(), PlistValue::Dictionary(details));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopyPolicies" | "ODNodeCopySupportedPolicies" => {
+                reply.insert("policies".to_string(), PlistValue::Array(Vec::new()));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODNodeCopyUnreachableSubnodeNames" => {
+                reply.insert("array".to_string(), PlistValue::Array(Vec::new()));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODQueryCreateWithNode" => {
+                self.next_api_id = self.next_api_id.wrapping_add(1).max(1);
+                let id = stable_uuid("od-query", &self.next_api_id.to_string()).to_vec();
+                let record_type = request
+                    .and_then(|value| value.get("recordlist"))
+                    .and_then(PlistValue::as_array)
+                    .and_then(|list| list.first())
+                    .and_then(PlistValue::as_str)
+                    .unwrap_or("dsRecTypeStandard:Users")
+                    .to_string();
+                let query_values = request
+                    .and_then(|value| value.get("querylist"))
+                    .and_then(PlistValue::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(PlistValue::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let attribute = request
+                    .and_then(|value| value.get("attribute"))
+                    .and_then(PlistValue::as_str)
+                    .unwrap_or("dsAttrTypeStandard:RecordName")
+                    .to_string();
+                let match_type = request
+                    .and_then(|value| value.get("matchtype"))
+                    .and_then(PlistValue::as_i64)
+                    .unwrap_or(0);
+                let max_results = request
+                    .and_then(|value| value.get("maxresults"))
+                    .and_then(PlistValue::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, 4096) as usize;
+                self.api_queries.insert(
+                    id.clone(),
+                    ApiQuery {
+                        record_type,
+                        attribute,
+                        match_type,
+                        query_values,
+                        max_results,
+                        returned: false,
+                    },
+                );
+                reply.insert("query".to_string(), PlistValue::Data(id));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODQuerySynchronize" => {
+                // Synchronous query completion is acknowledged by the caller
+                // polling/receiving `ODQueryResponse`; nothing else required.
+            }
+            "ODQueryCancel" => {
+                if let Some(id) = request
+                    .and_then(|value| value.get("query"))
+                    .and_then(PlistValue::as_data)
+                {
+                    self.api_queries.remove(id);
+                }
+            }
+            "ODQueryResponse" => {
+                let id = request
+                    .and_then(|value| value.get("query"))
+                    .and_then(PlistValue::as_data)
+                    .unwrap_or(&[])
+                    .to_vec();
+                reply.insert("query".to_string(), PlistValue::Data(id.clone()));
+                reply.insert("result".to_string(), PlistValue::Array(Vec::new()));
+                reply.insert("error".to_string(), PlistValue::Integer(0));
+            }
+            "ODQueryResponseSync" => {
+                let id = request
+                    .and_then(|value| value.get("query"))
+                    .and_then(PlistValue::as_data)
+                    .unwrap_or(&[])
+                    .to_vec();
+                reply.insert("query".to_string(), PlistValue::Data(id));
+            }
+            "ODNodeRelease" | "ODSessionRelease" | "ODContextRelease" => {}
+            _ => {
+                self.unknown_queries = self.unknown_queries.saturating_add(1);
+                reply.insert("error".to_string(), PlistValue::Integer(-1));
+            }
+        }
+        reply
     }
 
     fn dispatch_rpc(&mut self, request: &OpenDirectoryRpcRequest, decoded: &XpcValue) -> XpcValue {
@@ -403,8 +825,7 @@ impl OpenDirectoryService {
                 let uid = decoded
                     .get("uid")
                     .and_then(XpcValue::as_i64)
-                    .unwrap_or(i64::from(request.uid))
-                    as i32;
+                    .unwrap_or(i64::from(request.uid)) as i32;
                 match self.user_by_uid(uid) {
                     Some(user) => passwd_dictionary(user),
                     None => XpcValue::dictionary(),
@@ -412,7 +833,10 @@ impl OpenDirectoryService {
             }
             "getpwuuid" => {
                 let uuid = decoded.get("uuid").and_then(XpcValue::as_data);
-                match uuid.and_then(|bytes| bytes.try_into().ok()).and_then(|uuid| self.user_by_uuid(&uuid)) {
+                match uuid
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .and_then(|uuid| self.user_by_uuid(&uuid))
+                {
                     Some(user) => passwd_dictionary(user),
                     None => XpcValue::dictionary(),
                 }
@@ -446,7 +870,10 @@ impl OpenDirectoryService {
             }
             "getgruuid" => {
                 let uuid = decoded.get("uuid").and_then(XpcValue::as_data);
-                match uuid.and_then(|bytes| bytes.try_into().ok()).and_then(|uuid| self.group_by_uuid(&uuid)) {
+                match uuid
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .and_then(|uuid| self.group_by_uuid(&uuid))
+                {
                     Some(group) => group_dictionary(group),
                     None => XpcValue::dictionary(),
                 }
@@ -499,9 +926,11 @@ impl OpenDirectoryService {
                     _ => false,
                 };
                 let mut reply = XpcValue::dictionary();
+                reply.insert("error", XpcValue::Int64(0));
                 reply.insert("ismember", XpcValue::Bool(ismember));
                 reply
             }
+            "mbr_identifier_translate" => self.translate_identifier(decoded),
             "mbr_check_service_membership" => {
                 let user = self.member_user(decoded);
                 let service = decoded
@@ -511,13 +940,12 @@ impl OpenDirectoryService {
                     .unwrap_or("");
                 let access_group = format!("com.apple.access_{service}");
                 let ismember = user.is_some()
-                    && self
-                        .group_by_name(&access_group)
-                        .is_some_and(|g| {
-                            user.as_ref()
-                                .is_some_and(|u| g.members.iter().any(|m| m == &u.name))
-                        });
+                    && self.group_by_name(&access_group).is_some_and(|g| {
+                        user.as_ref()
+                            .is_some_and(|u| g.members.iter().any(|m| m == &u.name))
+                    });
                 let mut reply = XpcValue::dictionary();
+                reply.insert("error", XpcValue::Int64(0));
                 reply.insert("ismember", XpcValue::Bool(ismember));
                 reply
             }
@@ -541,14 +969,109 @@ impl OpenDirectoryService {
                     None => XpcValue::dictionary(),
                 }
             }
-            "gethostbymac" | "getmacbyname" | "getnetbyname" | "getnetbyaddr"
-            | "getservbyname" | "getservbyport" | "getprotobyname" | "getprotobynumber"
-            | "getrpcbyname" | "getrpcbynumber" | "getfsbyname" => XpcValue::dictionary(),
+            "gethostbymac" | "getmacbyname" | "getnetbyname" | "getnetbyaddr" | "getservbyname"
+            | "getservbyport" | "getprotobyname" | "getprotobynumber" | "getrpcbyname"
+            | "getrpcbynumber" | "getfsbyname" => XpcValue::dictionary(),
             _ => {
                 self.unknown_queries = self.unknown_queries.saturating_add(1);
                 XpcValue::dictionary()
             }
         }
+    }
+
+    fn translate_identifier(&self, decoded: &XpcValue) -> XpcValue {
+        let id_type = decoded.get("type").and_then(XpcValue::as_i64).unwrap_or(-1);
+        let target_type = decoded
+            .get("requesting")
+            .and_then(XpcValue::as_i64)
+            .unwrap_or(-1);
+        let identifier = decoded
+            .get("identifier")
+            .and_then(XpcValue::as_data)
+            .unwrap_or(&[]);
+        let source = match id_type {
+            0 => identifier
+                .get(0..4)
+                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .and_then(|uid| self.user_by_uid(uid))
+                .map(IdentifierRecord::User),
+            1 => identifier
+                .get(0..4)
+                .map(|b| i32::from_le_bytes(b.try_into().unwrap()))
+                .and_then(|gid| self.group_by_gid(gid))
+                .map(IdentifierRecord::Group),
+            4 | 8 => {
+                let name = identifier_name(identifier);
+                self.user_by_name(&name).map(IdentifierRecord::User)
+            }
+            5 | 7 => {
+                let name = identifier_name(identifier);
+                self.group_by_name(&name).map(IdentifierRecord::Group)
+            }
+            6 => identifier
+                .get(0..16)
+                .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                .and_then(|uuid| {
+                    self.user_by_uuid(&uuid)
+                        .map(IdentifierRecord::User)
+                        .or_else(|| self.group_by_uuid(&uuid).map(IdentifierRecord::Group))
+                }),
+            31 => {
+                let name = identifier_name(identifier);
+                self.user_by_name(&name)
+                    .map(IdentifierRecord::User)
+                    .or_else(|| self.group_by_name(&name).map(IdentifierRecord::Group))
+            }
+            _ => None,
+        };
+        let Some(source) = source else {
+            let mut reply = XpcValue::dictionary();
+            reply.insert("error", XpcValue::Int64(2)); // ENOENT
+            return reply;
+        };
+        let (name, numeric_id, uuid, rec_type) = match source {
+            IdentifierRecord::User(user) => (
+                user.name.as_str(),
+                user.uid,
+                &user.uuid,
+                1i64, // MBR_REC_TYPE_USER
+            ),
+            IdentifierRecord::Group(group) => (
+                group.name.as_str(),
+                group.gid,
+                &group.uuid,
+                2i64, // MBR_REC_TYPE_GROUP
+            ),
+        };
+        let mut reply = XpcValue::dictionary();
+        let mismatch = matches!(
+            (target_type, &source),
+            (0, IdentifierRecord::Group(_))
+                | (1, IdentifierRecord::User(_))
+                | (4 | 8, IdentifierRecord::Group(_))
+                | (5 | 7, IdentifierRecord::User(_))
+        );
+        if mismatch {
+            reply.insert("error", XpcValue::Int64(2));
+            return reply;
+        }
+        let output = match target_type {
+            0 | 1 | 30 => XpcValue::Data(numeric_id.to_le_bytes().to_vec()),
+            6 => XpcValue::Data(uuid.to_vec()),
+            4 | 5 | 7 | 8 | 31 => {
+                let mut bytes = name.as_bytes().to_vec();
+                bytes.push(0);
+                XpcValue::Data(bytes)
+            }
+            _ => {
+                reply.insert("error", XpcValue::Int64(22)); // EINVAL
+                return reply;
+            }
+        };
+        reply.insert("error", XpcValue::Int64(0));
+        reply.insert("identifier", output);
+        reply.insert("rectype", XpcValue::Int64(rec_type));
+        reply
     }
 
     fn member_user(&self, decoded: &XpcValue) -> Option<&UserRecord> {
@@ -598,6 +1121,19 @@ impl OpenDirectoryService {
     }
 }
 
+fn identifier_name(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+enum IdentifierRecord<'a> {
+    User(&'a UserRecord),
+    Group(&'a GroupRecord),
+}
+
 enum MemberId {
     Numeric(u64),
     Uuid([u8; 16]),
@@ -625,7 +1161,9 @@ fn decode_member_id(value: Option<&XpcValue>, id_type: Option<i64>) -> Option<Me
         if trimmed.is_empty() {
             return None;
         }
-        return Some(MemberId::Name(String::from_utf8_lossy(trimmed).into_owned()));
+        return Some(MemberId::Name(
+            String::from_utf8_lossy(trimmed).into_owned(),
+        ));
     }
     if bytes.len() == 16 {
         return Some(MemberId::Uuid(bytes.try_into().ok()?));
@@ -683,12 +1221,7 @@ fn host_dictionary(hosts: &[&HostRecord]) -> XpcValue {
     );
     reply.insert(
         "h_aliases",
-        XpcValue::Array(
-            aliases
-                .into_iter()
-                .map(XpcValue::String)
-                .collect(),
-        ),
+        XpcValue::Array(aliases.into_iter().map(XpcValue::String).collect()),
     );
     reply.insert(
         "addresses",
@@ -749,8 +1282,120 @@ fn group_dictionary(group: &GroupRecord) -> XpcValue {
     reply
 }
 
-fn trace_enabled() -> bool {
-    std::env::var_os("MACSANDBOX_TRACE_SYNTHETIC").is_some()
+fn supported_attributes(record_type: &str) -> Vec<&'static str> {
+    if record_type.contains("Groups") {
+        vec![
+            "dsAttrTypeStandard:RecordName",
+            "dsAttrTypeStandard:RecordType",
+            "dsAttrTypeStandard:PrimaryGroupID",
+            "dsAttrTypeStandard:GroupMembership",
+            "dsAttrTypeStandard:GeneratedUID",
+        ]
+    } else {
+        vec![
+            "dsAttrTypeStandard:RecordName",
+            "dsAttrTypeStandard:RecordType",
+            "dsAttrTypeStandard:RealName",
+            "dsAttrTypeStandard:UniqueID",
+            "dsAttrTypeStandard:PrimaryGroupID",
+            "dsAttrTypeStandard:NFSHomeDirectory",
+            "dsAttrTypeStandard:UserShell",
+            "dsAttrTypeStandard:GeneratedUID",
+        ]
+    }
+}
+
+fn string_array(values: &[String]) -> PlistValue {
+    PlistValue::Array(
+        values
+            .iter()
+            .map(|value| PlistValue::String(value.clone()))
+            .collect(),
+    )
+}
+
+fn canonical_record_type(_requested: &str, suffix: &str) -> String {
+    format!("dsRecTypeStandard:{suffix}")
+}
+
+fn query_matches(query: &ApiQuery, name: &str) -> bool {
+    let _ = (&query.attribute, query.match_type);
+    if query.query_values.is_empty() {
+        return true;
+    }
+    let wildcard = query
+        .query_values
+        .iter()
+        .any(|value| value.starts_with("dsRecords"));
+    if wildcard {
+        return true;
+    }
+    query.query_values.iter().any(|value| {
+        if value == "*" {
+            return true;
+        }
+        value.eq_ignore_ascii_case(name)
+            || name
+                .to_ascii_lowercase()
+                .contains(&value.to_ascii_lowercase())
+    })
+}
+
+fn query_response_dict(query_id: &[u8], attrs: Option<PlistDictionary>) -> PlistDictionary {
+    let mut reply = PlistDictionary::new();
+    reply.insert(
+        "funcname".to_string(),
+        PlistValue::String("ODQueryResponse".to_string()),
+    );
+    reply.insert("query".to_string(), PlistValue::Data(query_id.to_vec()));
+    if let Some(attrs) = attrs {
+        reply.insert("result".to_string(), PlistValue::Dictionary(attrs));
+    }
+    reply.insert("error".to_string(), PlistValue::Integer(0));
+    reply
+}
+
+fn encode_api_reply_message(
+    outer: &XpcValue,
+    complete: bool,
+    reply: &PlistDictionary,
+) -> Option<Vec<u8>> {
+    let encoded = plist::to_binary(&PlistValue::Dictionary(reply.clone()));
+    let mut response = XpcValue::dictionary();
+    response.insert(
+        "node",
+        outer
+            .get("node")
+            .cloned()
+            .unwrap_or(XpcValue::Uuid([0u8; 16])),
+    );
+    response.insert(
+        "session",
+        outer
+            .get("session")
+            .cloned()
+            .unwrap_or(XpcValue::Uuid([0u8; 16])),
+    );
+    response.insert(
+        "client_id",
+        outer
+            .get("client_id")
+            .cloned()
+            .unwrap_or(XpcValue::Uint64(1)),
+    );
+    response.insert("reqtype", XpcValue::Uint64(1));
+    response.insert("complete", XpcValue::Bool(complete));
+    response.insert("data", XpcValue::Data(encoded));
+    let (body, ports) = xpc_wire::encode_message_body(&response).ok()?;
+    if !ports.is_empty() {
+        return None;
+    }
+    let mut message = vec![0u8; 24 + body.len()];
+    message[0..4].copy_from_slice(&0x13u32.to_le_bytes());
+    message[4..8].copy_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+    message[20..24].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+    message[24..].copy_from_slice(&body);
+    Some(message)
 }
 
 /// Encodes `value` as an XPC Mach reply message.

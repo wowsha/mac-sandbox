@@ -392,6 +392,22 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
         data: EMPTY_PLIST_DICT,
     },
     VirtualFile {
+        path: "/System/Library/OpenDirectory/permissions.plist",
+        data: crate::opendirectory_schema::PERMISSIONS_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/OpenDirectory/record-schema.plist",
+        data: crate::opendirectory_schema::RECORD_SCHEMA_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/OpenDirectory/request-schema.plist",
+        data: crate::opendirectory_schema::REQUEST_SCHEMA_PLIST,
+    },
+    VirtualFile {
+        path: "/System/Library/OpenDirectory/triggers.plist",
+        data: crate::opendirectory_schema::TRIGGERS_PLIST,
+    },
+    VirtualFile {
         path: "/System/Library/xpc/WorkloadProperties.plist",
         data: WORKLOAD_PROPERTIES_PLIST,
     },
@@ -497,23 +513,28 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
     },
 ];
 
+/// Explicit synthetic directories without backing files (always present in
+/// the guest even when the extracted base tree omits the Data-volume folder).
+pub(crate) const VIRTUAL_DIRS: &[&str] = &["/Library/Preferences/Logging"];
+
 /// Returns the synthetic file for a canonical guest path, if any.
 pub(crate) fn file_at(guest: &str) -> Option<&'static VirtualFile> {
     VIRTUAL_FILES.iter().find(|f| f.path == guest)
 }
 
-/// True when `guest` is a synthetic ancestor directory of a virtual file.
+fn path_under(path: &str, guest: &str) -> bool {
+    path.len() > guest.len() && path.starts_with(guest) && path.as_bytes()[guest.len()] == b'/'
+}
+
+/// True when `guest` is a synthetic directory (explicit or an ancestor of a
+/// virtual asset).
 pub(crate) fn is_dir(guest: &str) -> bool {
-    if guest == "/" || !guest.starts_with('/') {
+    if guest.is_empty() || guest == "/" || !guest.starts_with('/') {
         return false;
     }
-    VIRTUAL_FILES.iter().any(|f| {
-        let Some(parent) = f.path.strip_suffix(f.path.rsplit('/').next().unwrap_or("")) else {
-            return false;
-        };
-        // `parent` ends in '/' here, so compare against `guest/`.
-        parent.starts_with(&format!("{guest}/"))
-    })
+    VIRTUAL_DIRS.contains(&guest)
+        || VIRTUAL_DIRS.iter().any(|dir| path_under(dir, guest))
+        || VIRTUAL_FILES.iter().any(|f| path_under(f.path, guest))
 }
 
 /// Immediate child names of a synthetic directory, with a flag indicating
@@ -525,36 +546,45 @@ pub(crate) fn children_of(guest: &str) -> Vec<(&'static str, bool)> {
         format!("{guest}/")
     };
     let mut out: Vec<(&'static str, bool)> = Vec::new();
-    for file in VIRTUAL_FILES {
-        let Some(rest) = file.path.strip_prefix(&prefix) else {
-            continue;
+    let mut add = |path: &'static str, is_file_leaf: bool| {
+        let Some(rest) = path.strip_prefix(&prefix) else {
+            return;
         };
         let mut parts = rest.split('/');
         let Some(name) = parts.next() else {
-            continue;
+            return;
         };
         if name.is_empty() {
-            continue;
+            return;
         }
-        let is_file = parts.next().is_none();
-        let name_static: &'static str = file
-            .path
+        let is_file = is_file_leaf && parts.next().is_none();
+        let name_static: &'static str = path
             .get(prefix.len()..prefix.len() + name.len())
             .unwrap_or(name);
         if !out.iter().any(|(n, _)| *n == name_static) {
             out.push((name_static, is_file));
         }
+    };
+    for file in VIRTUAL_FILES {
+        add(file.path, true);
+    }
+    for dir in VIRTUAL_DIRS {
+        add(dir, false);
     }
     out
 }
 
 /// All synthetic ancestor directories, deepest-last order not significant.
 pub(crate) fn all_dirs() -> Vec<&'static str> {
-    let mut out: Vec<&'static str> = Vec::new();
-    for file in VIRTUAL_FILES {
-        for (idx, ch) in file.path.char_indices() {
+    let mut out: Vec<&'static str> = VIRTUAL_DIRS.to_vec();
+    for path in VIRTUAL_FILES
+        .iter()
+        .map(|f| f.path)
+        .chain(VIRTUAL_DIRS.iter().copied())
+    {
+        for (idx, ch) in path.char_indices() {
             if ch == '/' && idx > 0 {
-                let dir: &'static str = &file.path[..idx];
+                let dir: &'static str = &path[..idx];
                 if !out.contains(&dir) {
                     out.push(dir);
                 }
@@ -589,7 +619,9 @@ mod tests {
         assert!(is_dir("/System/Library/xpc"));
         assert!(is_dir("/private"));
         assert!(is_dir("/private/etc"));
-        assert!(!is_dir("/System/Library/CoreServices/SystemVersionCompat.plist"));
+        assert!(!is_dir(
+            "/System/Library/CoreServices/SystemVersionCompat.plist"
+        ));
         assert!(!is_dir("/"));
         let dirs = all_dirs();
         assert!(dirs.contains(&"/System/Library/CoreServices"));
@@ -615,5 +647,23 @@ mod tests {
         let terms = children_of("/usr/share/terminfo");
         assert!(terms.contains(&("78", false)));
         assert!(terms.contains(&("64", false)));
+        // Empty synthetic logging directory and OpenDirectory schema assets
+        // remain available even when the extracted base tree omits them.
+        assert!(is_dir("/Library/Preferences/Logging"));
+        let logging = children_of("/Library/Preferences/Logging");
+        assert!(logging.is_empty());
+        assert!(is_dir("/System/Library/OpenDirectory"));
+        let od = children_of("/System/Library/OpenDirectory");
+        assert!(od.contains(&("request-schema.plist", true)));
+        for name in [
+            "permissions.plist",
+            "record-schema.plist",
+            "request-schema.plist",
+            "triggers.plist",
+        ] {
+            let file = file_at(&format!("/System/Library/OpenDirectory/{name}"))
+                .unwrap_or_else(|| panic!("missing OpenDirectory asset {name}"));
+            assert!(file.data.starts_with(b"bplist00"));
+        }
     }
 }

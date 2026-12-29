@@ -13,6 +13,7 @@ use macsandbox_kernel::mach_bridge::{
 use macsandbox_kernel::security_server::SECURITY_SYNTHETIC_GID;
 use macsandbox_kernel::xpc_wire::{self, XpcValue};
 
+use macsandbox_iokit::plist::{self, Dictionary as PlistDictionary, Value as PlistValue};
 use crate::mach_broker::{MachBridgeClient, MachBroker};
 use crate::opendirectory::OpenDirectoryService;
 use crate::security_server::SecurityService;
@@ -532,4 +533,321 @@ fn broker_serves_shared_directory_and_security_across_workers() {
         bootstrap_lookup(&mut client_b, "com.apple.system.opendirectoryd.libinfo"),
         OPENDIRECTORY_SYNTHETIC_GID
     );
+}
+
+fn encode_api_request(funcname: &str, entries: Vec<(&str, PlistValue)>) -> Vec<u8> {
+    let mut request = PlistDictionary::new();
+    request.insert(
+        "funcname".to_string(),
+        PlistValue::String(funcname.to_string()),
+    );
+    for (key, value) in entries {
+        request.insert(key.to_string(), value);
+    }
+    let payload = plist::to_binary(&PlistValue::Dictionary(request));
+    let mut outer = XpcValue::dictionary();
+    outer.insert("node", XpcValue::Uuid([0u8; 16]));
+    outer.insert("session", XpcValue::Uuid([0u8; 16]));
+    outer.insert("reqtype", XpcValue::Uint64(0));
+    outer.insert("client_id", XpcValue::Uint64(77));
+    outer.insert("request", XpcValue::Data(payload));
+    let (body, ports) = xpc_wire::encode_message_body(&outer).expect("encode api request");
+    assert!(ports.is_empty());
+    let size = 24 + body.len();
+    let mut bytes = vec![0u8; size];
+    bytes[0..4].copy_from_slice(&0x13u32.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[20..24].copy_from_slice(&0x1000_0000u32.to_le_bytes());
+    bytes[24..].copy_from_slice(&body);
+    bytes
+}
+
+fn decode_api_event(bytes: &[u8]) -> (XpcValue, PlistDictionary) {
+    assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 0x13);
+    assert_eq!(
+        u32::from_le_bytes(bytes[20..24].try_into().unwrap()),
+        0x4000_0000
+    );
+    let (body, ports) = xpc_wire::locate_message_body(bytes, false).expect("api body");
+    let outer = xpc_wire::decode_message_body_with_ports(body, &ports).expect("api outer");
+    let data = outer
+        .get("data")
+        .and_then(XpcValue::as_data)
+        .expect("api data");
+    let parsed = plist::parse(data).expect("api plist");
+    let dict = match parsed {
+        PlistValue::Dictionary(dict) => dict,
+        other => panic!("expected dictionary, got {other:?}"),
+    };
+    (outer, dict)
+}
+
+fn api_request(funcname: &str, entries: Vec<(&str, PlistValue)>) -> OpenDirectoryRpcRequest {
+    OpenDirectoryRpcRequest {
+        node: 60,
+        pid: 1000,
+        uid: 0,
+        euid: 0,
+        header_id: 0x1000_0000,
+        bytes: encode_api_request(funcname, entries),
+        port_gids: Vec::new(),
+        ool_memory: Vec::new(),
+    }
+}
+
+#[test]
+fn opendirectory_api_query_streams_records_with_partial_completion() {
+    let mut service = OpenDirectoryService::new();
+    let response = service
+        .handle_rpc(api_request(
+            "ODNodeCreateWithNameAndOptions",
+            vec![(
+                "node name",
+                PlistValue::String("/Local/Default".to_string()),
+            )],
+        ))
+        .expect("node create");
+    assert_eq!(response.status, 0);
+    let (_, node_reply) = decode_api_event(&response.reply.expect("node reply"));
+    assert_eq!(
+        node_reply.get("funcname").and_then(PlistValue::as_str),
+        Some("ODNodeCreateWithNameAndOptions")
+    );
+    assert!(matches!(node_reply.get("node"), Some(PlistValue::Data(_))));
+
+    let response = service
+        .handle_rpc(api_request(
+            "ODNodeCopyDetails",
+            vec![(
+                "keys",
+                PlistValue::Array(vec![PlistValue::String(
+                    "dsAttrTypeStandard:RecordType".to_string(),
+                )]),
+            )],
+        ))
+        .expect("node details");
+    let (_, details) = decode_api_event(&response.reply.expect("details reply"));
+    let dictionary = match details.get("dictionary") {
+        Some(PlistValue::Dictionary(dictionary)) => dictionary,
+        other => panic!("missing details dictionary: {other:?}"),
+    };
+    assert!(matches!(
+        dictionary.get("dsAttrTypeStandard:RecordType"),
+        Some(PlistValue::Array(types))
+            if types.iter().any(|t| t.as_str() == Some("dsRecTypeStandard:Users"))
+    ));
+
+    let response = service
+        .handle_rpc(api_request(
+            "ODQueryCreateWithNode",
+            vec![
+                (
+                    "recordlist",
+                    PlistValue::Array(vec![PlistValue::String(
+                        "dsRecTypeStandard:Users".to_string(),
+                    )]),
+                ),
+                (
+                    "attribute",
+                    PlistValue::String("dsAttrTypeStandard:RecordName".to_string()),
+                ),
+                ("matchtype", PlistValue::Integer(8193)),
+                (
+                    "querylist",
+                    PlistValue::Array(vec![PlistValue::String("dsRecordsAll".to_string())]),
+                ),
+                (
+                    "returnattribs",
+                    PlistValue::Array(vec![PlistValue::String("dsAttributesAll".to_string())]),
+                ),
+                ("maxresults", PlistValue::Integer(0)),
+            ],
+        ))
+        .expect("query create");
+    let (outer, create) = decode_api_event(&response.reply.expect("query create reply"));
+    assert_eq!(
+        outer.get("complete").and_then(XpcValue::as_bool),
+        Some(false),
+        "query create remains open for streamed results"
+    );
+    assert_eq!(
+        create.get("funcname").and_then(PlistValue::as_str),
+        Some("ODQueryCreateWithNode")
+    );
+    assert!(matches!(create.get("query"), Some(PlistValue::Data(_))));
+
+    assert_eq!(response.follow_ups.len(), 4);
+    let mut names = Vec::new();
+    for (index, follow_up) in response.follow_ups.iter().enumerate() {
+        let (outer, reply) = decode_api_event(follow_up);
+        assert_eq!(
+            outer.get("complete").and_then(XpcValue::as_bool),
+            Some(index + 1 == 4),
+            "only the final query event completes the transaction"
+        );
+        assert_eq!(outer.get("client_id").and_then(XpcValue::as_u64), Some(77));
+        assert_eq!(
+            reply.get("funcname").and_then(PlistValue::as_str),
+            Some("ODQueryResponse")
+        );
+        let result = match reply.get("result") {
+            Some(PlistValue::Dictionary(result)) => result,
+            other => panic!("missing result dictionary: {other:?}"),
+        };
+        let names_value = result
+            .get("dsAttrTypeStandard:RecordName")
+            .and_then(PlistValue::as_array)
+            .expect("RecordName");
+        names.push(
+            names_value[0]
+                .as_str()
+                .expect("record name string")
+                .to_string(),
+        );
+    }
+    names.sort();
+    assert_eq!(names, vec!["daemon", "nobody", "root", "user"]);
+
+    // A filtered query yields just the requested record.
+    let response = service
+        .handle_rpc(api_request(
+            "ODQueryCreateWithNode",
+            vec![
+                (
+                    "recordlist",
+                    PlistValue::Array(vec![PlistValue::String(
+                        "dsRecTypeStandard:Users".to_string(),
+                    )]),
+                ),
+                (
+                    "querylist",
+                    PlistValue::Array(vec![PlistValue::String("root".to_string())]),
+                ),
+                ("maxresults", PlistValue::Integer(0)),
+            ],
+        ))
+        .expect("filtered query");
+    assert_eq!(response.follow_ups.len(), 1);
+    let (outer, reply) = decode_api_event(&response.follow_ups[0]);
+    assert_eq!(
+        outer.get("complete").and_then(XpcValue::as_bool),
+        Some(true)
+    );
+    let result = match reply.get("result") {
+        Some(PlistValue::Dictionary(result)) => result,
+        other => panic!("missing filtered result: {other:?}"),
+    };
+    assert_eq!(
+        result
+            .get("dsAttrTypeStandard:RecordName")
+            .and_then(PlistValue::as_array)
+            .and_then(|list| list.first())
+            .and_then(PlistValue::as_str),
+        Some("root")
+    );
+}
+
+#[test]
+fn membership_identifier_translation_covers_users_groups_and_uuids() {
+    let mut service = OpenDirectoryService::new();
+    let root_uuid = service.user_by_name("root").expect("root").uuid;
+    let staff_uuid = service.group_by_name("staff").expect("staff").uuid;
+
+    let reply = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(4)),
+            ("requesting", XpcValue::Int64(6)),
+            ("identifier", XpcValue::Data(b"root".to_vec())),
+        ],
+    );
+    assert_eq!(reply.get("error").and_then(XpcValue::as_i64), Some(0));
+    assert_eq!(
+        reply.get("identifier").and_then(XpcValue::as_data),
+        Some(root_uuid.as_slice())
+    );
+    assert_eq!(reply.get("rectype").and_then(XpcValue::as_i64), Some(1));
+
+    let reply = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(5)),
+            ("requesting", XpcValue::Int64(6)),
+            ("identifier", XpcValue::Data(b"staff".to_vec())),
+        ],
+    );
+    assert_eq!(reply.get("error").and_then(XpcValue::as_i64), Some(0));
+    assert_eq!(
+        reply.get("identifier").and_then(XpcValue::as_data),
+        Some(staff_uuid.as_slice())
+    );
+    assert_eq!(reply.get("rectype").and_then(XpcValue::as_i64), Some(2));
+
+    let reply = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(6)),
+            ("requesting", XpcValue::Int64(4)),
+            ("identifier", XpcValue::Data(root_uuid.to_vec())),
+        ],
+    );
+    assert_eq!(reply.get("error").and_then(XpcValue::as_i64), Some(0));
+    assert_eq!(
+        reply.get("identifier").and_then(XpcValue::as_data),
+        Some(&b"root\0"[..])
+    );
+    assert_eq!(reply.get("rectype").and_then(XpcValue::as_i64), Some(1));
+
+    let reply = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(0)),
+            ("requesting", XpcValue::Int64(30)),
+            ("identifier", XpcValue::Data(0u32.to_le_bytes().to_vec())),
+        ],
+    );
+    assert_eq!(reply.get("error").and_then(XpcValue::as_i64), Some(0));
+    assert_eq!(
+        reply.get("identifier").and_then(XpcValue::as_data),
+        Some(&0u32.to_le_bytes()[..])
+    );
+    assert_eq!(reply.get("rectype").and_then(XpcValue::as_i64), Some(1));
+
+    let reply = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(1)),
+            ("requesting", XpcValue::Int64(5)),
+            ("identifier", XpcValue::Data(20u32.to_le_bytes().to_vec())),
+        ],
+    );
+    assert_eq!(reply.get("error").and_then(XpcValue::as_i64), Some(0));
+    assert_eq!(
+        reply.get("identifier").and_then(XpcValue::as_data),
+        Some(&b"staff\0"[..])
+    );
+    assert_eq!(reply.get("rectype").and_then(XpcValue::as_i64), Some(2));
+
+    let missing = call_od(
+        &mut service,
+        61,
+        "mbr_identifier_translate",
+        vec![
+            ("type", XpcValue::Int64(4)),
+            ("requesting", XpcValue::Int64(6)),
+            ("identifier", XpcValue::Data(b"no-such-user".to_vec())),
+        ],
+    );
+    assert_eq!(missing.get("error").and_then(XpcValue::as_i64), Some(2));
+    assert!(missing.get("identifier").is_none());
 }

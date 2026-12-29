@@ -104,6 +104,9 @@ pub(crate) struct KeventWaitCtx {
     pub nevents: usize,
     pub data_out: u64,
     pub data_available: u64,
+    /// True for a workloop `NOTE_WL_SYNC_WAIT`/`NOTE_WL_SYNC_IPC` wait.
+    /// Waking one returns zero events (ownership was transferred in kernel).
+    pub sync_wait: bool,
 }
 
 /// Parsed arguments needed to resume a blocking `mach_msg` receive.
@@ -313,6 +316,7 @@ impl Kernel {
             || self.process_host_needs_poll()
             || self.mach_bridge.is_some()
             || self.iokit.notification_count() > 0
+            || !self.deferred_synthetic_replies.is_empty()
     }
 
     /// True when the installed process host has workers or an upstream
@@ -547,12 +551,31 @@ impl Kernel {
             self.tty_poll_input();
         }
         self.fire_mk_timers_at(now);
+        self.flush_deferred_synthetic_replies(now);
         // Events arriving on a dispatch workloop (for example a Mach port
         // message queued into a libxpc listener source) must re-arm the
         // workloop's thread request and wake a worker even when no thread is
         // currently inside a kevent syscall.
         let _ = self.workloop_watchdog();
         self.scan_waits_at(now);
+    }
+
+    fn flush_deferred_synthetic_replies(&mut self, now: u64) {
+        if self.deferred_synthetic_replies.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let deferred = std::mem::take(&mut self.deferred_synthetic_replies);
+        for (deadline, port, bytes) in deferred {
+            if deadline <= now {
+                due.push((port, bytes));
+            } else {
+                self.deferred_synthetic_replies.push((deadline, port, bytes));
+            }
+        }
+        for (port, bytes) in due {
+            self.enqueue_synthetic_system_reply(port, bytes);
+        }
     }
 
     pub(crate) fn fire_mk_timers_at(&mut self, now: u64) {
@@ -720,7 +743,13 @@ impl Kernel {
                         .iter()
                         .any(|w| w.thread == tid && w.kind == *kind && w.woken)
                 }),
-            WaitContext::Kevent(kc) => self.kqueue_peek_ready(kc.key, now),
+            WaitContext::Kevent(kc) => {
+                if kc.sync_wait {
+                    self.kqueue_sync_wait_ready(kc.key, tid)
+                } else {
+                    self.kqueue_peek_ready(kc.key, now)
+                }
+            }
             WaitContext::MachMsg(m) => {
                 self.ports.queued_messages_for(m.rcv_name) > 0
                     || self.ports.receive_dead(m.rcv_name)
@@ -777,6 +806,14 @@ impl Kernel {
                 WaitContext::MachMsg(_) => has_mach_receive = true,
                 _ => {}
             }
+        }
+        if let Some(deadline) = self
+            .deferred_synthetic_replies
+            .iter()
+            .map(|(deadline, _, _)| *deadline)
+            .min()
+        {
+            consider(deadline);
         }
         // Armed mk_timer expiry can only satisfy a blocked Mach receive; an
         // unrelated timer must not make an idle scheduler spin or wake early.

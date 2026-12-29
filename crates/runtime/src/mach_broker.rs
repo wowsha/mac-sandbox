@@ -1104,7 +1104,11 @@ fn decode_rpc_envelope(data: &[u8]) -> Option<RpcEnvelope> {
     })
 }
 
-fn encode_rpc_response(status: u32, reply: Option<&[u8]>) -> Vec<u8> {
+fn encode_rpc_response(
+    status: u32,
+    reply: Option<&[u8]>,
+    follow_ups: &[Vec<u8>],
+) -> Vec<u8> {
     let mut out = WireOut::new();
     out.u32(status);
     match reply {
@@ -1117,15 +1121,29 @@ fn encode_rpc_response(status: u32, reply: Option<&[u8]>) -> Vec<u8> {
             out.bytes(&[]);
         }
     }
+    out.u32(follow_ups.len() as u32);
+    for follow_up in follow_ups {
+        out.bytes(follow_up);
+    }
     out.0
 }
 
-fn decode_rpc_response(data: &[u8]) -> Option<(u32, Option<Vec<u8>>)> {
+type DecodedRpcResponse = (u32, Option<Vec<u8>>, Vec<Vec<u8>>);
+
+fn decode_rpc_response(data: &[u8]) -> Option<DecodedRpcResponse> {
     let mut inp = WireIn::new(data);
     let status = inp.u32()?;
     let has_reply = inp.u8()? != 0;
     let reply = inp.bytes()?;
-    Some((status, has_reply.then_some(reply)))
+    let follow_up_count = inp.u32()? as usize;
+    if follow_up_count > 1024 {
+        return None;
+    }
+    let mut follow_ups = Vec::with_capacity(follow_up_count);
+    for _ in 0..follow_up_count {
+        follow_ups.push(inp.bytes()?);
+    }
+    Some((status, has_reply.then_some(reply), follow_ups))
 }
 
 fn write_frame(stream: &mut TcpStream, payload: &[u8]) -> std::io::Result<()> {
@@ -2536,8 +2554,11 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 };
                 match response {
                     Some(response) => {
-                        let encoded =
-                            encode_rpc_response(response.status, response.reply.as_deref());
+                        let encoded = encode_rpc_response(
+                            response.status,
+                            response.reply.as_deref(),
+                            &response.follow_ups,
+                        );
                         send_resp(&writer, req_id, 0, &encoded);
                     }
                     None => send_resp(&writer, req_id, 1, &[]),
@@ -2571,8 +2592,11 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                 };
                 match response {
                     Some(response) => {
-                        let encoded =
-                            encode_rpc_response(response.status, response.reply.as_deref());
+                        let encoded = encode_rpc_response(
+                            response.status,
+                            response.reply.as_deref(),
+                            &[],
+                        );
                         send_resp(&writer, req_id, 0, &encoded);
                     }
                     None => send_resp(&writer, req_id, 1, &[]),
@@ -3134,8 +3158,12 @@ impl MachBridge for MachBridgeClient {
         if status != 0 {
             return None;
         }
-        let (status, reply) = decode_rpc_response(&body)?;
-        Some(OpenDirectoryRpcResponse { reply, status })
+        let (status, reply, follow_ups) = decode_rpc_response(&body)?;
+        Some(OpenDirectoryRpcResponse {
+            reply,
+            follow_ups,
+            status,
+        })
     }
 
     fn security_service_call(
@@ -3155,7 +3183,7 @@ impl MachBridge for MachBridgeClient {
         if status != 0 {
             return None;
         }
-        let (status, reply) = decode_rpc_response(&body)?;
+        let (status, reply, _) = decode_rpc_response(&body)?;
         Some(SecurityServiceRpcResponse { reply, status })
     }
 

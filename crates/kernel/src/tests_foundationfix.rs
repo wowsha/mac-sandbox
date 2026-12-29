@@ -761,3 +761,146 @@ fn workloop_return_changes_are_applied_and_resume_same_worker() {
     assert_eq!(&hdr[24..32], b"secondmg");
     assert_eq!(kernel.ports.queued_messages_for(port2), 0);
 }
+
+#[test]
+fn workloop_sync_wait_blocks_wakes_and_discovers_port_owner() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let wl_id = 0x5151_0101;
+    let wait_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wait = KeventQos {
+        ident: u64::from(crate::ports::THREAD_SELF_PORT),
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: crate::threads::make_priority_from_qos(THREAD_QOS_LEGACY, 0, 0) as i32,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAIT,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wait_change, &wait.encode_qos());
+    let event = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let flags = KEVENT_FLAG_WORKLOOP
+        | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST
+        | KEVENT_FLAG_IMMEDIATE
+        | KEVENT_FLAG_ERROR_EVENTS;
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[wl_id, wait_change, 1, event, 1, 0, 0, u64::from(flags)],
+    );
+    let SyscallOutcome::Blocked(info) = outcome else {
+        panic!("SYNC_WAIT should block, got {outcome:?}");
+    };
+    assert_eq!(
+        info.kind,
+        crate::wait::WaitKind::Kevent {
+            key: crate::wait::KqueueKey::Workloop(wl_id)
+        }
+    );
+    assert_eq!(state.x[0], 0);
+    assert!(kernel.is_thread_blocked(1));
+    assert!(!kernel.has_ready_wait(1));
+
+    // A second thread wakes the waiter with SYNC_WAKE on the waiter's port.
+    let port2 = kernel.ports.allocate_send_right(PortKind::Thread);
+    let tid2 = kernel
+        .threads
+        .insert(crate::threads::ThreadRecord::new_pthread(
+            kernel.pid, port2, 0x1000, 0, 0x100000, 0, 0, 0, false,
+        ))
+        .expect("thread 2");
+    assert!(kernel.switch_current_thread(tid2));
+    let wake_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wake = KeventQos {
+        ident: u64::from(crate::ports::THREAD_SELF_PORT),
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: 0,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAKE,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wake_change, &wake.encode_qos());
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[
+            wl_id,
+            wake_change,
+            1,
+            event,
+            1,
+            0,
+            0,
+            u64::from(
+                KEVENT_FLAG_WORKLOOP
+                    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+                    | KEVENT_FLAG_IMMEDIATE
+                    | KEVENT_FLAG_ERROR_EVENTS,
+            ),
+        ],
+    );
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry(), "waker kevent_id failed: {state:?}");
+    kernel.poll_waits_now();
+    assert!(kernel.has_ready_wait(1));
+    assert_eq!(
+        kernel.wait_wake_reason(1),
+        Some(crate::wait::WaitWake::Woken)
+    );
+    let mut resumed = state;
+    kernel
+        .resume_blocked_thread(1, &mut resumed)
+        .expect("resume sync waiter");
+    assert!(!kernel.is_thread_blocked(1));
+    assert!(!resumed.carry());
+    assert_eq!(resumed.x[0], 0, "woken sync wait returns zero events");
+
+    // DISCOVER_OWNER decodes the thread port stored in dq_state; the owner
+    // is that named thread, not the thread issuing the kevent change.
+    let owner_word = map_scratch(&mut kernel, 8);
+    assert!(kernel.memory.write_u64(owner_word, u64::from(port2)));
+    let discover_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let mut discover = KeventQos {
+        ident: u64::from(port2),
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: 0,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAKE | NOTE_WL_DISCOVER_OWNER | NOTE_WL_IGNORE_ESTALE,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    discover.ext[EV_EXTIDX_WL_ADDR] = owner_word;
+    discover.ext[EV_EXTIDX_WL_MASK] = u64::from(u32::MAX);
+    discover.ext[EV_EXTIDX_WL_VALUE] = u64::from(port2);
+    write_bytes(&mut kernel, discover_change, &discover.encode_qos());
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[
+            wl_id,
+            discover_change,
+            1,
+            event,
+            1,
+            0,
+            0,
+            u64::from(
+                KEVENT_FLAG_WORKLOOP
+                    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+                    | KEVENT_FLAG_IMMEDIATE
+                    | KEVENT_FLAG_ERROR_EVENTS,
+            ),
+        ],
+    );
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry(), "owner discovery failed: {state:?}");
+    let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+    assert_eq!(kq.borrow().workloop.as_ref().unwrap().owner, Some(tid2));
+}

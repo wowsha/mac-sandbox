@@ -173,6 +173,7 @@ impl MachBridge for MockBridge {
         )]);
         Some(OpenDirectoryRpcResponse {
             reply: Some(cpx::build_mach_reply(XPC_MSG_ID_RESPONSE, &payload)),
+            follow_ups: Vec::new(),
             status: 0,
         })
     }
@@ -442,4 +443,21 @@ fn xpc_arbitrary_root_reply_helper_roundtrips_array() {
     let (body, ports) = xpc_wire::locate_message_body(&message, false).expect("body");
     let decoded = xpc_wire::decode_object_stream(body, &ports).expect("decode array");
     assert_eq!(decoded, root);
+}
+
+#[test]
+fn deferred_synthetic_replies_wait_for_deadline_and_wake_scheduler() {
+    let mut kernel = Kernel::new();
+    let port = kernel.ports.allocate_receive(PortKind::Generic);
+    let now = kernel.absolute_time_ns();
+    let deadline = now + 1_000_000_000;
+    kernel
+        .deferred_synthetic_replies
+        .push((deadline, port, vec![0u8; 32]));
+    assert_eq!(kernel.next_wakeup_ns(), Some(deadline));
+    kernel.poll_waits_at(deadline - 1_000_000);
+    assert_eq!(kernel.ports.queued_messages_for(port), 0);
+    kernel.poll_waits_at(deadline + 1_000_000);
+    assert_eq!(kernel.ports.queued_messages_for(port), 1);
+    assert_eq!(kernel.next_wakeup_ns(), None);
 }

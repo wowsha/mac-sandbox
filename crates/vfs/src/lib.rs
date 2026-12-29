@@ -48,6 +48,7 @@ mod socket;
 pub mod statfs;
 mod virtual_assets;
 pub mod volume;
+mod opendirectory_schema;
 mod virtual_files;
 pub mod xattr;
 

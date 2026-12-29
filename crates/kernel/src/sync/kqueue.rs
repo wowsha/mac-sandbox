@@ -39,7 +39,6 @@ use macsandbox_arch::GuestState;
 
 use crate::Kernel;
 use crate::abi::*;
-use crate::ports::PortKind;
 use crate::wait::{KeventWaitCtx, KqueueKey, WaitContext, WaitKind, WaitWake};
 
 pub const KEVENT_SIZE: usize = 32;
@@ -392,7 +391,6 @@ impl DataArea {
             used: false,
         })
     }
-
 }
 
 struct ChangeCtx {
@@ -869,6 +867,49 @@ impl Kernel {
             return;
         }
 
+        // A workloop SYNC_WAIT/SYNC_IPC registration blocks the calling
+        // thread until another thread issues SYNC_WAKE for its thread port.
+        // XNU's filt_wlpost_register_wait does this even with
+        // KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS set, and the
+        // woken syscall returns zero events.
+        if self.blocking_enabled
+            && workloop_id.is_some()
+            && outputs.is_empty()
+            && kq.borrow().knotes.iter().any(|kn| {
+                matches!(
+                    &kn.state,
+                    FilterState::Workloop(s)
+                        if matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
+                            && s.thread == self.thread.thread_id
+                            && s.waiting
+                            && !s.woken
+                )
+            })
+        {
+            if super::deliverable_signal(&self.signals).is_some() {
+                err(state, EINTR);
+                return;
+            }
+            let wait_ctx = KeventWaitCtx {
+                syscall,
+                key,
+                flags,
+                event,
+                nevents,
+                data_out,
+                data_available,
+                sync_wait: true,
+            };
+            if self.request_block(
+                WaitKind::Kevent { key },
+                None,
+                WaitContext::Kevent(wait_ctx),
+            ) {
+                super::super::syscalls::return_value(state, 0);
+                return;
+            }
+        }
+
         // XNU only scans for pending events when no change produced an
         // EV_ERROR/EV_RECEIPT output and KEVENT_FLAG_ERROR_EVENTS is clear.
         if flags & KEVENT_FLAG_ERROR_EVENTS == 0 && outputs.is_empty() {
@@ -899,6 +940,7 @@ impl Kernel {
                 nevents,
                 data_out,
                 data_available,
+                sync_wait: false,
             };
             if self.request_block(
                 WaitKind::Kevent { key },
@@ -1044,6 +1086,25 @@ impl Kernel {
         }
     }
 
+    /// Readiness for a blocked workloop sync wait: only the waiter's own
+    /// SYNC_WAIT/SYNC_IPC knote becoming woken may resume it (not arbitrary
+    /// other knotes attached to the same workloop).
+    pub(crate) fn kqueue_sync_wait_ready(&self, key: KqueueKey, tid: u64) -> bool {
+        let Some(kq) = self.get_kqueue_by_key(key) else {
+            return true;
+        };
+        let kq = kq.borrow();
+        kq.knotes.iter().any(|kn| {
+            matches!(
+                &kn.state,
+                FilterState::Workloop(s)
+                    if s.thread == tid
+                        && matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
+                        && s.woken
+            )
+        })
+    }
+
     /// Non-destructive readiness probe used by the wait model.
     pub(crate) fn kqueue_peek_ready(&self, key: KqueueKey, now: u64) -> bool {
         let Some(kq) = self.get_kqueue_by_key(key) else {
@@ -1075,9 +1136,7 @@ impl Kernel {
                     return false;
                 };
                 match kn.filter {
-                    EVFILT_READ => {
-                        poll.kind == macsandbox_vfs::FdPollKind::Dir || poll.readable
-                    }
+                    EVFILT_READ => poll.kind == macsandbox_vfs::FdPollKind::Dir || poll.readable,
                     EVFILT_WRITE => poll.writable,
                     _ => false,
                 }
@@ -1122,6 +1181,12 @@ impl Kernel {
             return;
         }
         if wake == WaitWake::Timeout {
+            super::super::syscalls::return_value(state, 0);
+            return;
+        }
+        if ctx.sync_wait {
+            // Ownership transfer and the SYNC_WAKE/SYNC_END bookkeeping were
+            // already recorded in the kqueue; the waiter returns zero events.
             super::super::syscalls::return_value(state, 0);
             return;
         }
@@ -1581,6 +1646,43 @@ impl Kernel {
 
     // -- workloop filter -----------------------------------------------------
 
+    /// Requests a workloop worker when a pending thread request can run.
+    /// XNU suppresses thread-request delivery while a sync owner holds the
+    /// workloop (`kqwl_owner != NULL`); once ownership ends the request must
+    /// wake a worker again, even if the thread_request latch was already set
+    /// by a previous worker return.
+    fn wake_workloop_after_owner_release(&mut self, kq: &Kqueue) {
+        let Some(wl) = kq.workloop.as_ref() else {
+            return;
+        };
+        if wl.owner.is_some() {
+            return;
+        }
+        let pending = kq.knotes.iter().any(|kn| {
+            kn.enabled
+                && kn.pending
+                && kn.filter == EVFILT_WORKLOOP
+                && matches!(
+                    kn.state,
+                    FilterState::Workloop(WlState {
+                        command: NOTE_WL_THREAD_REQUEST,
+                        ..
+                    })
+                )
+        });
+        if !pending
+            || self.workqueue.workloop_worker_active(wl.id)
+            || self.workqueue.has_pending_workloop_request(wl.id)
+        {
+            return;
+        }
+        let mut qos = crate::threads::priority_thread_qos(u64::from(wl.qos as u32));
+        if qos == THREAD_QOS_UNSPECIFIED {
+            qos = THREAD_QOS_LEGACY;
+        }
+        let _ = self.workq_request_workloop_worker(qos, wl.id);
+    }
+
     fn process_workloop_change(
         &mut self,
         kq: &mut Kqueue,
@@ -1627,32 +1729,42 @@ impl Kernel {
                     && kq.workloop.as_ref().unwrap().owner == Some(tid)
                 {
                     kq.workloop.as_mut().unwrap().owner = None;
+                    self.wake_workloop_after_owner_release(kq);
                 }
                 return Ok(());
             }
             return Err(ESTALE);
         }
 
-        // Ownership and discover updates.
+        // Ownership and discover updates.  XNU decodes the thread port name
+        // stored in the workloop's dq_state; it is the owner, which is not
+        // necessarily the thread issuing this kevent change.
         if kev.fflags & NOTE_WL_DISCOVER_OWNER != 0
             && let Some(v) = loaded
         {
-            let name = (v as u32) & !0x3;
-            if name != 0 {
-                let valid = name == crate::ports::THREAD_SELF_PORT
-                    || name == tid as u32
-                    || self.ports.kind(name) == Some(PortKind::Thread)
-                    || self.ports.kind((v as u32) | 0x3) == Some(PortKind::Thread);
-                if !valid {
+            let raw = v as u32;
+            // Real XNU port names carry flag bits in the low two bits (which
+            // are masked off before translation). Our synthetic names always
+            // encode the generation there (`name & 3 == 3`), so accept the
+            // raw name, the masked form, and the canonical `...11` form.
+            let masked = raw & !0x3;
+            if raw & !0x3 != 0 {
+                let owner_tid = self
+                    .threads
+                    .tid_by_port(raw)
+                    .or_else(|| self.threads.tid_by_port(masked))
+                    .or_else(|| self.threads.tid_by_port(masked | 0x3));
+                let Some(owner_tid) = owner_tid else {
                     return Err(EOWNERDEAD);
-                }
-                kq.workloop.as_mut().unwrap().owner = Some(tid);
+                };
+                kq.workloop.as_mut().unwrap().owner = Some(owner_tid);
             }
         }
         if kev.fflags & NOTE_WL_END_OWNERSHIP != 0
             && kq.workloop.as_ref().unwrap().owner == Some(tid)
         {
             kq.workloop.as_mut().unwrap().owner = None;
+            self.wake_workloop_after_owner_release(kq);
         }
 
         let flags = kev.flags;
@@ -1735,7 +1847,6 @@ impl Kernel {
                     let _ = other;
                     return Err(EALREADY);
                 }
-                let was_requested = kq.workloop.as_ref().unwrap().thread_request;
                 let wl = kq.workloop.as_mut().unwrap();
                 wl.qos = kev.qos;
                 wl.thread_request = true;
@@ -1769,13 +1880,7 @@ impl Kernel {
                         }),
                     });
                 }
-                if !was_requested && !self.workqueue.workloop_worker_active(wl_id) {
-                    let mut qos = crate::threads::priority_thread_qos(u64::from(kev.qos as u32));
-                    if qos == THREAD_QOS_UNSPECIFIED {
-                        qos = THREAD_QOS_LEGACY;
-                    }
-                    let _ = self.workq_request_workloop_worker(qos, wl_id);
-                }
+                self.wake_workloop_after_owner_release(kq);
                 Ok(())
             }
             NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC => {
@@ -2056,7 +2161,10 @@ impl Kernel {
                 let st = self.memory.read_u64(wl_id.wrapping_add(0x38));
                 crate::syscalls::trace_detail(format_args!(
                     "wl_activate wl={:#x} qos={:#x} work=[{}] state={:?}",
-                    wl_id, qos, work.join(" "), st
+                    wl_id,
+                    qos,
+                    work.join(" "),
+                    st
                 ));
             }
             requests.push((qos, wl_id));
@@ -2438,11 +2546,7 @@ impl Kernel {
             }
             let out_data = if filter == EVFILT_READ {
                 let avail = self.tty_fd_queued(fd) as i64;
-                if hup && avail == 0 {
-                    0
-                } else {
-                    avail.max(1)
-                }
+                if hup && avail == 0 { 0 } else { avail.max(1) }
             } else {
                 1
             };
@@ -2733,13 +2837,7 @@ impl Kernel {
             let remaining = area.remaining;
             let msg_addr = area.ptr.wrapping_add(area.offset as u64);
             let rcv_size = remaining.min(u32::MAX as usize) as u32;
-            match self.copyout_received_message(
-                msg,
-                ident,
-                msg_addr,
-                rcv_size,
-                u64::from(fflags),
-            ) {
+            match self.copyout_received_message(msg, ident, msg_addr, rcv_size, u64::from(fflags)) {
                 Ok((msg_size, written)) => {
                     let written = written as usize;
                     let trailer_len = written.saturating_sub(msg_size as usize);
@@ -2800,6 +2898,13 @@ impl Kernel {
                 if !kn.pending {
                     return (EvalResult::Inactive, false);
                 }
+                // While a sync owner owns the workloop, XNU's
+                // filt_wlprocess reactivates the thread request instead of
+                // delivering it.  Keep the request pending until ownership
+                // ends so a returning worker cannot spin on itself.
+                if kq.workloop.as_ref().is_some_and(|wl| wl.owner.is_some()) {
+                    return (EvalResult::Inactive, false);
+                }
                 // Idle-queue guard: only hand out a thread when there is
                 // other deliverable work.
                 let has_work = kq
@@ -2818,7 +2923,7 @@ impl Kernel {
                 (
                     EvalResult::Active(EvalOut {
                         data: 0,
-                        fflags: kn_fflags & NOTE_WL_COMMANDS_MASK,
+                        fflags: kn_fflags,
                         flags: 0,
                         ext: None,
                     }),
@@ -2864,9 +2969,7 @@ impl Kernel {
         };
         let mut applied = 0usize;
         for i in 0..nchanges as usize {
-            let Some(addr) = changelist
-                .checked_add((i * KEVENT_QOS_SIZE) as u64)
-            else {
+            let Some(addr) = changelist.checked_add((i * KEVENT_QOS_SIZE) as u64) else {
                 break;
             };
             let Some(bytes) = self.memory.read_bytes(addr, KEVENT_QOS_SIZE) else {
@@ -2899,9 +3002,15 @@ impl Kernel {
                 continue;
             }
             if k.filter == EVFILT_WORKLOOP {
+                // A pending thread request is itself work: libdispatch queues
+                // blocks on a workloop through this request even when no
+                // source knote is currently ready. prepare_workloop_worker_events
+                // consumes (clears) the pending flag when it builds the event
+                // list, so a worker that returns without re-requesting parks.
                 if let FilterState::Workloop(state) = &k.state
                     && state.command == NOTE_WL_THREAD_REQUEST
                     && k.pending
+                    && kq.workloop.as_ref().is_none_or(|wl| wl.owner.is_none())
                 {
                     return true;
                 }
@@ -2984,8 +3093,7 @@ impl Kernel {
                             ext,
                         });
                         let mut remove = remove_after;
-                        let dispatch = kn.flags & EV_DISPATCH != 0
-                            && kn.filter != EVFILT_MACHPORT;
+                        let dispatch = kn.flags & EV_DISPATCH != 0 && kn.filter != EVFILT_MACHPORT;
                         let oneshot = kn.flags & EV_ONESHOT != 0;
                         let dispatch2 = kn.flags & EV_DISPATCH2 == EV_DISPATCH2;
                         if dispatch {
@@ -3003,6 +3111,7 @@ impl Kernel {
                 }
             }
             if outputs.len() < max_events
+                && kq.workloop.as_ref().is_some_and(|wl| wl.owner.is_none())
                 && let Some(idx) = kq.knotes.iter().position(|kn| {
                     kn.filter == EVFILT_WORKLOOP
                         && kn.enabled
@@ -3030,7 +3139,7 @@ impl Kernel {
                     flags: kn.flags & PERSISTENT_FLAGS,
                     qos: kn.qos,
                     udata: kn.udata,
-                    fflags: kn.fflags & NOTE_WL_COMMANDS_MASK,
+                    fflags: kn.fflags,
                     xflags: 0,
                     data: 0,
                     ext: kn.ext,

@@ -149,6 +149,8 @@ fn is_kobject_id(id: i32) -> bool {
             | 8001
             | 3215
             | 3216
+            | 3228
+            | 3229
     ) || crate::thread_mig::is_thread_mig_id(id)
 }
 
@@ -1904,10 +1906,10 @@ impl Kernel {
             return MACH_SEND_INVALID_DEST;
         }
         if let Some(reply) = response.reply
-            && h.local != 0
-            && h.local != MACH_PORT_DEAD
+            && let Some(reply_port) =
+                self.synthetic_xpc_reply_port(crate::cfprefs::CFPREFS_SYNTHETIC_NODE, h)
         {
-            self.enqueue_synthetic_system_reply(h.local, reply);
+            self.enqueue_synthetic_system_reply(reply_port, reply);
         }
         KERN_SUCCESS
     }
@@ -1929,12 +1931,47 @@ impl Kernel {
         {
             return false;
         }
+        let mut request_ports = Vec::new();
+        let mut reply_ports = Vec::new();
         for desc in descriptors {
-            if desc.disposition == crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE {
-                self.ports.transfer_receive_to_synthetic(desc.name, owner_node);
+            match desc.disposition {
+                crate::abi::MACH_MSG_TYPE_MOVE_RECEIVE => {
+                    request_ports.push(desc.name);
+                    self.ports
+                        .transfer_receive_to_synthetic(desc.name, owner_node);
+                }
+                crate::abi::MACH_MSG_TYPE_MAKE_SEND
+                | crate::abi::MACH_MSG_TYPE_COPY_SEND
+                | crate::abi::MACH_MSG_TYPE_MOVE_SEND
+                | crate::abi::MACH_MSG_TYPE_MAKE_SEND_ONCE
+                | crate::abi::MACH_MSG_TYPE_MOVE_SEND_ONCE => {
+                    reply_ports.push(desc.name);
+                }
+                _ => {}
+            }
+        }
+        if !request_ports.is_empty() && !reply_ports.is_empty() {
+            for request_port in request_ports {
+                for &reply_port in &reply_ports {
+                    self.synthetic_xpc_reply_ports
+                        .insert((owner_node, request_port), reply_port);
+                }
             }
         }
         true
+    }
+
+    /// Returns the port that should receive a synthetic XPC service reply.
+    /// Two-way Mach requests carry a reply port in `msgh_local`; one-way XPC
+    /// connection requests rely on the event/reply port registered in the
+    /// connection check-in message instead.
+    fn synthetic_xpc_reply_port(&self, owner_node: u32, h: &MachMsgHeader) -> Option<u32> {
+        if h.local != 0 && h.local != MACH_PORT_DEAD {
+            return Some(h.local);
+        }
+        self.synthetic_xpc_reply_ports
+            .get(&(owner_node, h.remote))
+            .copied()
     }
 
     fn synthetic_service_port_gids(
@@ -1986,11 +2023,31 @@ impl Kernel {
         if response.status != 0 {
             return MACH_SEND_INVALID_DEST;
         }
-        if let Some(reply) = response.reply
-            && h.local != 0
-            && h.local != MACH_PORT_DEAD
+        let mut replies = Vec::new();
+        if let Some(reply) = response.reply {
+            replies.push(reply);
+        }
+        replies.extend(response.follow_ups);
+        let two_way = h.local != 0 && h.local != MACH_PORT_DEAD;
+        if let Some(reply_port) =
+            self.synthetic_xpc_reply_port(crate::directory::OPENDIRECTORY_SYNTHETIC_NODE, h)
         {
-            self.enqueue_synthetic_system_reply(h.local, reply);
+            for (i, reply) in replies.into_iter().enumerate() {
+                if i == 0 && two_way {
+                    self.enqueue_synthetic_system_reply(reply_port, reply);
+                } else {
+                    // One-way connection replies (and reply-port follow-ups)
+                    // are connection events on the checked-in event port.
+                    // Deliver asynchronously like a real daemon: responding
+                    // synchronously inside the send syscall races ahead of
+                    // libxpc's reply registration.
+                    let deadline = self
+                        .absolute_time_ns()
+                        .saturating_add(5_000_000u64.saturating_mul((i + 1) as u64));
+                    self.deferred_synthetic_replies
+                        .push((deadline, reply_port, reply));
+                }
+            }
         }
         KERN_SUCCESS
     }
@@ -2028,10 +2085,16 @@ impl Kernel {
             return MACH_SEND_INVALID_DEST;
         }
         if let Some(reply) = response.reply
-            && h.local != 0
-            && h.local != MACH_PORT_DEAD
+            && let Some(reply_port) =
+                self.synthetic_xpc_reply_port(crate::security_server::SECURITY_SYNTHETIC_NODE, h)
         {
-            self.enqueue_synthetic_system_reply(h.local, reply);
+            if h.local != 0 && h.local != MACH_PORT_DEAD {
+                self.enqueue_synthetic_system_reply(reply_port, reply);
+            } else {
+                let deadline = self.absolute_time_ns().saturating_add(5_000_000);
+                self.deferred_synthetic_replies
+                    .push((deadline, reply_port, reply));
+            }
         }
         KERN_SUCCESS
     }
@@ -3142,9 +3205,6 @@ impl Kernel {
                     None => self.complete_task_info(data, send_size, rcv_size),
                 },
                 3218 => self.complete_mach_port_set_attributes(data, send_size, rcv_size),
-                3228 => {
-                    self.complete_mach_port_get_context(remote, data, send_size, rcv_size)
-                }
                 3410 => self.complete_task_set_special_port(data, send_size, rcv_size),
                 3413 => self.complete_exception_ports_set(data, send_size, rcv_size, false),
                 3613 => self.complete_exception_ports_set(data, send_size, rcv_size, true),
@@ -3166,6 +3226,12 @@ impl Kernel {
                     self.complete_mach_port_extract_right(remote, data, send_size, rcv_size)
                 }
                 3216 => self.complete_mach_port_set_seqno(data, send_size, rcv_size),
+                3228 => {
+                    self.complete_mach_port_get_context(remote, data, send_size, rcv_size)
+                }
+                3229 => {
+                    self.complete_mach_port_set_context(remote, data, send_size, rcv_size)
+                }
                 _ => {
                     // Unknown MIG routine: answer with a generic MIG error
                     // reply (MIG_BAD_ID) so the caller does not stall.
@@ -3941,6 +4007,33 @@ impl Kernel {
         reply[24..32].copy_from_slice(&req[24..32]);
         reply[32..36].copy_from_slice(&(kr as u32).to_le_bytes());
         self.memory.write_bytes(data, &reply)
+    }
+
+    /// `mach_port_set_context` (mach_port subsystem id 3229): kobject MIG
+    /// call on a task-port space, request `(name, context)` after the NDR
+    /// record, simple success/error reply.
+    fn complete_mach_port_set_context(
+        &mut self,
+        remote: u32,
+        data: u64,
+        send_size: u32,
+        rcv_size: u32,
+    ) -> bool {
+        if data == 0 || send_size < 44 || rcv_size < 36 || !self.memory.is_mapped(data, 36) {
+            return false;
+        }
+        let Some(req) = self.memory.read_bytes(data, 44) else {
+            return false;
+        };
+        let name = u32::from_le_bytes([req[32], req[33], req[34], req[35]]);
+        let context = u64::from_le_bytes(req[36..44].try_into().unwrap());
+        if remote != TASK_SELF_PORT {
+            return self.mig_simple_reply(data, rcv_size, 3229, KERN_INVALID_ARGUMENT);
+        }
+        match self.ports.set_receive_context(name, context) {
+            Ok(()) => self.mig_simple_reply(data, rcv_size, 3229, KERN_SUCCESS),
+            Err(kr) => self.mig_simple_reply(data, rcv_size, 3229, kr),
+        }
     }
 
     fn complete_simple_success_reply(&mut self, data: u64, rcv_size: u32, request_id: i32) -> bool {
