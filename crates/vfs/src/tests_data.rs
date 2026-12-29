@@ -569,3 +569,98 @@ fn data_overlay_attach_and_detach_runtime() {
     assert_eq!(err_of(vfs.mkdir(AT_FDCWD, "/var/detached")), EROFS);
     assert!(!fx.data.join("private/var/detached").exists());
 }
+
+#[test]
+fn data_overlay_exposes_plugin_bundle_roots_without_touching_base() {
+    let fx = DataFixture::new();
+    fx.write_base("Library/BaseOnly.txt", b"base-library");
+    fx.write_base("System/Library/Frameworks/Keep.framework/Keep", b"base");
+    let lib_bundle = "Library/GPUBundles/Test.bundle/Contents/MacOS/Test";
+    let ext_bundle = "System/Library/Extensions/Test.bundle/Contents/MacOS/Test";
+    for rel in [lib_bundle, ext_bundle] {
+        let path = fx.data.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, rel).unwrap();
+    }
+    let mut vfs = fx.vfs();
+
+    // /Library/GPUBundles and /System/Library/Extensions resolve through the
+    // writable Data overlay, including via the /System/Volumes/Data view.
+    assert_eq!(read_all(&mut vfs, "/Library/GPUBundles/Test.bundle/Contents/MacOS/Test"), lib_bundle.as_bytes());
+    assert_eq!(
+        read_all(&mut vfs, "/System/Volumes/Data/Library/GPUBundles/Test.bundle/Contents/MacOS/Test"),
+        lib_bundle.as_bytes()
+    );
+    assert_eq!(
+        read_all(&mut vfs, "/System/Library/Extensions/Test.bundle/Contents/MacOS/Test"),
+        ext_bundle.as_bytes()
+    );
+    let ps = vfs
+        .stat_with_path("/Library/GPUBundles/Test.bundle/Contents/MacOS/Test", true)
+        .unwrap();
+    assert_eq!(ps.stat.st_size, lib_bundle.len() as i64);
+    assert!(vfs.guest_path_writable(&ps.guest_path));
+    assert!(vfs.guest_path_on_data_volume(&ps.guest_path));
+    assert!(is_plugin_bundle_path(&ps.guest_path));
+    assert!(is_plugin_bundle_path("/System/Library/Extensions/Test.bundle"));
+    assert!(!is_plugin_bundle_path("/Library/Preferences/Test.plist"));
+    assert!(!is_plugin_bundle_path("/System/Library/Frameworks/Keep.framework/Keep"));
+    assert_eq!(
+        vfs.statfs_for_path("/Library/GPUBundles/Test.bundle", 0)
+            .unwrap()
+            .f_mntonname[..20],
+        *b"/System/Volumes/Data"
+    );
+
+    // Unrelated base /Library files stay readable and copy up on write;
+    // the read-only base tree is never modified.
+    assert_eq!(read_all(&mut vfs, "/Library/BaseOnly.txt"), b"base-library");
+    let fd = vfs
+        .open("/Library/BaseOnly.txt", O_WRONLY | O_CREAT | O_TRUNC)
+        .unwrap();
+    assert_eq!(vfs.write(fd, b"data-library").unwrap(), 12);
+    vfs.close(fd).unwrap();
+    assert_eq!(read_all(&mut vfs, "/Library/BaseOnly.txt"), b"data-library");
+    assert_eq!(fs::read(fx.base.join("Library/BaseOnly.txt")).unwrap(), b"base-library");
+    assert_eq!(
+        fs::read(fx.data.join("Library/BaseOnly.txt")).unwrap(),
+        b"data-library"
+    );
+
+    // Guest-created plugin files/directories land in the Data root, and
+    // unrelated /System/Library/Frameworks paths stay read-only.
+    let fd = vfs
+        .open(
+            "/Library/GPUBundles/New.bundle/Contents/Info.plist",
+            O_WRONLY | O_CREAT | O_TRUNC,
+        )
+        .unwrap();
+    assert_eq!(vfs.write(fd, b"<plist/>").unwrap(), 8);
+    vfs.close(fd).unwrap();
+    assert_eq!(
+        fs::read(fx.data.join("Library/GPUBundles/New.bundle/Contents/Info.plist")).unwrap(),
+        b"<plist/>"
+    );
+    vfs.mkdir(AT_FDCWD, "/Library/GPUBundles/Empty.bundle").unwrap();
+    assert!(fx.data.join("Library/GPUBundles/Empty.bundle").is_dir());
+    let fd = vfs
+        .open(
+            "/System/Library/Extensions/Test.bundle/Contents/Resources.txt",
+            O_WRONLY | O_CREAT | O_TRUNC,
+        )
+        .unwrap();
+    assert_eq!(vfs.write(fd, b"ext").unwrap(), 3);
+    vfs.close(fd).unwrap();
+    assert_eq!(
+        fs::read(fx.data.join("System/Library/Extensions/Test.bundle/Contents/Resources.txt")).unwrap(),
+        b"ext"
+    );
+    assert_eq!(
+        read_all(&mut vfs, "/System/Library/Frameworks/Keep.framework/Keep"),
+        b"base"
+    );
+    let fd = vfs
+        .open("/System/Library/Frameworks/Keep.framework/Keep", O_WRONLY)
+        .unwrap_err();
+    assert_eq!(fd.errno(), EROFS);
+}

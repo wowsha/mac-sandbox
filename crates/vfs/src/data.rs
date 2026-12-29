@@ -4,11 +4,15 @@
 //! and the `/var`, `/etc`, `/tmp` aliases, plus firmlink roots such as
 //! `/Users`, `/Library`, `/Applications`, `/opt`, `/cores`, `/mnt` and
 //! `/usr/local`) map to a caller-supplied host data directory using the real
-//! macOS Data layout (`<data>/private/...`, `<data>/Users/...`, ...).
-//! The base system tree stays strictly read-only; firmlinked files read
-//! through to the base tree when the data directory does not contain the
-//! object yet, and writes create (copy-up) files under the data directory.
-//! A hidden `.macsandbox-vfs` sidecar inside the data directory stores guest
+//! macOS Data layout (`<data>/private/...`, `<data>/Users/...`, ...). The
+//! `/Library` firmlink (including `/Library/GPUBundles` for Metal driver
+//! bundles) and `/System/Library/Extensions` also resolve through the Data
+//! overlay with read-only base-tree fallback, so user plug-ins can be exposed
+//! without touching the read-only OS tree. The base system tree stays strictly
+//! read-only; firmlinked files read through to the base tree when the data
+//! directory does not contain the object yet, and writes create (copy-up)
+//! files under the data directory. A hidden `.macsandbox-vfs` sidecar inside
+//! the data directory stores guest
 //! ownership/mode/times/flags and extended attributes so they survive VFS
 //! recreation and work on hosts without Unix metadata (Windows).
 
@@ -38,13 +42,34 @@ const META_MTIME: u32 = 1 << 5;
 const META_BTIME: u32 = 1 << 6;
 const META_CTIME: u32 = 1 << 7;
 
+/// True when canonical guest components are backed by the writable Data
+/// overlay (all synthetic Data-volume roots, including `/Library` and
+/// `/System/Library/Extensions`).
+pub(crate) fn is_data_overlay_comps(comps: &[String]) -> bool {
+    crate::volume::data_root_depth(comps).is_some()
+}
+
+/// True when `guest` is under one of the two locations Metal consults for
+/// accelerator driver bundles (the writable Data firmlink `/Library/GPUBundles`
+/// first, then `/System/Library/Extensions`).
+pub fn is_plugin_bundle_path(guest: &str) -> bool {
+    fn under(guest: &str, root: &str) -> bool {
+        guest == root
+            || guest
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+    under(guest, "/Library/GPUBundles") || under(guest, "/System/Library/Extensions")
+}
+
 /// A lexical guest path that lands inside the writable Data overlay.
 #[derive(Debug, Clone)]
 pub(crate) struct DataTarget {
-    /// Host path below the data directory (`<data>/private/...`).
+    /// Host path below the data directory (`<data>/private/...`,
+    /// `<data>/Library/...`, `<data>/System/Library/Extensions/...`).
     pub host: PathBuf,
     /// Canonical guest path (`/private/var/...`, `/private/etc/...`,
-    /// `/private/tmp/...`).
+    /// `/private/tmp/...`, `/Library/...`, `/System/Library/Extensions/...`).
     pub guest: String,
     /// Canonical guest components.
     pub comps: Vec<String>,
@@ -247,7 +272,7 @@ impl Vfs {
 
     /// Primary data-directory host path for canonical Data components.
     pub(crate) fn data_host_path(&self, comps: &[String]) -> Option<PathBuf> {
-        if !Self::is_data_comps(comps) {
+        if !is_data_overlay_comps(comps) {
             return None;
         }
         let data = self.data_root.as_ref()?;
@@ -260,7 +285,8 @@ impl Vfs {
 
     /// Candidate `(host_path, writable_overlay)` pairs for canonical guest
     /// components, in shadowing order: data overlay first, then read-only
-    /// base-tree fallbacks (including `/private/etc` -> `<base>/etc`).
+    /// base-tree fallbacks (including `/private/etc` -> `<base>/etc` and
+    /// Data-overlaid plugin roots such as `/Library`/`/System/Library/Extensions`).
     pub(crate) fn host_candidates_for(&self, comps: &[String]) -> Vec<(PathBuf, bool)> {
         if let Some(root_len) = self.share_root_len(comps) {
             let share = self.shares.iter().find(|s| s.name == comps[2]);
@@ -373,12 +399,12 @@ impl Vfs {
     }
 
     /// Lexical Data-overlay target for `path`, when a data root is attached
-    /// and the canonical path lies under a Data-volume firmlink root
+    /// and the canonical path lies under a Data-volume/firmlink root
     /// (`/private/{var,etc,tmp}`, `/Users`, `/Library`, `/Applications`,
-    /// `/opt`, `/cores`, `/mnt`, `/usr/local`).
+    /// `/opt`, `/cores`, `/mnt`, `/usr/local`, `/System/Library/Extensions`).
     pub(crate) fn data_target_for_comps(&self, comps: &[String]) -> Option<DataTarget> {
         let data = self.data_root.as_ref()?;
-        if !Self::is_data_comps(comps) {
+        if !is_data_overlay_comps(comps) {
             return None;
         }
         let mut host = data.clone();

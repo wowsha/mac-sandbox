@@ -169,18 +169,25 @@ impl Kernel {
             95 => {
                 // _amfi_interface_cdhash_in_trustcache({cdhash: *const u8,
                 // len: u32, pad: u32, result: u64}); len is 20..=64 in the
-                // caller. Our trust cache is empty: result 0 (not found).
+                // caller. The synthetic trust cache contains only CDHashes of
+                // clean-room plug-in Mach-Os registered from the writable
+                // Data plugin roots; everything else reports 0 (not found).
                 let args = self.amfi_arg(arg, 24)?;
                 let cdhash_ptr = u64::from_le_bytes(args[0..8].try_into().expect("8 bytes"));
                 let len = u32::from_le_bytes(args[8..12].try_into().expect("4 bytes"));
                 if !(20..=64).contains(&len) {
                     return Err(EINVAL);
                 }
-                if cdhash_ptr == 0 || self.memory.read_bytes(cdhash_ptr, len as usize).is_none() {
+                if cdhash_ptr == 0 {
                     return Err(EFAULT);
                 }
+                let bytes = self
+                    .memory
+                    .read_bytes(cdhash_ptr, len as usize)
+                    .ok_or(EFAULT)?;
+                let found = self.plugin_cdhash_trusted(bytes);
                 let result_ptr = arg.checked_add(16).ok_or(EFAULT)?;
-                self.amfi_write_u64(result_ptr, 0)
+                self.amfi_write_u64(result_ptr, u64::from(found))
             }
             96 => {
                 // _amfi_interface_query_bootarg_state(out: u64*): report no

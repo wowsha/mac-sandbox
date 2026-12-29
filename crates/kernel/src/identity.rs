@@ -393,6 +393,11 @@ pub struct IdentityState {
     pub synthetic_entitlements: BTreeSet<String>,
     /// Synthetic `csrctl` active configuration flags (default 0 = SIP on).
     pub csr_active_config: u32,
+    /// CDHashes for clean-room/ad-hoc plug-in Mach-O files discovered under
+    /// the writable Data plugin roots (`/Library/GPUBundles` and
+    /// `/System/Library/Extensions`). Empty for normal OS-root runs, so the
+    /// default trust-cache and SIP behavior stays unchanged.
+    pub trusted_plugin_cdhashes: BTreeSet<[u8; 20]>,
     /// Per-thread override identity set by `settid`/`settid_with_pid`.
     pub tid_override: Option<(u32, u32)>,
     /// Jetsam/memorystatus per-process flags (basic `memorystatus_control`).
@@ -506,6 +511,7 @@ impl IdentityState {
             code_signature: None,
             synthetic_entitlements: BTreeSet::new(),
             csr_active_config: 0,
+            trusted_plugin_cdhashes: BTreeSet::new(),
             tid_override: None,
             memstat_managed: false,
             memstat_freezable: false,

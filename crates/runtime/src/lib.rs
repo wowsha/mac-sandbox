@@ -45,6 +45,8 @@ mod tests_foundationfix;
 
 #[cfg(test)]
 mod tests_daemonfix;
+#[cfg(test)]
+mod tests_codesign;
 
 pub use codesign::*;
 pub use commpage::*;

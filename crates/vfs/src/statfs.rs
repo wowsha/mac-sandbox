@@ -202,10 +202,9 @@ impl Vfs {
         trimmed == "/System/Volumes/Data" || trimmed.starts_with("/System/Volumes/Data/")
     }
 
-    /// True when a canonical guest path lives on the synthetic Data volume:
-    /// the `/System/Volumes/Data` mount view and the firmlink roots
-    /// (`/private/{var,etc,tmp}`, `/Users`, `/Library`, `/Applications`,
-    /// `/opt`, `/cores`, `/mnt`, `/usr/local`).
+    /// True when a canonical guest path lives on the synthetic Data volume or
+    /// a Data-overlaid plugin root (`/private/{var,etc,tmp}`, firmlinks,
+    /// `/Library`, `/System/Library/Extensions`, `/System/Volumes/Data`).
     pub fn guest_path_on_data_volume(&self, guest: &str) -> bool {
         crate::volume::is_data_volume_guest(guest)
     }

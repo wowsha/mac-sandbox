@@ -32,7 +32,7 @@ use macsandbox_runtime::display_sidecar::CaptureFormat;
 use macsandbox_runtime::{
     FrameOutput, LaunchSpec, MachBridgeClient, MachBroker, MachBrokerEndpoint, ProcessHostConfig,
     RunError, RunOutcome, RuntimeProcessHost, Sandbox, WORKER_ADDR_ENV, WORKER_TOKEN_ENV,
-    apply_macho_code_signature, load_guest_macho, map_cache_layout,
+    apply_macho_code_signature, apply_plugin_trust, load_guest_macho, map_cache_layout,
     prepare_direct_in_cache_bootstrap, prepare_exec_sandbox, protect_cache_layout,
     read_guest_image, resolve_exec_launch, worker_connect,
 };
@@ -526,6 +526,13 @@ fn run_userland(options: &Options, policy: &Policy, config_data_root: Option<Pat
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
     }
+    let plugin_trust = apply_plugin_trust(&mut sandbox.kernel, data_dir.as_deref());
+    if options.trace && !plugin_trust.is_empty() {
+        eprintln!(
+            "[plugin-trust] {} Mach-O files, {} CDHashes (CSR_ALLOW_UNRESTRICTED_FS synthetic)",
+            plugin_trust.files, plugin_trust.trusted_cdhashes
+        );
+    }
 
     if options.identity.init_process {
         sandbox.kernel.configure_init_process(guest_path.clone());
@@ -904,12 +911,19 @@ fn run_worker(
         .map(PathBuf::from)
         .or_else(|| options.data_dir.clone())
         .or(config_data_root);
-    if let Some(data_dir) = data_root {
+    if let Some(data_dir) = &data_root {
         sandbox
             .kernel
-            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir));
+            .attach_vfs(Vfs::new_with_data(userland.clone(), data_dir.clone()));
     } else {
         sandbox.kernel.attach_vfs(Vfs::new(userland.clone()));
+    }
+    let plugin_trust = apply_plugin_trust(&mut sandbox.kernel, data_root.as_deref());
+    if options.trace && !plugin_trust.is_empty() {
+        eprintln!(
+            "[worker {pid}] [plugin-trust] {} Mach-O files, {} CDHashes (CSR_ALLOW_UNRESTRICTED_FS synthetic)",
+            plugin_trust.files, plugin_trust.trusted_cdhashes
+        );
     }
     if let Some(endpoint) = &launch.broker {
         match macsandbox_vfs::broker::BrokerClient::connect(endpoint) {

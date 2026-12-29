@@ -71,6 +71,10 @@ pub fn nop() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixtureError {
     MessageTooLong(usize),
+    /// A plugin export symbol is empty or too long for the fixture builder.
+    InvalidSymbol(usize),
+    /// A code-signing identifier is empty or too long for the fixture builder.
+    IdentifierTooLong(usize),
 }
 
 impl fmt::Display for FixtureError {
@@ -80,6 +84,18 @@ impl fmt::Display for FixtureError {
                 write!(
                     f,
                     "hello message is {len} bytes; the fixture supports at most 65535"
+                )
+            }
+            FixtureError::InvalidSymbol(len) => {
+                write!(
+                    f,
+                    "plugin symbol is {len} bytes; the fixture supports 1..=255 bytes"
+                )
+            }
+            FixtureError::IdentifierTooLong(len) => {
+                write!(
+                    f,
+                    "signing identifier is {len} bytes; the fixture supports 1..=255 bytes"
                 )
             }
         }
@@ -903,6 +919,992 @@ pub fn spawn_macho(path: &str, arg: &str) -> Result<Vec<u8>, FixtureError> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Dynamic plugin fixtures (MH_BUNDLE + dyld dlopen/dlsym loader)
+// ---------------------------------------------------------------------------
+
+const MH_DYLIB: u32 = 6;
+const MH_BUNDLE: u32 = 8;
+/// `CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI`.
+pub const CPU_SUBTYPE_ARM64E_PTRAUTH: u32 = 0x8000_0002;
+const LC_SYMTAB: u32 = 2;
+const LC_LOAD_DYLIB: u32 = 0xC;
+const LC_CODE_SIGNATURE: u32 = 0x1D;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+const LC_BUILD_VERSION: u32 = 0x32;
+
+fn arm64e_subtype(arm64e: bool) -> u32 {
+    if arm64e {
+        CPU_SUBTYPE_ARM64E_PTRAUTH
+    } else {
+        0
+    }
+}
+
+fn macho_symbol(symbol: &str) -> String {
+    if symbol.starts_with('_') {
+        symbol.to_string()
+    } else {
+        format!("_{symbol}")
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_fixed16(out: &mut Vec<u8>, text: &str) {
+    let mut bytes = [0u8; 16];
+    let src = text.as_bytes();
+    let n = src.len().min(16);
+    bytes[..n].copy_from_slice(&src[..n]);
+    out.extend_from_slice(&bytes);
+}
+
+fn movz_w(rd: u32, imm16: u16) -> u32 {
+    0x5280_0000 | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+fn orr_mov(rd: u32, rm: u32) -> u32 {
+    0xAA00_03E0 | ((rm & 31) << 16) | (rd & 31)
+}
+
+fn cmp_w_imm(rn: u32, imm16: u16) -> u32 {
+    0x7100_001F | ((imm16 as u32) << 10) | ((rn & 31) << 5)
+}
+
+fn ldr_x(rt: u32, rn: u32, offset: u32) -> u32 {
+    0xF940_0000 | (((offset / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+fn adrp_at(rd: u32, pc: u64, target: u64) -> u32 {
+    let imm = ((target >> 12) as i64 - (pc >> 12) as i64) as i32;
+    let u = imm as u32;
+    0x9000_0000 | ((u & 3) << 29) | (((u >> 2) & 0x7FFFF) << 5) | (rd & 31)
+}
+
+fn b_cond(cond: u32, insn_offset: i32) -> u32 {
+    0x5400_0000 | (((insn_offset as u32) & 0x7FFFF) << 5) | (cond & 0xF)
+}
+
+fn cbz_x(rt: u32, insn_offset: i32) -> u32 {
+    0xB400_0000 | (((insn_offset as u32) & 0x7FFFF) << 5) | (rt & 31)
+}
+
+fn b_uncond(insn_offset: i32) -> u32 {
+    0x1400_0000 | ((insn_offset as u32) & 0x03FF_FFFF)
+}
+
+fn blr(rn: u32) -> u32 {
+    0xD63F_0000 | ((rn & 31) << 5)
+}
+
+fn push_uleb(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn padded_uleb(value: u32) -> [u8; 4] {
+    [
+        ((value & 0x7F) | 0x80) as u8,
+        (((value >> 7) & 0x7F) | 0x80) as u8,
+        (((value >> 14) & 0x7F) | 0x80) as u8,
+        ((value >> 21) & 0x0F) as u8,
+    ]
+}
+
+/// Minimal export trie with a single regular symbol at offset `vm_offset`
+/// from the image base.
+fn single_export_trie(name: &str, vm_offset: u64) -> Vec<u8> {
+    let mut root = vec![0u8, 1];
+    root.extend_from_slice(name.as_bytes());
+    root.push(0);
+    let child_offset = root.len() + 4;
+    root.extend_from_slice(&padded_uleb(child_offset as u32));
+    let mut payload = Vec::new();
+    push_uleb(0, &mut payload);
+    push_uleb(vm_offset, &mut payload);
+    push_uleb(payload.len() as u64, &mut root);
+    root.extend_from_slice(&payload);
+    root.push(0);
+    root
+}
+
+#[allow(clippy::too_many_arguments)]
+fn segment_command(
+    name: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    sections: &[(&str, u64, u64, u32, u32)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, LC_SEGMENT_64);
+    push_u32(&mut out, (SEGMENT_COMMAND_SIZE + sections.len() * SECTION_SIZE) as u32);
+    push_fixed16(&mut out, name);
+    push_u64(&mut out, vmaddr);
+    push_u64(&mut out, vmsize);
+    push_u64(&mut out, fileoff);
+    push_u64(&mut out, filesize);
+    push_u32(&mut out, maxprot);
+    push_u32(&mut out, initprot);
+    push_u32(&mut out, sections.len() as u32);
+    push_u32(&mut out, 0);
+    for (sectname, addr, size, offset, flags) in sections {
+        push_fixed16(&mut out, sectname);
+        push_fixed16(&mut out, name);
+        push_u64(&mut out, *addr);
+        push_u64(&mut out, *size);
+        push_u32(&mut out, *offset);
+        push_u32(&mut out, 2); // align 2^2 = 4 bytes
+        push_u32(&mut out, 0); // reloff
+        push_u32(&mut out, 0); // nreloc
+        push_u32(&mut out, *flags);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+        push_u32(&mut out, 0);
+    }
+    out
+}
+
+fn dylib_command(cmd: u32, path: &str) -> Vec<u8> {
+    let mut name = path.as_bytes().to_vec();
+    name.push(0);
+    let cmdsize = align_up(24 + name.len(), 8);
+    let mut out = Vec::new();
+    push_u32(&mut out, cmd);
+    push_u32(&mut out, cmdsize as u32);
+    push_u32(&mut out, 24);
+    push_u32(&mut out, 0); // timestamp
+    push_u32(&mut out, 0x0001_0000);
+    push_u32(&mut out, 0x0001_0000);
+    out.extend_from_slice(&name);
+    out.resize(cmdsize, 0);
+    out
+}
+
+fn build_version_command() -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, LC_BUILD_VERSION);
+    push_u32(&mut out, 24);
+    push_u32(&mut out, 1); // macOS
+    push_u32(&mut out, 0x000B_0000); // 11.0
+    push_u32(&mut out, 0x000B_0000);
+    push_u32(&mut out, 0);
+    out
+}
+
+fn linkedit_data_command(cmd: u32, dataoff: u32, datasize: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, cmd);
+    push_u32(&mut out, 16);
+    push_u32(&mut out, dataoff);
+    push_u32(&mut out, datasize);
+    out
+}
+
+fn symtab_command(symoff: u32, nsyms: u32, stroff: u32, strsize: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, LC_SYMTAB);
+    push_u32(&mut out, 24);
+    push_u32(&mut out, symoff);
+    push_u32(&mut out, nsyms);
+    push_u32(&mut out, stroff);
+    push_u32(&mut out, strsize);
+    out
+}
+
+fn main_command(entry_offset: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_u32(&mut out, LC_MAIN);
+    push_u32(&mut out, 24);
+    push_u64(&mut out, entry_offset);
+    push_u64(&mut out, 0);
+    out
+}
+
+/// No-fixup chained fixups table for an image with `seg_count` segments.
+fn empty_chained_fixups(seg_count: u32) -> Vec<u8> {
+    let starts_offset = 28u32;
+    let imports_offset = starts_offset + 4 + 4 * seg_count;
+    let mut out = Vec::new();
+    for value in [
+        0u32,
+        starts_offset,
+        imports_offset,
+        imports_offset,
+        0,
+        1, // DYLD_CHAINED_IMPORT
+        0,
+        seg_count,
+    ] {
+        push_u32(&mut out, value);
+    }
+    for _ in 0..seg_count {
+        push_u32(&mut out, 0);
+    }
+    out
+}
+
+fn encode_chained_import(lib_ordinal: u32, name_offset: u32) -> u32 {
+    (lib_ordinal & 0xFF) | ((name_offset & 0x7F_FFFF) << 9)
+}
+
+/// One segment's chained starts table (one 16 KiB page with a chain at 0).
+fn chained_starts_one_page(pointer_format: u16, segment_offset: u64) -> Vec<u8> {
+    let mut blob = Vec::new();
+    push_u32(&mut blob, 24); // size = 22 header + 2 page_start
+    blob.extend_from_slice(&0x4000u16.to_le_bytes()); // page_size
+    blob.extend_from_slice(&pointer_format.to_le_bytes());
+    push_u64(&mut blob, segment_offset);
+    push_u32(&mut blob, 0); // max_valid_pointer
+    blob.extend_from_slice(&1u16.to_le_bytes()); // page_count
+    blob.extend_from_slice(&0u16.to_le_bytes()); // page_start[0] = 0
+    blob
+}
+
+/// Chained fixups for a DATA segment (index 1) binding one pointer slot at
+/// offset 0 to import 0.
+fn bind_chained_fixups(
+    pointer_format: u16,
+    lib_ordinal: u32,
+    symbol: &str,
+    segment_offset: u64,
+) -> Vec<u8> {
+    let seg_count = 3u32;
+    let starts_offset = 28u32;
+    let blob = chained_starts_one_page(pointer_format, segment_offset);
+    let starts_len = 4 + 4 * seg_count + blob.len() as u32;
+    let imports_offset = starts_offset + starts_len;
+    let import = encode_chained_import(lib_ordinal, 0);
+    let symbols_offset = imports_offset + 4;
+    let mut out = Vec::new();
+    for value in [
+        0u32,
+        starts_offset,
+        imports_offset,
+        symbols_offset,
+        1, // imports_count
+        1, // DYLD_CHAINED_IMPORT
+        0,
+    ] {
+        push_u32(&mut out, value);
+    }
+    push_u32(&mut out, seg_count);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 4 + 4 * seg_count);
+    push_u32(&mut out, 0);
+    out.extend_from_slice(&blob);
+    assert_eq!(out.len() as u32, imports_offset);
+    push_u32(&mut out, import);
+    out.extend_from_slice(symbol.as_bytes());
+    out.push(0);
+    out
+}
+
+fn arm64e_bind24(ordinal: u32, addend: i64, next: u16) -> u64 {
+    (u64::from(ordinal) & 0x00FF_FFFF)
+        | (((addend as u64) & 0x7FFFF) << 32)
+        | (u64::from(next & 0x7FF) << 51)
+        | (1u64 << 62)
+}
+
+fn ptr64_bind(ordinal: u32, addend: u8, next: u16) -> u64 {
+    u64::from(ordinal & 0x00FF_FFFF)
+        | (u64::from(addend) << 24)
+        | (u64::from(next & 0xFFF) << 51)
+        | (1u64 << 63)
+}
+
+/// Minimal streaming SHA-256 for fixture code signatures.
+fn fixture_sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
+        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
+        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
+        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
+        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
+        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
+        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
+        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
+        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+    let mut state: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
+        0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    let mut message = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in message.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, word) in w[..16].iter_mut().enumerate() {
+            *word = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().expect("4 bytes"));
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(value);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Builds an ad-hoc SHA-256 CodeDirectory superblob covering
+/// `image[..code_limit]` in 4 KiB pages.
+fn adhoc_code_signature(
+    image_prefix: &[u8],
+    code_limit: usize,
+    identifier: &str,
+) -> Result<Vec<u8>, FixtureError> {
+    if identifier.is_empty() || identifier.len() > 255 {
+        return Err(FixtureError::IdentifierTooLong(identifier.len()));
+    }
+    const CD_HEADER: usize = 88;
+    let ident_off = CD_HEADER;
+    let hash_off = align_up(ident_off + identifier.len() + 1, 4);
+    let n_slots = code_limit.div_ceil(0x1000);
+    let cd_len = hash_off + n_slots * 32;
+    let mut cd = vec![0u8; cd_len];
+    cd[0..4].copy_from_slice(&0xfade_0c02u32.to_be_bytes());
+    cd[4..8].copy_from_slice(&(cd_len as u32).to_be_bytes());
+    cd[8..12].copy_from_slice(&0x0002_0400u32.to_be_bytes());
+    cd[12..16].copy_from_slice(&0x2u32.to_be_bytes()); // CS_ADHOC
+    cd[16..20].copy_from_slice(&(hash_off as u32).to_be_bytes());
+    cd[20..24].copy_from_slice(&(ident_off as u32).to_be_bytes());
+    cd[28..32].copy_from_slice(&(n_slots as u32).to_be_bytes());
+    cd[32..36].copy_from_slice(&(code_limit as u32).to_be_bytes());
+    cd[36] = 32; // SHA-256 hashSize
+    cd[37] = 2; // SHA-256 hashType
+    cd[39] = 12; // 4 KiB signature pages
+    cd[ident_off..ident_off + identifier.len()].copy_from_slice(identifier.as_bytes());
+    for slot in 0..n_slots {
+        let start = slot * 0x1000;
+        let end = ((slot + 1) * 0x1000).min(code_limit).min(image_prefix.len());
+        let digest = fixture_sha256(&image_prefix[start..end]);
+        cd[hash_off + slot * 32..hash_off + slot * 32 + 32].copy_from_slice(&digest);
+    }
+    let mut sig = Vec::new();
+    sig.extend_from_slice(&0xfade_0cc0u32.to_be_bytes()); // CSMAGIC_EMBEDDED_SIGNATURE
+    sig.extend_from_slice(&((20 + cd.len()) as u32).to_be_bytes());
+    sig.extend_from_slice(&1u32.to_be_bytes());
+    sig.extend_from_slice(&0u32.to_be_bytes());
+    sig.extend_from_slice(&20u32.to_be_bytes());
+    sig.extend_from_slice(&cd);
+    Ok(sig)
+}
+
+/// Builds an arm64 or arm64e `MH_BUNDLE` exporting C symbol `symbol` (Mach-O
+/// `_<symbol>`, returning 42). The bundle has no imports and no embedded
+/// signature.
+pub fn plugin_bundle(symbol: &str, arm64e: bool) -> Result<Vec<u8>, FixtureError> {
+    if symbol.is_empty() || symbol.len() > 254 {
+        return Err(FixtureError::InvalidSymbol(symbol.len()));
+    }
+    let export = macho_symbol(symbol);
+    let code: [u32; 2] = [movz_w(0, 42), 0xD65F_03C0]; // mov w0,#42; ret
+    let code_off = 0x600usize;
+    let trie = single_export_trie(&export, code_off as u64);
+    let fixups = empty_chained_fixups(2);
+    let mut strtab = vec![0u8];
+    strtab.extend_from_slice(export.as_bytes());
+    strtab.push(0);
+    let mut symtab = Vec::new();
+    push_u32(&mut symtab, 1);
+    symtab.push(0x0F);
+    symtab.push(1);
+    symtab.extend_from_slice(&0u16.to_le_bytes());
+    push_u64(&mut symtab, code_off as u64);
+    let link_off = PAGE_SIZE as usize;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&trie);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let fixups_off = link_off + payload.len();
+    payload.extend_from_slice(&fixups);
+    let symoff = link_off + payload.len();
+    payload.extend_from_slice(&symtab);
+    let stroff = link_off + payload.len();
+    payload.extend_from_slice(&strtab);
+    let payload_len = payload.len();
+    let linkedit_vmsize = align_up_u64(payload_len as u64, PAGE_SIZE);
+    let cmds = vec![
+        segment_command(
+            "__TEXT",
+            0,
+            PAGE_SIZE,
+            0,
+            PAGE_SIZE,
+            7,
+            5,
+            &[("__text", code_off as u64, (code.len() * 4) as u64, code_off as u32, 0x8000_0400)],
+        ),
+        segment_command(
+            "__LINKEDIT",
+            PAGE_SIZE,
+            linkedit_vmsize,
+            link_off as u64,
+            payload_len as u64,
+            1,
+            1,
+            &[],
+        ),
+        build_version_command(),
+        linkedit_data_command(LC_DYLD_EXPORTS_TRIE, link_off as u32, trie.len() as u32),
+        linkedit_data_command(LC_DYLD_CHAINED_FIXUPS, fixups_off as u32, fixups.len() as u32),
+        symtab_command(symoff as u32, 1, stroff as u32, strtab.len() as u32),
+    ];
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    push_u32(&mut out, MH_MAGIC_64);
+    push_u32(&mut out, CPU_TYPE_ARM64);
+    push_u32(&mut out, arm64e_subtype(arm64e));
+    push_u32(&mut out, MH_BUNDLE);
+    push_u32(&mut out, cmds.len() as u32);
+    push_u32(&mut out, sizeofcmds as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for cmd in &cmds {
+        out.extend_from_slice(cmd);
+    }
+    assert!(out.len() <= code_off);
+    out.resize(code_off, 0);
+    for word in code {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.resize(link_off, 0);
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// Builds an ad-hoc signed arm64/arm64e `MH_BUNDLE` exporting C symbol
+/// `symbol` (Mach-O `_<symbol>`). The plug-in imports `_getpid` from
+/// `/usr/lib/libSystem.B.dylib` through a chained fixup
+/// (`DYLD_CHAINED_PTR_ARM64E_USERLAND24` for arm64e), calls it, and returns 42
+/// when the syscall succeeds.
+pub fn signed_plugin_bundle(
+    symbol: &str,
+    arm64e: bool,
+    identifier: &str,
+) -> Result<Vec<u8>, FixtureError> {
+    build_signed_plugin(MH_BUNDLE, symbol, arm64e, identifier)
+}
+
+/// Same as [`signed_plugin_bundle`] but emits an `MH_DYLIB` with an
+/// `LC_ID_DYLIB` install name so `dlopen` can load it directly as a dylib.
+pub fn signed_plugin_dylib(
+    symbol: &str,
+    arm64e: bool,
+    identifier: &str,
+) -> Result<Vec<u8>, FixtureError> {
+    build_signed_plugin(MH_DYLIB, symbol, arm64e, identifier)
+}
+
+fn build_signed_plugin(
+    filetype: u32,
+    symbol: &str,
+    arm64e: bool,
+    identifier: &str,
+) -> Result<Vec<u8>, FixtureError> {
+    if symbol.is_empty() || symbol.len() > 254 {
+        return Err(FixtureError::InvalidSymbol(symbol.len()));
+    }
+    if identifier.is_empty() || identifier.len() > 255 {
+        return Err(FixtureError::IdentifierTooLong(identifier.len()));
+    }
+    let export = macho_symbol(symbol);
+    let code_off = 0x600usize;
+    let data_vm: u64 = PAGE_SIZE;
+    let link_vm: u64 = PAGE_SIZE * 2;
+    let link_off = PAGE_SIZE as usize * 2;
+    let pc = code_off as u64;
+    let code: [u32; 11] = [
+        adrp_at(9, pc, data_vm),
+        ldr_x(9, 9, 0),
+        orr_mov(19, 30),
+        blr(9),
+        orr_mov(30, 19),
+        cmp_w_imm(0, 0),
+        b_cond(13, 3), // b.le fail
+        movz_w(0, 42),
+        0xD65F_03C0,
+        movz_w(0, 7),
+        0xD65F_03C0,
+    ];
+    let code_len = code.len() * 4;
+    let trie = single_export_trie(&export, code_off as u64);
+    let pointer_format = if arm64e { 12 } else { 6 };
+    let fixups = bind_chained_fixups(pointer_format, 1, "_getpid", data_vm);
+    let mut strtab = vec![0u8];
+    strtab.extend_from_slice(export.as_bytes());
+    strtab.push(0);
+    let mut symtab = Vec::new();
+    push_u32(&mut symtab, 1);
+    symtab.push(0x0F);
+    symtab.push(1);
+    symtab.extend_from_slice(&0u16.to_le_bytes());
+    push_u64(&mut symtab, code_off as u64);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&trie);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let fixups_off = link_off + payload.len();
+    payload.extend_from_slice(&fixups);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let symoff = link_off + payload.len();
+    payload.extend_from_slice(&symtab);
+    let stroff = link_off + payload.len();
+    payload.extend_from_slice(&strtab);
+    let code_sig_off = align_up(link_off + payload.len(), 16);
+    let header_len = 88usize;
+    let hash_off = align_up(header_len + identifier.len() + 1, 4);
+    let n_slots = code_sig_off.div_ceil(0x1000);
+    let sig_len = 20 + hash_off + n_slots * 32;
+    let linkedit_size = (code_sig_off - link_off) + sig_len;
+    let linkedit_vmsize = align_up_u64(linkedit_size as u64, PAGE_SIZE);
+    let total = code_sig_off + sig_len;
+    let mut cmds = vec![
+        segment_command(
+            "__TEXT",
+            0,
+            PAGE_SIZE,
+            0,
+            PAGE_SIZE,
+            7,
+            5,
+            &[("__text", code_off as u64, code_len as u64, code_off as u32, 0x8000_0400)],
+        ),
+        segment_command("__DATA", data_vm, PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, 3, 3, &[]),
+        segment_command(
+            "__LINKEDIT",
+            link_vm,
+            linkedit_vmsize,
+            link_off as u64,
+            linkedit_size as u64,
+            1,
+            1,
+            &[],
+        ),
+        build_version_command(),
+    ];
+    if filetype == MH_DYLIB {
+        cmds.push(dylib_command(0xD, "/usr/local/lib/libmacsandboxplugin.dylib"));
+    }
+    cmds.extend([
+        dylib_command(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
+        linkedit_data_command(LC_DYLD_EXPORTS_TRIE, link_off as u32, trie.len() as u32),
+        linkedit_data_command(LC_DYLD_CHAINED_FIXUPS, fixups_off as u32, fixups.len() as u32),
+        symtab_command(symoff as u32, 1, stroff as u32, strtab.len() as u32),
+        linkedit_data_command(LC_CODE_SIGNATURE, code_sig_off as u32, sig_len as u32),
+    ]);
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    push_u32(&mut out, MH_MAGIC_64);
+    push_u32(&mut out, CPU_TYPE_ARM64);
+    push_u32(&mut out, arm64e_subtype(arm64e));
+    push_u32(&mut out, filetype);
+    push_u32(&mut out, cmds.len() as u32);
+    push_u32(&mut out, sizeofcmds as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for cmd in &cmds {
+        out.extend_from_slice(cmd);
+    }
+    assert!(out.len() <= code_off);
+    out.resize(code_off, 0);
+    for word in code {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.resize(PAGE_SIZE as usize, 0);
+    let mut data = vec![0u8; PAGE_SIZE as usize];
+    let slot = if arm64e {
+        arm64e_bind24(0, 0, 0)
+    } else {
+        ptr64_bind(0, 0, 0)
+    };
+    data[0..8].copy_from_slice(&slot.to_le_bytes());
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), link_off);
+    out.extend_from_slice(&payload);
+    out.resize(code_sig_off, 0);
+    let sig = adhoc_code_signature(&out[..code_sig_off], code_sig_off, identifier)?;
+    assert_eq!(sig.len(), sig_len);
+    out.extend_from_slice(&sig);
+    assert_eq!(out.len(), total);
+    Ok(out)
+}
+
+/// Builds an arm64/arm64e dynamic executable that calls
+/// `dlopen(argv[1], RTLD_NOW)`, resolves `plugin_answer` with `dlsym`, calls
+/// it, and exits 0 only when the plug-in returns 42. Exit codes: 2 dlopen
+/// failed, 3 dlsym failed, 4 wrong value, 6 bad arguments.
+pub fn dlopen_loader(arm64e: bool) -> Result<Vec<u8>, FixtureError> {
+    let base: u64 = GUEST_BASE;
+    let text_off = 0x800usize;
+    let data_vm = base + PAGE_SIZE;
+    let link_vm = base + PAGE_SIZE * 2;
+    let link_off = PAGE_SIZE as usize * 2;
+    let sym_off = text_off + 0x200;
+    let sym_vm = base + sym_off as u64;
+    let pc = |idx: usize| base + text_off as u64 + idx as u64 * 4;
+    enum Fix {
+        Adrp { idx: usize, rd: u32, target: u64 },
+        Adr { idx: usize, rd: u32, target: u64 },
+        Cbz { idx: usize, rt: u32, label: &'static str },
+        Bc { idx: usize, cond: u32, label: &'static str },
+        B { idx: usize, label: &'static str },
+    }
+    let mut code: Vec<u32> = Vec::new();
+    let mut fixes: Vec<Fix> = Vec::new();
+    let mut labels: std::collections::HashMap<&'static str, usize> =
+        std::collections::HashMap::new();
+    let push = |word: u32, code: &mut Vec<u32>| {
+        code.push(word);
+        code.len() - 1
+    };
+    let push_fix = |fix: Fix, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        code.push(0);
+        fixes.push(fix);
+    };
+
+    // argc >= 2?
+    push(cmp_w_imm(0, 2), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Bc {
+            idx,
+            cond: 11, // lt
+            label: "usage",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    // x2 = argv[1]; x19 = x2
+    push(ldr_x(2, 1, 8), &mut code);
+    push(orr_mov(19, 2), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Adrp {
+            idx,
+            rd: 9,
+            target: data_vm,
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(ldr_x(9, 9, 0), &mut code);
+    push(orr_mov(0, 19), &mut code);
+    push(movz_w(1, 2), &mut code);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz {
+            idx,
+            rt: 0,
+            label: "dlopen_failed",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(orr_mov(19, 0), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Adrp {
+            idx,
+            rd: 9,
+            target: data_vm + 8,
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(ldr_x(9, 9, 8), &mut code);
+    push(orr_mov(0, 19), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Adr {
+            idx,
+            rd: 1,
+            target: sym_vm,
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz {
+            idx,
+            rt: 0,
+            label: "dlsym_failed",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(blr(0), &mut code);
+    push(cmp_w_imm(0, 42), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Bc {
+            idx,
+            cond: 1, // ne
+            label: "wrong_value",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(movz_w(0, 0), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::B {
+            idx,
+            label: "exit",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    let mut add_exit = |label: &'static str,
+                        value: u16,
+                        code: &mut Vec<u32>,
+                        fixes: &mut Vec<Fix>| {
+        labels.insert(label, code.len());
+        code.push(movz_w(0, value));
+        let idx = code.len();
+        code.push(0);
+        fixes.push(Fix::B {
+            idx,
+            label: "exit",
+        });
+    };
+    add_exit("usage", 6, &mut code, &mut fixes);
+    add_exit("dlopen_failed", 2, &mut code, &mut fixes);
+    add_exit("dlsym_failed", 3, &mut code, &mut fixes);
+    add_exit("wrong_value", 4, &mut code, &mut fixes);
+    labels.insert("exit", code.len());
+    code.push(movz(16, 1, 0)); // SYS_exit
+    code.push(svc(0x80));
+    let code_len = code.len() * 4;
+    for fix in &fixes {
+        match *fix {
+            Fix::Adrp { idx, rd, target } => code[idx] = adrp_at(rd, pc(idx), target),
+            Fix::Adr { idx, rd, target } => {
+                let rel = (target as i64 - pc(idx) as i64) as i32;
+                code[idx] = adr(rd, rel);
+            }
+            Fix::Cbz { idx, rt, label } => {
+                let target = labels[label] as i32;
+                code[idx] = cbz_x(rt, target - idx as i32);
+            }
+            Fix::Bc { idx, cond, label } => {
+                let target = labels[label] as i32;
+                code[idx] = b_cond(cond, target - idx as i32);
+            }
+            Fix::B { idx, label } => {
+                let target = labels[label] as i32;
+                code[idx] = b_uncond(target - idx as i32);
+            }
+        }
+    }
+    assert!(code_len <= 0x200);
+    let trie = single_export_trie("_main", text_off as u64);
+    let pointer_format = if arm64e { 1 } else { 6 };
+    let mut fixups = Vec::new();
+    {
+        // Two imports (_dlopen, _dlsym) from libSystem ordinal 1, with one
+        // chained bind pointer in __DATA followed by the second pointer.
+        let seg_count = 3u32;
+        let starts_offset = 28u32;
+        let blob = chained_starts_one_page(pointer_format, PAGE_SIZE);
+        let imports_offset = starts_offset + 4 + 4 * seg_count + blob.len() as u32;
+        let symbols_offset = imports_offset + 8;
+        for value in [
+            0u32,
+            starts_offset,
+            imports_offset,
+            symbols_offset,
+            2,
+            1,
+            0,
+        ] {
+            push_u32(&mut fixups, value);
+        }
+        push_u32(&mut fixups, seg_count);
+        push_u32(&mut fixups, 0);
+        push_u32(&mut fixups, 4 + 4 * seg_count);
+        push_u32(&mut fixups, 0);
+        fixups.extend_from_slice(&blob);
+        push_u32(&mut fixups, encode_chained_import(1, 0));
+        push_u32(&mut fixups, encode_chained_import(1, 8));
+        fixups.extend_from_slice(b"_dlopen\0_dlsym\0");
+    }
+    let mut strtab = vec![0u8];
+    strtab.extend_from_slice(b"_main\0");
+    let mut symtab = Vec::new();
+    push_u32(&mut symtab, 1);
+    symtab.push(0x0F);
+    symtab.push(1);
+    symtab.extend_from_slice(&0u16.to_le_bytes());
+    push_u64(&mut symtab, base + text_off as u64);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&trie);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let fixups_off = link_off + payload.len();
+    payload.extend_from_slice(&fixups);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let symoff = link_off + payload.len();
+    payload.extend_from_slice(&symtab);
+    let stroff = link_off + payload.len();
+    payload.extend_from_slice(&strtab);
+    let payload_len = payload.len();
+    let linkedit_vmsize = align_up_u64(payload_len as u64, PAGE_SIZE);
+    let total = link_off + payload_len;
+    let cmds = vec![
+        segment_command(
+            "__TEXT",
+            base,
+            PAGE_SIZE,
+            0,
+            PAGE_SIZE,
+            7,
+            5,
+            &[(
+                "__text",
+                base + text_off as u64,
+                code_len as u64,
+                text_off as u32,
+                0x8000_0400,
+            )],
+        ),
+        segment_command(
+            "__DATA",
+            data_vm,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            3,
+            3,
+            &[],
+        ),
+        segment_command(
+            "__LINKEDIT",
+            link_vm,
+            linkedit_vmsize,
+            link_off as u64,
+            payload_len as u64,
+            1,
+            1,
+            &[],
+        ),
+        main_command(text_off as u64),
+        build_version_command(),
+        dylib_command(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
+        linkedit_data_command(LC_DYLD_EXPORTS_TRIE, link_off as u32, trie.len() as u32),
+        linkedit_data_command(LC_DYLD_CHAINED_FIXUPS, fixups_off as u32, fixups.len() as u32),
+        symtab_command(symoff as u32, 1, stroff as u32, strtab.len() as u32),
+    ];
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    push_u32(&mut out, MH_MAGIC_64);
+    push_u32(&mut out, CPU_TYPE_ARM64);
+    push_u32(&mut out, arm64e_subtype(arm64e));
+    push_u32(&mut out, MH_EXECUTE);
+    push_u32(&mut out, cmds.len() as u32);
+    push_u32(&mut out, sizeofcmds as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for cmd in &cmds {
+        out.extend_from_slice(cmd);
+    }
+    assert!(out.len() <= text_off);
+    out.resize(text_off, 0);
+    for word in code {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.resize(sym_off, 0);
+    out.extend_from_slice(b"plugin_answer\0");
+    out.resize(PAGE_SIZE as usize, 0);
+    let mut data = vec![0u8; PAGE_SIZE as usize];
+    let slot0 = if arm64e {
+        arm64e_bind24(0, 0, 1)
+    } else {
+        ptr64_bind(0, 0, 2)
+    };
+    // The second slot binds _dlsym (ordinal 1) and ends the chain.
+    let slot1 = if arm64e {
+        arm64e_bind24(1, 0, 0)
+    } else {
+        ptr64_bind(1, 0, 0)
+    };
+    data[0..8].copy_from_slice(&slot0.to_le_bytes());
+    data[8..16].copy_from_slice(&slot1.to_le_bytes());
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), link_off);
+    out.extend_from_slice(&payload);
+    assert_eq!(out.len(), total);
+    Ok(out)
+}
+
 fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
@@ -964,6 +1966,38 @@ mod tests {
         assert_eq!(
             hello_macho(&long).unwrap_err(),
             FixtureError::MessageTooLong(65536)
+        );
+    }
+
+    #[test]
+    fn builds_plugin_and_loader_fixtures() {
+        let bundle = plugin_bundle("plugin_answer", true).unwrap();
+        assert_eq!(u32::from_le_bytes(bundle[0..4].try_into().unwrap()), MH_MAGIC_64);
+        assert_eq!(u32::from_le_bytes(bundle[12..16].try_into().unwrap()), MH_BUNDLE);
+        assert_eq!(
+            u32::from_le_bytes(bundle[8..12].try_into().unwrap()),
+            CPU_SUBTYPE_ARM64E_PTRAUTH
+        );
+        let dylib = signed_plugin_dylib("plugin_answer", true, "com.macsandbox.test").unwrap();
+        assert_eq!(u32::from_le_bytes(dylib[12..16].try_into().unwrap()), MH_DYLIB);
+        assert!(dylib.windows(4).any(|window| window == [0xfa, 0xde, 0x0c, 0xc0]));
+        let signed = signed_plugin_bundle("plugin_answer", false, "com.macsandbox.test").unwrap();
+        assert_eq!(u32::from_le_bytes(signed[12..16].try_into().unwrap()), MH_BUNDLE);
+        assert_eq!(u32::from_le_bytes(signed[8..12].try_into().unwrap()), 0);
+        assert!(signed.windows(4).any(|window| window == [0xfa, 0xde, 0x0c, 0xc0]));
+        let loader = dlopen_loader(true).unwrap();
+        assert_eq!(u32::from_le_bytes(loader[12..16].try_into().unwrap()), MH_EXECUTE);
+        assert_eq!(
+            u32::from_le_bytes(loader[8..12].try_into().unwrap()),
+            CPU_SUBTYPE_ARM64E_PTRAUTH
+        );
+        assert_eq!(
+            plugin_bundle("", false).unwrap_err(),
+            FixtureError::InvalidSymbol(0)
+        );
+        assert_eq!(
+            signed_plugin_bundle("plugin_answer", false, "").unwrap_err(),
+            FixtureError::IdentifierTooLong(0)
         );
     }
 }

@@ -7,9 +7,116 @@
 //! [`Kernel::apply_code_signature`]. Unsigned images clear the metadata so the
 //! kernel keeps its deterministic platform-binary fallback.
 
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
 use macsandbox_kernel::Kernel;
 use macsandbox_kernel::identity::CodeSignatureMetadata;
 use macsandbox_loader::MachO;
+use macsandbox_loader::codesign::fallback_cdhash;
+
+/// Writable Data-volume locations Metal checks for accelerator plug-in
+/// bundles. The read-only base OS tree is never scanned or trusted here.
+const PLUGIN_TRUST_ROOTS: [&str; 2] = ["Library/GPUBundles", "System/Library/Extensions"];
+const MAX_PLUGIN_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_PLUGIN_SCAN_FILES: usize = 4096;
+const MAX_PLUGIN_SCAN_DEPTH: usize = 16;
+
+/// Summary of the synthetic plugin trust overlay applied from a Data root.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginTrustReport {
+    /// Mach-O files successfully parsed under the allowed plugin roots.
+    pub files: usize,
+    /// Distinct CDHashes registered in the kernel trust overlay.
+    pub trusted_cdhashes: usize,
+}
+
+impl PluginTrustReport {
+    pub fn is_empty(&self) -> bool {
+        self.files == 0 && self.trusted_cdhashes == 0
+    }
+}
+
+fn collect_plugin_files(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_PLUGIN_SCAN_DEPTH || out.len() >= MAX_PLUGIN_SCAN_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if out.len() >= MAX_PLUGIN_SCAN_FILES {
+            return;
+        }
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_plugin_files(&entry.path(), depth + 1, out);
+        } else if meta.is_file() && meta.len() <= MAX_PLUGIN_FILE_BYTES {
+            out.push(entry.path());
+        }
+    }
+}
+
+fn macho_file_cdhash(path: &Path) -> Option<[u8; 20]> {
+    // Only read full candidate Mach-O files; plug-in bundles also contain
+    // plists, Metal libraries and other large non-Mach-O resources.
+    let mut header = [0u8; 4];
+    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    const THIN_64: [u8; 4] = [0xCF, 0xFA, 0xED, 0xFE];
+    const FAT: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBE];
+    const FAT_64: [u8; 4] = [0xCA, 0xFE, 0xBA, 0xBF];
+    if header != THIN_64 && header != FAT && header != FAT_64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let macho = MachO::parse(bytes).ok()?;
+    Some(
+        macho
+            .code_signature_info()
+            .map(|info| info.cdhash)
+            .unwrap_or_else(|| fallback_cdhash(&macho.data)),
+    )
+}
+
+/// Scans the writable Data plugin roots (`Library/GPUBundles` and
+/// `System/Library/Extensions` below `data_root`) and registers each Mach-O's
+/// CDHash in `kernel`'s scoped plugin trust overlay. Returns zeroed counts when
+/// no Data root is attached or no plugin Mach-O files are present, leaving the
+/// kernel's default OS-root signing/SIP state untouched.
+pub fn apply_plugin_trust(kernel: &mut Kernel, data_root: Option<&Path>) -> PluginTrustReport {
+    let Some(root) = data_root else {
+        return PluginTrustReport::default();
+    };
+    let mut report = PluginTrustReport::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for rel in PLUGIN_TRUST_ROOTS {
+        let dir = root.join(rel);
+        let mut files = Vec::new();
+        collect_plugin_files(&dir, 0, &mut files);
+        for path in files {
+            let Some(cdhash) = macho_file_cdhash(&path) else {
+                continue;
+            };
+            report.files += 1;
+            kernel.trust_plugin_cdhash(cdhash);
+            seen.insert(cdhash);
+        }
+    }
+    report.trusted_cdhashes = seen.len();
+    report
+}
 
 /// Converts parsed Mach-O code-signing metadata into the kernel's per-process
 /// representation. Returns `None` when the image has no parseable embedded

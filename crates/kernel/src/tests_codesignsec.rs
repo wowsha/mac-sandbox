@@ -639,3 +639,86 @@ fn audit_ids_and_legacy_audit_records_share_session_state() {
     );
     assert_eq!(u64::from_le_bytes(out[40..48].try_into().unwrap()), 0x4000);
 }
+
+#[test]
+fn plugin_trust_overlay_registers_cdhash_and_scoped_csr_bit() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1234, 1, "/System/Library/PrivateFrameworks/SkyLight.framework");
+    assert!(!kernel.plugin_trust_active());
+    assert_eq!(kernel.csr_active_config(), 0);
+    assert!(!kernel.csr_check_mask(eabi::CSR_ALLOW_UNRESTRICTED_FS));
+
+    let cdhash = [0x5Au8; 20];
+    kernel.trust_plugin_cdhash(cdhash);
+    assert!(kernel.plugin_trust_active());
+    assert_eq!(kernel.trusted_plugin_cdhash_count(), 1);
+    assert!(kernel.plugin_cdhash_trusted(&cdhash));
+    assert!(!kernel.plugin_cdhash_trusted(&[0x5A; 19]));
+    assert!(!kernel.plugin_cdhash_trusted(&[0xA5; 20]));
+
+    // The scoped overlay grants only CSR_ALLOW_UNRESTRICTED_FS, matching the
+    // writable Data plugin-root trust requirement; other SIP checks stay off.
+    assert!(kernel.csr_check_mask(eabi::CSR_ALLOW_UNRESTRICTED_FS));
+    assert_eq!(
+        kernel.csr_active_config(),
+        eabi::CSR_ALLOW_UNRESTRICTED_FS
+    );
+    assert!(!kernel.csr_check_mask(eabi::CSR_ALLOW_TASK_FOR_PID));
+
+    let buf = map_scratch(&mut kernel, 0x2000);
+    write_guest(&mut kernel, buf, &eabi::CSR_ALLOW_UNRESTRICTED_FS.to_le_bytes());
+    let state = call_bsd(&mut kernel, SYS_CSRCTL, &[0, buf, 4]);
+    assert_ok(&state, 0);
+    write_guest(&mut kernel, buf, &eabi::CSR_ALLOW_TASK_FOR_PID.to_le_bytes());
+    let state = call_bsd(&mut kernel, SYS_CSRCTL, &[0, buf, 4]);
+    assert_err(&state, EPERM);
+    write_guest(&mut kernel, buf, &0u32.to_le_bytes());
+    let state = call_bsd(
+        &mut kernel,
+        SYS_CSRCTL,
+        &[eabi::CSR_SYSCALL_GET_ACTIVE_CONFIG as u64, buf, 4],
+    );
+    assert_ok(&state, 0);
+    assert_eq!(
+        u32::from_le_bytes(read_bytes_guest(&kernel, buf, 4).try_into().unwrap()),
+        eabi::CSR_ALLOW_UNRESTRICTED_FS
+    );
+
+    // AMFI call 95 reports the registered plugin CDHash as present (result 1)
+    // using the first 20 bytes, while other CDHashes remain not found (0).
+    let amfi = map_scratch(&mut kernel, 0x100);
+    write_guest(&mut kernel, amfi, b"AMFI\0");
+    let arg = map_scratch(&mut kernel, 0x100);
+    let data = map_scratch(&mut kernel, 0x100);
+    write_guest(&mut kernel, data, &[0x5Au8; 64]);
+    write_guest(&mut kernel, arg, &data.to_le_bytes());
+    write_guest(&mut kernel, arg + 8, &20u32.to_le_bytes());
+    write_guest(&mut kernel, arg + 12, &0u32.to_le_bytes());
+    write_guest(&mut kernel, arg + 16, &0u64.to_le_bytes());
+    let state = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(
+        u64::from_le_bytes(read_bytes_guest(&kernel, arg + 16, 8).try_into().unwrap()),
+        1
+    );
+    write_guest(&mut kernel, data, &[0xA5u8; 32]);
+    let state = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(
+        u64::from_le_bytes(read_bytes_guest(&kernel, arg + 16, 8).try_into().unwrap()),
+        0
+    );
+
+    // Clearing the overlay restores SIP-enabled defaults immediately.
+    kernel.clear_plugin_trust();
+    assert!(!kernel.plugin_trust_active());
+    assert_eq!(kernel.csr_active_config(), 0);
+    assert!(!kernel.csr_check_mask(eabi::CSR_ALLOW_UNRESTRICTED_FS));
+    write_guest(&mut kernel, data, &[0x5Au8; 20]);
+    let state = call_bsd(&mut kernel, SYS_MAC_SYSCALL, &[amfi, 95, arg]);
+    assert_ok(&state, 0);
+    assert_eq!(
+        u64::from_le_bytes(read_bytes_guest(&kernel, arg + 16, 8).try_into().unwrap()),
+        0
+    );
+}

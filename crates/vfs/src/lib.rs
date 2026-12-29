@@ -12,11 +12,14 @@
 //! Data overlay lack them. A persistent per-sandbox writable Data
 //! volume overlay maps `/private/var`, `/private/etc`, `/private/tmp` (and
 //! `/var`, `/etc`, `/tmp`, `/System/Volumes/Data/...`) to `<data>/private/...`
-//! in a caller-supplied data directory: [`Vfs::new_with_data`] attaches an
-//! explicit persistent directory, [`Vfs::new`] creates an automatic temporary
-//! data directory removed on drop, and [`Vfs::without_tmp`] keeps the mount
-//! strictly read-only. `/private/etc` reads through to the base tree's `etc`
-//! directory when the data root has no file yet; writes copy-up/create there.
+//! in a caller-supplied data directory, and maps the `/Library` firmlink
+//! (including `/Library/GPUBundles`) plus `/System/Library/Extensions` to the
+//! matching Data paths for user plug-in bundles: [`Vfs::new_with_data`]
+//! attaches an explicit persistent directory, [`Vfs::new`] creates an
+//! automatic temporary data directory removed on drop, and [`Vfs::without_tmp`]
+//! keeps the mount strictly read-only. `/private/etc` and the plugin roots read
+//! through to the base tree when the data root has no file yet; writes
+//! copy-up/create there.
 //!
 //! * File descriptors are allocated from 3 upward; 0/1/2 are reserved for the
 //!   kernel's console streams.
@@ -49,7 +52,7 @@ mod virtual_files;
 pub mod xattr;
 
 pub use poll::{FdPollKind, PIPE_CAPACITY};
-pub use data::{CreationMeta, MetaPatch};
+pub use data::{CreationMeta, MetaPatch, is_plugin_bundle_path};
 pub use disk::{DiskDevice, DiskInfo};
 pub use net::{NetAddr, NetPoll, NetSocketOps};
 pub use volume::{VolumeId, VolumeInfo, is_data_volume_guest, volume_for_guest};
@@ -96,7 +99,7 @@ use macsandbox_policy::Policy;
 
 use crate::abi::*;
 use crate::broker::{BrokerClient, ClaimedHandle, ClaimedKind};
-use crate::data::SIDECAR_MARKER;
+use crate::data::{SIDECAR_MARKER, is_data_overlay_comps};
 use crate::ipc::{FdPoll, PipeState, ShmObject, SocketPairState, SocketType};
 use crate::socket::{DgramState, SocketNode};
 use crate::virtual_files as vfiles;
@@ -1978,6 +1981,10 @@ impl Vfs {
                 if self.data_root.is_some() && self.auto_data.is_none() {
                     names.retain(|n| n != "private");
                     names.push("private".to_string());
+                    // /Library is a firmlink onto the Data volume and holds
+                    // the user Metal bundle directory.
+                    names.retain(|n| n != "Library");
+                    names.push("Library".to_string());
                 }
                 names.retain(|n| n != "Volumes");
                 names.push("Volumes".to_string());
@@ -4388,7 +4395,7 @@ impl Vfs {
                         continue;
                     }
                     rel.push(name);
-                    let visible = crate::volume::data_root_depth(rel).is_some();
+                    let visible = is_data_overlay_comps(rel);
                     if visible {
                         let guest = format!("/{}", rel.join("/"));
                         if inode_of(&guest) == ino {
@@ -4868,10 +4875,12 @@ fn prepare_data_root(root: &Path) -> io::Result<()> {
         "private/etc",
         "Applications",
         "Library",
+        "Library/GPUBundles",
         "Users",
         "cores",
         "mnt",
         "opt",
+        "System/Library/Extensions",
         "usr/local",
     ] {
         fs::create_dir_all(root.join(rel))?;

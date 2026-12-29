@@ -142,9 +142,49 @@ impl Kernel {
         self.identity.csr_active_config = config & CSR_VALID_FLAGS;
     }
 
-    /// Returns the synthetic active CSR configuration.
+    /// Returns the synthetic active CSR configuration. When a plugin-bundle
+    /// trust overlay is active (clean-room bundles exist under the writable
+    /// Data plugin roots), `CSR_ALLOW_UNRESTRICTED_FS` is reported so guest
+    /// trust checks accept `/Library/GPUBundles` on the Data volume.
     pub fn csr_active_config(&self) -> u32 {
-        self.identity.csr_active_config
+        let mut config = self.identity.csr_active_config & CSR_VALID_FLAGS;
+        if self.plugin_trust_active() {
+            config |= CSR_ALLOW_UNRESTRICTED_FS;
+        }
+        config
+    }
+
+    /// Registers one clean-room plugin Mach-O CDHash in the scoped synthetic
+    /// trust cache used by `__mac_syscall("AMFI", 95, ...)`.
+    pub fn trust_plugin_cdhash(&mut self, cdhash: [u8; 20]) {
+        self.identity.trusted_plugin_cdhashes.insert(cdhash);
+    }
+
+    /// Removes all plugin-overlay CDHashes, restoring the default empty trust
+    /// cache and SIP-enabled CSR configuration.
+    pub fn clear_plugin_trust(&mut self) {
+        self.identity.trusted_plugin_cdhashes.clear();
+    }
+
+    /// True when at least one clean-room plugin CDHash is in the scoped trust
+    /// overlay.
+    pub fn plugin_trust_active(&self) -> bool {
+        !self.identity.trusted_plugin_cdhashes.is_empty()
+    }
+
+    /// True when `cdhash` (20 bytes, or a longer buffer whose first 20 bytes
+    /// are the Darwin CDHash) is in the scoped plugin trust overlay.
+    pub fn plugin_cdhash_trusted(&self, cdhash: &[u8]) -> bool {
+        if cdhash.len() < 20 {
+            return false;
+        }
+        let digest: [u8; 20] = cdhash[..20].try_into().expect("20-byte CDHash");
+        self.identity.trusted_plugin_cdhashes.contains(&digest)
+    }
+
+    /// Number of distinct plugin CDHashes currently trusted by the overlay.
+    pub fn trusted_plugin_cdhash_count(&self) -> usize {
+        self.identity.trusted_plugin_cdhashes.len()
     }
 
     /// Synthetic `csr_check(mask)`: succeeds when every requested flag is set
@@ -157,7 +197,7 @@ impl Kernel {
             // No synthetic config-mode boot is ever active.
             return false;
         }
-        let mut config = self.identity.csr_active_config & CSR_VALID_FLAGS;
+        let mut config = self.csr_active_config();
         // XNU derives kernel-debugger allowance from untrusted-kext or
         // Apple-internal allowances (SIP disabled proxy).
         if config & (CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_APPLE_INTERNAL) != 0 {
@@ -194,7 +234,7 @@ impl Kernel {
                 }
             }
             CSR_SYSCALL_GET_ACTIVE_CONFIG => {
-                let config = self.identity.csr_active_config & CSR_VALID_FLAGS;
+                let config = self.csr_active_config();
                 if !self.memory.write_u32(useraddr, config) {
                     return_error(state, EFAULT);
                 } else {

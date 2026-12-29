@@ -221,7 +221,8 @@ pub(crate) const DATA_FIRMLINK_ROOTS: [&str; 6] =
 
 /// Returns the number of leading components that name a Data-volume mount
 /// root for `comps` (for example `/private/var` -> 2, `/Users` -> 1,
-/// `/usr/local` -> 2), or `None` when the path is not on the Data volume.
+/// `/usr/local` -> 2, `/System/Library/Extensions` -> 3), or `None` when the
+/// path is not on the Data volume.
 pub(crate) fn data_root_depth(comps: &[String]) -> Option<usize> {
     if comps.len() >= 2
         && comps[0] == "private"
@@ -238,6 +239,13 @@ pub(crate) fn data_root_depth(comps: &[String]) -> Option<usize> {
     }
     if comps.len() >= 2 && comps[0] == "usr" && comps[1] == "local" {
         return Some(2);
+    }
+    if comps.len() >= 3
+        && comps[0] == "System"
+        && comps[1] == "Library"
+        && comps[2] == "Extensions"
+    {
+        return Some(3);
     }
     None
 }
