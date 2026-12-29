@@ -207,7 +207,13 @@ work yet and what to expect when trying real macOS software.
   time and xattrs (including `com.apple.FinderInfo`). Data-root firmlinks map
   `/Users`, `/Applications`, `/Library`, `/opt`, `/cores`, `/mnt` and
   `/usr/local` in addition to `/private/{var,etc,tmp}`; base-tree files in
-  firmlink roots are readable and copy up into the Data root on write. Without
+  firmlink roots are readable and copy up into the Data root on write.
+  `/Library` (including `/Library/GPUBundles`) and
+  `/System/Library/Extensions` also resolve through the Data overlay with
+  base-tree fallback, so user-supplied plug-in bundles can be placed under
+  `<data>/Library/GPUBundles/<name>.bundle` or
+  `<data>/System/Library/Extensions/<name>.bundle` without modifying the OS
+  tree. Without
   a Data root the scratch overlay is ephemeral.
 - Virtual files provide `/System/Library/CoreServices/SystemVersion.plist`,
   `SystemVersionCompat.plist`, `/System/Library/xpc/WorkloadProperties.plist`,
@@ -301,7 +307,15 @@ work yet and what to expect when trying real macOS software.
 - **Code signing / AMFI / policy:** Mach-O embedded signatures are parsed
   (CodeDirectory/alternates, hash type, identifier, team id, flags/platform,
   XML entitlements, raw blobs; DER entitlements parsed/stored but not
-  advertised). `csops`/`csops_audittoken` expose status, cdhash types,
+  advertised). Plugin-bundle Mach-Os found under the Data overlay's
+  `/Library/GPUBundles` and `/System/Library/Extensions` are scanned by the
+  runtime and registered in a scoped synthetic trust set (AMFI privilege
+  check + `CSR_ALLOW_UNRESTRICTED_FS` reported only while such a plugin is
+  present; the base OS root is not scanned). Unmodified guest dyld can already
+  load unsigned/ad-hoc signed arm64/arm64e `MH_BUNDLE`/`MH_DYLIB` fixtures
+  from Data plugin paths with chained fixups, exports and `libSystem` imports;
+  a real Objective-C `NSPrincipalClass` Metal plug-in still requires an
+  external macOS/Xcode build/signing pipeline and remains unverified. `csops`/`csops_audittoken` expose status, cdhash types,
   identity/team id, XML entitlements merged with synthetic keys
   (`MACSANDBOX_ENTITLEMENTS`) and raw signature blob; `task_for_pid` honors
   `get-task-allow` plus debug toggles; `csrctl` uses a configurable synthetic

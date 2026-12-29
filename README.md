@@ -380,10 +380,12 @@ limitations. Highlights:
   is no host/external network, DNS resolver service, routing/NECP/control
   sockets or real interface hardware.
 - IOKit/GPU: synthetic registry/platform/power services, shared-backing
-  IOSurface objects, a synthetic IOGPU accelerator user-client contract and a
-  host software display/IOSurface presentation slice in `crates/gpu`; no real
-  drivers, framebuffers, HID/display timing implementation, WindowServer
-  compositor, Metal driver plug-in or host GPU/Metal sidecar.
+  IOSurface objects, a synthetic IOGPU accelerator user-client contract, a
+  host software display/IOSurface presentation slice in `crates/gpu`, and
+  Data-overlay plugin bundle loading/trust preparation (`/Library/GPUBundles`
+  and `/System/Library/Extensions`); no real drivers, framebuffers, HID/display
+  timing implementation, WindowServer compositor, actual Metal ObjC driver
+  plug-in or host GPU/Metal sidecar.
 - Filesystem: the base OS tree is read-only and a persistent writable Data
   overlay backs `/System/Volumes/Data` and firmlink roots (`/Users`,
   `/Applications`, `/Library`, `/private/{var,etc,tmp}`, ...); synthetic APFS
