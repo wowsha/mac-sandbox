@@ -12,10 +12,25 @@ download the IPSW from Apple with your consent).
 > **Status: early work in progress.** Real dyld boots from the shared cache;
 > command-line tools, an interactive zsh (TTY/ZLE), real guest threads,
 > fork/vfork/execve/posix_spawn, cross-process IPC brokers, a shared loopback
-> network stack, synthetic IOKit/notifyd/codesign services and launchd PID 1
-> bring-up are implemented, but this is not yet a usable macOS desktop and
-> full launchd/LaunchDaemon boot is still being completed. See
-> [Known issues](#known-issues) and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+> network stack, synthetic IOKit/notifyd/codesign services, launchd PID 1
+> bring-up and LaunchDaemon control plane are implemented. Release launchd
+> boot previously reached `Early boot complete` in roughly 3.5–4 minutes in
+> the probe root (boot performance still needs work); a short launchd check
+> after the workloop fixes passed `dirs_cleaner` into `init-exclavekit`
+> without an exception, with the trial-factors gap still remaining.
+> WindowServer passes the synthetic helper checks/RBS handshake, passes the
+> 30 s Metal wait with the clean-room `MacSandboxMetal` plugin, and now
+> completes IOMFB display swap transactions end-to-end: probe102's
+> `ws-probe102-capture` contains `latest.ppm`, `frame-000001.ppm` and
+> `frame-000002.ppm` (2,764,816 bytes each, P6 1280x720), with sidecar log
+> `swap_end id=1 surfaces=[4,0,0,0]` and `refresh seq=1` files. Frames are
+> currently black because the synthetic Metal/IOGPU accepts command encoding
+> but performs no GPU rasterization. Under launchd, real `runningboardd`
+> stays alive in its run loop with a scratch MachServices plist, while
+> WindowServer still hits BackBoard/SpatialConnect MachServices activation
+> `EPERM` and a libxpc assertion. Full system boot, real rendered GPU pixels
+> and a usable desktop remain in progress. See [Known issues](#known-issues)
+> and [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 >
 > **Security model:** guest memory is enforced by a sandbox-owned 4 KiB page
 > table with read/write/execute permissions. JIT loads, stores, exclusive
@@ -81,6 +96,21 @@ download the IPSW from Apple with your consent).
   `getauid`/`setauid`, audit records, entitlement parsing),
   threads/workqueue + ulock/psynch/semaphores/kqueue/kevent/timer and signal
   state machines, IOKit registry/MIG services, and sandbox policy primitives.
+  psynch blocking waits use the actual current kernel thread (the mutexwait
+  `tid` argument is only an owner hint), wait for real prepost/mutexdrop wakes
+  in blocking mode, and perform internal mutexdrop semantics in
+  `psynch_cvwait` with cv signal/broadcast wait scans. Workloop `SYNC_WAIT`
+  lost-wake handling, libdispatch cleanup regression handling and ulock waits
+  are fixed (covered by `tests_foundationfix.rs`). Vector-mode `mach_msg2`
+  preserves packed headers, up to two vector entries and aux-vector messages
+  (fixing firehose/libdispatch header failures); `madvise(MADV_ZERO)` zeros
+  page-aligned ranges (or returns `ENOTSUP` for the guest's `bzero` fallback);
+  local bootstrap combined send+receive and kobject MIG `3419`
+  (`semaphore_destroy`) are implemented. An opt-in diagnostic state
+  dump (`MACSANDBOX_DUMP_STATE_AT_MS`/`MACSANDBOX_DUMP_STATE_PID`) snapshots
+  threads, processes, waits, ulocks, psynch, workqueue, kqueues, ports and
+  synthetic XPC/IOKit state; `MACSANDBOX_DUMP_STACKS` appends frame-pointer
+  stack words to diagnostic thread lines.
 - **VFS:** read-only OS tree plus persistent writable Data-root overlay with
   metadata sidecars (mode/owner/flags/times/xattrs including
   `com.apple.FinderInfo`), `setattrlist` mutations, `utimensat`/`futimens`,
@@ -93,7 +123,9 @@ download the IPSW from Apple with your consent).
   `mount`/`unmount` syscalls. Virtual assets include BSD `/etc/master.passwd`
   (10-field), `/etc/{passwd,group,hosts,services,protocols}`, FeatureFlags
   `Profiles`/`Global`/`Unified` plists and the root per-user temp directory
-  skeleton under `/private/var/folders/zz/...`. Optional read-only
+  skeleton under `/private/var/folders/zz/...`. Standard synthetic Data-root
+  directories become writable when a Data overlay is attached (including
+  `/private/var/tmp/windowserver`). Optional read-only
   `/Volumes/Shared/<name>` shared folders are validated by policy.
 - **Synthetic services:** cross-worker shared IOKit broker with platform
   profiles (`VirtualMac2,1` default; `MacBookAir10,1` alternate), expanded
@@ -107,9 +139,12 @@ download the IPSW from Apple with your consent).
   `com.apple.system.logger`/`com.apple.logd` (optional host sink via
   `MACSANDBOX_LOG_FILE` or `MACSANDBOX_LOG_STDERR=1`); clean-room `CPX@` XPC
   wire codec and synthetic bootstrap XPC handlers for libxpc
-  `launch_msg("CheckIn")` (`0x40000064`), `bootstrap_check_in3` (`0x400000ce`)
-  and `bootstrap_look_up3` (`0x400000cf`/`0xd1`) backed by the shared Mach
-  broker service registry; broker-hosted synthetic `cfprefsd`
+  `launch_msg("CheckIn")` (`0x40000064`), `bootstrap_check_in3` (`0x400000ce`),
+  `bootstrap_look_up3` (`0x400000cf`/`0xd1`), bootstrap create-service/
+  register2 (`0xcb`/`0xcc`) and `0x325` listener check-in forwarding to a
+  published launchd root, backed by the shared Mach broker service registry
+  with receive-right pinning across guest release and schema-valid error
+  replies for unhandled standalone routines; broker-hosted synthetic `cfprefsd`
   (`com.apple.cfprefsd.{agent,daemon,xpc.*,system,user}`, opt-in `--cfprefsd`)
   for CFPreferences read/write/delete/synchronize with plist storage under the
   Data root; synthetic launchd bootstrap registry, root bootstrap publication
@@ -121,16 +156,62 @@ download the IPSW from Apple with your consent).
   bootstrap registration/check-in, safe status XPC dictionaries and generic
   MIG failure statuses for `com.apple.SecurityServer`/securityd aliases without
   claiming real keychain or authorization support.
+- **Display / WindowServer services:** a shared MIT `gpu-core` display model
+  (fixed 1280x720 BGRA scanout, cursor, presentation, display-pipe
+  transactions, plus RGhA 64-bit half-float IOSurface geometry and conversion
+  to BGRA8 composition) is re-exported by `crates/gpu`; the synthetic
+  `IOMobileFramebuffer` user client mirrors mode/panel-power/scanout/cursor/
+  transaction/refresh events through the broker into the host
+  `DisplaySidecar` (`--display-capture` PPM/PNG). Synthetic
+  `AppleDisplayManager` (single 1280x720 display; capabilities, allocation,
+  mapping, display-wall, reconfig/rearrange selectors) and an expanded
+  `IOGPUDeviceUserClient` contract (device shmem, notification queues,
+  fences/events, queue binding/submission bookkeeping, resource ABI layout
+  including real requested size at offset `0x48`, and IOSurface/backing
+  selectors) are present. A clean-room generated arm64e
+  `MacSandboxMetal.bundle` fixture (`mkfixture --metal-bundle`; initializer
+  creates an Objective-C `MacSandboxMTLDevice` subclass of `IOGPUMetalDevice`
+  via public libobjc APIs, ad-hoc signed, trusted only from Data-overlay
+  plugin paths, plus clean-room Metal command-buffer/encoder classes with
+  synchronous completion) lets standalone WindowServer pass the 30 s Metal
+  wait; without it probes 63/64 confirm the SkyLight Metal timeout abort.
+  Probe79 stayed alive through 180 s state dumps and reached Metal
+  command-queue setup after `MADV_ZERO` (probe67's `0x4e414141` crash was a
+  stale xzone heap chunk from no-op `madvise(MADV_ZERO)`). Opened
+  prerequisites include scalar FP16 `FCMP`/`FCMPE` JIT translation and a
+  synthetic QuartzCore `default.metallib` placeholder. **Probe102 verifies
+  display swap + PPM capture end-to-end:** `ws-probe102-capture` has
+  `latest.ppm`, `frame-000001.ppm` and `frame-000002.ppm` (2,764,816 bytes
+  each, P6 1280x720); sidecar log shows `swap_end id=1 surfaces=[4,0,0,0]`,
+  display submit `token=1 surface=Some(4) -> Ok`, `refresh seq=1` files, then
+  swap `id=2` cycling. Captured frames are black because the synthetic
+  Metal/IOGPU accepts command encoding/commit but performs no GPU
+  rasterization; rendering real compositor pixels remains open. Standalone
+  WindowServer reaches the synthetic helper services
+  (`com.apple.timesync.expositor`, `hidpreferenceshelper`, `analyticsd`,
+  `systemstatus`), completes the RBS check-in/handshake (reply confirmed
+  consumed in probe58), and RBS returns empty-dict void replies/async
+  no-replies; BSService domain table/BKSHIDServices/remote-view-events and
+  BSXPC peer classification are present; helper services remain schema-shaped
+  synthetic stubs. Under launchd, real `runningboardd` with a scratch
+  MachServices plist declaring `com.apple.runningboard` and
+  `com.apple.runningboard.resource_notify` has `0x325` listener forwarding
+  succeed, no `0x44e` assertions, and stays alive in its run loop at
+  300/345 s dumps (real RBS traffic is still synthetic because the live
+  listener is not preferred/routed yet). WindowServer under launchd hits
+  launchd activation `EPERM` for `com.apple.backboard.hid-services.xpc`
+  (BackBoard/SpatialConnect MachServices completeness), then libxpc
+  `0x44e`/SIGABRT; still no capture under launchd.
 - **Performance:** on Windows, the populated dyld shared cache is created once
   per process tree in a named copy-on-write section and reused by every
   worker/fork child mapping a COW view (`MACSANDBOX_SHARED_CACHE=0` forces
   private copies); in-place `execve` preserves the sealed cache mapping and
   refreshes COW views instead of remapping the cache.
 - **JIT:** AArch64 JIT with fallback emulation for ARMv8.1 LSE atomics (host
-  `LOCK` operations + `cmpxchg16b`), pointer authentication with arm64e
-  top-byte-ignore masking for data/PAC fallback memory accesses, ordered
-  loads/stores and other optional instructions; 24 MHz counter/timebase
-  reporting.
+  `LOCK` operations + `cmpxchg16b`), scalar FP16 `FCMP`/`FCMPE` translation,
+  pointer authentication with arm64e top-byte-ignore masking for data/PAC
+  fallback memory accesses, ordered loads/stores and other optional
+  instructions; 24 MHz counter/timebase reporting.
 - **Launcher/tools:** egui launcher (setup wizard, storage/cache/CPU settings,
   **Sandbox rules** tab with capability toggles and shared folders), Apple
   catalog acquisition (IPSW download/verification) and DMG/APFS extraction
@@ -140,18 +221,47 @@ download the IPSW from Apple with your consent).
   `--uid`/`--gid`, `--trace`, automatic host-address relayout retries, and
   opt-in display capture `--display-capture <dir>` /
   `--display-capture-format ppm|png` / `--display-capture-keep <n>`.
+  `MACSANDBOX_DUMP_STATE_AT_MS=<ms,...>` runs an opt-in runtime watchdog that
+  prints a kernel diagnostic state dump (threads, processes, waits, ulocks,
+  psynch, workqueue, kqueues, ports, synthetic XPC/IOKit) to stderr at the
+  requested offsets; `MACSANDBOX_DUMP_STATE_PID=<pid>` filters to one guest
+  pid and `MACSANDBOX_DUMP_STACKS` appends frame-pointer stack words to
+  diagnostic thread lines. `MACSANDBOX_TRACE_IOKIT=1` enables opt-in
+  synthetic IOKit tracing (also `MACSANDBOX_TRACE_SYNTHETIC=1`).
 
-Verified on the current merged kernel with an extracted macOS 27.3 arm64
-system image and dyld cache: `/bin/ls -l /`, `/bin/date`,
+Status/report from probe-gated runs against the current tree with an extracted
+macOS 27.3 arm64 system image and dyld cache: `/bin/ls -l /`, `/bin/date`,
 `zsh -f -c 'echo hi'`, interactive `zsh -f -i` with ZLE, real
 fork+exec of external commands, `/usr/bin/sw_vers`, `id`/`groups`/`whoami`,
 `env`, `ps -ax`, `df -h`, real `/sbin/mount` listing, `notifyutil` state/post,
 `launchctl help`, `defaults write`/`read` persistence with a `--data-dir`,
-`plutil -lint`, `csrutil status`, `dscacheutil -q user/group`,
-`launchd --init` PID 1 startup with early-boot completion, LaunchDaemon/xpcproxy
-activation in the probe root, and separate `launchctl version`/`list`/`print`/
-`kickstart` control-plane calls. Full system boot, GUI/WindowServer services and
-remaining system services remain in progress - see
+`plutil -lint`, `csrutil status`, `dscacheutil -q user/group`.
+`launchd --init` PID 1 startup previously reached `Early boot complete`
+(~3.5–4 min in the probe root) and passed `dirs_cleaner` to `init-exclavekit`
+without an exception in a short check after the workloop fixes
+(`init-exclavekit` trial-factors gap remains), plus LaunchDaemon/xpcproxy
+activation, and separate `launchctl
+version`/`list`/`print`/`kickstart` control-plane calls. Standalone
+WindowServer reaches the synthetic helper services and RBS check-in/handshake
+(reply confirmed consumed in probe58); vector `mach_msg2` header/aux handling
+fixed the earlier firehose/libdispatch header failures, and with the
+clean-room `MacSandboxMetal` plugin standalone WindowServer passes the 30 s
+Metal wait, stays alive through 180 s dumps (probe79) and reaches Metal
+command-queue setup after `MADV_ZERO` fixed the stale-xzone-heap crash
+(probe67). **Probe102 verifies IOMFB display swap and PPM capture:**
+`ws-probe102-capture` contains `latest.ppm`, `frame-000001.ppm` and
+`frame-000002.ppm` (2,764,816 bytes each, P6 1280x720), with sidecar log
+`swap_end id=1 surfaces=[4,0,0,0]`, display submit `token=1
+surface=Some(4) -> Ok`, `refresh seq=1` files, and second swap `id=2`
+cycling. Frames are black because synthetic Metal/IOGPU accepts command
+encoding but executes no GPU rasterization. Under launchd, real `runningboardd`
+with a scratch MachServices plist stays alive in its run loop at 300/345 s
+dumps (`0x325` listener forwarding succeeds, no `0x44e` assertions; real RBS
+traffic is still synthetic), while WindowServer under launchd hits
+BackBoard/SpatialConnect MachServices activation `EPERM` for
+`com.apple.backboard.hid-services.xpc` and libxpc `0x44e`/SIGABRT. Full system
+boot, GPU-rendered pixels, WindowServer/display manager session completeness
+and remaining system services remain in progress - see
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Requirements
@@ -212,9 +322,13 @@ the static libraries in `target\work\dynarmic-eden-build`. Overrides:
 ### 2. Build macsandbox
 
 ```sh
-cargo build --release -p macsandbox-cli -p macsandbox-launcher
-cargo build --release -p macsandbox-unpack -p macsandbox-acquisition
+cargo build --release -p macsandbox-cli --offline --locked
+cargo build --release -p macsandbox-cli -p macsandbox-launcher --offline --locked
+cargo build --release -p macsandbox-unpack -p macsandbox-acquisition --offline --locked
 ```
+
+(`--offline` uses the populated local crate cache; keep `--locked` so
+`Cargo.lock` is not rewritten.)
 
 Binaries land in `target/release/`:
 
@@ -225,8 +339,11 @@ Binaries land in `target/release/`:
 | `macsandbox-unpack` | inspect/extract APFS volumes from decrypted DMG/raw images |
 | `macsandbox-acquire` | download and verify an IPSW from Apple's catalog |
 
-Run the test suite with `cargo test` (kernel/VFS/runtime suites plus CLI
-fork/worker/broker smoke tests).
+Run tests with `cargo test -p <crate> --offline --locked` while iterating, and
+`cargo test --workspace --offline --locked` for the full suite (kernel/VFS/
+runtime suites plus CLI fork/worker/broker smoke tests). Set `TEMP` and `TMP`
+to an existing, short, writable directory with free space (for example
+`D:\macos-wt\tmp-main`) before running tests.
 
 ## Getting a macOS userland
 
@@ -321,6 +438,12 @@ Notes:
 - `--trace` prints syscalls and Mach traps the guest makes. Diagnostics can be
   widened with `MACSANDBOX_TRACE_DETAIL=1` and capped with
   `MACSANDBOX_TRACE_MAX=<lines>`; avoid piping `--trace` into a slow reader.
+- `MACSANDBOX_DUMP_STATE_AT_MS=1000,5000,15000` dumps a full kernel
+  diagnostic snapshot to stderr at those wall-clock offsets (milliseconds
+  from runtime start); `MACSANDBOX_DUMP_STATE_PID=<pid>` restricts dumps to
+  one guest pid. The dump is verbose and formats while holding the kernel
+  lock, so use it for stuck-process/WindowServer probes rather than normal
+  runs.
 - Guest paths are resolved inside `<os-root>` plus the Data root overlay,
   synthetic files and shared-folder mounts only; `..` traversal is clamped at
   the guest root and writes to the base system tree return `EROFS`.
@@ -339,10 +462,11 @@ Notes:
 | `crates/arch` | `GuestState`/`Executor` wrapping the Eden Dynarmic A64 JIT via a C ABI shim (`cpp/`); shared exclusive monitor and cross-thread cache/halt control |
 | `crates/runtime` | image/cache mapping (including Windows shared COW cache section), startup/commpage, multi-thread scheduler, fork-state restore, in-process exec rebuild, cross-worker VFS/process/Mach brokers and workqueue workers |
 | `crates/loader` | Mach-O 64/fat parser: segments, chained fixups, export trie, symbol table, shared-cache parsing, embedded code-signature parsing |
-| `crates/kernel` | Darwin-compatible kernel layer: Mach ports/messages/vouchers/trailers/OOL, BSD syscalls, process/thread/workqueue/sync/signal state, wait engine, TTY/PTY, IOKit wiring, code-signing/audit, sandbox policy gates, timers, memory |
+| `crates/kernel` | Darwin-compatible kernel layer: Mach ports/messages/vouchers/trailers/OOL, BSD syscalls, process/thread/workqueue/sync/signal state, wait engine, TTY/PTY, IOKit wiring, code-signing/audit, sandbox policy gates, timers, memory, diagnostic state dump |
 | `crates/vfs` | sandboxed guest filesystem over host directories: read-only OS tree, Data-root overlay metadata, virtual system files, synthetic `/dev` and disk/volume/mount layer, shared folders, cross-worker VFS broker |
-| `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/IOGPU/async notification state |
-| `crates/gpu` | host software display/IOSurface slice: fixed 1280×720 BGRA mode, BGRA surface views, cursor conversion, display-pipe transactions and software presentation |
+| `crates/iokit` | registry, MIG service dispatch, OSSerialize plist parser, platform-identity profiles, synthetic power/platform/IOMedia/IOGPU/IOMobileFramebuffer/async notification state |
+| `crates/gpu-core` | dependency-free shared display model: fixed 1280x720 BGRA display/scanout, cursor, display-pipe transactions, presenter and surface views |
+| `crates/gpu` | host software display/GPU slice re-exporting `gpu-core`: shared IOSurface views, frame capture ring, PPM/PNG encoders |
 | `crates/policy` | sandbox capability rules, shared-folder validation, denial log |
 | `crates/cli` | `macsandbox-run` CLI (`--config`, `--data-dir`, `--network`, `--init`, `--trace`, ...) |
 | `crates/launcher` | egui launcher, settings wizard and Sandbox rules tab |
@@ -366,13 +490,20 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the full list and current
 limitations. Highlights:
 
 - Windows x86-64 host only; no Linux/macOS host support yet.
-- `launchd --init` now completes early boot in the probe root (including
-  synthetic helper fallback for missing media helpers), exits on-demand mode,
-  launches LaunchDaemon/xpcproxy jobs and answers `launchctl print/kickstart`
-  over the shared bootstrap/XPC plane; spawned workers use a broker-wide guest
-  PID allocator. Full system boot, top-level PID reservation, MachServices
-  handoff for every GUI service and some LaunchDaemon spawn attributes remain
-  in progress.
+- `launchd --init` completes early boot in the probe root; release boot
+  previously reached `Early boot complete` in about 3.5–4 minutes (boot
+  performance is still slow), exits on-demand mode, launches
+  LaunchDaemon/xpcproxy jobs and answers `launchctl print/kickstart` over the
+  shared bootstrap/XPC plane. A short launchd check after the workloop fixes
+  passed `dirs_cleaner` to `init-exclavekit` with no exception; the
+  trial-factors gap after `init-exclavekit` remains. Standalone extracted
+  `runningboardd` exits 0; under launchd with a scratch MachServices plist it
+  stays alive in its run loop (`0x325` listener forwarding works, no `0x44e`
+  assertions), though real RBS traffic is still synthetic. WindowServer under
+  launchd hits BackBoard/SpatialConnect MachServices activation `EPERM` for
+  `com.apple.backboard.hid-services.xpc` and libxpc `0x44e`/SIGABRT. Full
+  system boot, top-level PID reservation, MachServices handoff for GUI
+  services and some LaunchDaemon spawn attributes remain in progress.
 - Bootstrap/XPC services are synthetic and only partially implemented; many
   tools/daemons that require Apple system services or Foundation feature-flag
   data can block or crash.
@@ -380,12 +511,28 @@ limitations. Highlights:
   is no host/external network, DNS resolver service, routing/NECP/control
   sockets or real interface hardware.
 - IOKit/GPU: synthetic registry/platform/power services, shared-backing
-  IOSurface objects, a synthetic IOGPU accelerator user-client contract, a
-  host software display/IOSurface presentation slice in `crates/gpu`, and
-  Data-overlay plugin bundle loading/trust preparation (`/Library/GPUBundles`
-  and `/System/Library/Extensions`); no real drivers, framebuffers, HID/display
-  timing implementation, WindowServer compositor, actual Metal ObjC driver
-  plug-in or host GPU/Metal sidecar.
+  IOSurface objects, expanded synthetic IOGPU accelerator user-client contract,
+  synthetic AppleDisplayManager and IOMobileFramebuffer/display-pipe user
+  clients wired through the broker to the host software display sidecar
+  (`crates/gpu-core` + `crates/gpu`), and Data-overlay plugin bundle
+  loading/trust preparation (`/Library/GPUBundles` and
+  `/System/Library/Extensions`). A clean-room generated arm64e
+  `MacSandboxMetal` plugin bundle fixture with synchronous command-buffer/
+  encoder completion lets standalone WindowServer pass the 30 s Metal wait and
+  reach Metal command-queue setup; **probe102 verifies IOMFB display swap and
+  PPM capture** (`latest.ppm`/`frame-000001.ppm`/`frame-000002.ppm`,
+  2,764,816 bytes each, P6 1280x720; sidecar `swap_end id=1
+  surfaces=[4,0,0,0]`, display submit `token=1 surface=Some(4) -> Ok`,
+  `refresh seq=1`). Captured frames are black because the synthetic
+  Metal/IOGPU accepts command encoding/commit but performs no GPU
+  rasterization. Open blockers include GPU command execution/rasterization
+  for real pixels, WindowServer/display manager session completeness, launchd
+  BackBoard/SpatialConnect MachServices/completeness, routing live
+  `runningboardd` RBS traffic instead of synthetic replies, IOGPU
+  `RESOURCE_CREATE_IOSURFACE`/VNIO/IODataQueue completion and port wakeups
+  plus resource client-shared mappings, BSXPC completeness and
+  session/DisplayManager. No real drivers, framebuffers, real HID/display
+  timing implementation, WindowServer compositor pixels or host GPU sidecar.
 - Filesystem: the base OS tree is read-only and a persistent writable Data
   overlay backs `/System/Volumes/Data` and firmlink roots (`/Users`,
   `/Applications`, `/Library`, `/private/{var,etc,tmp}`, ...); synthetic APFS
@@ -428,9 +575,14 @@ limitations. Highlights:
 
 ## License
 
-- Repository code, including the `crates/gpu` software display slice, is
-  MIT-licensed (see `LICENSE`) except where a third-party vendored file carries
-  its own license.
+- Repository code, including the `crates/gpu-core` display model, the
+  `crates/gpu` software display/capture slice and the clean-room generated
+  `MacSandboxMetal` plugin-bundle fixture (with its command-buffer/encoder
+  classes and `default.metallib` placeholder), is MIT-licensed (see `LICENSE`)
+  except where a third-party vendored file carries its own license. The
+  fixture is original code/content generated by our fixture crate and uses
+  only public Objective-C runtime APIs; no Apple code or binary content is
+  included.
 - `third_party/dynarmic` vendors the Eden fork of Dynarmic (0BSD, see
   `third_party/dynarmic/LICENSE.txt`) together with its bundled dependencies:
   fmt (MIT), mcl (MIT), unordered_dense (MIT), xbyak (MIT), Zydis + Zycore
