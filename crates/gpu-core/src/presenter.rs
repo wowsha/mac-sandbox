@@ -395,11 +395,9 @@ impl Display {
         )?;
         let row_bytes = (source.width() as usize) * 4;
         for y in 0..source.height() {
-            let Some(row) = source.row(y) else {
-                continue;
-            };
             let dst_start = (y as usize) * row_bytes;
-            src.pixels[dst_start..dst_start + row_bytes].copy_from_slice(row);
+            let dst = &mut src.pixels[dst_start..dst_start + row_bytes];
+            source.write_bgra8_row(y, dst);
         }
         self.overlay_cursor(&mut src);
         if (src.width, src.height) == output {
@@ -608,6 +606,26 @@ mod tests {
         display.move_cursor(0, -1, true);
         let frame = display.render_surface(&view, None).expect("render");
         assert_eq!(frame.pixel(0, 0), Some([10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn half_float_surface_composes_to_bgra8() {
+        let mut bytes = vec![0u8; 8];
+        // R=1.0, G=0.5, B=0.25, A=1.0 as little-endian IEEE half floats.
+        for (index, half) in [0x3c00u16, 0x3800, 0x3400, 0x3c00].iter().enumerate() {
+            bytes[index * 2..index * 2 + 2].copy_from_slice(&half.to_le_bytes());
+        }
+        let geometry = SurfaceGeometry::from_parts(
+            1,
+            1,
+            8,
+            crate::surface::IOSURFACE_PIXEL_FORMAT_RGBA_HALF,
+        );
+        let view = SurfaceView::new(geometry, &bytes).expect("view");
+        let display = Display::new(mode(2, 2));
+        let frame = display.render_surface(&view, None).expect("compose");
+        assert_eq!(frame.pixel(0, 0), Some([64, 128, 255, 255]));
+        assert_eq!(frame.pixel(1, 1), Some([64, 128, 255, 255]));
     }
 
     #[test]
