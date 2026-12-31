@@ -40,6 +40,7 @@ pub mod abi;
 pub mod bootstrap;
 pub mod cfprefs;
 pub mod configd;
+mod diagnostics;
 pub mod dirhelper;
 pub mod directory;
 pub mod identity;
@@ -108,6 +109,8 @@ mod tests_thread_runtime;
 mod tests_threads;
 #[cfg(test)]
 mod tests_ipcbridge;
+#[cfg(test)]
+mod tests_diagnostics;
 #[cfg(test)]
 mod tests_fsgaps;
 #[cfg(test)]

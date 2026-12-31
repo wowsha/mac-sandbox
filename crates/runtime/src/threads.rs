@@ -166,7 +166,7 @@ impl RuntimeShared {
         kernel.enable_blocking_waits();
         let memory_ctx = kernel.memory.validator_context() as usize;
         let generation = kernel.memory.generation();
-        Arc::new(Self {
+        let runtime = Arc::new(Self {
             kernel: SharedKernel {
                 ptr: kernel as *mut Kernel,
                 lock: Mutex::new(()),
@@ -183,7 +183,60 @@ impl RuntimeShared {
             joins: Mutex::new(HashMap::new()),
             sched_epoch: Mutex::new(0),
             sched_cv: Condvar::new(),
-        })
+        });
+        runtime.spawn_state_dump_watchdog();
+        runtime
+    }
+
+    /// Spawns an optional host watchdog that dumps the kernel/runtime state at
+    /// wall-clock offsets supplied in `MACSANDBOX_DUMP_STATE_AT_MS` (comma
+    /// separated milliseconds from runtime start). `MACSANDBOX_DUMP_STATE_PID`
+    /// optionally restricts dumping to one guest pid.
+    fn spawn_state_dump_watchdog(self: &Arc<Self>) {
+        let Ok(schedule) = std::env::var("MACSANDBOX_DUMP_STATE_AT_MS") else {
+            return;
+        };
+        let mut times: Vec<u64> = schedule
+            .split(',')
+            .filter_map(|part| part.trim().parse::<u64>().ok())
+            .collect();
+        times.sort_unstable();
+        times.dedup();
+        if times.is_empty() {
+            return;
+        }
+        let pid_filter = std::env::var("MACSANDBOX_DUMP_STATE_PID")
+            .ok()
+            .and_then(|value| value.trim().parse::<i32>().ok());
+        let weak = Arc::downgrade(self);
+        let _ = thread::Builder::new()
+            .name("state-dump-watchdog".to_string())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                for target_ms in times {
+                    let target = Duration::from_millis(target_ms);
+                    let elapsed = start.elapsed();
+                    if let Some(remaining) = target.checked_sub(elapsed) {
+                        thread::sleep(remaining);
+                    }
+                    let Some(runtime) = weak.upgrade() else {
+                        return;
+                    };
+                    let dump = {
+                        let kernel = runtime.lock_kernel();
+                        if pid_filter.is_some_and(|pid| kernel.pid != pid) {
+                            None
+                        } else {
+                            Some(
+                                kernel.diagnostic_state_dump(&format!("watchdog {target_ms}ms")),
+                            )
+                        }
+                    };
+                    if let Some(dump) = dump {
+                        eprintln!("{dump}");
+                    }
+                }
+            });
     }
 
     /// Wakes parked guest threads so they re-check the kernel wait table and
@@ -574,6 +627,9 @@ impl RuntimeShared {
             kernel.switch_current_thread(tid);
             kernel.poll_process_host();
             let outcome = kernel.handle_syscall(state);
+            if let Some(record) = kernel.threads.record_mut(tid) {
+                record.from_guest_state(state);
+            }
             kernel.poll_process_host();
             if kernel.memory.host_collision() {
                 return Err(WorkerFailure::HostAddressCollision);
