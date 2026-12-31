@@ -1765,6 +1765,18 @@ impl Kernel {
         self.pending_exec.take()
     }
 
+    /// Reports an exec performed by another worker for a process in this
+    /// kernel's table: updates the mirrored image metadata and posts
+    /// `NOTE_EXEC` to any `EVFILT_PROC` watchers (for example launchd's
+    /// xpcproxy exec source).
+    pub fn report_proc_exec(&mut self, pid: i32, exec_path: &str) {
+        if let Some(rec) = self.processes.get_mut(pid) {
+            rec.exec_path = exec_path.to_string();
+            rec.process_name = basename_of(exec_path);
+        }
+        self.kqueue_notify_proc_event(pid, NOTE_EXEC, 0);
+    }
+
     /// Records that the current process exited normally or by signal and
     /// transitions it to a zombie (unless its parent requested auto-reap),
     /// reparenting any children to init and notifying the parent with
@@ -2143,7 +2155,15 @@ impl Kernel {
         // Apply posix_spawn file/port actions before resetting the image. For
         // plain execve both lists are empty; the descriptor cleanup below
         // still closes FD_CLOEXEC descriptors as required by XNU.
-        self.apply_spawn_file_actions(&request.file_actions)?;
+        if let Err(e) = self.apply_spawn_file_actions(&request.file_actions) {
+            if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+                eprintln!(
+                    "[spawn-probe] exec_current_process pid={pid} apply_spawn_file_actions actions={:?} -> errno={e}",
+                    request.file_actions
+                );
+            }
+            return Err(e);
+        }
         self.apply_spawn_port_actions(&attrs.port_actions);
         self.finish_spawn_fd_table(
             &request.file_actions,
@@ -2250,6 +2270,16 @@ impl Kernel {
             self.pgid = new_pgid;
         }
         self.processes.insert_raw(rec);
+        // XNU posts NOTE_EXEC on EVFILT_PROC watchers (launchd watches
+        // xpcproxy's SETEXEC this way to transition the job out of the
+        // xpcproxy state).
+        self.kqueue_notify_proc_event(pid, NOTE_EXEC, 0);
+        if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+            eprintln!(
+                "[spawn-probe] exec_current_process pid={pid} path={:?} flags={:#06x} pgroup={} -> ok",
+                request.path, attrs.flags, attrs.pgroup
+            );
+        }
         self.pending_exec = Some(request.clone());
 
         if self.process_host.is_some() {
@@ -2309,11 +2339,37 @@ impl Kernel {
     /// `Ok(())` without a VFS (preserving the metadata-only kernel tests).
     pub fn validate_exec_path(&self, path: &str) -> Result<(), u64> {
         let Some(vfs) = &self.vfs else {
+            if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+                eprintln!("[spawn-probe] validate_exec_path path={path:?} no_vfs -> ok");
+            }
             return Ok(());
         };
-        let stat = vfs.stat(path).map_err(|e| e.errno())?;
+        let stat = match vfs.stat(path) {
+            Ok(stat) => stat,
+            Err(e) => {
+                if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+                    eprintln!(
+                        "[spawn-probe] validate_exec_path path={path:?} stat -> errno={}",
+                        e.errno()
+                    );
+                }
+                return Err(e.errno());
+            }
+        };
         if stat.st_mode & macsandbox_vfs::abi::S_IFMT != macsandbox_vfs::abi::S_IFREG {
+            if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+                eprintln!(
+                    "[spawn-probe] validate_exec_path path={path:?} mode={:#o} not regular -> EACCES",
+                    stat.st_mode
+                );
+            }
             return Err(EACCES);
+        }
+        if std::env::var_os("MACSANDBOX_PROBE").is_some() {
+            eprintln!(
+                "[spawn-probe] validate_exec_path path={path:?} mode={:#o} -> ok",
+                stat.st_mode
+            );
         }
         Ok(())
     }

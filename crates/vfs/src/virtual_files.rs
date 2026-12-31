@@ -515,7 +515,12 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
 
 /// Explicit synthetic directories without backing files (always present in
 /// the guest even when the extracted base tree omits the Data-volume folder).
-pub(crate) const VIRTUAL_DIRS: &[&str] = &["/Library/Preferences/Logging"];
+pub(crate) const VIRTUAL_DIRS: &[&str] = &[
+    "/Library/Preferences/Logging",
+    // Synthetic com.apple.bsd.dirhelper temp directory; libsystem's
+    // __set_user_dir_suffix resolves and stats this path before sandbox_init.
+    "/private/var/tmp/windowserver",
+];
 
 /// Returns the synthetic file for a canonical guest path, if any.
 pub(crate) fn file_at(guest: &str) -> Option<&'static VirtualFile> {
@@ -652,6 +657,12 @@ mod tests {
         assert!(is_dir("/Library/Preferences/Logging"));
         let logging = children_of("/Library/Preferences/Logging");
         assert!(logging.is_empty());
+        assert!(is_dir("/private/var/tmp/windowserver"));
+        let temp_root = crate::Vfs::new(std::env::temp_dir());
+        let st = temp_root
+            .stat("/private/var/tmp/windowserver")
+            .expect("synthetic dirhelper temp directory must resolve");
+        assert_eq!(st.st_mode & crate::abi::S_IFMT, crate::abi::S_IFDIR);
         assert!(is_dir("/System/Library/OpenDirectory"));
         let od = children_of("/System/Library/OpenDirectory");
         assert!(od.contains(&("request-schema.plist", true)));

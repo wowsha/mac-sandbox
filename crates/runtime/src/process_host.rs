@@ -425,6 +425,13 @@ impl RuntimeProcessHost {
         }
     }
 
+    fn send_upstream_exec(&self, pid: i32, path: &str) {
+        if let Some(up) = &self.upstream {
+            let hex = encode_path_hex(path);
+            let _ = write_line(&up.stream, &format!("EXEC {pid} {hex}"));
+        }
+    }
+
     fn send_worker_line(&self, pid: i32, line: &str) {
         if let Some(worker) = self.workers.get(&pid) {
             let _ = write_line(&worker.stream, line);
@@ -686,6 +693,9 @@ impl RuntimeProcessHost {
             if let Some(worker) = self.workers.get_mut(&pid) {
                 let (lines, _closed) = pump_lines(&worker.stream, &mut worker.rx_buf);
                 for line in lines {
+                    if handle_worker_exec_line(kernel, pid, &line) {
+                        continue;
+                    }
                     if let Some((event_pid, event)) = parse_event_line(&line)
                         && event_pid == pid
                     {
@@ -929,11 +939,14 @@ impl ProcessHost for RuntimeProcessHost {
         })
     }
 
-    fn exec_current(&mut self, kernel: &mut Kernel, _request: &ExecRequest) {
+    fn exec_current(&mut self, kernel: &mut Kernel, request: &ExecRequest) {
         // The runtime loop consumes `pending_exec` at the next syscall
         // boundary and rebuilds the Sandbox in place.
         let rec = kernel.current_process_snapshot();
         self.publish_record(&rec);
+        if self.self_pid == rec.pid {
+            self.send_upstream_exec(rec.pid, &request.path);
+        }
     }
 
     fn on_child_event(&mut self, kernel: &mut Kernel, pid: i32, event: ChildEvent) {
@@ -1104,6 +1117,55 @@ fn event_line(pid: i32, event: ChildEvent) -> String {
         ChildEvent::Stopped(sig) => format!("EV {pid} T {sig} 0"),
         ChildEvent::Continued => format!("EV {pid} C 0 0"),
     }
+}
+
+fn encode_path_hex(path: &str) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(path.len() * 2);
+    for byte in path.bytes() {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn decode_hex(text: &str) -> Option<String> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(u8::try_from(hi * 16 + lo).ok()?);
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_exec_line(line: &str) -> Option<(i32, String)> {
+    let rest = line.strip_prefix("EXEC ")?;
+    let mut parts = rest.split_whitespace();
+    let pid = parts.next()?.parse::<i32>().ok()?;
+    let hex = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((pid, decode_hex(hex)?))
+}
+
+/// Applies an upstream worker `EXEC <pid> <hex-path>` line to the parent
+/// kernel. Returns true when the line was an EXEC record (even if malformed or
+/// addressed to another worker) so the caller does not parse it as an exit.
+fn handle_worker_exec_line(kernel: &mut Kernel, worker_pid: i32, line: &str) -> bool {
+    if !line.starts_with("EXEC ") {
+        return false;
+    }
+    if let Some((exec_pid, path)) = parse_exec_line(line)
+        && exec_pid == worker_pid
+    {
+        kernel.report_proc_exec(exec_pid, &path);
+    }
+    true
 }
 
 fn parse_event_line(line: &str) -> Option<(i32, ChildEvent)> {
@@ -2056,4 +2118,90 @@ pub fn decode_launch(data: &[u8]) -> Option<WorkerLaunchWire> {
         bootstrap_gid,
         registered_port_gids,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use macsandbox_kernel::SyscallOutcome;
+    use macsandbox_kernel::abi::{EVFILT_PROC, EV_ADD, NOTE_EXEC, SYS_KEVENT, SYS_KQUEUE};
+
+    fn call_bsd(kernel: &mut Kernel, number: u16, args: &[u64]) -> GuestState {
+        let mut state = GuestState::default();
+        state.x[16] = u64::from(number);
+        for (i, arg) in args.iter().enumerate() {
+            state.x[i] = *arg;
+        }
+        assert!(matches!(
+            kernel.handle_syscall(&mut state),
+            SyscallOutcome::Continue
+        ));
+        state
+    }
+
+    fn proc_kevent(ident: u64, fflags: u32) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&ident.to_le_bytes());
+        bytes[8..10].copy_from_slice(&EVFILT_PROC.to_le_bytes());
+        bytes[10..12].copy_from_slice(&EV_ADD.to_le_bytes());
+        bytes[12..16].copy_from_slice(&fflags.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn worker_exec_line_roundtrips_special_paths_and_posts_note_exec() {
+        let mut kernel = Kernel::new();
+        kernel.set_process(1000, 1, "/bin/parent");
+        assert!(kernel.install_process(ProcessRecord::new(1001, 1000, "/bin/old")));
+
+        let kq_state = call_bsd(&mut kernel, SYS_KQUEUE, &[]);
+        assert!(!kq_state.carry());
+        let kq = kq_state.x[0];
+        let change = kernel.memory.map_anon(0x1000, 0).expect("scratch");
+        let event = kernel.memory.map_anon(0x1000, 0).expect("scratch");
+        assert!(
+            kernel
+                .memory
+                .write_bytes(change, &proc_kevent(1001, NOTE_EXEC))
+        );
+        let state = call_bsd(&mut kernel, SYS_KEVENT, &[kq, change, 1, 0, 0, 0]);
+        assert!(!state.carry());
+        assert_eq!(state.x[0], 0);
+
+        let path = "/tmp/naïve\tfile\nname with space";
+        let hex = encode_path_hex(path);
+        let line = format!("EXEC 1001 {hex}");
+        assert!(!hex.chars().any(char::is_whitespace));
+        assert_eq!(decode_hex(&hex), Some(path.to_string()));
+        assert_eq!(parse_exec_line(&line), Some((1001, path.to_string())));
+        assert_eq!(parse_exec_line("EXEC 1001"), None);
+        assert_eq!(decode_hex("zz"), None);
+        assert_eq!(decode_hex("0"), None);
+        assert_eq!(decode_hex("ff"), None);
+
+        // An EXEC line for a different worker's child must not update/mark it.
+        assert!(handle_worker_exec_line(&mut kernel, 1002, &line));
+        assert_eq!(kernel.process_record(1001).unwrap().exec_path, "/bin/old");
+
+        assert!(handle_worker_exec_line(&mut kernel, 1001, &line));
+        assert_eq!(kernel.process_record(1001).unwrap().exec_path, path);
+        assert_eq!(
+            kernel.process_record(1001).unwrap().process_name,
+            "naïve\tfile\nname with space"
+        );
+        let state = call_bsd(&mut kernel, SYS_KEVENT, &[kq, 0, 0, event, 1, 0]);
+        assert!(!state.carry());
+        assert_eq!(state.x[0], 1);
+        let bytes = kernel.memory.read_bytes(event, 32).expect("event bytes");
+        let ident = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let filter = i16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let fflags = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        assert_eq!(ident, 1001);
+        assert_eq!(filter, EVFILT_PROC);
+        assert_ne!(fflags & NOTE_EXEC, 0);
+
+        // Malformed EXEC records are consumed as EXEC lines, not exit events.
+        assert!(handle_worker_exec_line(&mut kernel, 1001, "EXEC 1001 nothex"));
+        assert!(!handle_worker_exec_line(&mut kernel, 1001, "EXIT 1001 E 0 0"));
+    }
 }

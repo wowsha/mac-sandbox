@@ -1574,6 +1574,92 @@ fn posix_spawn_setexec_replaces_current_process() {
 }
 
 #[test]
+fn exec_and_setexec_notify_evfilt_proc_note_exec() {
+    use crate::sync::kqueue::KeventQos;
+
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/bin/old");
+    let _log = MockHost::install(&mut kernel);
+
+    let (_, kq_state) = call_bsd(&mut kernel, SYS_KQUEUE, &[]);
+    assert!(!kq_state.carry());
+    let kq = kq_state.x[0];
+    let change = map_scratch(&mut kernel, 0x1000);
+    let event = map_scratch(&mut kernel, 0x1000);
+    let kev = KeventQos {
+        ident: 1000,
+        filter: EVFILT_PROC,
+        flags: EV_ADD,
+        fflags: NOTE_EXEC,
+        ..Default::default()
+    };
+    write_guest(&mut kernel, change, &kev.encode_kevent());
+    let (_, state) = call_bsd(&mut kernel, SYS_KEVENT, &[kq, change, 1, 0, 0, 0]);
+    assert_ok(&state, 0);
+
+    // execve emits NOTE_EXEC for EVFILT_PROC watchers (launchd's xpcproxy
+    // exec source).
+    let path = alloc_cstr(&mut kernel, "/bin/newexe");
+    let argv = alloc_string_vec(&mut kernel, &["/bin/newexe"]);
+    let env = alloc_string_vec(&mut kernel, &[]);
+    let (_, state) = call_bsd(&mut kernel, SYS_EXECVE, &[path, argv, env]);
+    assert_ok(&state, 0);
+    let _ = kernel.take_pending_exec();
+    let (_, state) = call_bsd(&mut kernel, SYS_KEVENT, &[kq, 0, 0, event, 1, 0]);
+    assert_ok(&state, 1);
+    let out = KeventQos::decode_kevent(kernel.memory.read_bytes(event, 32).unwrap()).unwrap();
+    assert_eq!(out.ident, 1000);
+    assert_eq!(out.filter, EVFILT_PROC);
+    assert_ne!(out.fflags & NOTE_EXEC, 0);
+
+    // posix_spawn(SETEXEC) follows the same exec path and must notify too.
+    let spawn_path = alloc_cstr(&mut kernel, "/bin/final");
+    let spawn_argv = alloc_string_vec(&mut kernel, &["/bin/final"]);
+    let spawn_env = alloc_string_vec(&mut kernel, &[]);
+    let attr = build_attr(&mut kernel, POSIX_SPAWN_SETEXEC, 0, 0, 0);
+    let desc = build_desc(&mut kernel, SPAWN_ATTR_PREFIX_SIZE as u64, attr, 0, 0, 0, 0);
+    let (_, state) = spawn_call(
+        &mut kernel,
+        0,
+        spawn_path,
+        desc,
+        spawn_argv,
+        spawn_env,
+    );
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_KEVENT, &[kq, 0, 0, event, 1, 0]);
+    assert_ok(&state, 1);
+    let out = KeventQos::decode_kevent(kernel.memory.read_bytes(event, 32).unwrap()).unwrap();
+    assert_eq!(out.ident, 1000);
+    assert_eq!(out.filter, EVFILT_PROC);
+    assert_ne!(out.fflags & NOTE_EXEC, 0);
+
+    // Cross-worker supervisor path: an EXEC report for a child in this
+    // kernel updates the mirrored record and posts NOTE_EXEC locally.
+    kernel
+        .processes
+        .insert_record(ProcessRecord::new(1001, 1000, "/bin/child"));
+    let child_kev = KeventQos {
+        ident: 1001,
+        filter: EVFILT_PROC,
+        flags: EV_ADD,
+        fflags: NOTE_EXEC,
+        ..Default::default()
+    };
+    write_guest(&mut kernel, change, &child_kev.encode_kevent());
+    let (_, state) = call_bsd(&mut kernel, SYS_KEVENT, &[kq, change, 1, 0, 0, 0]);
+    assert_ok(&state, 0);
+    kernel.report_proc_exec(1001, "/bin/final");
+    assert_eq!(kernel.process_record(1001).unwrap().exec_path, "/bin/final");
+    assert_eq!(kernel.process_record(1001).unwrap().process_name, "final");
+    let (_, state) = call_bsd(&mut kernel, SYS_KEVENT, &[kq, 0, 0, event, 1, 0]);
+    assert_ok(&state, 1);
+    let out = KeventQos::decode_kevent(kernel.memory.read_bytes(event, 32).unwrap()).unwrap();
+    assert_eq!(out.ident, 1001);
+    assert_ne!(out.fflags & NOTE_EXEC, 0);
+}
+
+#[test]
 fn posix_spawn_without_host_is_enosys_and_counted() {
     let mut kernel = Kernel::new();
     let path = alloc_cstr(&mut kernel, "/bin/ok");

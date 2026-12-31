@@ -56,6 +56,16 @@ use crate::{Kernel, SyscallOutcome};
 const MAX_EXEC_ARGS: usize = 16 * 1024;
 const MAX_ACTION_BLOB: usize = 16 * 1024 * 1024;
 
+fn spawn_probe_enabled() -> bool {
+    std::env::var_os("MACSANDBOX_PROBE").is_some()
+}
+
+fn spawn_probe(message: std::fmt::Arguments<'_>) {
+    if spawn_probe_enabled() {
+        eprintln!("[spawn-probe] {message}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Guest memory helpers
 // ---------------------------------------------------------------------------
@@ -270,7 +280,14 @@ impl Kernel {
                 return;
             }
         };
+        spawn_probe(format_args!(
+            "execve pid={} euid={} uid={} pgid={} sid={} path={path:?}",
+            self.pid, self.euid, self.uid, self.pgid, self.sid
+        ));
         if let Err(e) = self.validate_exec_path(&path) {
+            spawn_probe(format_args!(
+                "execve validate_exec_path path={path:?} -> errno={e}"
+            ));
             return_error(state, e);
             return;
         }
@@ -304,6 +321,7 @@ impl Kernel {
             replace_current: true,
         };
         if let Err(e) = self.exec_current_process(request) {
+            spawn_probe(format_args!("execve exec_current_process -> errno={e}"));
             return_error(state, e);
             return;
         }
@@ -322,6 +340,10 @@ impl Kernel {
         let adesc_ptr = state.x[2];
         let argv_ptr = state.x[3];
         let envp_ptr = state.x[4];
+        spawn_probe(format_args!(
+            "posix_spawn enter pid={} euid={} uid={} pgid={} sid={} path_ptr={path_ptr:#x} adesc_ptr={adesc_ptr:#x} pid_out={pid_out:#x}",
+            self.pid, self.euid, self.uid, self.pgid, self.sid
+        ));
 
         if pid_out != 0 && !self.memory.is_mapped(pid_out, 4) {
             return_error(state, EFAULT);
@@ -341,10 +363,25 @@ impl Kernel {
         let (attrs, file_actions) = match self.parse_spawn_desc(adesc_ptr) {
             Ok(v) => v,
             Err(e) => {
+                spawn_probe(format_args!(
+                    "posix_spawn parse_spawn_desc path={path:?} adesc={adesc_ptr:#x} -> errno={e}"
+                ));
                 return_error(state, e);
                 return;
             }
         };
+        spawn_probe(format_args!(
+            "posix_spawn parsed path={path:?} flags={:#06x} pgroup={} sigdefault={:#x} sigmask={:#x} qos={:#x} role={} persona={:?} posix_cred={:?} port_actions={:?} actions={file_actions:?}",
+            attrs.flags,
+            attrs.pgroup,
+            attrs.sigdefault,
+            attrs.sigmask,
+            attrs.qos_clamp,
+            attrs.darwin_role,
+            attrs.persona,
+            attrs.posix_cred,
+            attrs.port_actions
+        ));
         let argv = match read_guest_string_vector(self, argv_ptr) {
             Ok(v) => v,
             Err(e) => {
@@ -364,17 +401,28 @@ impl Kernel {
         ));
 
         if attrs.has(POSIX_SPAWN_SETPGROUP) && attrs.pgroup < 0 {
+            spawn_probe(format_args!(
+                "posix_spawn check SETPGROUP pgroup={} < 0 -> EINVAL",
+                attrs.pgroup
+            ));
             return_error(state, EINVAL);
             return;
         }
         if attrs.has(POSIX_SPAWN_SETEXEC) {
             if let Err(e) = self.validate_exec_path(&path) {
+                spawn_probe(format_args!(
+                    "posix_spawn SETEXEC validate_exec_path path={path:?} -> errno={e}"
+                ));
                 return_error(state, e);
                 return;
             }
             // SETEXEC replaces the calling image; validate session/group
             // rules that would fail after image activation.
             if attrs.has(POSIX_SPAWN_SETSID) && self.pgid == self.pid {
+                spawn_probe(format_args!(
+                    "posix_spawn SETEXEC SETSID check pid={} pgid={} -> EPERM",
+                    self.pid, self.pgid
+                ));
                 return_error(state, EPERM);
                 return;
             }
@@ -383,9 +431,17 @@ impl Kernel {
                 && attrs.pgroup != 0
                 && attrs.pgroup != self.pid
             {
+                spawn_probe(format_args!(
+                    "posix_spawn SETEXEC SETPGROUP check pid={} pgid={} pgroup={} -> EPERM",
+                    self.pid, self.pgid, attrs.pgroup
+                ));
                 return_error(state, EPERM);
                 return;
             }
+            spawn_probe(format_args!(
+                "posix_spawn SETEXEC validated path={path:?}, replacing pid={}",
+                self.pid
+            ));
             self.sync_current_process();
             let request = ExecRequest {
                 pid: self.pid,
@@ -397,6 +453,9 @@ impl Kernel {
                 replace_current: true,
             };
             if let Err(e) = self.exec_current_process(request) {
+                spawn_probe(format_args!(
+                    "posix_spawn SETEXEC exec_current_process -> errno={e}"
+                ));
                 return_error(state, e);
                 return;
             }
@@ -410,6 +469,7 @@ impl Kernel {
         }
         match self.spawn_posix_child(path, argv, env, attrs, file_actions) {
             Ok(pid) => {
+                spawn_probe(format_args!("posix_spawn spawn_posix_child -> child={pid}"));
                 if pid_out != 0 && !self.memory.write_bytes(pid_out, &pid.to_le_bytes()) {
                     self.processes.remove_record(pid);
                     return_error(state, EFAULT);
@@ -417,7 +477,10 @@ impl Kernel {
                 }
                 return_value(state, 0);
             }
-            Err(errno) => return_error(state, errno),
+            Err(errno) => {
+                spawn_probe(format_args!("posix_spawn spawn_posix_child -> errno={errno}"));
+                return_error(state, errno)
+            }
         }
     }
 
@@ -517,6 +580,10 @@ impl Kernel {
                 attrs.pgroup
             };
             if new_pgid != child_pid && !self.pgid_exists_in_session(new_pgid, parent.sid) {
+                spawn_probe(format_args!(
+                    "spawn_posix_child SETPGROUP check child={child_pid} new_pgid={new_pgid} parent_sid={} -> EPERM",
+                    parent.sid
+                ));
                 return Err(EPERM);
             }
             child.pgid = new_pgid;
@@ -774,6 +841,10 @@ impl Kernel {
                 return Err(ESRCH);
             }
             if self.euid != 0 && (uid == 0 || gid == 0) {
+                spawn_probe(format_args!(
+                    "parse_spawn_desc persona check euid={} persona_uid={} persona_gid={} -> EPERM",
+                    self.euid, uid, gid
+                ));
                 return Err(EPERM);
             }
             let mut groups = Vec::with_capacity(ngroups);
@@ -795,6 +866,10 @@ impl Kernel {
                 return Err(ERANGE);
             }
             if self.euid != 0 {
+                spawn_probe(format_args!(
+                    "parse_spawn_desc posix_cred check euid={} -> EPERM",
+                    self.euid
+                ));
                 return Err(EPERM);
             }
             let raw = read_guest_bytes(self, pcred_ptr, pcred_size)?;
@@ -921,6 +996,10 @@ impl Kernel {
         // launchd (pid 1) calls setsid during early boot and treats any error
         // as fatal; allow the init process to establish its own session.
         if self.pgid == self.pid && self.pid != 1 {
+            spawn_probe(format_args!(
+                "setsid check pid={} pgid={} -> EPERM",
+                self.pid, self.pgid
+            ));
             return_error(state, EPERM);
             return;
         }
