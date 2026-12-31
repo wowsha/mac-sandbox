@@ -882,24 +882,31 @@ fn xpc_checkin3_registers_service_and_lookup3_reaches_it_across_workers() {
     assert_ne!(looked_via_mig, MACH_PORT_NULL);
     assert_eq!(kernel_b.ports.object_gid(looked_via_mig), Some(service_gid));
 
-    // Destroying the service receive right reports port death through the
-    // bridge and removes the registration from the shared registry.
+    // Checked-in bootstrap service receive rights are pinned across the
+    // holder's explicit receive-right release until process death/unregister.
     let _ = kernel_a
         .ports
         .mod_refs(service_port, MACH_PORT_RIGHT_RECEIVE, -1);
+    assert!(kernel_a.ports.has_receive(service_port));
     kernel_a.poll_mach_bridge();
     {
         let reg = registry.lock().unwrap();
-        assert!(reg.port_died.contains(&service_gid));
-        assert!(!reg.services.contains_key("com.example.xpcsvc"));
+        assert!(!reg.port_died.contains(&service_gid));
+        assert_eq!(
+            reg.services.get("com.example.xpcsvc"),
+            Some(&(service_gid, 1000))
+        );
     }
-    let missed = send_bootstrap_xpc(
+    let still = send_bootstrap_xpc(
         &mut kernel_b,
         0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
         &lookup_request,
     );
-    assert!(missed.value.get("port").is_none());
-    assert!(missed.ports.is_empty());
+    assert_eq!(still.ports.len(), 1);
+    assert_eq!(
+        kernel_b.ports.object_gid(still.ports[0].name),
+        Some(service_gid)
+    );
 }
 
 #[test]
@@ -1159,12 +1166,14 @@ fn xpc_register2_publishes_port_and_rejects_duplicate_or_invalid_requests() {
 }
 
 #[test]
-fn xpc_checkin_receive_release_reports_service_death() {
-    // Diagnostic coverage for the WindowServer self-provided MachService
-    // check-in lifetime issue: IOKit's IOHIDEventSystemCreate calls
+fn xpc_checkin_receive_release_keeps_provider_service_alive() {
+    // Regression coverage for the WindowServer self-provided MachService
+    // check-in lifetime: IOKit's IOHIDEventSystemCreate calls
     // mach_port_mod_refs(port, MACH_PORT_RIGHT_RECEIVE, -1) right after a
-    // successful bootstrap_check_in3, which destroys the sole receive right
-    // in our port table and makes the broker drop the registration.
+    // successful bootstrap_check_in3. The checked-in receive right is pinned,
+    // so that release must not destroy the port or drop the registration;
+    // later lookups keep resolving to the real provider instead of synthetic
+    // fallback.
     let (mut kernel, registry) = new_test_kernel(7, 1000);
     kernel.set_process_credentials(Some(0), Some(0));
     let name = "com.apple.iohideventsystem";
@@ -1193,18 +1202,50 @@ fn xpc_checkin_receive_release_reports_service_death() {
             .mod_refs(service_port, MACH_PORT_RIGHT_RECEIVE, -1),
         KERN_SUCCESS
     );
+    assert!(kernel.ports.has_receive(service_port));
     kernel.poll_mach_bridge();
     {
         let reg = registry.lock().unwrap();
-        assert!(reg.port_died.contains(&service_gid));
-        assert!(!reg.services.contains_key(name));
+        assert!(!reg.port_died.contains(&service_gid));
+        assert_eq!(reg.services.get(name), Some(&(service_gid, 1000)));
     }
-    let missed = send_bootstrap_xpc(
-        &mut kernel,
+
+    // The next lookup still resolves to the real checked-in provider.
+    let (mut peer, _) = new_test_kernel_with_registry(9, 2000, Arc::clone(&registry));
+    let lookup = send_bootstrap_xpc(
+        &mut peer,
         0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
         &dict(vec![("name", XpcValue::String(name.to_string()))]),
     );
-    assert!(missed.value.get("port").is_none());
+    assert_eq!(lookup.ports.len(), 1);
+    let send_name = lookup.ports[0].name;
+    assert_eq!(peer.ports.object_gid(send_name), Some(service_gid));
+
+    // Messages sent to the looked-up right still reach the pinned receive port.
+    let msg_buf = map_scratch(&mut peer, 4096);
+    let mut raw = vec![0u8; 32];
+    set_header(&mut raw, MACH_MSG_TYPE_COPY_SEND, 32, send_name, 0, 0x777);
+    raw[24..32].copy_from_slice(b"delivery");
+    write(&mut peer, msg_buf, &raw);
+    let st = call_mach(
+        &mut peer,
+        MACH_MSG_TRAP,
+        &[msg_buf, MACH_SEND_MSG, 32, 0, 0, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    kernel.poll_mach_bridge();
+    let rcv = map_scratch(&mut kernel, 4096);
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, service_port as u64, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32(&kernel, rcv + 20) as i32, 0x777);
+    assert_eq!(
+        kernel.memory.read_bytes(rcv + 24, 8).unwrap(),
+        b"delivery"
+    );
 }
 
 #[test]

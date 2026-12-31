@@ -205,6 +205,11 @@ struct PortName {
     port_set: bool,
     dead_name: u32,
     pinned: bool,
+    /// True for a receive right registered through bootstrap check-in.
+    /// Explicit receive-right release from the holder keeps this port alive
+    /// until the object dies (process exit / unregister), so transient libxpc
+    /// check-in probes cannot unregister a self-provided provider.
+    service_pinned: bool,
     /// Registered dead-name notification: `(notify port name, notify object id)`.
     dn_notify: Option<(u32, u64)>,
 }
@@ -775,6 +780,25 @@ impl PortTable {
         self.entries.get(&name).is_some_and(|entry| entry.receive)
     }
 
+    /// Marks the receive right under `name` as a pinned bootstrap-service
+    /// port. Such ports ignore the holder's explicit receive-right release
+    /// (`mach_port_mod_refs(..., RECEIVE, -1)`, `deallocate`, `destruct`)
+    /// until the object is destroyed by process death or unregister.
+    pub fn pin_service_receive(&mut self, name: u32) -> bool {
+        let Some(entry) = self.entries.get_mut(&name) else {
+            return false;
+        };
+        if !entry.receive || entry.object == 0 || entry.dead_name > 0 {
+            return false;
+        }
+        let object = entry.object;
+        if !self.objects.get(&object).is_some_and(|object| !object.dead) {
+            return false;
+        }
+        entry.service_pinned = true;
+        true
+    }
+
     /// `mach_port_set_seqno(task, name, seqno)`: updates the sequence number
     /// of the port object behind `name`.
     pub fn set_seqno(&mut self, name: u32, seqno: u32) -> bool {
@@ -879,6 +903,7 @@ impl PortTable {
                 receive,
                 send,
                 send_once,
+                service_pinned: receive && entry.service_pinned,
                 ..PortName::default()
             },
         );
@@ -897,6 +922,7 @@ impl PortTable {
             Consume::Receive => {
                 if let Some(current) = self.entries.get_mut(&name) {
                     current.receive = false;
+                    current.service_pinned = false;
                 }
             }
         }
@@ -976,6 +1002,15 @@ impl PortTable {
         };
         if entry.pinned {
             // Pinned self ports cannot lose their last right.
+            return KERN_SUCCESS;
+        }
+        if entry.service_pinned
+            && right == MACH_PORT_RIGHT_RECEIVE
+            && delta == -1
+        {
+            // A checked-in bootstrap service keeps its receive right across
+            // the holder's explicit release; the registration is retired on
+            // process death or unregister instead.
             return KERN_SUCCESS;
         }
         if entry.is_empty() {
@@ -1095,6 +1130,9 @@ impl PortTable {
         } else if updated.port_set {
             updated.port_set = false;
         } else if updated.receive {
+            if entry.service_pinned {
+                return KERN_SUCCESS;
+            }
             updated.receive = false;
         } else {
             return KERN_INVALID_RIGHT;
@@ -1236,7 +1274,10 @@ impl PortTable {
         }
         let mut updated = entry;
         match poly_type {
-            MACH_MSG_TYPE_MOVE_RECEIVE => updated.receive = false,
+            MACH_MSG_TYPE_MOVE_RECEIVE => {
+                updated.receive = false;
+                updated.service_pinned = false;
+            }
             MACH_MSG_TYPE_MOVE_SEND => updated.send = updated.send.saturating_sub(1),
             MACH_MSG_TYPE_MOVE_SEND_ONCE => {
                 updated.send_once = updated.send_once.saturating_sub(1);
@@ -1258,7 +1299,7 @@ impl PortTable {
         let Some(entry) = self.entries.get(&name).cloned() else {
             return KERN_INVALID_NAME;
         };
-        if entry.pinned {
+        if entry.pinned || entry.service_pinned {
             return KERN_SUCCESS;
         }
         if !entry.receive {
@@ -2135,6 +2176,7 @@ impl PortTable {
         }
         let mut updated = entry;
         updated.receive = false;
+        updated.service_pinned = false;
         updated.send = updated.send.max(1);
         updated.dn_notify = None;
         self.entries.insert(name, updated);
@@ -2247,6 +2289,7 @@ impl PortTable {
                     return KERN_INVALID_RIGHT;
                 }
                 updated.receive = false;
+                updated.service_pinned = false;
                 // XNU ipc_port_prepare_move() unguards a receive right when it
                 // enters a message; the receiver only gets a guard again via
                 // a guarded port descriptor with IMMOVABLE_RECEIVE.

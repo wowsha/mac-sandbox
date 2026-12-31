@@ -14,7 +14,7 @@ use super::{PortKind, PortName, PortObject, PortTable};
 use crate::Kernel;
 
 const MAGIC: u32 = 0x464b_5054; // "FKPT"
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_COUNT: usize = 1_000_000;
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
@@ -128,6 +128,7 @@ impl Kernel {
             put_u8(&mut out, u8::from(entry.port_set));
             put_u32(&mut out, entry.dead_name);
             put_u8(&mut out, u8::from(entry.pinned));
+            put_u8(&mut out, u8::from(entry.service_pinned));
             match entry.dn_notify {
                 Some((notify_name, notify_object)) => {
                     put_u8(&mut out, 1);
@@ -213,6 +214,7 @@ fn decode_full(
         let _ = reader.u8()?;
         let _ = reader.u32()?;
         let _ = reader.u8()?;
+        let _ = reader.u8()?;
         if reader.bool()? {
             let _ = reader.u32()?;
             let _ = reader.u64()?;
@@ -289,6 +291,7 @@ fn decode_port_table(bytes: &[u8]) -> Option<PortTable> {
         let port_set = reader.bool()?;
         let dead_name = reader.u32()?;
         let pinned = reader.bool()?;
+        let service_pinned = reader.bool()?;
         let dn_notify = if reader.bool()? {
             Some((reader.u32()?, reader.u64()?))
         } else {
@@ -304,6 +307,7 @@ fn decode_port_table(bytes: &[u8]) -> Option<PortTable> {
                 port_set,
                 dead_name,
                 pinned,
+                service_pinned,
                 dn_notify,
             },
         );

@@ -553,3 +553,67 @@ fn cross_process_bootstrap_registry_and_inherited_bootstrap_port() {
     let reply_port_name = read_u32(&child, reply_buf + 28);
     assert!(child.ports.has_send(reply_port_name));
 }
+
+#[test]
+fn bootstrap_checkin_receive_release_keeps_real_window_service_provider() {
+    let broker = MachBroker::start().expect("broker");
+    let mut provider = new_worker(&broker, 3, 1000);
+    provider.uid = 0;
+    provider.euid = 0;
+    let mut client = new_worker(&broker, 4, 1001);
+    client.uid = 0;
+    client.euid = 0;
+
+    // Before check-in, the broker resolves the standalone WindowServer helper
+    // to its reserved synthetic fallback.
+    let fallback = client
+        .bootstrap_look_up("com.apple.iohideventsystem")
+        .expect("synthetic fallback before check-in");
+    assert_eq!(
+        client.ports.object_gid(fallback),
+        Some(macsandbox_kernel::window_services::IOHID_EVENTS_SYNTHETIC_GID)
+    );
+
+    let (status, service_port) = provider.bootstrap_check_in_alloc("com.apple.iohideventsystem");
+    assert_eq!(status, 0);
+    assert_ne!(service_port, 0);
+    let service_gid = provider
+        .ports
+        .object_gid(service_port)
+        .expect("provider service gid");
+
+    // IOHIDEventSystemCreate releases the returned receive right immediately
+    // after bootstrap_check_in3; the pinned service stays registered instead
+    // of sending PORT_DIED and falling back to the synthetic endpoint.
+    assert_eq!(
+        provider
+            .ports
+            .mod_refs(service_port, MACH_PORT_RIGHT_RECEIVE, -1),
+        KERN_SUCCESS
+    );
+    assert!(provider.ports.has_receive(service_port));
+    provider.poll_mach_bridge();
+
+    let looked_up = client
+        .bootstrap_look_up("com.apple.iohideventsystem")
+        .expect("real provider lookup after check-in receive release");
+    assert_eq!(client.ports.object_gid(looked_up), Some(service_gid));
+
+    // The pinned receive right still accepts messages from the client.
+    let msg = map_scratch(&mut client, 0x1000);
+    write_header(
+        &mut client,
+        msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        32,
+        looked_up,
+        0,
+        0x5151,
+    );
+    write_bytes(&mut client, msg + 24, b"pinned!!");
+    assert_eq!(send_message(&mut client, msg, 32), MACH_MSG_SUCCESS);
+    let rcv = map_scratch(&mut provider, 0x1000);
+    recv_message_wait(&mut provider, service_port, rcv, 40);
+    assert_eq!(read_i32(&provider, rcv + 20), 0x5151);
+    assert_eq!(read_bytes(&provider, rcv + 24, 8), b"pinned!!");
+}

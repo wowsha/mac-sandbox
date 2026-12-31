@@ -274,6 +274,7 @@ impl BootstrapRegistry {
         let port = ports.allocate();
         let status = self.check_in(scope, name, port, pid);
         if status == BOOTSTRAP_SUCCESS {
+            ports.pin_service_receive(port);
             (status, port)
         } else {
             ports.deallocate(port);
@@ -391,6 +392,9 @@ impl BootstrapRegistry {
             BOOTSTRAP_MIG_CHECK_IN | BOOTSTRAP_MIG_CHECK_IN2 => {
                 let (status, port) = if port_in != 0 {
                     let status = self.check_in(scope, name, port_in, caller_pid);
+                    if status == BOOTSTRAP_SUCCESS {
+                        ports.pin_service_receive(port_in);
+                    }
                     (status, port_in)
                 } else {
                     self.check_in_alloc(scope, name, ports, caller_pid)
@@ -599,7 +603,7 @@ impl crate::Kernel {
     pub fn bootstrap_check_in(&mut self, name: &str, port: u32) -> u64 {
         let scope = self.bootstrap_scope();
         let pid = self.pid;
-        if self.has_mach_bridge() {
+        let status = if self.has_mach_bridge() {
             let gid = match self.ports.object_gid(port) {
                 Some(gid)
                     if gid != 0
@@ -621,12 +625,16 @@ impl crate::Kernel {
                 target_pid: 0,
                 flags: 0,
             };
-            return self
-                .bridge_bootstrap(request)
+            self.bridge_bootstrap(request)
                 .map(|r| r.status)
-                .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
+                .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE)
+        } else {
+            self.bootstrap.check_in(scope, name, port, pid)
+        };
+        if status == BOOTSTRAP_SUCCESS {
+            self.ports.pin_service_receive(port);
         }
-        self.bootstrap.check_in(scope, name, port, pid)
+        status
     }
 
     /// Checks in a service with a freshly allocated synthetic receive port.
@@ -651,13 +659,19 @@ impl crate::Kernel {
                 .map(|r| r.status)
                 .unwrap_or(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE);
             if status == crate::bootstrap::BOOTSTRAP_SUCCESS {
+                self.ports.pin_service_receive(port);
                 return (status, port);
             }
             self.ports.deallocate(port);
             return (status, MACH_PORT_NULL);
         }
-        self.bootstrap
-            .check_in_alloc(scope, name, &mut self.ports, pid)
+        let (status, port) = self
+            .bootstrap
+            .check_in_alloc(scope, name, &mut self.ports, pid);
+        if status == BOOTSTRAP_SUCCESS {
+            self.ports.pin_service_receive(port);
+        }
+        (status, port)
     }
 
     /// Registers the placeholder well-known system service names in this

@@ -2812,6 +2812,12 @@ impl Kernel {
             reply.extend_from_slice(&status.to_le_bytes());
         }
         self.enqueue_synthetic_reply(h.local, reply);
+        if matches!(op, BootstrapOp::CheckIn | BootstrapOp::CheckIn2)
+            && response.status == crate::bootstrap::BOOTSTRAP_SUCCESS
+            && let Some(port) = checked_in_port
+        {
+            self.ports.pin_service_receive(port);
+        }
         // Consume sender-honored input rights after success.
         if let Some(desc) = input_desc
             && response.status == crate::bootstrap::BOOTSTRAP_SUCCESS
