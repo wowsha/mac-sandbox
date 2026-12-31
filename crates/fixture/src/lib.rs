@@ -5,6 +5,8 @@
 //! Darwin `write` syscall and exits with status 0.
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
 
 pub const GUEST_BASE: u64 = 0x1_0000_0000;
 const PAGE_SIZE: u64 = 0x4000; // arm64 macOS uses 16 KiB pages
@@ -75,6 +77,8 @@ pub enum FixtureError {
     InvalidSymbol(usize),
     /// A code-signing identifier is empty or too long for the fixture builder.
     IdentifierTooLong(usize),
+    /// A plugin bundle name cannot be used as a single non-empty path component.
+    InvalidBundleName,
 }
 
 impl fmt::Display for FixtureError {
@@ -96,6 +100,12 @@ impl fmt::Display for FixtureError {
                 write!(
                     f,
                     "signing identifier is {len} bytes; the fixture supports 1..=255 bytes"
+                )
+            }
+            FixtureError::InvalidBundleName => {
+                write!(
+                    f,
+                    "plugin bundle name must be a single non-empty path component (1..=255 bytes)"
                 )
             }
         }
@@ -1592,6 +1602,157 @@ fn build_signed_plugin(
     Ok(out)
 }
 
+/// Data-root-relative files for a minimal clean-room plug-in bundle.
+///
+/// The layout contains a signed arm64/arm64e `MH_BUNDLE` under
+/// `Contents/MacOS/<bundle_name>` and a neutral XML `Contents/Info.plist`.
+/// It exercises bundle layout, Data-root path resolution and the runtime's
+/// plugin trust scan; it is not an Objective-C Metal driver plug-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBundleLayout {
+    /// Bundle directory relative to a Data root
+    /// (`Library/GPUBundles/<bundle_name>.bundle`).
+    pub bundle_rel_dir: String,
+    /// Mach-O executable path relative to a Data root.
+    pub executable_rel: String,
+    /// Property-list path relative to a Data root.
+    pub info_plist_rel: String,
+    /// Ad-hoc signed arm64/arm64e `MH_BUNDLE` bytes.
+    pub executable: Vec<u8>,
+    /// Minimal clean-room XML `Info.plist`.
+    pub info_plist: String,
+}
+
+impl PluginBundleLayout {
+    /// Writes the executable and `Info.plist` below `data_root`, creating
+    /// parent directories as needed.
+    pub fn write_to_data_root(&self, data_root: &Path) -> std::io::Result<()> {
+        for (rel, bytes) in [
+            (&self.executable_rel, self.executable.as_slice()),
+            (&self.info_plist_rel, self.info_plist.as_bytes()),
+        ] {
+            let path = data_root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Guest path of the executable (`/Library/GPUBundles/...`).
+    pub fn guest_executable_path(&self) -> String {
+        format!("/{}", self.executable_rel)
+    }
+
+    /// Guest path of `Info.plist` (`/Library/GPUBundles/...`).
+    pub fn guest_info_plist_path(&self) -> String {
+        format!("/{}", self.info_plist_rel)
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds a minimal XML `Info.plist` with neutral bundle keys for a clean-room
+/// plug-in fixture. `principal_class` is written as `NSPrincipalClass` when
+/// present; the fixture does not implement an Objective-C class by that name.
+pub fn plugin_info_plist(
+    bundle_identifier: &str,
+    executable: &str,
+    principal_class: Option<&str>,
+) -> String {
+    let mut xml = String::from(concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" ",
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+        "<plist version=\"1.0\">\n",
+        "<dict>\n",
+    ));
+    let entries = [
+        ("CFBundleExecutable", Some(executable)),
+        ("CFBundleIdentifier", Some(bundle_identifier)),
+        ("CFBundlePackageType", Some("BNDL")),
+        ("NSPrincipalClass", principal_class),
+    ];
+    for (key, value) in entries {
+        let Some(value) = value else {
+            continue;
+        };
+        xml.push_str(&format!(
+            "\t<key>{key}</key>\n\t<string>{}</string>\n",
+            xml_escape(value)
+        ));
+    }
+    xml.push_str("</dict>\n</plist>\n");
+    xml
+}
+
+/// Builds the Data-root layout for a minimal arm64/arm64e plug-in bundle.
+///
+/// The bundle lives at `Library/GPUBundles/<bundle_name>.bundle`, with the
+/// Mach-O at `Contents/MacOS/<bundle_name>` and `Contents/Info.plist`. The
+/// executable is a signed C-symbol `MH_BUNDLE` fixture (see
+/// [`signed_plugin_bundle`]), not an Objective-C/Metal implementation.
+pub fn plugin_bundle_layout(
+    bundle_name: &str,
+    symbol: &str,
+    arm64e: bool,
+    identifier: &str,
+    principal_class: Option<&str>,
+) -> Result<PluginBundleLayout, FixtureError> {
+    if bundle_name.is_empty()
+        || bundle_name.len() > 255
+        || bundle_name == "."
+        || bundle_name == ".."
+        || bundle_name.contains(['/', '\\', '\0'])
+    {
+        return Err(FixtureError::InvalidBundleName);
+    }
+    let executable = signed_plugin_bundle(symbol, arm64e, identifier)?;
+    let bundle_rel_dir = format!("Library/GPUBundles/{bundle_name}.bundle");
+    let executable_rel = format!("{bundle_rel_dir}/Contents/MacOS/{bundle_name}");
+    let info_plist_rel = format!("{bundle_rel_dir}/Contents/Info.plist");
+    let info_plist = plugin_info_plist(identifier, bundle_name, principal_class);
+    Ok(PluginBundleLayout {
+        bundle_rel_dir,
+        executable_rel,
+        info_plist_rel,
+        executable,
+        info_plist,
+    })
+}
+
+/// Builds the clean-room arm64e `MacSandboxMetal.bundle` fixture layout
+/// matching the synthetic accelerator's `MetalPluginName`/`MetalPluginClassName`
+/// contract (`MacSandboxMetal` / `MacSandboxMTLDevice`).
+///
+/// This is only a neutral `MH_BUNDLE` plus `Info.plist` for layout, trust and
+/// path-resolution tests. A real Metal plug-in still needs an Objective-C
+/// `NSPrincipalClass` implementation of the Metal device SPI, Objective-C
+/// runtime metadata, arm64e signing/entitlements and linked system frameworks.
+pub fn metal_plugin_bundle_layout() -> Result<PluginBundleLayout, FixtureError> {
+    plugin_bundle_layout(
+        "MacSandboxMetal",
+        "MacSandboxMetal",
+        true,
+        "org.macsandbox.plugin.MacSandboxMetal",
+        Some("MacSandboxMTLDevice"),
+    )
+}
+
 /// Builds an arm64/arm64e dynamic executable that calls
 /// `dlopen(argv[1], RTLD_NOW)`, resolves `plugin_answer` with `dlsym`, calls
 /// it, and exits 0 only when the plug-in returns 42. Exit codes: 2 dlopen
@@ -1999,5 +2160,62 @@ mod tests {
             signed_plugin_bundle("plugin_answer", false, "").unwrap_err(),
             FixtureError::IdentifierTooLong(0)
         );
+    }
+
+    #[test]
+    fn builds_metal_plugin_bundle_layout() {
+        let layout = metal_plugin_bundle_layout().unwrap();
+        assert_eq!(
+            layout.bundle_rel_dir,
+            "Library/GPUBundles/MacSandboxMetal.bundle"
+        );
+        assert_eq!(
+            layout.executable_rel,
+            "Library/GPUBundles/MacSandboxMetal.bundle/Contents/MacOS/MacSandboxMetal"
+        );
+        assert_eq!(
+            layout.info_plist_rel,
+            "Library/GPUBundles/MacSandboxMetal.bundle/Contents/Info.plist"
+        );
+        assert_eq!(
+            layout.guest_executable_path(),
+            "/Library/GPUBundles/MacSandboxMetal.bundle/Contents/MacOS/MacSandboxMetal"
+        );
+        assert_eq!(
+            layout.guest_info_plist_path(),
+            "/Library/GPUBundles/MacSandboxMetal.bundle/Contents/Info.plist"
+        );
+        let exe = &layout.executable;
+        assert_eq!(u32::from_le_bytes(exe[0..4].try_into().unwrap()), MH_MAGIC_64);
+        assert_eq!(
+            u32::from_le_bytes(exe[8..12].try_into().unwrap()),
+            CPU_SUBTYPE_ARM64E_PTRAUTH
+        );
+        assert_eq!(u32::from_le_bytes(exe[12..16].try_into().unwrap()), MH_BUNDLE);
+        assert!(
+            exe.windows(4)
+                .any(|window| window == [0xfa, 0xde, 0x0c, 0xc0])
+        );
+        assert_eq!(
+            layout.info_plist,
+            plugin_info_plist(
+                "org.macsandbox.plugin.MacSandboxMetal",
+                "MacSandboxMetal",
+                Some("MacSandboxMTLDevice")
+            )
+        );
+        assert!(layout.info_plist.contains("<key>CFBundleExecutable</key>"));
+        assert!(layout.info_plist.contains("<key>NSPrincipalClass</key>"));
+        assert!(layout.info_plist.contains("<string>MacSandboxMTLDevice</string>"));
+
+        assert_eq!(
+            plugin_bundle_layout("bad/name", "plugin_answer", true, "com.macsandbox.test", None)
+                .unwrap_err(),
+            FixtureError::InvalidBundleName
+        );
+        let escaped = plugin_info_plist("a&b", "x<y>", Some("Cls\"'"));
+        assert!(escaped.contains("a&amp;b"));
+        assert!(escaped.contains("x&lt;y&gt;"));
+        assert!(escaped.contains("Cls&quot;&apos;"));
     }
 }
