@@ -280,25 +280,25 @@ fn psynch_mutex_and_cv_waits_block_and_wake() {
     let mutex = base;
     let cv = base + 0x100;
 
-    // Thread 1 owns the mutex.
-    let (_, st) = call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 0, 0, 1, 0]);
-    assert!(!st.carry());
-
-    // Thread 2 blocks on mutexwait.
+    // Thread 1 owns the mutex in user space (fast path; the kernel has not
+    // seen it yet). Thread 2 enters mutexwait with tid=1 as the *owner hint*;
+    // that hint must not be mistaken for thread 2's own id.
     let tid2 = {
         let (tid, _port) = add_pthread(&mut kernel);
         tid
     };
     assert!(kernel.switch_current_thread(tid2));
     let (outcome, mut blocked) =
-        call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 1, 0, tid2, 0]);
+        call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 1, 0, 1, 0]);
     assert_blocked(outcome, &kernel);
     assert_eq!(
         kernel.threads.record(tid2).unwrap().run_state,
         ThreadRunState::Waiting
     );
+    let waiter = &kernel.sync.psynch.mutexes[&mutex].waiters[0];
+    assert_eq!(waiter.thread, tid2);
 
-    // Thread 1 drops the mutex; thread 2 becomes runnable.
+    // Thread 1 drops the mutex; thread 2 becomes runnable and owns it.
     assert!(kernel.switch_current_thread(1));
     let (_, st) = call_bsd(&mut kernel, SYS_PSYNCH_MUTEXDROP, &[mutex, 1, 0, 1, 0]);
     assert!(!st.carry());
@@ -321,6 +321,99 @@ fn psynch_mutex_and_cv_waits_block_and_wake() {
         .resume_blocked_thread(tid2, &mut cv_blocked)
         .expect("resume cvwait");
     assert_eq!(cv_blocked.x[0] as i32, 0);
+}
+
+#[test]
+fn psynch_mutexwait_owner_hint_is_not_waiter_identity() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let mutex = scratch(&mut kernel, 0x1000);
+
+    // Thread 1 owns the mutex in the kernel (via a preposted unlock grant).
+    let (_, st) = call_bsd(&mut kernel, SYS_PSYNCH_MUTEXDROP, &[mutex, 0, 0, 1, 0]);
+    assert!(!st.carry());
+    let (_, st) = call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 0, 1, 0, 0]);
+    assert!(!st.carry());
+    assert_eq!(kernel.sync.psynch.mutexes[&mutex].owner, Some(1));
+
+    // Thread 2 contends with tid=1 as the owner hint. It must block as tid2,
+    // not be rejected as a recursive acquisition by tid1.
+    let tid2 = {
+        let (tid, _port) = add_pthread(&mut kernel);
+        tid
+    };
+    assert!(kernel.switch_current_thread(tid2));
+    let (outcome, mut blocked) =
+        call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 1, 1, 1, 0]);
+    let info = assert_blocked(outcome, &kernel);
+    assert_eq!(info.tid, tid2);
+    let mutex_state = &kernel.sync.psynch.mutexes[&mutex];
+    assert_eq!(mutex_state.waiters.len(), 1);
+    assert_eq!(mutex_state.waiters[0].thread, tid2);
+
+    assert!(kernel.switch_current_thread(1));
+    let (_, st) = call_bsd(&mut kernel, SYS_PSYNCH_MUTEXDROP, &[mutex, 1, 0, 1, 0]);
+    assert!(!st.carry());
+    assert!(kernel.has_ready_wait(tid2));
+    kernel
+        .resume_blocked_thread(tid2, &mut blocked)
+        .expect("resume psynch mutex");
+    assert!(!blocked.carry());
+    assert_eq!(blocked.x[0], 0);
+    assert_eq!(kernel.sync.psynch.mutexes[&mutex].owner, Some(tid2));
+    assert!(kernel.sync.psynch.mutexes[&mutex].waiters.is_empty());
+}
+
+#[test]
+fn psynch_cvwait_releases_mutex_and_wakes_mutex_waiter() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let base = scratch(&mut kernel, 0x1000);
+    let mutex = base;
+    let cv = base + 0x100;
+
+    // Thread 2 waits on a contended mutex whose owner only touched user space.
+    let tid2 = {
+        let (tid, _port) = add_pthread(&mut kernel);
+        tid
+    };
+    assert!(kernel.switch_current_thread(tid2));
+    let (outcome, mut mutex_blocked) =
+        call_bsd(&mut kernel, SYS_PSYNCH_MUTEXWAIT, &[mutex, 1, 0, 1, 0]);
+    assert_blocked(outcome, &kernel);
+
+    // Thread 1 enters cvwait passing that mutex. The kernel must process the
+    // internal mutexdrop and make thread 2 runnable even though no owner was
+    // cached in the kernel.
+    assert!(kernel.switch_current_thread(1));
+    let (outcome, mut cv_blocked) = call_bsd(
+        &mut kernel,
+        SYS_PSYNCH_CVWAIT,
+        &[cv, 0, 0, mutex, 0, 0, 0, 0],
+    );
+    assert_blocked(outcome, &kernel);
+    assert!(kernel.sync.psynch.mutexes[&mutex].waiters[0].woken);
+    assert!(kernel.has_ready_wait(tid2));
+    kernel
+        .resume_blocked_thread(tid2, &mut mutex_blocked)
+        .expect("resume mutex waiter");
+    assert_eq!(mutex_blocked.x[0], 0);
+    assert_eq!(kernel.sync.psynch.mutexes[&mutex].owner, Some(tid2));
+
+    // Thread 2 signals the condition variable; thread 1 resumes.
+    assert!(kernel.switch_current_thread(tid2));
+    let (_, st) = call_bsd(
+        &mut kernel,
+        SYS_PSYNCH_CVSIGNAL,
+        &[cv, 0, 0, 0, 0, 0, 0, 0],
+    );
+    assert!(!st.carry());
+    assert!(kernel.has_ready_wait(1));
+    kernel
+        .resume_blocked_thread(1, &mut cv_blocked)
+        .expect("resume cv waiter");
+    assert!(!cv_blocked.carry());
+    assert_eq!(cv_blocked.x[0], 0);
 }
 
 #[test]

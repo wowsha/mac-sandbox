@@ -164,34 +164,27 @@ fn valid_psynch_addr(kernel: &Kernel, addr: u64) -> Result<(), u64> {
     Ok(())
 }
 
-fn current_tid(kernel: &Kernel, explicit: Option<u64>) -> u64 {
-    match explicit {
-        Some(tid) if tid != 0 => tid,
-        _ => kernel.thread.thread_id,
-    }
-}
-
-/// Releases a mutex on behalf of the current owner when entering a condition
-/// wait. Returns `true` when the mutex was owned by `tid` and released.
-fn release_mutex_for_cv(kernel: &mut Kernel, mutex_addr: u64, tid: u64) -> bool {
+/// Releases the mutex passed to `psynch_cvwait`. Mirrors XNU's internal
+/// mutexdrop: user space has already dropped its copy of the lock, so the
+/// kernel always processes the drop and wakes the next mutex waiter even when
+/// its cached owner is unknown or stale.
+fn release_mutex_for_cv(kernel: &mut Kernel, mutex_addr: u64) {
     if mutex_addr == 0 {
-        return false;
+        return;
     }
-    let Some(mutex) = kernel.sync.psynch.mutexes.get_mut(&mutex_addr) else {
-        return false;
-    };
-    if mutex.owner != Some(tid) {
-        return false;
+    {
+        let mutex = kernel.sync.psynch.mutexes.entry(mutex_addr).or_default();
+        mutex.owner = None;
+        mutex.ugen = mutex.ugen.wrapping_add(1);
+        mutex.total_drops = mutex.total_drops.saturating_add(1);
+        if let Some(waiter) = mutex.waiters.iter_mut().find(|w| !w.woken) {
+            waiter.woken = true;
+        } else {
+            mutex.prepost = mutex.prepost.saturating_add(1);
+        }
     }
-    mutex.owner = None;
-    mutex.ugen = mutex.ugen.wrapping_add(1);
-    mutex.total_drops = mutex.total_drops.saturating_add(1);
-    if let Some(waiter) = mutex.waiters.iter_mut().find(|w| !w.woken) {
-        waiter.woken = true;
-    } else {
-        mutex.prepost = mutex.prepost.saturating_add(1);
-    }
-    true
+    let now = kernel.absolute_time_ns();
+    kernel.scan_waits_at(now);
 }
 
 /// Reacquires a mutex after a condition wait when it is free.
@@ -226,21 +219,31 @@ impl Kernel {
     // -- mutex ---------------------------------------------------------------
 
     /// `psynch_mutexwait` (301):
-    /// `(mutex, mgen, ugen, tid, flags)`.
+    /// `(mutex, mgen, ugen, tid_hint, flags)`.
+    ///
+    /// The final `tid` argument is an owner hint observed in user space by
+    /// libpthread, not the calling thread id. The real caller is the kernel's
+    /// current thread; using the hint as the waiter id would mistake unrelated
+    /// waiters for a recursive owner and make libpthread spin on `EDEADLK`
+    /// (its syscall wrapper retries every `-1` return forever).
     pub(crate) fn sys_psynch_mutexwait(&mut self, state: &mut GuestState) {
         let addr = state.x[0];
         let _mgen = state.x[1] as u32;
         let _ugen = state.x[2] as u32;
-        let tid = current_tid(self, Some(state.x[3]));
+        let _owner_hint = state.x[3];
         let _flags = state.x[4] as u32;
         if !self.psynch_addr(state, addr) {
             return;
         }
+        let tid = self.thread.thread_id;
+        let blocking = self.blocking_enabled;
 
         let mut granted = false;
+        let mut recursive_legacy = false;
         {
             let mutex = self.sync.psynch.mutexes.entry(addr).or_default();
-            // Consume a delivered wake token first.
+            // Consume a delivered wake token first (legacy non-blocking retry
+            // path; blocking waiters are resumed directly by the scheduler).
             if let Some(idx) = mutex
                 .waiters
                 .iter()
@@ -250,27 +253,35 @@ impl Kernel {
                 mutex.owner = Some(tid);
                 mutex.mgen = mutex.mgen.wrapping_add(1);
                 granted = true;
-            } else if mutex.owner == Some(tid) {
-                // Recursive take of an already owned non-recursive psynch
-                // mutex is a deadlock; report it rather than corrupting state.
-                super::super::syscalls::return_error(state, EDEADLK);
-                return;
-            } else if mutex.owner.is_none() {
-                // Unlock-before-locker: consume a preposted drop if present and
-                // acquire immediately.
-                mutex.prepost = mutex.prepost.saturating_sub(1);
+            } else if mutex.prepost > 0 {
+                // A contended unlock arrived before this waiter: consume the
+                // preposted grant immediately.
+                mutex.prepost -= 1;
+                mutex.owner = Some(tid);
+                mutex.mgen = mutex.mgen.wrapping_add(1);
+                granted = true;
+            } else if !blocking && mutex.owner == Some(tid) {
+                recursive_legacy = true;
+            } else if !blocking && mutex.owner.is_none() {
+                // Legacy non-blocking tests lock a fresh mutex without a
+                // prepost; runtime blocking mode must wait for a real drop.
                 mutex.owner = Some(tid);
                 mutex.mgen = mutex.mgen.wrapping_add(1);
                 granted = true;
             }
         }
 
+        if recursive_legacy {
+            super::super::syscalls::return_error(state, EDEADLK);
+            return;
+        }
         if granted {
             super::super::syscalls::return_value(state, 0);
             return;
         }
 
-        // Held by another thread. Re-check an existing waiter or gates.
+        // Re-check an existing waiter for this actual thread (non-blocking
+        // retry path).
         if let Some(idx) = self
             .sync
             .psynch
@@ -304,13 +315,16 @@ impl Kernel {
             woken: false,
         });
         mutex.total_waits = mutex.total_waits.saturating_add(1);
-        if self.request_block(
+        let blocked = self.request_block(
             WaitKind::PsynchMutex { addr },
             None,
             WaitContext::PsynchMutex { addr },
-        ) {
+        );
+        if blocked {
             return;
         }
+        // Non-blocking legacy mode leaves the waiter registered for a later
+        // wake token (matching historical synthetic behavior).
         super::super::syscalls::return_error(state, EAGAIN);
     }
 
@@ -324,12 +338,11 @@ impl Kernel {
         let addr = state.x[0];
         let _mgen = state.x[1] as u32;
         let _ugen = state.x[2] as u32;
-        let tid = current_tid(self, Some(state.x[3]));
+        let _owner_hint = state.x[3];
         let _flags = state.x[4] as u32;
         if !self.psynch_addr(state, addr) {
             return;
         }
-        let _ = tid;
         let mutex = self.sync.psynch.mutexes.entry(addr).or_default();
         // XNU's psynch_mutexdrop is a contended-unlock wake/sequence update;
         // it does not reject a drop based on cached ownership. Fast-path
@@ -338,10 +351,16 @@ impl Kernel {
         mutex.owner = None;
         mutex.ugen = mutex.ugen.wrapping_add(1);
         mutex.total_drops = mutex.total_drops.saturating_add(1);
+        let mut woken = false;
         if let Some(waiter) = mutex.waiters.iter_mut().find(|w| !w.woken) {
             waiter.woken = true;
+            woken = true;
         } else {
             mutex.prepost = mutex.prepost.saturating_add(1);
+        }
+        if woken {
+            let now = self.absolute_time_ns();
+            self.scan_waits_at(now);
         }
         super::super::syscalls::return_value(state, 0);
     }
@@ -470,7 +489,7 @@ impl Kernel {
         }
 
         // If the caller holds the mutex, cond_wait releases it while waiting.
-        release_mutex_for_cv(self, mutex, tid);
+        release_mutex_for_cv(self, mutex);
 
         let cvst = self.sync.psynch.cvs.entry(cv).or_default();
         cvst.waiters.push(CvWaiter {
@@ -545,6 +564,8 @@ impl Kernel {
                 });
             }
         }
+        let now = self.absolute_time_ns();
+        self.scan_waits_at(now);
         super::super::syscalls::return_value(state, 0);
     }
 
@@ -561,12 +582,16 @@ impl Kernel {
         if !self.psynch_addr(state, cv) {
             return;
         }
-        let cvst = self.sync.psynch.cvs.entry(cv).or_default();
-        cvst.cgen = cvst.cgen.wrapping_add(1);
-        cvst.total_broadcasts = cvst.total_broadcasts.saturating_add(1);
-        for waiter in cvst.waiters.iter_mut() {
-            waiter.woken = true;
+        {
+            let cvst = self.sync.psynch.cvs.entry(cv).or_default();
+            cvst.cgen = cvst.cgen.wrapping_add(1);
+            cvst.total_broadcasts = cvst.total_broadcasts.saturating_add(1);
+            for waiter in cvst.waiters.iter_mut() {
+                waiter.woken = true;
+            }
         }
+        let now = self.absolute_time_ns();
+        self.scan_waits_at(now);
         super::super::syscalls::return_value(state, 0);
     }
 
