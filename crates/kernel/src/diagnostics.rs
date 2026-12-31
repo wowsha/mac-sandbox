@@ -67,6 +67,27 @@ impl crate::Kernel {
                 record.cancel_disabled,
                 record.canceled,
             );
+            if std::env::var_os("MACSANDBOX_DUMP_STACKS").is_some() {
+                let mut frames = vec![format!("{:#x}", state.pc)];
+                let mut fp = state.fp;
+                for _ in 0..48 {
+                    if fp == 0 || fp % 8 != 0 {
+                        break;
+                    }
+                    let Some(saved_fp) = self.memory.read_u64(fp) else {
+                        break;
+                    };
+                    let Some(lr) = fp.checked_add(8).and_then(|a| self.memory.read_u64(a)) else {
+                        break;
+                    };
+                    frames.push(format!("{lr:#x}"));
+                    if saved_fp <= fp || saved_fp - fp > 0x10000 {
+                        break;
+                    }
+                    fp = saved_fp;
+                }
+                let _ = writeln!(out, "[stack] tid={} {}", record.tid, frames.join(" <- "));
+            }
         }
         let active_tids: Vec<u64> = self
             .threads
