@@ -830,26 +830,48 @@ impl Kernel {
         }
         let pending_signal = self.signals.pending & !self.signals.mask != 0;
 
-        // Vector calls: unwrap the mach_msg_vector_t at `data`.
+        // Vector calls: `data` points at an array of `mach_msg_vector_t`
+        // entries (at most two: the message and optional auxiliary data).
+        // `mach_msg2` packs the vector counts into the high half of the send
+        // size and the low half of the receive size; the header fields stay
+        // in the packed registers, with `msgh_size` supplied by vector 0.
         if call.options & MACH64_MSG_VECTOR != 0 {
-            let Some(vec_bytes) = self.memory.read_bytes(call.data, 24) else {
+            let send_vec_count = call.send_size;
+            let rcv_vec_count = call.rcv_size;
+            let vector_count = send_vec_count.max(rcv_vec_count) as usize;
+            if vector_count == 0 || vector_count > 2 {
                 return if send {
-                    MACH_SEND_INVALID_MEMORY
+                    if vector_count == 0 {
+                        MACH_SEND_MSG_TOO_SMALL
+                    } else {
+                        MACH_SEND_INVALID_DATA
+                    }
                 } else {
-                    MACH_RCV_INVALID_DATA
+                    MACH_RCV_INVALID_ARGUMENTS
+                };
+            }
+            let Some(vec_bytes) = self.memory.read_bytes(call.data, vector_count * 24) else {
+                return if send {
+                    MACH_SEND_INVALID_DATA
+                } else {
+                    MACH_RCV_INVALID_ARGUMENTS
                 };
             };
             let vec_data = u64::from_le_bytes(vec_bytes[0..8].try_into().unwrap());
             let vec_rcv = u64::from_le_bytes(vec_bytes[8..16].try_into().unwrap());
             let vec_send_size = u32::from_le_bytes(vec_bytes[16..20].try_into().unwrap());
             let vec_rcv_size = u32::from_le_bytes(vec_bytes[20..24].try_into().unwrap());
-            call.data = vec_data;
-            call.send_size = vec_send_size;
-            call.rcv_size = vec_rcv_size;
-            call.rcv_ptr = if vec_rcv != 0 { vec_rcv } else { vec_data };
-            // The real Mach message header lives in the vector's `msgv_data`,
-            // not in the packed register arguments used by non-vector sends.
-            call.packed_header = None;
+            if send {
+                call.data = vec_data;
+                call.send_size = vec_send_size;
+                if let Some(header) = call.packed_header.as_mut() {
+                    header.size = vec_send_size;
+                }
+            }
+            if rcv {
+                call.rcv_size = vec_rcv_size;
+                call.rcv_ptr = if vec_rcv != 0 { vec_rcv } else { vec_data };
+            }
         }
 
         let mut header = call.packed_header;

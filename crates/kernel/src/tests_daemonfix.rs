@@ -1246,7 +1246,7 @@ fn window_service_runningboard_void_async_and_handshake_replies() {
 }
 
 #[test]
-fn mach_msg2_vector_send_reads_header_from_vector_data() {
+fn mach_msg2_vector_send_uses_packed_header_and_vector_sizes() {
     let mut kernel = Kernel::new();
     let recv = kernel.ports.allocate_send_receive(PortKind::Generic);
     let data = map_scratch(&mut kernel, 0x100);
@@ -1254,7 +1254,7 @@ fn mach_msg2_vector_send_reads_header_from_vector_data() {
     set_header(
         &mut message,
         MACH_MSG_TYPE_COPY_SEND,
-        32,
+        0, // mach_msg2 vector calls take msgh_size from the vector
         recv,
         0,
         0x1234,
@@ -1265,13 +1265,19 @@ fn mach_msg2_vector_send_reads_header_from_vector_data() {
     let vector = map_scratch(&mut kernel, 0x100);
     let mut vec_bytes = vec![0u8; 24];
     vec_bytes[0..8].copy_from_slice(&data.to_le_bytes());
-    vec_bytes[8..16].copy_from_slice(&0u64.to_le_bytes());
     vec_bytes[16..20].copy_from_slice(&32u32.to_le_bytes());
-    vec_bytes[20..24].copy_from_slice(&0u32.to_le_bytes());
     write_guest(&mut kernel, vector, &vec_bytes);
 
     let options = MACH_SEND_MSG | MACH64_MSG_VECTOR | MACH64_SEND_MQ_CALL;
-    let st = call_mach(&mut kernel, MACH_MSG2_TRAP, &[vector, options, 0, 0, 0, 0, 0, 0]);
+    let bits = MACH_MSG_TYPE_COPY_SEND;
+    let x2 = (1u64 << 32) | u64::from(bits);
+    let x3 = u64::from(recv);
+    let x4 = 0x1234u64 << 32;
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[vector, options, x2, x3, x4, 0, 0, 0],
+    );
     assert_eq!(st.x[0], MACH_MSG_SUCCESS);
 
     let rcv = map_scratch(&mut kernel, 0x100);
@@ -1283,6 +1289,58 @@ fn mach_msg2_vector_send_reads_header_from_vector_data() {
     assert_eq!(st.x[0], MACH_MSG_SUCCESS);
     assert_eq!(read_u32_guest(&kernel, rcv + 4), 32);
     assert_eq!(read_u32_guest(&kernel, rcv + 24), 0xCAFE_BABE);
+}
+
+#[test]
+fn mach_msg2_vector_send_accepts_aux_vector_and_zero_memory_msgh_size() {
+    let mut kernel = Kernel::new();
+    let recv = kernel.ports.allocate_send_receive(PortKind::Generic);
+    let data = map_scratch(&mut kernel, 0x100);
+    let mut message = vec![0u8; 36];
+    set_header(
+        &mut message,
+        MACH_MSG_TYPE_COPY_SEND,
+        0,
+        recv,
+        0,
+        0x2D52,
+    );
+    message[24..28].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    write_guest(&mut kernel, data, &message);
+    let aux = map_scratch(&mut kernel, 0x40);
+    write_guest(&mut kernel, aux, &[0xA5u8; 16]);
+
+    let vectors = map_scratch(&mut kernel, 0x40);
+    let mut vector_bytes = vec![0u8; 48];
+    vector_bytes[0..8].copy_from_slice(&data.to_le_bytes());
+    vector_bytes[16..20].copy_from_slice(&36u32.to_le_bytes());
+    vector_bytes[24..32].copy_from_slice(&aux.to_le_bytes());
+    vector_bytes[40..44].copy_from_slice(&16u32.to_le_bytes());
+    vector_bytes[44..48].copy_from_slice(&16u32.to_le_bytes());
+    write_guest(&mut kernel, vectors, &vector_bytes);
+
+    let options = MACH_SEND_MSG | MACH64_MSG_VECTOR | MACH64_SEND_MQ_CALL;
+    let bits = MACH_MSG_TYPE_COPY_SEND;
+    let x2 = (2u64 << 32) | u64::from(bits);
+    let x3 = u64::from(recv);
+    let x4 = 0x2D52u64 << 32;
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[vectors, options, x2, x3, x4, 0, 2, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+
+    let rcv = map_scratch(&mut kernel, 0x100);
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[rcv, MACH_RCV_MSG, 0, 64, recv as u64, 0, 0],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, rcv + 4), 36);
+    assert_eq!(read_u32_guest(&kernel, rcv + 20), 0x2D52);
+    assert_eq!(read_u32_guest(&kernel, rcv + 24), 0x1122_3344);
 }
 
 #[test]
