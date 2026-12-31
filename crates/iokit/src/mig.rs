@@ -23,6 +23,8 @@
 //! `handle_mig` to materialise them.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use crate::events::{
     KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE, KIO_MESSAGE_SERVICE_IS_TERMINATED,
@@ -59,6 +61,33 @@ const REPLY_BITS_COMPLEX: u32 = MACH_MSGH_BITS_COMPLEX | REPLY_BITS_SIMPLE;
 const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 const MACH_MSG_OOL_DESCRIPTOR: u8 = 1;
 const MACH_MSG_TYPE_MOVE_SEND: u8 = 17;
+
+/// Opt-in synthetic IOKit tracing (`MACSANDBOX_TRACE_SYNTHETIC` or
+/// `MACSANDBOX_TRACE_IOKIT`), capped at `MACSANDBOX_TRACE_MAX` lines.
+fn iokit_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("MACSANDBOX_TRACE_SYNTHETIC").is_some()
+            || std::env::var_os("MACSANDBOX_TRACE_IOKIT").is_some()
+    })
+}
+
+fn iokit_trace(args: std::fmt::Arguments<'_>) {
+    if !iokit_trace_enabled() {
+        return;
+    }
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let count = LINES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(max) = std::env::var("MACSANDBOX_TRACE_MAX")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        && max > 0
+        && count > max
+    {
+        return;
+    }
+    eprintln!("[iokit] {args}");
+}
 
 // Darwin IOReturn values (sys_iokit | sub_iokit_common | code).
 pub const KIORETURN_SUCCESS: u32 = 0;
@@ -1297,12 +1326,16 @@ impl Iokit {
             return Err(KIORETURN_BAD_ARGUMENT);
         };
         if client == UserClientKind::IoGpuDevice {
-            return match trap_index {
+            let result = match trap_index {
                 // `IOConnectTrap4` fast path for one <=64-byte command
                 // buffer: surface_id carries the queue id and arg the size.
                 0 => self.iogpu.handle_user_trap(conn_id, surface_id as u32, arg),
                 _ => Err(KIORETURN_UNSUPPORTED),
             };
+            iokit_trace(format_args!(
+                "trap conn={conn_id} trap_index={trap_index} surface={surface_id} arg={arg:#x} -> {result:?}"
+            ));
+            return result;
         }
         if client != UserClientKind::IoSurfaceRoot {
             return Err(KIORETURN_BAD_ARGUMENT);
@@ -2093,7 +2126,7 @@ impl Iokit {
     fn dispatch(&mut self, req: &Request<'_>) -> Vec<u8> {
         let id = req.header.id as u32;
         let remote = req.header.remote;
-        match id {
+        let reply = match id {
             2800 => self.io_object_get_class(id, remote, req),
             2801 => self.io_object_conforms_to(id, remote, req),
             2802 => self.io_iterator_next(id, remote, req),
@@ -2182,7 +2215,19 @@ impl Iokit {
             2889 => self.io_registry_entry_get_property_bin_buf(id, remote, req),
             2890 => self.io_service_wait_quiet(id, remote, req),
             _ => simple_error(id, MIG_BAD_ID as u32),
+        };
+        if iokit_trace_enabled() {
+            let ret = if reply.len() >= 36 {
+                u32::from_le_bytes(reply[32..36].try_into().unwrap())
+            } else {
+                0
+            };
+            iokit_trace(format_args!(
+                "mig id={id} remote={remote:#x} reply_len={} ret={ret:#x}",
+                reply.len()
+            ));
         }
+        reply
     }
 
     // -- object / registry introspection ------------------------------------
@@ -3299,6 +3344,16 @@ impl Iokit {
         };
         let mut r = Reader::new(data);
         let connect_type = r.u32().unwrap_or(0);
+        if iokit_trace_enabled() {
+            let class = self
+                .registry
+                .entry(service_id)
+                .map(|entry| entry.class.as_str())
+                .unwrap_or("?");
+            iokit_trace(format_args!(
+                "open service={service_id} class={class} kind={kind:?} connect_type={connect_type:#x}"
+            ));
+        }
         if kind == UserClientKind::IoGpuDevice {
             let subtype = connect_type & 0xffff;
             if subtype != 0 && subtype != iogpu::DEVICE_USER_CLIENT_TYPE {
@@ -3999,13 +4054,13 @@ impl Iokit {
         conn_id: u64,
         call: &MethodCall,
     ) -> Result<MethodOutput, u32> {
-        match kind {
+        let class = self
+            .registry
+            .entry(service_id)
+            .map(|entry| entry.class.clone())
+            .unwrap_or_default();
+        let result = match kind {
             UserClientKind::Generic => {
-                let class = self
-                    .registry
-                    .entry(service_id)
-                    .map(|entry| entry.class.clone())
-                    .unwrap_or_default();
                 match class.as_str() {
                     "IOPMrootDomain" => self.dispatch_root_domain(service_id, call),
                     "ApplePMGR" => self.dispatch_pmgr(service_id, call),
@@ -4046,7 +4101,27 @@ impl Iokit {
             UserClientKind::IoMobileFramebuffer => {
                 self.dispatch_framebuffer(service_id, conn_id, call)
             }
+        };
+        if iokit_trace_enabled() {
+            match &result {
+                Ok(output) => iokit_trace(format_args!(
+                    "client class={class} service={service_id} conn={conn_id} selector={} scalars={:?} in={} -> ok scalars={:?} inband={} ports={}",
+                    call.selector,
+                    call.scalar_input,
+                    call.inband_input.len(),
+                    output.scalar,
+                    output.inband.len(),
+                    output.ports.len(),
+                )),
+                Err(err) => iokit_trace(format_args!(
+                    "client class={class} service={service_id} conn={conn_id} selector={} scalars={:?} in={} -> err={err:#x}",
+                    call.selector,
+                    call.scalar_input,
+                    call.inband_input.len(),
+                )),
+            }
         }
+        result
     }
 
     /// Allocates a synthetic memory-entry port for a surface's shared backing.

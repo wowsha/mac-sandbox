@@ -90,6 +90,14 @@ const WORKLOAD_PROPERTIES_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8
 
 const SYSCTL_CONF: &[u8] = b"# Synthetic read-only sysctl configuration for the macsandbox guest.\n";
 
+/// Placeholder shader-library resource for stripped probe roots that omit
+/// framework resource directories. CoreAnimation checks that the QuartzCore
+/// `default.metallib` URL is non-nil before asking the Metal device for a
+/// library; the synthetic Metal device ignores the file contents and returns
+/// its own clean-room library object.
+const SYNTHETIC_METALLIB_PLACEHOLDER: &[u8] =
+    b"macsandbox synthetic Metal shader library placeholder\n";
+
 const HOSTS: &[u8] = br#"##
 # Host Database (synthetic; loopback only)
 ##
@@ -392,6 +400,14 @@ pub(crate) const VIRTUAL_FILES: &[VirtualFile] = &[
         data: EMPTY_PLIST_DICT,
     },
     VirtualFile {
+        path: "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib",
+        data: SYNTHETIC_METALLIB_PLACEHOLDER,
+    },
+    VirtualFile {
+        path: "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib",
+        data: SYNTHETIC_METALLIB_PLACEHOLDER,
+    },
+    VirtualFile {
         path: "/System/Library/OpenDirectory/permissions.plist",
         data: crate::opendirectory_schema::PERMISSIONS_PLIST,
     },
@@ -612,7 +628,22 @@ mod tests {
 
     #[test]
     fn lookup_and_directory_helpers() {
+        assert!(file_at("/System/Library/CoreServices/SystemVersion.plist").is_some());
         assert!(file_at("/System/Library/CoreServices/SystemVersionCompat.plist").is_some());
+        assert!(is_dir("/System/Library/Frameworks/QuartzCore.framework/Resources"));
+        assert!(is_dir("/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources"));
+        assert!(
+            file_at(
+                "/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib"
+            )
+            .is_some()
+        );
+        assert!(
+            file_at(
+                "/System/Library/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib"
+            )
+            .is_some()
+        );
         assert!(file_at("/System/Library/xpc/WorkloadProperties.plist").is_some());
         assert!(file_at("/private/etc/sysctl.conf").is_some());
         assert!(file_at("/private/etc/hosts").is_some());

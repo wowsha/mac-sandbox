@@ -77,10 +77,10 @@ pub const EVENT_WORDS: usize = 16;
 pub const RESOURCE_ARGS_MIN: usize = 0x58;
 /// Maximum accepted new-resource input size (driver tail included).
 pub const RESOURCE_ARGS_MAX: usize = 0x1000;
-/// Offset of the synthetic logical size (`u64`) inside the new-resource args.
-/// STUB(metal/iogpu): public IOGPU structures are opaque here, so this stub
-/// documents a fixed field for fixtures and the future host backend.
-pub const RESOURCE_SIZE_OFFSET: usize = 0x18;
+/// Offset of the logical size (`u64`) inside real IOGPUMetal new-resource args.
+pub const RESOURCE_SIZE_OFFSET: usize = 0x48;
+/// Legacy fixture layout that placed the requested size at 0x18.
+pub const RESOURCE_SIZE_LEGACY_OFFSET: usize = 0x18;
 /// Legacy `IOGPUNewResourceReturnData`-shaped reply capacity used by older
 /// fixtures; the real client ABI reply carries at least 0x58 bytes.
 pub const RESOURCE_RETURN_SIZE: usize = 0x50;
@@ -887,6 +887,15 @@ impl IoGpuState {
                     .and_then(|b| b.try_into().ok())
                     .map(u64::from_le_bytes)
                     .unwrap_or(0);
+                let requested = if requested == 0 {
+                    call.inband_input
+                        .get(RESOURCE_SIZE_LEGACY_OFFSET..RESOURCE_SIZE_LEGACY_OFFSET + 8)
+                        .and_then(|b| b.try_into().ok())
+                        .map(u64::from_le_bytes)
+                        .unwrap_or(0)
+                } else {
+                    requested
+                };
                 let size = if requested == 0 {
                     DEFAULT_RESOURCE_SIZE
                 } else {
@@ -1607,7 +1616,8 @@ mod tests {
         let mut state = IoGpuState::new();
         let mut args = vec![0u8; 0x68];
         args[0..4].copy_from_slice(&0x40u32.to_le_bytes());
-        args[0x18..0x20].copy_from_slice(&0x12345u64.to_le_bytes());
+        args[RESOURCE_SIZE_OFFSET..RESOURCE_SIZE_OFFSET + 8]
+            .copy_from_slice(&0x12345u64.to_le_bytes());
         let mut call = call(selector::NEW_RESOURCE, &[], &args);
         call.inband_output_capacity = 0x58;
         let out = state.handle_call(1, &call).expect("resource");
@@ -1622,5 +1632,22 @@ mod tests {
         assert_eq!(u64::from_le_bytes(out.inband[0x28..0x30].try_into().unwrap()), 0x14000);
         assert_ne!(u64::from_le_bytes(out.inband[0x30..0x38].try_into().unwrap()), 0);
         assert_eq!(u64::from_le_bytes(out.inband[0x50..0x58].try_into().unwrap()), 0x14000);
+    }
+
+    #[test]
+    fn new_resource_accepts_legacy_size_offset_as_fallback() {
+        let mut state = IoGpuState::new();
+        let mut args = vec![0u8; 0x60];
+        args[RESOURCE_SIZE_LEGACY_OFFSET..RESOURCE_SIZE_LEGACY_OFFSET + 8]
+            .copy_from_slice(&0x20000u64.to_le_bytes());
+        let mut call = call(selector::NEW_RESOURCE, &[], &args);
+        call.inband_output_capacity = RESOURCE_RETURN_ABI_SIZE as u32;
+        let out = state.handle_call(1, &call).expect("resource");
+        assert_eq!(out.inband.len(), RESOURCE_RETURN_ABI_SIZE);
+        assert_eq!(
+            u64::from_le_bytes(out.inband[0x28..0x30].try_into().unwrap()),
+            0x20000
+        );
+        assert_eq!(state.resources()[&1].size, 0x20000);
     }
 }

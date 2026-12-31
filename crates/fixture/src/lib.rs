@@ -988,8 +988,48 @@ fn cmp_w_imm(rn: u32, imm16: u16) -> u32 {
     0x7100_001F | ((imm16 as u32) << 10) | ((rn & 31) << 5)
 }
 
+fn movz_x(rd: u32, imm16: u16) -> u32 {
+    0xD280_0000 | ((imm16 as u32) << 5) | (rd & 31)
+}
+
+fn lsl_x_imm(rd: u32, rn: u32, shift: u32) -> u32 {
+    0xD340_0000
+        | (((64 - shift) & 63) << 16)
+        | (((63 - shift) & 63) << 10)
+        | ((rn & 31) << 5)
+        | (rd & 31)
+}
+
+fn add_x_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0x8B00_0000 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31)
+}
+
+fn add_x_imm(rd: u32, rn: u32, imm: u32) -> u32 {
+    0x9100_0000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | (rd & 31)
+}
+
+fn cmp_x_imm(rn: u32, imm: u32) -> u32 {
+    0xF100_0000 | ((imm & 0xFFF) << 10) | ((rn & 31) << 5) | 31
+}
+
+fn cmp_x_reg(rn: u32, rm: u32) -> u32 {
+    0xEB00_001F | ((rm & 31) << 16) | ((rn & 31) << 5)
+}
+
 fn ldr_x(rt: u32, rn: u32, offset: u32) -> u32 {
     0xF940_0000 | (((offset / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+fn str_x(rt: u32, rn: u32, offset: u32) -> u32 {
+    0xF900_0000 | (((offset / 8) & 0xFFF) << 10) | ((rn & 31) << 5) | (rt & 31)
+}
+
+fn stp_xzr_xzr(rn: u32, offset: u32) -> u32 {
+    0xA900_0000
+        | (((offset / 8) & 0x7F) << 15)
+        | (31 << 10)
+        | ((rn & 31) << 5)
+        | 31
 }
 
 fn adrp_at(rd: u32, pc: u64, target: u64) -> u32 {
@@ -1746,13 +1786,14 @@ pub fn plugin_bundle_layout(
 pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
     const IDENTIFIER: &str = "org.macsandbox.plugin.MacSandboxMetal";
     let text_off = 0x800usize;
-    let feature_off = text_off + 0x100;
-    let conforms_off = text_off + 0x110;
-    let class_name_off = 0xa00usize;
-    let feature_sel_off = 0xa40usize;
-    let conforms_sel_off = 0xa60usize;
-    let types_q_off = 0xaa0usize;
-    let types_c_off = 0xac0usize;
+    let feature_off = text_off + 0x1000;
+    let conforms_off = text_off + 0x1010;
+    let helper_off = text_off + 0x1020;
+    let class_name_off = 0x2400usize;
+    let feature_sel_off = 0x2450usize;
+    let conforms_sel_off = 0x2480usize;
+    let types_q_off = 0x24c0usize;
+    let types_c_off = 0x24e0usize;
     let data_vm = PAGE_SIZE;
     let link_vm = PAGE_SIZE * 2;
     let link_off = PAGE_SIZE as usize * 2;
@@ -1791,6 +1832,874 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
     let push_adr = |rd: u32, target: u64, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
         let idx = code.len();
         push_fix(Fix::Adr { idx, rd, target }, code, fixes);
+    };
+
+    // Strings and factory-method table for the synthetic device class. Each
+    // entry maps a Metal factory selector to an ObjC class name plus init
+    // selector resolved through public libobjc APIs at call time.
+    let (
+        alloc_sel_off,
+        init_sel_off,
+        ns_object_off,
+        dummy_class_name_off,
+        texture_class_off,
+        texture_plain_init_off,
+        texture_io_init_off,
+        buffer_class_off,
+        buffer_init_off,
+        tex_method_sel,
+        tex_method_types,
+        tex_io_method_sel,
+        tex_io_method_types,
+        buf_method_sel,
+        buf_method_types,
+        cmd_queue_class_off,
+        iogpu_cmd_queue_class_off,
+        cmd_buf_class_off,
+        iogpu_cmd_buf_class_off,
+        cmd_buf_init_sel_off,
+        cmd_buf_sel_off,
+        cmd_buf_unretained_sel_off,
+        cmd_buf_desc_sel_off,
+        cmd_buf_types_off,
+        cmd_buf_desc_types_off,
+        render_encoder_class_off,
+        iogpu_render_encoder_class_off,
+        resolve_sel_off,
+        resolve_types_off,
+        generic_method_types_off,
+        resolver_subclasses,
+        cmd_buf_extra_sels,
+        encoder_methods,
+        method_defs,
+        dummy_method_defs,
+        dyn_strings,
+        cstring_end,
+    ) = {
+        let mut next = 0x2600usize;
+        let mut strings: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut alloc_str = |text: &str| -> usize {
+            let off = next;
+            let mut bytes = text.as_bytes().to_vec();
+            bytes.push(0);
+            strings.push((off, bytes));
+            next += text.len() + 1;
+            next = (next + 3) & !3;
+            off
+        };
+        let alloc_sel_off = alloc_str("alloc");
+        let init_sel_off = alloc_str("init");
+        let ns_object_off = alloc_str("NSObject");
+        let dummy_class_name_off = alloc_str("MacSandboxDummyObject");
+        let texture_class_off = alloc_str("MacSandboxTexture");
+        let texture_plain_init_off = alloc_str(
+            "initWithDevice:descriptor:sysMemSize:sysMemRowBytes:vidMemSize:vidMemRowBytes:args:argsSize:",
+        );
+        let texture_io_init_off =
+            alloc_str("initWithDevice:descriptor:iosurface:plane:field:args:argsSize:");
+        let buffer_class_off = alloc_str("MacSandboxBuffer");
+        let buffer_init_off = alloc_str(
+            "initWithDevice:pointer:length:options:sysMemSize:vidMemSize:args:argsSize:deallocator:",
+        );
+        let tex_method_sel = alloc_str("newTextureWithDescriptor:");
+        let tex_method_types = alloc_str("@24@0:8@16");
+        let tex_io_method_sel = alloc_str("newTextureWithDescriptor:iosurface:plane:");
+        let tex_io_method_types = alloc_str("@40@0:8@16@24Q32");
+        let buf_method_sel = alloc_str("newBufferWithLength:options:");
+        let buf_method_types = alloc_str("@32@0:8@16Q24");
+        let cmd_queue_class_off = alloc_str("MacSandboxCommandQueue");
+        let iogpu_cmd_queue_class_off = alloc_str("IOGPUMetalCommandQueue");
+        let iogpu_cmd_buf_class_off = alloc_str("IOGPUMetalCommandBuffer");
+        let cmd_buf_class_off = alloc_str("MacSandboxCommandBuffer");
+        let cmd_buf_init_sel_off = alloc_str("initWithQueue:retainedReferences:");
+        let cmd_buf_sel_off = alloc_str("commandBuffer");
+        let cmd_buf_unretained_sel_off = alloc_str("commandBufferWithUnretainedReferences");
+        let cmd_buf_desc_sel_off = alloc_str("commandBufferWithDescriptor:");
+        let cmd_buf_types_off = alloc_str("@16@0:8");
+        let cmd_buf_desc_types_off = alloc_str("@24@0:8@16");
+        let render_encoder_class_off = alloc_str("MacSandboxRenderCommandEncoder");
+        let iogpu_render_encoder_class_off = alloc_str("IOGPUMetalRenderCommandEncoder");
+        let resolve_sel_off = alloc_str("resolveInstanceMethod:");
+        let resolve_types_off = alloc_str("c@:#");
+        let generic_method_types_off = alloc_str("v@:");
+        let mut resolver_subclasses = vec![
+            (alloc_str("IOGPUMetalTexture"), texture_class_off),
+            (alloc_str("IOGPUMetalBuffer"), buffer_class_off),
+        ];
+        for (super_name, class_name) in [
+            ("_MTLDepthStencilState", "MacSandboxDepthStencilState"),
+            ("_MTLSamplerState", "MacSandboxSamplerState"),
+            ("_MTLRenderPipelineState", "MacSandboxRenderPipelineState"),
+            ("_MTLComputePipelineState", "MacSandboxComputePipelineState"),
+        ] {
+            resolver_subclasses.push((alloc_str(super_name), alloc_str(class_name)));
+        }
+        let mut cmd_buf_extra_sels = Vec::new();
+        for (sel, types) in [
+            ("commit", "v16@0:8"),
+            ("commitAndWaitUntilSubmitted", "v16@0:8"),
+            ("commitAndWaitUntilSubmittedWithDeadline:", "v24@0:8d16"),
+            ("addCompletedHandler:", "v24@0:8@?16"),
+            ("addScheduledHandler:", "v24@0:8@?16"),
+            ("waitUntilScheduled", "v16@0:8"),
+            ("waitUntilCompleted", "v16@0:8"),
+            ("status", "Q16@0:8"),
+        ] {
+            cmd_buf_extra_sels.push((alloc_str(sel), alloc_str(types)));
+        }
+        let mut encoder_methods = Vec::new();
+        for (sel, types, class, init) in [
+            (
+                "renderCommandEncoderWithDescriptor:",
+                "@24@0:8@16",
+                "MacSandboxRenderCommandEncoder",
+                "initWithCommandBuffer:descriptor:",
+            ),
+            (
+                "blitCommandEncoder",
+                "@16@0:8",
+                "IOGPUMetalBlitCommandEncoder",
+                "initWithCommandBuffer:",
+            ),
+            (
+                "blitCommandEncoderWithDescriptor:",
+                "@24@0:8@16",
+                "IOGPUMetalBlitCommandEncoder",
+                "initWithCommandBuffer:",
+            ),
+            (
+                "computeCommandEncoder",
+                "@16@0:8",
+                "IOGPUMetalComputeCommandEncoder",
+                "initWithCommandBuffer:",
+            ),
+            (
+                "computeCommandEncoderWithDescriptor:",
+                "@24@0:8@16",
+                "IOGPUMetalComputeCommandEncoder",
+                "initWithCommandBuffer:",
+            ),
+            (
+                "computeCommandEncoderWithDispatchType:",
+                "@24@0:8Q16",
+                "IOGPUMetalComputeCommandEncoder",
+                "initWithCommandBuffer:",
+            ),
+            (
+                "parallelRenderCommandEncoderWithDescriptor:",
+                "@24@0:8@16",
+                "IOGPUMetalParallelRenderCommandEncoder",
+                "initWithCommandBuffer:renderPassDescriptor:",
+            ),
+        ] {
+            encoder_methods.push((
+                alloc_str(sel),
+                alloc_str(types),
+                alloc_str(class),
+                alloc_str(init),
+            ));
+        }
+        let mut methods = Vec::new();
+        // (method selector, type encoding, target class, init selector)
+        for (sel, types, class, init) in [
+            (
+                "newCommandQueueWithDescriptor:",
+                "@24@0:8@16",
+                "MacSandboxCommandQueue",
+                "initWithDevice:descriptor:",
+            ),
+            (
+                "newLibraryWithURL:error:",
+                "@32@0:8@16^@24",
+                "MacSandboxDummyObject",
+                "init",
+            ),
+            (
+                "newDepthStencilStateWithDescriptor:",
+                "@24@0:8@16",
+                "MacSandboxDepthStencilState",
+                "initWithDevice:depthStencilDescriptor:",
+            ),
+            (
+                "newSamplerStateWithDescriptor:",
+                "@24@0:8@16",
+                "MacSandboxSamplerState",
+                "initWithDevice:samplerDescriptor:",
+            ),
+            (
+                "newRenderPipelineStateWithDescriptor:error:",
+                "@32@0:8@16^@24",
+                "MacSandboxRenderPipelineState",
+                "initWithDevice:pipelineStateDescriptor:",
+            ),
+            (
+                "newRenderPipelineStateWithDescriptor:options:reflection:error:",
+                "@48@0:8@16Q24^@32^@40",
+                "MacSandboxRenderPipelineState",
+                "initWithDevice:pipelineStateDescriptor:",
+            ),
+            (
+                "newRenderPipelineStateWithTileDescriptor:options:reflection:error:",
+                "@48@0:8@16Q24^@32^@40",
+                "MacSandboxRenderPipelineState",
+                "initWithDeviceAndTileDesc:tilePipelineStateDescriptor:",
+            ),
+            (
+                "newComputePipelineStateWithDescriptor:error:",
+                "@32@0:8@16^@24",
+                "MacSandboxComputePipelineState",
+                "initWithDevice:pipelineStateDescriptor:",
+            ),
+            (
+                "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                "@48@0:8@16Q24^@32^@40",
+                "MacSandboxComputePipelineState",
+                "initWithDevice:pipelineStateDescriptor:",
+            ),
+        ] {
+            methods.push((
+                alloc_str(sel),
+                alloc_str(types),
+                alloc_str(class),
+                alloc_str(init),
+            ));
+        }
+        // Dummy library/function object methods: kind 0 = allocate another
+        // dummy, 1 = no-op (return self), 2 = return zero/nil.
+        let mut dummy_methods = Vec::new();
+        for (sel, types, kind) in [
+            ("newFunctionWithDescriptor:error:", "@32@0:8@16^@24", 0u8),
+            ("newFunctionWithName:", "@24@0:8@16", 0u8),
+            ("newFunctionWithName:constantValues:error:", "@40@0:8@16@24^@32", 0u8),
+            ("newFunctionWithDescriptor:completionHandler:", "@32@0:8@16@?24", 0u8),
+            ("newExternFunctionWithName:", "@24@0:8@16", 0u8),
+            ("setLabel:", "v24@0:8@16", 1u8),
+            ("label", "@16@0:8", 2u8),
+            ("name", "@16@0:8", 2u8),
+            ("functionType", "Q16@0:8", 2u8),
+            ("device", "@16@0:8", 2u8),
+        ] {
+            dummy_methods.push((alloc_str(sel), alloc_str(types), kind));
+        }
+        (
+            alloc_sel_off,
+            init_sel_off,
+            ns_object_off,
+            dummy_class_name_off,
+            texture_class_off,
+            texture_plain_init_off,
+            texture_io_init_off,
+            buffer_class_off,
+            buffer_init_off,
+            tex_method_sel,
+            tex_method_types,
+            tex_io_method_sel,
+            tex_io_method_types,
+            buf_method_sel,
+            buf_method_types,
+            cmd_queue_class_off,
+            iogpu_cmd_queue_class_off,
+            cmd_buf_class_off,
+            iogpu_cmd_buf_class_off,
+            cmd_buf_init_sel_off,
+            cmd_buf_sel_off,
+            cmd_buf_unretained_sel_off,
+            cmd_buf_desc_sel_off,
+            cmd_buf_types_off,
+            cmd_buf_desc_types_off,
+            render_encoder_class_off,
+            iogpu_render_encoder_class_off,
+            resolve_sel_off,
+            resolve_types_off,
+            generic_method_types_off,
+            resolver_subclasses,
+            cmd_buf_extra_sels,
+            encoder_methods,
+            methods,
+            dummy_methods,
+            strings,
+            (next + 7) & !7,
+        )
+    };
+
+    // Generic factory thunk: x16 = class-name C string, x17 = init-selector
+    // C string, original method arguments in x0..x5. Resolves the class and
+    // selectors with public libobjc calls, allocates an instance, then calls
+    // initWithDevice:... with the original device/descriptor arguments.
+    let mut extra: Vec<u32> = Vec::new();
+    let mut extra_fixes: Vec<Fix> = Vec::new();
+    let push_extra = |word: u32, code: &mut Vec<u32>| {
+        code.push(word);
+        code.len() - 1
+    };
+    let extra_load_slot = |slot: u32, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        code.push(0);
+        fixes.push(Fix::Adrp {
+            idx,
+            rd: 9,
+            target: data_vm,
+        });
+        code.push(ldr_x(9, 9, slot * 8));
+    };
+    let extra_push_adr = |rd: u32, target: u64, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        code.push(0);
+        fixes.push(Fix::Adr { idx, rd, target });
+    };
+    push_extra(0xD100_03FF | (0x60 << 10), &mut extra); // sub sp, sp, #0x60
+    push_extra(0xF900_03FE, &mut extra); // str x30, [sp]
+    push_extra(0xF900_07F3, &mut extra); // str x19, [sp, #8]
+    push_extra(0xF900_0BF4, &mut extra); // str x20, [sp, #16]
+    push_extra(0xF900_0FF5, &mut extra); // str x21, [sp, #24]
+    push_extra(0xF900_13F6, &mut extra); // str x22, [sp, #32]
+    push_extra(0xF900_17F7, &mut extra); // str x23, [sp, #40]
+    push_extra(0xF900_1BF8, &mut extra); // str x24, [sp, #48]
+    push_extra(0xF900_1FF9, &mut extra); // str x25, [sp, #56]
+    push_extra(orr_mov(19, 0), &mut extra); // self
+    push_extra(orr_mov(20, 2), &mut extra); // arg1
+    push_extra(orr_mov(21, 3), &mut extra); // arg2
+    push_extra(orr_mov(22, 4), &mut extra); // arg3
+    push_extra(orr_mov(23, 5), &mut extra); // arg4
+    push_extra(orr_mov(25, 17), &mut extra); // init selector string
+    push_extra(orr_mov(0, 16), &mut extra); // class name string
+    extra_load_slot(6, &mut extra, &mut extra_fixes); // objc_getClass
+    push_extra(blr(9), &mut extra);
+    push_extra(orr_mov(24, 0), &mut extra); // class
+    push_extra(orr_mov(0, 25), &mut extra);
+    extra_load_slot(2, &mut extra, &mut extra_fixes); // sel_registerName
+    push_extra(blr(9), &mut extra);
+    push_extra(orr_mov(25, 0), &mut extra); // init SEL
+    extra_push_adr(0, alloc_sel_off as u64, &mut extra, &mut extra_fixes);
+    extra_load_slot(2, &mut extra, &mut extra_fixes); // sel_registerName("alloc")
+    push_extra(blr(9), &mut extra);
+    push_extra(orr_mov(1, 0), &mut extra);
+    push_extra(orr_mov(0, 24), &mut extra);
+    extra_load_slot(5, &mut extra, &mut extra_fixes); // objc_msgSend
+    push_extra(blr(9), &mut extra); // alloc
+    push_extra(orr_mov(1, 25), &mut extra);
+    push_extra(orr_mov(2, 19), &mut extra);
+    push_extra(orr_mov(3, 20), &mut extra);
+    push_extra(orr_mov(4, 21), &mut extra);
+    push_extra(orr_mov(5, 22), &mut extra);
+    push_extra(orr_mov(6, 23), &mut extra);
+    extra_load_slot(5, &mut extra, &mut extra_fixes); // objc_msgSend
+    push_extra(blr(9), &mut extra); // initWithDevice:...
+    push_extra(ldr_x(30, 31, 0), &mut extra);
+    push_extra(ldr_x(19, 31, 8), &mut extra);
+    push_extra(ldr_x(20, 31, 16), &mut extra);
+    push_extra(ldr_x(21, 31, 24), &mut extra);
+    push_extra(ldr_x(22, 31, 32), &mut extra);
+    push_extra(ldr_x(23, 31, 40), &mut extra);
+    push_extra(ldr_x(24, 31, 48), &mut extra);
+    push_extra(ldr_x(25, 31, 56), &mut extra);
+    push_extra(0x9100_03FF | (0x60 << 10), &mut extra); // add sp, sp, #0x60
+    push_extra(0xD65F_03C0, &mut extra); // ret
+    for fix in &extra_fixes {
+        match *fix {
+            Fix::Adrp { idx, rd, target } => {
+                extra[idx] = adrp_at(rd, helper_off as u64 + (idx as u64) * 4, target);
+            }
+            Fix::Adr { idx, rd, target } => {
+                let pc = helper_off as i64 + (idx as i64) * 4;
+                let rel = (target as i64 - pc) as i32;
+                extra[idx] = adr(rd, rel);
+            }
+            Fix::Cbz { .. } => unreachable!(),
+        }
+    }
+    let mut stub_offs = Vec::with_capacity(method_defs.len());
+    for md in &method_defs {
+        let stub_off = helper_off + extra.len() * 4;
+        let class_off = md.2;
+        let init_off = md.3;
+        let class_rel = (class_off as i64 - stub_off as i64) as i32;
+        let init_rel = (init_off as i64 - (stub_off as i64 + 4)) as i32;
+        extra.push(adr(16, class_rel));
+        extra.push(adr(17, init_rel));
+        let branch_units = ((helper_off as i64) - (stub_off as i64 + 8)) / 4;
+        extra.push(b_uncond(branch_units as i32));
+        stub_offs.push(stub_off);
+    }
+    // Encoder factory stubs use the same generic thunk; for a command buffer
+    // self is the buffer and the descriptor (if any) is arg1.
+    let mut encoder_stub_offs = Vec::with_capacity(encoder_methods.len());
+    for md in &encoder_methods {
+        let stub_off = helper_off + extra.len() * 4;
+        let class_off = md.2;
+        let init_off = md.3;
+        let class_rel = (class_off as i64 - stub_off as i64) as i32;
+        let init_rel = (init_off as i64 - (stub_off as i64 + 4)) as i32;
+        extra.push(adr(16, class_rel));
+        extra.push(adr(17, init_rel));
+        let branch_units = ((helper_off as i64) - (stub_off as i64 + 8)) / 4;
+        extra.push(b_uncond(branch_units as i32));
+        encoder_stub_offs.push(stub_off);
+    }
+    let dummy_alloc_stub_off = helper_off + extra.len() * 4;
+    let class_rel = (dummy_class_name_off as i64 - dummy_alloc_stub_off as i64) as i32;
+    let init_rel = (init_sel_off as i64 - (dummy_alloc_stub_off as i64 + 4)) as i32;
+    extra.push(adr(16, class_rel));
+    extra.push(adr(17, init_rel));
+    let branch_units = ((helper_off as i64) - (dummy_alloc_stub_off as i64 + 8)) / 4;
+    extra.push(b_uncond(branch_units as i32));
+    let noop_imp_off = helper_off + extra.len() * 4;
+    extra.push(0xD65F_03C0); // ret
+    let zero_imp_off = helper_off + extra.len() * 4;
+    extra.push(movz_w(0, 0));
+    extra.push(0x9E67_03E0); // fmov d0, xzr
+    extra.push(0xD65F_03C0); // ret
+    let dummy_imp_offs = [dummy_alloc_stub_off, noop_imp_off, zero_imp_off];
+
+    // +resolveInstanceMethod: fallback that installs a zero-returning no-op
+    // for any selector not implemented by the real superclass chain.
+
+    let push_prologue = |code: &mut Vec<u32>| {
+        code.push(0xD100_03FF | (0x500 << 10)); // sub sp, sp, #0x500
+        for (i, rt) in [30u32, 19, 20, 21, 22, 23, 24, 25].iter().enumerate() {
+            code.push(str_x(*rt, 31, 0x4f8 - (i as u32) * 8));
+        }
+    };
+    let push_epilogue = |code: &mut Vec<u32>| {
+        for (i, rt) in [30u32, 19, 20, 21, 22, 23, 24, 25].iter().enumerate() {
+            code.push(ldr_x(*rt, 31, 0x4f8 - (i as u32) * 8));
+        }
+        code.push(0x9100_03FF | (0x500 << 10)); // add sp, sp, #0x500
+        code.push(0xD65F_03C0); // ret
+    };
+    let push_zero_args = |code: &mut Vec<u32>| {
+        for off in (0..0x400u32).step_by(0x10) {
+            code.push(stp_xzr_xzr(10, off));
+        }
+        code.push(str_x(31, 10, 0x400));
+    };
+    let finalize_helper =
+        |extra: &mut Vec<u32>, mut code: Vec<u32>, fixes: &[Fix]| -> usize {
+            let off = helper_off + extra.len() * 4;
+            for fix in fixes {
+                match fix {
+                    Fix::Adrp { idx, rd, target } => {
+                        code[*idx] = adrp_at(*rd, off as u64 + (*idx as u64) * 4, *target);
+                    }
+                    Fix::Adr { idx, rd, target } => {
+                        let pc = off as i64 + (*idx as i64) * 4;
+                        code[*idx] = adr(*rd, (*target as i64 - pc) as i32);
+                    }
+                    Fix::Cbz { .. } => unreachable!(),
+                }
+            }
+            extra.extend_from_slice(&code);
+            off
+        };
+
+    // +resolveInstanceMethod: fallback that installs a zero-returning no-op
+    // for any selector not implemented by the real superclass chain.
+    let mut resolver_code = Vec::new();
+    let mut resolver_fixes = Vec::new();
+    resolver_code.push(0xD100_03FF | (0x20 << 10)); // sub sp, sp, #0x20
+    resolver_code.push(0xF900_03FE); // str x30, [sp]
+    resolver_code.push(0xF900_07F3); // str x19, [sp, #8]
+    resolver_code.push(0xF900_0BF4); // str x20, [sp, #16]
+    resolver_code.push(orr_mov(19, 0)); // class
+    resolver_code.push(orr_mov(20, 2)); // selector
+    resolver_code.push(orr_mov(0, 19));
+    resolver_code.push(orr_mov(1, 20));
+    push_adr(2, zero_imp_off as u64, &mut resolver_code, &mut resolver_fixes);
+    push_adr(
+        3,
+        generic_method_types_off as u64,
+        &mut resolver_code,
+        &mut resolver_fixes,
+    );
+    load_slot(3, &mut resolver_code, &mut resolver_fixes);
+    resolver_code.push(blr(9));
+    resolver_code.push(movz_w(0, 1));
+    resolver_code.push(ldr_x(30, 31, 0));
+    resolver_code.push(ldr_x(19, 31, 8));
+    resolver_code.push(ldr_x(20, 31, 16));
+    resolver_code.push(0x9100_03FF | (0x20 << 10)); // add sp, sp, #0x20
+    resolver_code.push(0xD65F_03C0); // ret
+    let resolver_imp_off =
+        finalize_helper(&mut extra, resolver_code, &resolver_fixes);
+
+    // Command-buffer completion overrides. Blocks added with
+    // addScheduledHandler:/addCompletedHandler: are stored in a small __DATA
+    // side table and invoked synchronously when the buffer is committed, so
+    // the synthetic accelerator never blocks waiting for GPU notifications.
+    const D_PENDING_COUNT: u64 = 0x100;
+    const D_COMMITTED_COUNT: u64 = 0x108;
+    const D_PENDING_TABLE: u64 = 0x110;
+    const D_COMMITTED_TABLE: u64 = 0x910;
+
+    // addCompletedHandler: / addScheduledHandler:
+    let mut add_handler_code = Vec::new();
+    let mut add_handler_fixes = Vec::new();
+    add_handler_code.push(0xD100_03FF | (0x30 << 10)); // sub sp, sp, #0x30
+    add_handler_code.push(str_x(30, 31, 0));
+    add_handler_code.push(str_x(19, 31, 8));
+    add_handler_code.push(str_x(20, 31, 16));
+    add_handler_code.push(str_x(21, 31, 24));
+    add_handler_code.push(orr_mov(19, 0)); // self
+    add_handler_code.push(orr_mov(20, 2)); // block
+    // Copy the block to the heap so it survives the caller's stack frame.
+    add_handler_code.push(orr_mov(0, 20));
+    load_slot(8, &mut add_handler_code, &mut add_handler_fixes);
+    add_handler_code.push(blr(9));
+    add_handler_code.push(orr_mov(20, 0));
+    push_adr(
+        21,
+        data_vm,
+        &mut add_handler_code,
+        &mut add_handler_fixes,
+    );
+    add_handler_code.push(ldr_x(9, 21, D_PENDING_COUNT as u32));
+    add_handler_code.push(cmp_x_imm(9, 128));
+    let skip_pos = add_handler_code.len();
+    add_handler_code.push(0); // b.hs skip
+    add_handler_code.push(lsl_x_imm(9, 9, 4));
+    push_adr(
+        10,
+        data_vm + D_PENDING_TABLE,
+        &mut add_handler_code,
+        &mut add_handler_fixes,
+    );
+    add_handler_code.push(add_x_reg(10, 10, 9));
+    add_handler_code.push(str_x(19, 10, 0));
+    add_handler_code.push(str_x(20, 10, 8));
+    add_handler_code.push(ldr_x(9, 21, D_PENDING_COUNT as u32));
+    add_handler_code.push(add_x_imm(9, 9, 1));
+    add_handler_code.push(str_x(9, 21, D_PENDING_COUNT as u32));
+    let skip_idx = add_handler_code.len();
+    add_handler_code[skip_pos] = b_cond(2, skip_idx as i32 - skip_pos as i32);
+    add_handler_code.push(ldr_x(30, 31, 0));
+    add_handler_code.push(ldr_x(19, 31, 8));
+    add_handler_code.push(ldr_x(20, 31, 16));
+    add_handler_code.push(ldr_x(21, 31, 24));
+    add_handler_code.push(0x9100_03FF | (0x30 << 10)); // add sp, sp, #0x30
+    add_handler_code.push(0xD65F_03C0);
+    let add_handler_imp_off =
+        finalize_helper(&mut extra, add_handler_code, &add_handler_fixes);
+
+    // commit / commitAndWaitUntilSubmitted: mark this buffer completed and
+    // invoke matching pending handlers, compacting the table.
+    let mut commit_code = Vec::new();
+    let mut commit_fixes = Vec::new();
+    commit_code.push(0xD100_03FF | (0x40 << 10)); // sub sp, sp, #0x40
+    commit_code.push(str_x(30, 31, 0));
+    commit_code.push(str_x(19, 31, 8));
+    commit_code.push(str_x(20, 31, 16));
+    commit_code.push(str_x(21, 31, 24));
+    commit_code.push(str_x(22, 31, 32));
+    commit_code.push(str_x(23, 31, 40));
+    commit_code.push(str_x(24, 31, 48));
+    commit_code.push(orr_mov(19, 0)); // self
+    push_adr(20, data_vm, &mut commit_code, &mut commit_fixes);
+    // Append self to the completed-buffer ring (wrap at 64 entries).
+    commit_code.push(ldr_x(21, 20, D_COMMITTED_COUNT as u32));
+    commit_code.push(cmp_x_imm(21, 64));
+    let no_wrap_pos = commit_code.len();
+    commit_code.push(0); // b.lo no_wrap (cond 3 = LO/CC)
+    commit_code.push(movz_x(21, 0));
+    let no_wrap_idx = commit_code.len();
+    commit_code[no_wrap_pos] = b_cond(3, no_wrap_idx as i32 - no_wrap_pos as i32);
+    commit_code.push(lsl_x_imm(9, 21, 3));
+    push_adr(
+        10,
+        data_vm + D_COMMITTED_TABLE,
+        &mut commit_code,
+        &mut commit_fixes,
+    );
+    commit_code.push(add_x_reg(10, 10, 9));
+    commit_code.push(str_x(19, 10, 0));
+    commit_code.push(add_x_imm(21, 21, 1));
+    commit_code.push(str_x(21, 20, D_COMMITTED_COUNT as u32));
+    // Iterate pending handlers, invoking matches and compacting survivors.
+    commit_code.push(ldr_x(21, 20, D_PENDING_COUNT as u32)); // old count
+    commit_code.push(movz_x(22, 0)); // read index
+    commit_code.push(movz_x(24, 0)); // write index
+    let loop_pos = commit_code.len();
+    commit_code.push(cmp_x_reg(22, 21));
+    let done_pos = commit_code.len();
+    commit_code.push(0); // b.hs done
+    commit_code.push(lsl_x_imm(9, 22, 4));
+    push_adr(
+        10,
+        data_vm + D_PENDING_TABLE,
+        &mut commit_code,
+        &mut commit_fixes,
+    );
+    commit_code.push(add_x_reg(10, 10, 9));
+    commit_code.push(ldr_x(11, 10, 0)); // command buffer
+    commit_code.push(ldr_x(23, 10, 8)); // block
+    commit_code.push(cmp_x_reg(11, 19));
+    let skip_pos = commit_code.len();
+    commit_code.push(0); // b.ne keep (cond 1)
+    // Invoke block: x0=block, x1=self, invoke at [block+0x10].
+    commit_code.push(orr_mov(0, 23));
+    commit_code.push(orr_mov(1, 19));
+    commit_code.push(ldr_x(9, 23, 0x10));
+    commit_code.push(blr(9));
+    let next_pos = commit_code.len();
+    commit_code.push(0); // b next
+    let keep_idx = commit_code.len();
+    commit_code[skip_pos] = b_cond(1, keep_idx as i32 - skip_pos as i32);
+    // Copy survivor to write slot.
+    commit_code.push(lsl_x_imm(13, 24, 4));
+    push_adr(
+        14,
+        data_vm + D_PENDING_TABLE,
+        &mut commit_code,
+        &mut commit_fixes,
+    );
+    commit_code.push(add_x_reg(14, 14, 13));
+    commit_code.push(str_x(11, 14, 0));
+    commit_code.push(str_x(23, 14, 8));
+    commit_code.push(add_x_imm(24, 24, 1));
+    let next_idx = commit_code.len();
+    commit_code[next_pos] = b_uncond(next_idx as i32 - next_pos as i32);
+    commit_code.push(add_x_imm(22, 22, 1));
+    commit_code.push(b_uncond(loop_pos as i32 - commit_code.len() as i32));
+    let done_idx = commit_code.len();
+    commit_code[done_pos] = b_cond(2, done_idx as i32 - done_pos as i32);
+    commit_code.push(str_x(24, 20, D_PENDING_COUNT as u32));
+    commit_code.push(ldr_x(30, 31, 0));
+    commit_code.push(ldr_x(19, 31, 8));
+    commit_code.push(ldr_x(20, 31, 16));
+    commit_code.push(ldr_x(21, 31, 24));
+    commit_code.push(ldr_x(22, 31, 32));
+    commit_code.push(ldr_x(23, 31, 40));
+    commit_code.push(ldr_x(24, 31, 48));
+    commit_code.push(0x9100_03FF | (0x40 << 10));
+    commit_code.push(0xD65F_03C0);
+    let commit_imp_off = finalize_helper(&mut extra, commit_code, &commit_fixes);
+
+    // status: 4 (completed) once committed, else 0.
+    let mut status_code = Vec::new();
+    let mut status_fixes = Vec::new();
+    push_adr(9, data_vm, &mut status_code, &mut status_fixes);
+    status_code.push(ldr_x(10, 9, D_COMMITTED_COUNT as u32));
+    status_code.push(movz_x(11, 0));
+    let st_loop = status_code.len();
+    status_code.push(cmp_x_reg(11, 10));
+    let st_done_pos = status_code.len();
+    status_code.push(0); // b.hs not found -> returns 0
+    status_code.push(lsl_x_imm(12, 11, 3));
+    push_adr(
+        13,
+        data_vm + D_COMMITTED_TABLE,
+        &mut status_code,
+        &mut status_fixes,
+    );
+    status_code.push(add_x_reg(13, 13, 12));
+    status_code.push(ldr_x(14, 13, 0));
+    status_code.push(cmp_x_reg(14, 0));
+    let st_next_pos = status_code.len();
+    status_code.push(0); // b.ne next
+    status_code.push(movz_w(0, 4));
+    status_code.push(0xD65F_03C0); // ret
+    let st_next_idx = status_code.len();
+    status_code[st_next_pos] = b_cond(1, st_next_idx as i32 - st_next_pos as i32);
+    status_code.push(add_x_imm(11, 11, 1));
+    status_code.push(b_uncond(st_loop as i32 - status_code.len() as i32));
+    let st_done_idx = status_code.len();
+    status_code[st_done_pos] = b_cond(2, st_done_idx as i32 - st_done_pos as i32);
+    status_code.push(movz_w(0, 0));
+    status_code.push(0xD65F_03C0);
+    let status_imp_off = finalize_helper(&mut extra, status_code, &status_fixes);
+
+    let wait_noop_imp_off = helper_off + extra.len() * 4;
+    extra.push(0xD65F_03C0); // ret
+
+    // Plain texture factory: IOGPUMetalTexture initWithDevice:descriptor:...
+    let mut tex_plain_code = Vec::new();
+    let mut tex_plain_fixes = Vec::new();
+    push_prologue(&mut tex_plain_code);
+    tex_plain_code.push(orr_mov(19, 0)); // device
+    tex_plain_code.push(orr_mov(20, 2)); // descriptor
+    tex_plain_code.push(0x9100_03EA | (0x10 << 10)); // add x10, sp, #0x10
+    push_zero_args(&mut tex_plain_code);
+    tex_plain_code.push(movz(11, 1, 16)); // 0x10000
+    tex_plain_code.push(str_x(11, 10, 0x18));
+    push_adr(0, texture_class_off as u64, &mut tex_plain_code, &mut tex_plain_fixes);
+    load_slot(6, &mut tex_plain_code, &mut tex_plain_fixes);
+    tex_plain_code.push(blr(9));
+    tex_plain_code.push(orr_mov(24, 0));
+    push_adr(
+        0,
+        texture_plain_init_off as u64,
+        &mut tex_plain_code,
+        &mut tex_plain_fixes,
+    );
+    load_slot(2, &mut tex_plain_code, &mut tex_plain_fixes);
+    tex_plain_code.push(blr(9));
+    tex_plain_code.push(orr_mov(25, 0));
+    push_adr(0, alloc_sel_off as u64, &mut tex_plain_code, &mut tex_plain_fixes);
+    load_slot(2, &mut tex_plain_code, &mut tex_plain_fixes);
+    tex_plain_code.push(blr(9));
+    tex_plain_code.push(orr_mov(1, 0));
+    tex_plain_code.push(orr_mov(0, 24));
+    load_slot(5, &mut tex_plain_code, &mut tex_plain_fixes);
+    tex_plain_code.push(blr(9));
+    tex_plain_code.push(orr_mov(24, 0));
+    tex_plain_code.push(0x9100_03EA | (0x10 << 10)); // x10 = args buffer
+    tex_plain_code.push(str_x(10, 31, 0));
+    tex_plain_code.push(movz_w(11, 0x408));
+    tex_plain_code.push(str_x(11, 31, 8));
+    tex_plain_code.push(orr_mov(0, 24));
+    tex_plain_code.push(orr_mov(1, 25));
+    tex_plain_code.push(orr_mov(2, 19));
+    tex_plain_code.push(orr_mov(3, 20));
+    tex_plain_code.push(movz(4, 1, 16));
+    tex_plain_code.push(movz_w(5, 0x100));
+    tex_plain_code.push(orr_mov(6, 31));
+    tex_plain_code.push(orr_mov(7, 31));
+    load_slot(5, &mut tex_plain_code, &mut tex_plain_fixes);
+    tex_plain_code.push(blr(9));
+    push_epilogue(&mut tex_plain_code);
+    let texture_plain_imp_off =
+        finalize_helper(&mut extra, tex_plain_code, &tex_plain_fixes);
+
+    // IOSurface-backed texture factory.
+    let mut tex_io_code = Vec::new();
+    let mut tex_io_fixes = Vec::new();
+    push_prologue(&mut tex_io_code);
+    tex_io_code.push(orr_mov(19, 0)); // device
+    tex_io_code.push(orr_mov(20, 2)); // descriptor
+    tex_io_code.push(orr_mov(21, 3)); // iosurface
+    tex_io_code.push(orr_mov(22, 4)); // plane
+    tex_io_code.push(0x9100_03EA | (0x10 << 10)); // add x10, sp, #0x10
+    push_zero_args(&mut tex_io_code);
+    tex_io_code.push(movz(11, 1, 16)); // 0x10000
+    tex_io_code.push(str_x(11, 10, 0x18));
+    push_adr(0, texture_class_off as u64, &mut tex_io_code, &mut tex_io_fixes);
+    load_slot(6, &mut tex_io_code, &mut tex_io_fixes);
+    tex_io_code.push(blr(9));
+    tex_io_code.push(orr_mov(24, 0));
+    push_adr(
+        0,
+        texture_io_init_off as u64,
+        &mut tex_io_code,
+        &mut tex_io_fixes,
+    );
+    load_slot(2, &mut tex_io_code, &mut tex_io_fixes);
+    tex_io_code.push(blr(9));
+    tex_io_code.push(orr_mov(25, 0));
+    push_adr(0, alloc_sel_off as u64, &mut tex_io_code, &mut tex_io_fixes);
+    load_slot(2, &mut tex_io_code, &mut tex_io_fixes);
+    tex_io_code.push(blr(9));
+    tex_io_code.push(orr_mov(1, 0));
+    tex_io_code.push(orr_mov(0, 24));
+    load_slot(5, &mut tex_io_code, &mut tex_io_fixes);
+    tex_io_code.push(blr(9));
+    tex_io_code.push(orr_mov(24, 0));
+    tex_io_code.push(0x9100_03EA | (0x10 << 10)); // x10 = args buffer
+    tex_io_code.push(movz_w(11, 0x408));
+    tex_io_code.push(str_x(11, 31, 0)); // argsSize on stack
+    tex_io_code.push(orr_mov(0, 24));
+    tex_io_code.push(orr_mov(1, 25));
+    tex_io_code.push(orr_mov(2, 19));
+    tex_io_code.push(orr_mov(3, 20));
+    tex_io_code.push(orr_mov(4, 21));
+    tex_io_code.push(orr_mov(5, 22));
+    tex_io_code.push(orr_mov(6, 31));
+    tex_io_code.push(orr_mov(7, 10));
+    load_slot(5, &mut tex_io_code, &mut tex_io_fixes);
+    tex_io_code.push(blr(9));
+    push_epilogue(&mut tex_io_code);
+    let texture_io_imp_off = finalize_helper(&mut extra, tex_io_code, &tex_io_fixes);
+
+    // Buffer factory: IOGPUMetalBuffer initWithDevice:pointer:length:...
+    let mut buf_code = Vec::new();
+    let mut buf_fixes = Vec::new();
+    push_prologue(&mut buf_code);
+    buf_code.push(orr_mov(19, 0)); // device
+    buf_code.push(orr_mov(20, 2)); // length
+    buf_code.push(orr_mov(21, 3)); // options
+    buf_code.push(0x9100_03EA | (0x10 << 10)); // add x10, sp, #0x10
+    push_zero_args(&mut buf_code);
+    buf_code.push(str_x(20, 10, 0x18));
+    push_adr(0, buffer_class_off as u64, &mut buf_code, &mut buf_fixes);
+    load_slot(6, &mut buf_code, &mut buf_fixes);
+    buf_code.push(blr(9));
+    buf_code.push(orr_mov(24, 0));
+    push_adr(0, buffer_init_off as u64, &mut buf_code, &mut buf_fixes);
+    load_slot(2, &mut buf_code, &mut buf_fixes);
+    buf_code.push(blr(9));
+    buf_code.push(orr_mov(25, 0));
+    push_adr(0, alloc_sel_off as u64, &mut buf_code, &mut buf_fixes);
+    load_slot(2, &mut buf_code, &mut buf_fixes);
+    buf_code.push(blr(9));
+    buf_code.push(orr_mov(1, 0));
+    buf_code.push(orr_mov(0, 24));
+    load_slot(5, &mut buf_code, &mut buf_fixes);
+    buf_code.push(blr(9));
+    buf_code.push(orr_mov(24, 0));
+    buf_code.push(0x9100_03EA | (0x10 << 10)); // x10 = args buffer
+    buf_code.push(str_x(10, 31, 0));
+    buf_code.push(movz_w(11, 0x408));
+    buf_code.push(str_x(11, 31, 8));
+    buf_code.push(str_x(31, 31, 16));
+    buf_code.push(orr_mov(0, 24));
+    buf_code.push(orr_mov(1, 25));
+    buf_code.push(orr_mov(2, 19));
+    buf_code.push(orr_mov(3, 31));
+    buf_code.push(orr_mov(4, 20));
+    buf_code.push(orr_mov(5, 21));
+    buf_code.push(orr_mov(6, 20));
+    buf_code.push(orr_mov(7, 31));
+    load_slot(5, &mut buf_code, &mut buf_fixes);
+    buf_code.push(blr(9));
+    push_epilogue(&mut buf_code);
+    let buffer_imp_off = finalize_helper(&mut extra, buf_code, &buf_fixes);
+
+    // Command-buffer factory helpers for the synthetic command-queue subclass.
+    let make_cmd_buffer_helper = |retained: u16, extra: &mut Vec<u32>| -> usize {
+        let mut code = Vec::new();
+        let mut fixes = Vec::new();
+        push_prologue(&mut code);
+        code.push(orr_mov(19, 0)); // queue
+        push_adr(0, cmd_buf_class_off as u64, &mut code, &mut fixes);
+        load_slot(6, &mut code, &mut fixes);
+        code.push(blr(9));
+        code.push(orr_mov(24, 0));
+        push_adr(0, cmd_buf_init_sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        code.push(blr(9));
+        code.push(orr_mov(25, 0));
+        push_adr(0, alloc_sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        code.push(blr(9));
+        code.push(orr_mov(1, 0));
+        code.push(orr_mov(0, 24));
+        load_slot(5, &mut code, &mut fixes);
+        code.push(blr(9));
+        code.push(orr_mov(1, 25));
+        code.push(orr_mov(2, 19));
+        code.push(movz_w(3, retained));
+        load_slot(5, &mut code, &mut fixes);
+        code.push(blr(9));
+        push_epilogue(&mut code);
+        finalize_helper(extra, code, &fixes)
+    };
+    let cmd_buffer_retained_off = make_cmd_buffer_helper(1, &mut extra);
+    let cmd_buffer_unretained_off = make_cmd_buffer_helper(0, &mut extra);
+
+    // Installs +resolveInstanceMethod: on the class currently in x19 after it
+    // has been registered; unresolved selectors become zero-returning no-ops.
+    let add_resolver_method = |code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        code.push(orr_mov(0, 19));
+        load_slot(7, code, fixes); // object_getClass
+        code.push(blr(9));
+        code.push(orr_mov(19, 0)); // metaclass
+        push_adr(0, resolve_sel_off as u64, code, fixes);
+        load_slot(2, code, fixes); // sel_registerName
+        code.push(blr(9));
+        code.push(orr_mov(1, 0));
+        code.push(orr_mov(0, 19));
+        push_adr(2, resolver_imp_off as u64, code, fixes);
+        push_adr(3, resolve_types_off as u64, code, fixes);
+        load_slot(3, code, fixes); // class_addMethod
+        code.push(blr(9));
     };
 
     // Preserve callee-saved x19 and the link register over runtime calls.
@@ -1835,10 +2744,179 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
     push_adr(3, types_c_off as u64, &mut code, &mut fixes);
     load_slot(3, &mut code, &mut fixes);
     push(blr(9), &mut code);
+    // Register the device factory methods implemented by the generic thunk.
+    for (i, md) in method_defs.iter().enumerate() {
+        let sel_off = md.0;
+        let types_off = md.1;
+        push_adr(0, sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, stub_offs[i] as u64, &mut code, &mut fixes);
+        push_adr(3, types_off as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
+    for (sel_off, types_off, imp_off) in [
+        (tex_method_sel, tex_method_types, texture_plain_imp_off),
+        (tex_io_method_sel, tex_io_method_types, texture_io_imp_off),
+        (buf_method_sel, buf_method_types, buffer_imp_off),
+    ] {
+        push_adr(0, sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, imp_off as u64, &mut code, &mut fixes);
+        push_adr(3, types_off as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
     // objc_registerClassPair(cls)
     push(orr_mov(0, 19), &mut code);
     load_slot(4, &mut code, &mut fixes);
     push(blr(9), &mut code);
+    add_resolver_method(&mut code, &mut fixes);
+    // Create the dummy library/function class (NSObject subclass).
+    push_adr(0, ns_object_off as u64, &mut code, &mut fixes);
+    load_slot(6, &mut code, &mut fixes); // objc_getClass
+    push(blr(9), &mut code);
+    push_adr(1, dummy_class_name_off as u64, &mut code, &mut fixes);
+    push(movz_w(2, 0), &mut code);
+    load_slot(1, &mut code, &mut fixes); // objc_allocateClassPair
+    push(blr(9), &mut code);
+    push(orr_mov(19, 0), &mut code);
+    for (sel_off, types_off, kind) in &dummy_method_defs {
+        push_adr(0, *sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, dummy_imp_offs[*kind as usize] as u64, &mut code, &mut fixes);
+        push_adr(3, *types_off as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
+    push(orr_mov(0, 19), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    add_resolver_method(&mut code, &mut fixes);
+    // Create MacSandboxCommandQueue subclass of IOGPUMetalCommandQueue.
+    push_adr(0, iogpu_cmd_queue_class_off as u64, &mut code, &mut fixes);
+    load_slot(6, &mut code, &mut fixes); // objc_getClass
+    push(blr(9), &mut code);
+    push_adr(1, cmd_queue_class_off as u64, &mut code, &mut fixes);
+    push(movz_w(2, 0), &mut code);
+    load_slot(1, &mut code, &mut fixes); // objc_allocateClassPair
+    push(blr(9), &mut code);
+    push(orr_mov(19, 0), &mut code);
+    for (sel_off, types_off, imp_off) in [
+        (cmd_buf_sel_off, cmd_buf_types_off, cmd_buffer_retained_off),
+        (
+            cmd_buf_unretained_sel_off,
+            cmd_buf_types_off,
+            cmd_buffer_unretained_off,
+        ),
+        (
+            cmd_buf_desc_sel_off,
+            cmd_buf_desc_types_off,
+            cmd_buffer_retained_off,
+        ),
+    ] {
+        push_adr(0, sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, imp_off as u64, &mut code, &mut fixes);
+        push_adr(3, types_off as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
+    push(orr_mov(0, 19), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    add_resolver_method(&mut code, &mut fixes);
+    // Create MacSandboxCommandBuffer subclass of IOGPUMetalCommandBuffer and
+    // install render/blit/compute/parallel encoder factory methods.
+    push_adr(0, iogpu_cmd_buf_class_off as u64, &mut code, &mut fixes);
+    load_slot(6, &mut code, &mut fixes); // objc_getClass
+    push(blr(9), &mut code);
+    push_adr(1, cmd_buf_class_off as u64, &mut code, &mut fixes);
+    push(movz_w(2, 0), &mut code);
+    load_slot(1, &mut code, &mut fixes); // objc_allocateClassPair
+    push(blr(9), &mut code);
+    push(orr_mov(19, 0), &mut code);
+    for (i, md) in encoder_methods.iter().enumerate() {
+        push_adr(0, md.0 as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, encoder_stub_offs[i] as u64, &mut code, &mut fixes);
+        push_adr(3, md.1 as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
+    let cmd_buf_extra_imps = [
+        commit_imp_off,
+        commit_imp_off,
+        commit_imp_off,
+        add_handler_imp_off,
+        add_handler_imp_off,
+        wait_noop_imp_off,
+        wait_noop_imp_off,
+        status_imp_off,
+    ];
+    for ((sel_off, types_off), imp_off) in
+        cmd_buf_extra_sels.iter().zip(cmd_buf_extra_imps)
+    {
+        push_adr(0, *sel_off as u64, &mut code, &mut fixes);
+        load_slot(2, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        push(orr_mov(1, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        push_adr(2, imp_off as u64, &mut code, &mut fixes);
+        push_adr(3, *types_off as u64, &mut code, &mut fixes);
+        load_slot(3, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+    }
+    push(orr_mov(0, 19), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    add_resolver_method(&mut code, &mut fixes);
+    // Create MacSandboxRenderCommandEncoder subclass of
+    // IOGPUMetalRenderCommandEncoder with a resolveInstanceMethod: fallback
+    // for render-encoder selectors the real class chain does not expose.
+    push_adr(0, iogpu_render_encoder_class_off as u64, &mut code, &mut fixes);
+    load_slot(6, &mut code, &mut fixes); // objc_getClass
+    push(blr(9), &mut code);
+    push_adr(1, render_encoder_class_off as u64, &mut code, &mut fixes);
+    push(movz_w(2, 0), &mut code);
+    load_slot(1, &mut code, &mut fixes); // objc_allocateClassPair
+    push(blr(9), &mut code);
+    push(orr_mov(19, 0), &mut code);
+    push(orr_mov(0, 19), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    add_resolver_method(&mut code, &mut fixes);
+    // Remaining resource/state classes: clean-room subclasses with the same
+    // resolveInstanceMethod: no-op fallback.
+    for (super_name_off, class_name_off) in &resolver_subclasses {
+        push_adr(0, *super_name_off as u64, &mut code, &mut fixes);
+        load_slot(6, &mut code, &mut fixes); // objc_getClass
+        push(blr(9), &mut code);
+        push_adr(1, *class_name_off as u64, &mut code, &mut fixes);
+        push(movz_w(2, 0), &mut code);
+        load_slot(1, &mut code, &mut fixes); // objc_allocateClassPair
+        push(blr(9), &mut code);
+        push(orr_mov(19, 0), &mut code);
+        push(orr_mov(0, 19), &mut code);
+        load_slot(4, &mut code, &mut fixes);
+        push(blr(9), &mut code);
+        add_resolver_method(&mut code, &mut fixes);
+    }
     labels.insert("done", code.len());
     push(ldr_x(19, 31, 8), &mut code);
     push(ldr_x(30, 31, 0), &mut code);
@@ -1861,12 +2939,16 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
     }
 
     // Fixed-symbol chained imports: IOGPU class pointer plus libobjc APIs.
-    let imports: [(&str, u8); 5] = [
+    let imports: [(&str, u8); 9] = [
         ("_OBJC_CLASS_$_IOGPUMetalDevice", 2),
         ("_objc_allocateClassPair", 1),
         ("_sel_registerName", 1),
         ("_class_addMethod", 1),
         ("_objc_registerClassPair", 1),
+        ("_objc_msgSend", 1),
+        ("_objc_getClass", 1),
+        ("_object_getClass", 1),
+        ("__Block_copy", 3),
     ];
     let mut symbols = Vec::new();
     let mut name_offsets = Vec::new();
@@ -1913,6 +2995,11 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
         code_bytes.extend_from_slice(&word.to_le_bytes());
     }
     text[text_off..text_off + code_bytes.len()].copy_from_slice(&code_bytes);
+    let extra_bytes_len = extra.len() * 4;
+    for (i, word) in extra.iter().enumerate() {
+        let off = helper_off + i * 4;
+        text[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    }
     let feature_words = [movz_w(0, 10), 0xD65F_03C0];
     let conforms_words = [movz_w(0, 1), 0xD65F_03C0];
     for (off, words) in [
@@ -1932,19 +3019,25 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
         (types_q_off, b"Q16@0:8\0".as_slice()),
         (types_c_off, b"c24@0:8@16\0".as_slice()),
     ] {
-        assert!(off + bytes.len() <= PAGE_SIZE as usize);
+        assert!(off + bytes.len() <= cstring_end);
         text[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    for (off, bytes) in &dyn_strings {
+        assert!(off + bytes.len() <= cstring_end);
+        text[*off..*off + bytes.len()].copy_from_slice(bytes);
     }
 
     let mut data = vec![0u8; PAGE_SIZE as usize];
-    for i in 0..5usize {
+    for i in 0..imports.len() {
         let slot = arm64e_bind24(i as u32, 0, 1);
         data[i * 8..i * 8 + 8].copy_from_slice(&slot.to_le_bytes());
     }
-    // Slot 5 (data offset 0x28) is the __mod_init_func pointer, a rebase to
-    // the initializer in __TEXT (format 12 stores image-relative targets).
+    // The final slot (after the imports) is the __mod_init_func pointer, a
+    // rebase to the initializer in __TEXT (format 12 stores image-relative
+    // targets).
+    let mod_init_slot = imports.len();
     let init_slot = text_off as u64;
-    data[5 * 8..5 * 8 + 8].copy_from_slice(&init_slot.to_le_bytes());
+    data[mod_init_slot * 8..mod_init_slot * 8 + 8].copy_from_slice(&init_slot.to_le_bytes());
 
     let payload = fixups;
     let fixups_off = link_off;
@@ -1956,7 +3049,8 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
     let linkedit_size = (code_sig_off - link_off) + sig_len;
     let linkedit_vmsize = align_up_u64(linkedit_size as u64, PAGE_SIZE);
     let total = code_sig_off + sig_len;
-    let code_text_size = (conforms_off + 8 - text_off) as u64;
+    let text_code_end = (conforms_off + 8).max(helper_off + extra_bytes_len);
+    let code_text_size = (text_code_end - text_off) as u64;
     let cmds = vec![
         segment_command(
             "__TEXT",
@@ -1977,7 +3071,7 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
                 (
                     "__cstring",
                     class_name_off as u64,
-                    (types_c_off + 0x20 - class_name_off) as u64,
+                    (cstring_end - class_name_off) as u64,
                     class_name_off as u32,
                     0x2,
                 ),
@@ -1993,9 +3087,9 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
             3,
             &[(
                 "__mod_init_func",
-                data_vm + 5 * 8,
+                data_vm + mod_init_slot as u64 * 8,
                 8,
-                (PAGE_SIZE + 5 * 8) as u32,
+                (PAGE_SIZE + (mod_init_slot as u64) * 8) as u32,
                 0x9,
             )],
         ),
@@ -2014,6 +3108,10 @@ pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
         dylib_command(
             LC_LOAD_DYLIB,
             "/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU",
+        ),
+        dylib_command(
+            LC_LOAD_DYLIB,
+            "/usr/lib/system/libsystem_blocks.dylib",
         ),
         linkedit_data_command(
             LC_DYLD_CHAINED_FIXUPS,
@@ -2091,6 +3189,7 @@ pub fn metal_plugin_loader() -> Result<Vec<u8>, FixtureError> {
     let super_off = 0xa40usize;
     let feature_off = 0xa80usize;
     let conforms_off = 0xac0usize;
+    let newcmd_off = 0xb00usize;
     let pc = |idx: usize| base + text_off as u64 + idx as u64 * 4;
     enum Fix {
         Adrp { idx: usize, rd: u32, target: u64 },
@@ -2349,7 +3448,7 @@ pub fn metal_plugin_loader() -> Result<Vec<u8>, FixtureError> {
                 (
                     "__cstring",
                     base + class_off as u64,
-                    0x100,
+                    0x140,
                     class_off as u32,
                     0x2,
                 ),
@@ -2410,6 +3509,8 @@ pub fn metal_plugin_loader() -> Result<Vec<u8>, FixtureError> {
         .copy_from_slice(b"featureProfile\0");
     out[conforms_off..conforms_off + b"conformsToProtocol:\0".len()]
         .copy_from_slice(b"conformsToProtocol:\0");
+    out[newcmd_off..newcmd_off + b"newCommandQueueWithDescriptor:\0".len()]
+        .copy_from_slice(b"newCommandQueueWithDescriptor:\0");
     let mut data = vec![0u8; PAGE_SIZE as usize];
     for i in 0..imports.len() {
         let next = if i + 1 < imports.len() { 1 } else { 0 };
@@ -2866,6 +3967,30 @@ mod tests {
             exe.windows(4)
                 .any(|window| window == [0xfa, 0xde, 0x0c, 0xc0])
         );
+        for needle in [
+            b"newCommandQueueWithDescriptor:".as_slice(),
+            b"newDepthStencilStateWithDescriptor:".as_slice(),
+            b"newSamplerStateWithDescriptor:".as_slice(),
+            b"newRenderPipelineStateWithDescriptor:error:".as_slice(),
+            b"newTextureWithDescriptor:".as_slice(),
+            b"newTextureWithDescriptor:iosurface:plane:".as_slice(),
+            b"newBufferWithLength:options:".as_slice(),
+            b"newLibraryWithURL:error:".as_slice(),
+            b"renderCommandEncoderWithDescriptor:".as_slice(),
+            b"blitCommandEncoder".as_slice(),
+            b"computeCommandEncoder".as_slice(),
+            b"parallelRenderCommandEncoderWithDescriptor:".as_slice(),
+            b"IOGPUMetalCommandQueue".as_slice(),
+            b"IOGPUMetalCommandBuffer".as_slice(),
+            b"MacSandboxCommandQueue".as_slice(),
+            b"MacSandboxCommandBuffer".as_slice(),
+            b"MacSandboxDummyObject".as_slice(),
+        ] {
+            assert!(
+                exe.windows(needle.len()).any(|window| window == needle),
+                "metal plugin missing {needle:?}"
+            );
+        }
         assert_eq!(
             layout.info_plist,
             plugin_info_plist(
