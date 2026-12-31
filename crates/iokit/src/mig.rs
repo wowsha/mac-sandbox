@@ -187,6 +187,563 @@ pub mod iosurface {
     pub const CLIENT_STATE_PLANE_RECORD_COMPRESSED_OFFSET: usize = 0x6c;
 }
 
+/// AppleDisplayManager user-client selectors and synthetic display model.
+///
+/// The model exposes one fixed 1280x720 BGRA display (framebuffer/display id
+/// 1, matching the synthetic IOMobileFramebuffer contract) with scalar/in-band
+/// replies sized for the user-client external-method contracts.  Request and
+/// reply blobs start with a one-byte entry count unless noted; array entries
+/// are packed little-endian records.
+///
+/// Synthetic layouts:
+/// * `CAPABILITIES_GET`: u32 capability word (bit 0 = display wall).
+/// * `ALLOCATION_GET`: u8 count + 16 entries of
+///   `{u32 id, u64 bw_allocated, u64 bw_available, u32 w_allocated, u32 w_available}`.
+/// * `ALLOCATION_GET_V2`: u8 count + 16 entries of
+///   `{u32 id, u64 bw_allocated, u64 bw_available, u64 bw_external_sync,
+///     u32 w_allocated, u32 w_available, u32 w_external_sync}`.
+/// * `ALLOCATION_SET` / `REARRANGE` input: u8 count + 16 entries of
+///   `{u32 id, u32 width, u64 bandwidth}`.
+/// * `VALIDATE_ALLOCATION_SET`: u8 count + 16 entries of
+///   `{u8 accepted, u32 id}`.
+/// * `VALIDATE_ALLOCATION_SET_EX`: u8 count + 16 entries of
+///   `{u8 accepted, [u8;3] reserved, u32 id, u8 hw_reconfig,
+///     u8 modeset, u8 release}`.
+/// * `RECONFIG_COMPLETE` input: u8 count + 16 u32 display ids.
+/// * `DISPLAY_WALL_ENUMERATE`: u32 group count + 16 groups of
+///   `{u32 group_id, u32 display_count, [u32;8] display_ids}`.
+/// * `DISPLAY_WALL_{VALIDATE_CONFIG,ENABLE}` input: `{u32 grid_width,
+///   u32 grid_height, [u32;8] display_ids}`.
+/// * `MAPPING_GET`: u8 count + 16 entries of `{u32 id, u32 mapping_id,
+///   u32 width, u32 height, u32 refresh_mhz, u32 pixel_format,
+///   u32 bytes_per_row, u32 x, u32 y, u32 scale_120ths, u32 flags}`.
+/// * `MAPPING_SET` input: u8 count + 16 entries of `{u32 id,
+///   u32 mapping_id, u32 width, u32 height, u32 x, u32 y, u32 flags,
+///   u32 reserved0, u32 reserved1, u16 scale_120ths}` plus 2 reserved
+///   trailing bytes.
+pub mod display_manager {
+    use super::{KIORETURN_BAD_ARGUMENT, KIORETURN_NOT_FOUND};
+
+    pub const OPEN: u32 = 0;
+    pub const OPEN_DEFAULT: u32 = 1;
+    pub const DISPLAY_WALL_ENUMERATE: u32 = 3;
+    pub const DISPLAY_WALL_VALIDATE_CONFIG: u32 = 4;
+    pub const DISPLAY_WALL_ENABLE: u32 = 5;
+    pub const DISPLAY_WALL_DISABLE: u32 = 6;
+    pub const DISPLAY_WALL_STATUS: u32 = 7;
+    pub const MAPPING_GET: u32 = 8;
+    pub const MAPPING_SET: u32 = 9;
+    pub const ALLOCATION_GET: u32 = 10;
+    pub const ALLOCATION_SET: u32 = 11;
+    pub const VALIDATE_ALLOCATION_SET: u32 = 12;
+    pub const ALLOCATION_GET_V2: u32 = 13;
+    pub const CAPABILITIES_GET: u32 = 0x0e;
+    pub const VALIDATE_ALLOCATION_SET_EX: u32 = 15;
+    pub const RECONFIG_COMPLETE: u32 = 16;
+    pub const REARRANGE: u32 = 17;
+
+    pub const MAX_DISPLAYS: usize = 16;
+    pub const MAX_WALL_GROUPS: usize = 16;
+    pub const MAX_WALL_DISPLAYS: usize = 8;
+    pub const PRIMARY_DISPLAY_ID: u32 = 1;
+    pub const FIXED_WIDTH: u32 = 1280;
+    pub const FIXED_HEIGHT: u32 = 720;
+    pub const FIXED_REFRESH_MHZ: u32 = 60_000;
+    pub const FIXED_PIXEL_FORMAT: u32 = 0x4247_5241;
+    pub const FIXED_BYTES_PER_ROW: u32 = FIXED_WIDTH * 4;
+    /// Pixel bandwidth for the fixed 1280x720 BGRA 60 Hz mode (bytes/s).
+    pub const FIXED_BANDWIDTH: u64 =
+        FIXED_BYTES_PER_ROW as u64 * FIXED_HEIGHT as u64 * 60;
+    pub const DEFAULT_SCALE_120THS: u32 = 120;
+    pub const CAPABILITY_DISPLAY_WALL: u32 = 1;
+
+    pub const CAPABILITIES_SIZE: usize = 4;
+    pub const DISPLAY_WALL_GROUP_SIZE: usize = 40;
+    pub const DISPLAY_WALL_ENUMERATE_SIZE: usize =
+        4 + MAX_WALL_GROUPS * DISPLAY_WALL_GROUP_SIZE;
+    pub const DISPLAY_WALL_CONFIG_SIZE: usize = 8 + MAX_WALL_DISPLAYS * 4;
+    pub const MAPPING_GET_ENTRY_SIZE: usize = 44;
+    pub const MAPPING_GET_SIZE: usize = 1 + MAX_DISPLAYS * MAPPING_GET_ENTRY_SIZE;
+    pub const MAPPING_SET_ENTRY_SIZE: usize = 38;
+    pub const MAPPING_SET_SIZE: usize =
+        1 + MAX_DISPLAYS * MAPPING_SET_ENTRY_SIZE + 2;
+    pub const ALLOCATION_GET_ENTRY_SIZE: usize = 28;
+    pub const ALLOCATION_GET_SIZE: usize = 1 + MAX_DISPLAYS * ALLOCATION_GET_ENTRY_SIZE;
+    pub const ALLOCATION_GET_V2_ENTRY_SIZE: usize = 40;
+    pub const ALLOCATION_GET_V2_SIZE: usize =
+        1 + MAX_DISPLAYS * ALLOCATION_GET_V2_ENTRY_SIZE;
+    pub const ALLOCATION_SET_ENTRY_SIZE: usize = 16;
+    pub const ALLOCATION_SET_SIZE: usize = 1 + MAX_DISPLAYS * ALLOCATION_SET_ENTRY_SIZE;
+    pub const VALIDATE_ALLOCATION_SET_ENTRY_SIZE: usize = 5;
+    pub const VALIDATE_ALLOCATION_SET_SIZE: usize =
+        1 + MAX_DISPLAYS * VALIDATE_ALLOCATION_SET_ENTRY_SIZE;
+    pub const VALIDATE_ALLOCATION_SET_EX_ENTRY_SIZE: usize = 11;
+    pub const VALIDATE_ALLOCATION_SET_EX_SIZE: usize =
+        1 + MAX_DISPLAYS * VALIDATE_ALLOCATION_SET_EX_ENTRY_SIZE;
+    pub const RECONFIG_COMPLETE_SIZE: usize = 1 + MAX_DISPLAYS * 4;
+    pub const REARRANGE_SIZE: usize = 1 + MAX_DISPLAYS * 16;
+
+    /// Allocation entry in `ALLOCATION_GET`/`ALLOCATION_SET`/rearrange buffers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DisplayAllocation {
+        pub display_id: u32,
+        pub width: u32,
+        pub bandwidth: u64,
+    }
+
+    impl DisplayAllocation {
+        pub fn full_primary() -> Self {
+            Self {
+                display_id: PRIMARY_DISPLAY_ID,
+                width: FIXED_WIDTH,
+                bandwidth: FIXED_BANDWIDTH,
+            }
+        }
+    }
+
+    /// Per-display validation outcome for `VALIDATE_ALLOCATION_SET*`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DisplayReconfigFlags {
+        pub hw_reconfig_required: bool,
+        pub modeset_required: bool,
+        pub resource_release_required: bool,
+    }
+
+    /// Validation result entry emitted in both validate reply layouts.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AllocationValidation {
+        pub allocation: DisplayAllocation,
+        pub accepted: bool,
+        pub flags: DisplayReconfigFlags,
+    }
+
+    /// A requested/active mapping for one display.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DisplayMapping {
+        pub display_id: u32,
+        pub mapping_id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub refresh_mhz: u32,
+        pub pixel_format: u32,
+        pub bytes_per_row: u32,
+        pub x: u32,
+        pub y: u32,
+        pub scale_120ths: u32,
+        pub flags: u32,
+    }
+
+    impl DisplayMapping {
+        pub fn primary() -> Self {
+            Self {
+                display_id: PRIMARY_DISPLAY_ID,
+                mapping_id: 1,
+                width: FIXED_WIDTH,
+                height: FIXED_HEIGHT,
+                refresh_mhz: FIXED_REFRESH_MHZ,
+                pixel_format: FIXED_PIXEL_FORMAT,
+                bytes_per_row: FIXED_BYTES_PER_ROW,
+                x: 0,
+                y: 0,
+                scale_120ths: DEFAULT_SCALE_120THS,
+                flags: 0,
+            }
+        }
+    }
+
+    /// Parsed `MAPPING_SET` entry.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct DisplayMappingRequest {
+        pub display_id: u32,
+        pub mapping_id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub x: u32,
+        pub y: u32,
+        pub flags: u32,
+        pub scale_120ths: u16,
+    }
+
+    /// One display-wall group returned by `DISPLAY_WALL_ENUMERATE`.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DisplayWallGroup {
+        pub group_id: u32,
+        pub display_ids: Vec<u32>,
+    }
+
+    /// Parsed display-wall configuration (`DISPLAY_WALL_*CONFIG`/enable).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DisplayWallConfig {
+        pub grid_width: u32,
+        pub grid_height: u32,
+        pub display_ids: Vec<u32>,
+    }
+
+    /// Per-service synthetic AppleDisplayManager state.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DisplayManagerState {
+        pub opened: bool,
+        pub default_opened: bool,
+        pub capabilities: u32,
+        pub display_id: u32,
+        pub width: u32,
+        pub height: u32,
+        pub refresh_mhz: u32,
+        pub pixel_format: u32,
+        pub bytes_per_row: u32,
+        pub max_bandwidth: u64,
+        pub allocation: DisplayAllocation,
+        pub reconfig_pending: bool,
+        pub display_order: Vec<u32>,
+        pub mapping: DisplayMapping,
+        pub wall_groups: Vec<DisplayWallGroup>,
+        pub wall_enabled: bool,
+        pub wall_config: Option<DisplayWallConfig>,
+        pub last_reconfig_ids: Vec<u32>,
+        pub last_rearrange: Vec<DisplayAllocation>,
+    }
+
+    impl Default for DisplayManagerState {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl DisplayManagerState {
+        pub fn new() -> Self {
+            Self {
+                opened: false,
+                default_opened: false,
+                capabilities: CAPABILITY_DISPLAY_WALL,
+                display_id: PRIMARY_DISPLAY_ID,
+                width: FIXED_WIDTH,
+                height: FIXED_HEIGHT,
+                refresh_mhz: FIXED_REFRESH_MHZ,
+                pixel_format: FIXED_PIXEL_FORMAT,
+                bytes_per_row: FIXED_BYTES_PER_ROW,
+                max_bandwidth: FIXED_BANDWIDTH,
+                allocation: DisplayAllocation::full_primary(),
+                reconfig_pending: false,
+                display_order: vec![PRIMARY_DISPLAY_ID],
+                mapping: DisplayMapping::primary(),
+                wall_groups: vec![DisplayWallGroup {
+                    group_id: 1,
+                    display_ids: vec![PRIMARY_DISPLAY_ID],
+                }],
+                wall_enabled: false,
+                wall_config: None,
+                last_reconfig_ids: Vec::new(),
+                last_rearrange: Vec::new(),
+            }
+        }
+
+        pub fn validate_allocation(&self, request: &DisplayAllocation) -> Result<(), u32> {
+            if request.display_id != self.display_id {
+                return Err(KIORETURN_NOT_FOUND);
+            }
+            if request.width > self.width || request.bandwidth > self.max_bandwidth {
+                return Err(KIORETURN_BAD_ARGUMENT);
+            }
+            Ok(())
+        }
+
+        /// Applies an allocation request immediately and returns whether it
+        /// changed the current allocation (and thus awaits reconfig complete).
+        pub fn apply_allocation(&mut self, request: DisplayAllocation) -> Result<bool, u32> {
+            self.validate_allocation(&request)?;
+            let changed = request.width != self.allocation.width
+                || request.bandwidth != self.allocation.bandwidth;
+            self.allocation = request;
+            if changed {
+                self.reconfig_pending = true;
+            }
+            Ok(changed)
+        }
+
+        pub fn validation_flags(
+            &self,
+            request: &DisplayAllocation,
+        ) -> Result<DisplayReconfigFlags, u32> {
+            self.validate_allocation(request)?;
+            Ok(DisplayReconfigFlags {
+                hw_reconfig_required: request.width != self.allocation.width
+                    || request.bandwidth != self.allocation.bandwidth,
+                modeset_required: false,
+                resource_release_required: request.width < self.allocation.width
+                    || request.bandwidth < self.allocation.bandwidth,
+            })
+        }
+
+        pub fn validate_mapping_request(
+            &self,
+            request: &DisplayMappingRequest,
+        ) -> Result<(), u32> {
+            if request.display_id != self.display_id {
+                return Err(KIORETURN_NOT_FOUND);
+            }
+            let width = if request.width == 0 {
+                self.width
+            } else {
+                request.width
+            };
+            let height = if request.height == 0 {
+                self.height
+            } else {
+                request.height
+            };
+            if width != self.width || height != self.height {
+                return Err(KIORETURN_BAD_ARGUMENT);
+            }
+            Ok(())
+        }
+
+        pub fn apply_mapping_request(&mut self, request: &DisplayMappingRequest) {
+            if request.mapping_id != 0 {
+                self.mapping.mapping_id = request.mapping_id;
+            }
+            self.mapping.x = request.x;
+            self.mapping.y = request.y;
+            self.mapping.flags = request.flags;
+            self.mapping.scale_120ths = if request.scale_120ths == 0 {
+                self.mapping.scale_120ths
+            } else {
+                u32::from(request.scale_120ths)
+            };
+        }
+
+        pub fn validate_wall_config(&self, config: &DisplayWallConfig) -> Result<(), u32> {
+            if config.grid_width == 0 || config.grid_height == 0 {
+                return Err(KIORETURN_BAD_ARGUMENT);
+            }
+            let cells = (config.grid_width as usize)
+                .checked_mul(config.grid_height as usize)
+                .ok_or(KIORETURN_BAD_ARGUMENT)?;
+            if cells == 0
+                || cells > MAX_WALL_DISPLAYS
+                || config.display_ids.len() != cells
+            {
+                return Err(KIORETURN_BAD_ARGUMENT);
+            }
+            if config.display_ids.iter().any(|id| *id != self.display_id) {
+                return Err(KIORETURN_NOT_FOUND);
+            }
+            Ok(())
+        }
+    }
+
+    fn write_u32(buf: &mut [u8], offset: usize, value: u32) {
+        buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
+        buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn read_u16(buf: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes(buf[offset..offset + 2].try_into().unwrap())
+    }
+
+    fn read_u32(buf: &[u8], offset: usize) -> u32 {
+        u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap())
+    }
+
+    fn read_u64(buf: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap())
+    }
+
+    pub fn encode_allocation_get(state: &DisplayManagerState) -> Vec<u8> {
+        let mut out = vec![0u8; ALLOCATION_GET_SIZE];
+        out[0] = 1;
+        let base = 1;
+        write_u32(&mut out, base, state.allocation.display_id);
+        write_u64(&mut out, base + 4, state.allocation.bandwidth);
+        write_u64(&mut out, base + 12, state.max_bandwidth);
+        write_u32(&mut out, base + 20, state.allocation.width);
+        write_u32(&mut out, base + 24, state.width);
+        out
+    }
+
+    pub fn encode_allocation_get_v2(state: &DisplayManagerState) -> Vec<u8> {
+        let mut out = vec![0u8; ALLOCATION_GET_V2_SIZE];
+        out[0] = 1;
+        let base = 1;
+        write_u32(&mut out, base, state.allocation.display_id);
+        write_u64(&mut out, base + 4, state.allocation.bandwidth);
+        write_u64(&mut out, base + 12, state.max_bandwidth);
+        write_u64(&mut out, base + 20, 0); // bandwidth_external_sync
+        write_u32(&mut out, base + 28, state.allocation.width);
+        write_u32(&mut out, base + 32, state.width);
+        write_u32(&mut out, base + 36, 0); // width_external_sync
+        out
+    }
+
+    pub fn parse_allocation_set(input: &[u8]) -> Result<Vec<DisplayAllocation>, u32> {
+        if input.len() != ALLOCATION_SET_SIZE {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let count = input[0] as usize;
+        if count > MAX_DISPLAYS {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let base = 1 + index * ALLOCATION_SET_ENTRY_SIZE;
+            out.push(DisplayAllocation {
+                display_id: read_u32(input, base),
+                width: read_u32(input, base + 4),
+                bandwidth: read_u64(input, base + 8),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn parse_rearrange(input: &[u8]) -> Result<Vec<DisplayAllocation>, u32> {
+        if input.len() != REARRANGE_SIZE {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let count = input[0] as usize;
+        if count > MAX_DISPLAYS {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let base = 1 + index * ALLOCATION_SET_ENTRY_SIZE;
+            out.push(DisplayAllocation {
+                display_id: read_u32(input, base),
+                width: read_u32(input, base + 4),
+                bandwidth: read_u64(input, base + 8),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn encode_validate_allocation(results: &[AllocationValidation]) -> Vec<u8> {
+        let mut out = vec![0u8; VALIDATE_ALLOCATION_SET_SIZE];
+        let count = results.len().min(MAX_DISPLAYS);
+        out[0] = count as u8;
+        for (index, result) in results.iter().take(count).enumerate() {
+            let base = 1 + index * VALIDATE_ALLOCATION_SET_ENTRY_SIZE;
+            out[base] = u8::from(result.accepted);
+            write_u32(&mut out, base + 1, result.allocation.display_id);
+        }
+        out
+    }
+
+    pub fn encode_validate_allocation_ex(results: &[AllocationValidation]) -> Vec<u8> {
+        let mut out = vec![0u8; VALIDATE_ALLOCATION_SET_EX_SIZE];
+        let count = results.len().min(MAX_DISPLAYS);
+        out[0] = count as u8;
+        for (index, result) in results.iter().take(count).enumerate() {
+            let base = 1 + index * VALIDATE_ALLOCATION_SET_EX_ENTRY_SIZE;
+            out[base] = u8::from(result.accepted);
+            write_u32(&mut out, base + 4, result.allocation.display_id);
+            out[base + 8] = u8::from(result.flags.hw_reconfig_required);
+            out[base + 9] = u8::from(result.flags.modeset_required);
+            out[base + 10] = u8::from(result.flags.resource_release_required);
+        }
+        out
+    }
+
+    pub fn encode_mapping_get(state: &DisplayManagerState) -> Vec<u8> {
+        let mut out = vec![0u8; MAPPING_GET_SIZE];
+        out[0] = 1;
+        let base = 1;
+        write_u32(&mut out, base, state.mapping.display_id);
+        write_u32(&mut out, base + 4, state.mapping.mapping_id);
+        write_u32(&mut out, base + 8, state.mapping.width);
+        write_u32(&mut out, base + 12, state.mapping.height);
+        write_u32(&mut out, base + 16, state.mapping.refresh_mhz);
+        write_u32(&mut out, base + 20, state.mapping.pixel_format);
+        write_u32(&mut out, base + 24, state.mapping.bytes_per_row);
+        write_u32(&mut out, base + 28, state.mapping.x);
+        write_u32(&mut out, base + 32, state.mapping.y);
+        write_u32(&mut out, base + 36, state.mapping.scale_120ths);
+        write_u32(&mut out, base + 40, state.mapping.flags);
+        out
+    }
+
+    pub fn parse_mapping_set(input: &[u8]) -> Result<Vec<DisplayMappingRequest>, u32> {
+        if input.len() != MAPPING_SET_SIZE {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let count = input[0] as usize;
+        if count > MAX_DISPLAYS {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            let base = 1 + index * MAPPING_SET_ENTRY_SIZE;
+            out.push(DisplayMappingRequest {
+                display_id: read_u32(input, base),
+                mapping_id: read_u32(input, base + 4),
+                width: read_u32(input, base + 8),
+                height: read_u32(input, base + 12),
+                x: read_u32(input, base + 16),
+                y: read_u32(input, base + 20),
+                flags: read_u32(input, base + 24),
+                scale_120ths: read_u16(input, base + 36),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn encode_display_wall_enumerate(state: &DisplayManagerState) -> Vec<u8> {
+        let mut out = vec![0u8; DISPLAY_WALL_ENUMERATE_SIZE];
+        let group_count = state.wall_groups.len().min(MAX_WALL_GROUPS);
+        write_u32(&mut out, 0, group_count as u32);
+        for (group_index, group) in state.wall_groups.iter().take(group_count).enumerate() {
+            let base = 4 + group_index * DISPLAY_WALL_GROUP_SIZE;
+            write_u32(&mut out, base, group.group_id);
+            let display_count = group.display_ids.len().min(MAX_WALL_DISPLAYS);
+            write_u32(&mut out, base + 4, display_count as u32);
+            for (display_index, display_id) in
+                group.display_ids.iter().take(display_count).enumerate()
+            {
+                write_u32(&mut out, base + 8 + display_index * 4, *display_id);
+            }
+        }
+        out
+    }
+
+    pub fn parse_wall_config(input: &[u8]) -> Result<DisplayWallConfig, u32> {
+        if input.len() != DISPLAY_WALL_CONFIG_SIZE {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let grid_width = read_u32(input, 0);
+        let grid_height = read_u32(input, 4);
+        let cells = (grid_width as usize)
+            .checked_mul(grid_height as usize)
+            .ok_or(KIORETURN_BAD_ARGUMENT)?;
+        if cells == 0 || cells > MAX_WALL_DISPLAYS {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let mut display_ids = Vec::with_capacity(cells);
+        for index in 0..cells {
+            display_ids.push(read_u32(input, 8 + index * 4));
+        }
+        Ok(DisplayWallConfig {
+            grid_width,
+            grid_height,
+            display_ids,
+        })
+    }
+
+    pub fn parse_reconfig_complete(input: &[u8]) -> Result<Vec<u32>, u32> {
+        if input.len() != RECONFIG_COMPLETE_SIZE {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let count = input[0] as usize;
+        if count > MAX_DISPLAYS {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let mut out = Vec::with_capacity(count);
+        for index in 0..count {
+            out.push(read_u32(input, 1 + index * 4));
+        }
+        Ok(out)
+    }
+}
+
 /// AppleSMC user-client selectors.
 pub mod smc {
     pub const OPEN: u32 = 0;
@@ -552,6 +1109,8 @@ pub struct Iokit {
     /// Side effects of synthetic IOMobileFramebuffer calls awaiting host
     /// display-sidecar presentation/capture.
     framebuffer_events: Vec<FramebufferEvent>,
+    /// Synthetic AppleDisplayManager per-service display/allocation state.
+    display_managers: BTreeMap<u64, display_manager::DisplayManagerState>,
     next_iterator_id: u64,
     next_connection_id: u64,
     next_notification_id: u64,
@@ -597,6 +1156,7 @@ impl Iokit {
             surfaces: BTreeMap::new(),
             framebuffers: BTreeMap::new(),
             framebuffer_events: Vec::new(),
+            display_managers: BTreeMap::new(),
             next_iterator_id: 1,
             next_connection_id: 1,
             next_notification_id: 1,
@@ -814,6 +1374,20 @@ impl Iokit {
     /// can mirror them into the host display sidecar.
     pub fn take_framebuffer_events(&mut self) -> Vec<FramebufferEvent> {
         std::mem::take(&mut self.framebuffer_events)
+    }
+
+    /// Synthetic AppleDisplayManager state for a service, if any calls have
+    /// touched it.
+    pub fn display_manager(&self, service_id: u64) -> Option<&display_manager::DisplayManagerState> {
+        self.display_managers.get(&service_id)
+    }
+
+    /// Mutable synthetic AppleDisplayManager state for a service.
+    pub fn display_manager_mut(
+        &mut self,
+        service_id: u64,
+    ) -> &mut display_manager::DisplayManagerState {
+        self.display_managers.entry(service_id).or_default()
     }
 
     /// Number of live notification registrations (diagnostics).
@@ -3431,25 +4005,7 @@ impl Iokit {
                         self.dispatch_battery(service_id, call)
                     }
                     "AppleARMBacklight" => self.dispatch_backlight(service_id, call),
-                    "AppleDisplayManager" => {
-                        // WindowServer issues selector 0x0e with a 4-byte in-band
-                        // output before its display enumeration. Return a non-zero
-                        // display-present result so the display pipeline proceeds
-                        // to open IOMobileFramebuffer.
-                        let mut inband = Vec::new();
-                        if call.inband_output_capacity >= 4 {
-                            if call.selector == 0x0e {
-                                inband.extend_from_slice(&1u32.to_le_bytes());
-                            } else {
-                                inband.resize(4, 0);
-                            }
-                        }
-                        Ok(MethodOutput {
-                            scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
-                            inband,
-                            ..Default::default()
-                        })
-                    }
+                    "AppleDisplayManager" => self.dispatch_display_manager(service_id, call),
                     "AppleARMIODevice"
                     | "IOPlatformControl"
                     | "AppleARMCPU"
@@ -4275,6 +4831,190 @@ impl Iokit {
                 Ok(MethodOutput::default())
             }
             _ => Err(KIORETURN_BAD_ARGUMENT),
+        }
+    }
+
+    fn dispatch_display_manager(
+        &mut self,
+        service_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        use display_manager as dm;
+        let state = self.display_managers.entry(service_id).or_default();
+        // Preserve the previous fallback shape: zeroed scalar outputs up to
+        // the caller-provided scalar capacity.
+        let scalar = || vec![0u64; (call.scalar_output_capacity as usize).min(16)];
+        match call.selector {
+            dm::OPEN | dm::OPEN_DEFAULT => {
+                state.opened = true;
+                if call.selector == dm::OPEN_DEFAULT {
+                    state.default_opened = true;
+                }
+                let mut inband = Vec::new();
+                if call.inband_output_capacity >= 4 {
+                    inband.resize(4, 0);
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    inband,
+                    ..Default::default()
+                })
+            }
+            dm::CAPABILITIES_GET => {
+                // WindowServer issues selector 0x0e with a 4-byte in-band
+                // output before display enumeration; bit 0 advertises the
+                // synthetic display wall capability.
+                let mut inband = Vec::new();
+                if call.inband_output_capacity >= dm::CAPABILITIES_SIZE as u32 {
+                    inband.extend_from_slice(&state.capabilities.to_le_bytes());
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    inband,
+                    ..Default::default()
+                })
+            }
+            dm::ALLOCATION_GET => Ok(MethodOutput {
+                scalar: scalar(),
+                inband: dm::encode_allocation_get(state),
+                ..Default::default()
+            }),
+            dm::ALLOCATION_GET_V2 => Ok(MethodOutput {
+                scalar: scalar(),
+                inband: dm::encode_allocation_get_v2(state),
+                ..Default::default()
+            }),
+            dm::ALLOCATION_SET => {
+                let requests = dm::parse_allocation_set(&call.inband_input)?;
+                for request in &requests {
+                    state.validate_allocation(request)?;
+                }
+                for request in requests {
+                    state.apply_allocation(request)?;
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::VALIDATE_ALLOCATION_SET | dm::VALIDATE_ALLOCATION_SET_EX => {
+                let requests = dm::parse_allocation_set(&call.inband_input)?;
+                let mut results = Vec::with_capacity(requests.len());
+                for request in requests {
+                    let flags = state.validation_flags(&request)?;
+                    results.push(dm::AllocationValidation {
+                        allocation: request,
+                        accepted: true,
+                        flags,
+                    });
+                }
+                let inband = if call.selector == dm::VALIDATE_ALLOCATION_SET {
+                    dm::encode_validate_allocation(&results)
+                } else {
+                    dm::encode_validate_allocation_ex(&results)
+                };
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    inband,
+                    ..Default::default()
+                })
+            }
+            dm::RECONFIG_COMPLETE => {
+                let display_ids = dm::parse_reconfig_complete(&call.inband_input)?;
+                if display_ids.iter().any(|id| *id != state.display_id) {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                state.last_reconfig_ids = display_ids;
+                state.reconfig_pending = false;
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::REARRANGE => {
+                let entries = dm::parse_rearrange(&call.inband_input)?;
+                if entries.iter().any(|entry| entry.display_id != state.display_id) {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                if !entries.is_empty() {
+                    state.display_order = entries.iter().map(|entry| entry.display_id).collect();
+                }
+                state.last_rearrange = entries;
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::MAPPING_GET => Ok(MethodOutput {
+                scalar: scalar(),
+                inband: dm::encode_mapping_get(state),
+                ..Default::default()
+            }),
+            dm::MAPPING_SET => {
+                let requests = dm::parse_mapping_set(&call.inband_input)?;
+                for request in &requests {
+                    state.validate_mapping_request(request)?;
+                }
+                for request in &requests {
+                    state.apply_mapping_request(request);
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::DISPLAY_WALL_ENUMERATE => Ok(MethodOutput {
+                scalar: scalar(),
+                inband: dm::encode_display_wall_enumerate(state),
+                ..Default::default()
+            }),
+            dm::DISPLAY_WALL_VALIDATE_CONFIG | dm::DISPLAY_WALL_ENABLE => {
+                let config = dm::parse_wall_config(&call.inband_input)?;
+                state.validate_wall_config(&config)?;
+                if call.selector == dm::DISPLAY_WALL_ENABLE {
+                    state.wall_enabled = true;
+                    state.wall_config = Some(config);
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::DISPLAY_WALL_DISABLE => {
+                let display_id = call.scalar_input.first().copied().unwrap_or(0) as u32;
+                if display_id != 0 && display_id != state.display_id {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                state.wall_enabled = false;
+                state.wall_config = None;
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            dm::DISPLAY_WALL_STATUS => {
+                let display_id = call.scalar_input.first().copied().unwrap_or(0) as u32;
+                if display_id != 0 && display_id != state.display_id {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    ..Default::default()
+                })
+            }
+            _ => {
+                // Unknown selectors keep the previous conservative in-band
+                // success reply (four zero bytes when capacity allows).
+                let mut inband = Vec::new();
+                if call.inband_output_capacity >= 4 {
+                    inband.resize(4, 0);
+                }
+                Ok(MethodOutput {
+                    scalar: scalar(),
+                    inband,
+                    ..Default::default()
+                })
+            }
         }
     }
 
@@ -5272,6 +6012,7 @@ fn pixel_format_bytes_per_element(format: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mig::display_manager as dm;
     use crate::plist;
 
     fn header(bits: u32, size: u32, remote: u32, id: u32) -> Vec<u8> {
@@ -6080,6 +6821,73 @@ mod tests {
         (service_id, conn)
     }
 
+    fn open_display_manager(io: &mut Iokit) -> (u64, u32) {
+        let service = match_service(
+            io,
+            &matching_bin(&[(
+                "IOProviderClass",
+                Value::String("AppleDisplayManager".into()),
+            )]),
+        );
+        let service_id = io
+            .entry_for_port(service)
+            .expect("display manager entry");
+        let conn = open_service(io, service);
+        (service_id, conn)
+    }
+
+    fn display_manager_allocation_set(entries: &[(u32, u32, u64)]) -> Vec<u8> {
+        let mut out = vec![0u8; dm::ALLOCATION_SET_SIZE];
+        out[0] = entries.len() as u8;
+        for (index, (display_id, width, bandwidth)) in entries.iter().enumerate() {
+            let base = 1 + index * dm::ALLOCATION_SET_ENTRY_SIZE;
+            out[base..base + 4].copy_from_slice(&display_id.to_le_bytes());
+            out[base + 4..base + 8].copy_from_slice(&width.to_le_bytes());
+            out[base + 8..base + 16].copy_from_slice(&bandwidth.to_le_bytes());
+        }
+        out
+    }
+
+    fn display_manager_reconfig_complete(display_ids: &[u32]) -> Vec<u8> {
+        let mut out = vec![0u8; dm::RECONFIG_COMPLETE_SIZE];
+        out[0] = display_ids.len() as u8;
+        for (index, display_id) in display_ids.iter().enumerate() {
+            let base = 1 + index * 4;
+            out[base..base + 4].copy_from_slice(&display_id.to_le_bytes());
+        }
+        out
+    }
+
+    fn display_manager_wall_config(grid: (u32, u32), display_ids: &[u32]) -> Vec<u8> {
+        let mut out = vec![0u8; dm::DISPLAY_WALL_CONFIG_SIZE];
+        out[0..4].copy_from_slice(&grid.0.to_le_bytes());
+        out[4..8].copy_from_slice(&grid.1.to_le_bytes());
+        for (index, display_id) in display_ids.iter().enumerate() {
+            let base = 8 + index * 4;
+            out[base..base + 4].copy_from_slice(&display_id.to_le_bytes());
+        }
+        out
+    }
+
+    fn display_manager_mapping_set(entries: &[dm::DisplayMappingRequest]) -> Vec<u8> {
+        let mut out = vec![0u8; dm::MAPPING_SET_SIZE];
+        out[0] = entries.len() as u8;
+        for (index, entry) in entries.iter().enumerate() {
+            let base = 1 + index * dm::MAPPING_SET_ENTRY_SIZE;
+            out[base..base + 4].copy_from_slice(&entry.display_id.to_le_bytes());
+            out[base + 4..base + 8].copy_from_slice(&entry.mapping_id.to_le_bytes());
+            out[base + 8..base + 12].copy_from_slice(&entry.width.to_le_bytes());
+            out[base + 12..base + 16].copy_from_slice(&entry.height.to_le_bytes());
+            out[base + 16..base + 20].copy_from_slice(&entry.x.to_le_bytes());
+            out[base + 20..base + 24].copy_from_slice(&entry.y.to_le_bytes());
+            out[base + 24..base + 28].copy_from_slice(&entry.flags.to_le_bytes());
+            out[base + 36..base + 38].copy_from_slice(&entry.scale_120ths.to_le_bytes());
+        }
+        out
+    }
+
+
+
     fn swap_record(token: u32, layers: u32, surface: u32) -> Vec<u8> {
         let mut record = vec![0u8; iomfb::SWAP_RECORD_SIZE];
         record[iomfb::swap_record::ID..iomfb::swap_record::ID + 4]
@@ -6617,6 +7425,638 @@ mod tests {
             &[],
             64,
             2,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+    }
+
+    #[test]
+    fn display_manager_capabilities_open_and_unknown_fallback() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_display_manager(&mut io);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::CAPABILITIES_GET,
+            &[],
+            &[],
+            4,
+            0,
+        );
+        let (inband, scalars, ool) = decode_method_reply(&reply);
+        assert_eq!(inband, dm::CAPABILITY_DISPLAY_WALL.to_le_bytes().to_vec());
+        assert!(scalars.is_empty());
+        assert_eq!(ool, 0);
+
+        // A shorter-than-word output keeps the previous empty in-band reply.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::CAPABILITIES_GET,
+            &[],
+            &[],
+            2,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert!(inband.is_empty());
+
+        let reply = connect_call(&mut io, conn, 2865, dm::OPEN, &[], &[], 16, 2);
+        let (inband, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(inband, vec![0; 4]);
+        assert_eq!(scalars, vec![0, 0]);
+        let reply = connect_call(&mut io, conn, 2865, dm::OPEN_DEFAULT, &[], &[], 4, 0);
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), 4);
+
+        let state = io
+            .display_manager(service_id)
+            .expect("display manager state");
+        assert!(state.opened);
+        assert!(state.default_opened);
+        assert_eq!(state.capabilities, dm::CAPABILITY_DISPLAY_WALL);
+        assert_eq!(
+            (state.display_id, state.width, state.height),
+            (1, 1280, 720)
+        );
+        assert_eq!(state.refresh_mhz, 60_000);
+        assert_eq!(state.pixel_format, dm::FIXED_PIXEL_FORMAT);
+        assert_eq!(state.bytes_per_row, 5120);
+        assert_eq!(state.allocation, dm::DisplayAllocation::full_primary());
+
+        let reply = connect_call(&mut io, conn, 2865, 99, &[], &[], 8, 2);
+        let (inband, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(inband, vec![0; 4]);
+        assert_eq!(scalars, vec![0, 0]);
+    }
+
+    #[test]
+    fn display_manager_allocation_validate_and_reconfig_state() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_display_manager(&mut io);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::ALLOCATION_GET,
+            &[],
+            &[],
+            dm::ALLOCATION_GET_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::ALLOCATION_GET_SIZE);
+        assert_eq!(inband[0], 1);
+        let base = 1;
+        assert_eq!(
+            u32::from_le_bytes(inband[base..base + 4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 4..base + 12].try_into().unwrap()),
+            dm::FIXED_BANDWIDTH
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 12..base + 20].try_into().unwrap()),
+            dm::FIXED_BANDWIDTH
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 20..base + 24].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 24..base + 28].try_into().unwrap()),
+            1280
+        );
+        assert!(inband[base + 28..].iter().all(|byte| *byte == 0));
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::ALLOCATION_GET_V2,
+            &[],
+            &[],
+            dm::ALLOCATION_GET_V2_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::ALLOCATION_GET_V2_SIZE);
+        assert_eq!(inband[0], 1);
+        let base = 1;
+        assert_eq!(
+            u32::from_le_bytes(inband[base..base + 4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 4..base + 12].try_into().unwrap()),
+            dm::FIXED_BANDWIDTH
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 12..base + 20].try_into().unwrap()),
+            dm::FIXED_BANDWIDTH
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 20..base + 28].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 28..base + 32].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 32..base + 36].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 36..base + 40].try_into().unwrap()),
+            0
+        );
+        assert!(inband[base + 40..].iter().all(|byte| *byte == 0));
+
+        let request = display_manager_allocation_set(&[(1, 1024, 100_000_000)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::ALLOCATION_SET,
+            &[],
+            &request,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert_eq!(
+                state.allocation,
+                dm::DisplayAllocation {
+                    display_id: 1,
+                    width: 1024,
+                    bandwidth: 100_000_000,
+                }
+            );
+            assert!(state.reconfig_pending);
+        }
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::ALLOCATION_GET_V2,
+            &[],
+            &[],
+            dm::ALLOCATION_GET_V2_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        let base = 1;
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 4..base + 12].try_into().unwrap()),
+            100_000_000
+        );
+        assert_eq!(
+            u64::from_le_bytes(inband[base + 12..base + 20].try_into().unwrap()),
+            dm::FIXED_BANDWIDTH
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 28..base + 32].try_into().unwrap()),
+            1024
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 32..base + 36].try_into().unwrap()),
+            1280
+        );
+
+        // V1 validate reply: count 1 + packed {accepted: u8, display_id: u32}.
+        let request = display_manager_allocation_set(&[(1, 960, 80_000_000)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::VALIDATE_ALLOCATION_SET,
+            &[],
+            &request,
+            dm::VALIDATE_ALLOCATION_SET_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::VALIDATE_ALLOCATION_SET_SIZE);
+        assert_eq!(inband[0], 1);
+        assert_eq!(inband[1], 1);
+        assert_eq!(
+            u32::from_le_bytes(inband[2..6].try_into().unwrap()),
+            1
+        );
+        assert!(inband[6..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            io.display_manager(service_id).unwrap().allocation.width,
+            1024
+        );
+
+        // Ex validate reply: count 1 + packed 11-byte entries with display id
+        // at +4 and three reconfiguration flags at +8..+11.
+        let request = display_manager_allocation_set(&[(1, 1280, dm::FIXED_BANDWIDTH)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::VALIDATE_ALLOCATION_SET_EX,
+            &[],
+            &request,
+            dm::VALIDATE_ALLOCATION_SET_EX_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::VALIDATE_ALLOCATION_SET_EX_SIZE);
+        assert_eq!(inband[0], 1);
+        assert_eq!(inband[1], 1);
+        assert_eq!(
+            u32::from_le_bytes(inband[5..9].try_into().unwrap()),
+            1
+        );
+        assert_eq!(inband[9], 1); // hw_reconfig_required
+        assert_eq!(inband[10], 0); // modeset_required
+        assert_eq!(inband[11], 0); // resource_release_required
+        assert!(inband[12..].iter().all(|byte| *byte == 0));
+
+        let bad_width = display_manager_allocation_set(&[(1, 1281, dm::FIXED_BANDWIDTH)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::VALIDATE_ALLOCATION_SET_EX,
+            &[],
+            &bad_width,
+            dm::VALIDATE_ALLOCATION_SET_EX_SIZE as u32,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_BAD_ARGUMENT);
+        let bad_id = display_manager_allocation_set(&[(2, 1280, dm::FIXED_BANDWIDTH)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::VALIDATE_ALLOCATION_SET_EX,
+            &[],
+            &bad_id,
+            dm::VALIDATE_ALLOCATION_SET_EX_SIZE as u32,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::ALLOCATION_SET,
+            &[],
+            &bad_width,
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_BAD_ARGUMENT);
+        assert_eq!(
+            io.display_manager(service_id).unwrap().allocation.width,
+            1024
+        );
+
+        let complete = display_manager_reconfig_complete(&[1]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::RECONFIG_COMPLETE,
+            &[],
+            &complete,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert!(!state.reconfig_pending);
+            assert_eq!(state.last_reconfig_ids, vec![1]);
+        }
+
+        let rearrange = display_manager_allocation_set(&[(1, 1280, dm::FIXED_BANDWIDTH)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::REARRANGE,
+            &[],
+            &rearrange,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert_eq!(state.display_order, vec![1]);
+            assert_eq!(
+                state.last_rearrange,
+                vec![dm::DisplayAllocation {
+                    display_id: 1,
+                    width: 1280,
+                    bandwidth: dm::FIXED_BANDWIDTH,
+                }]
+            );
+        }
+        let bad_rearrange = display_manager_allocation_set(&[(2, 1280, dm::FIXED_BANDWIDTH)]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::REARRANGE,
+            &[],
+            &bad_rearrange,
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+    }
+
+    #[test]
+    fn display_manager_mapping_and_display_wall_state() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_display_manager(&mut io);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::MAPPING_GET,
+            &[],
+            &[],
+            dm::MAPPING_GET_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::MAPPING_GET_SIZE);
+        assert_eq!(inband[0], 1);
+        let base = 1;
+        assert_eq!(
+            u32::from_le_bytes(inband[base..base + 4].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 4..base + 8].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 8..base + 12].try_into().unwrap()),
+            1280
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 12..base + 16].try_into().unwrap()),
+            720
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 16..base + 20].try_into().unwrap()),
+            60_000
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 20..base + 24].try_into().unwrap()),
+            dm::FIXED_PIXEL_FORMAT
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 24..base + 28].try_into().unwrap()),
+            5120
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 28..base + 32].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 32..base + 36].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 36..base + 40].try_into().unwrap()),
+            120
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 40..base + 44].try_into().unwrap()),
+            0
+        );
+        assert!(inband[base + 44..].iter().all(|byte| *byte == 0));
+
+        let set = display_manager_mapping_set(&[dm::DisplayMappingRequest {
+            display_id: 1,
+            mapping_id: 2,
+            width: 1280,
+            height: 720,
+            x: 100,
+            y: 200,
+            flags: 4,
+            scale_120ths: 240,
+        }]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::MAPPING_SET,
+            &[],
+            &set,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert_eq!(state.mapping.mapping_id, 2);
+            assert_eq!((state.mapping.x, state.mapping.y), (100, 200));
+            assert_eq!(state.mapping.scale_120ths, 240);
+            assert_eq!(state.mapping.flags, 4);
+            assert_eq!((state.mapping.width, state.mapping.height), (1280, 720));
+        }
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::MAPPING_GET,
+            &[],
+            &[],
+            dm::MAPPING_GET_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        let base = 1;
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 4..base + 8].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 28..base + 32].try_into().unwrap()),
+            100
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 32..base + 36].try_into().unwrap()),
+            200
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 36..base + 40].try_into().unwrap()),
+            240
+        );
+        assert_eq!(
+            u32::from_le_bytes(inband[base + 40..base + 44].try_into().unwrap()),
+            4
+        );
+
+        let bad_geometry = display_manager_mapping_set(&[dm::DisplayMappingRequest {
+            display_id: 1,
+            mapping_id: 2,
+            width: 1024,
+            height: 720,
+            x: 0,
+            y: 0,
+            flags: 0,
+            scale_120ths: 120,
+        }]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::MAPPING_SET,
+            &[],
+            &bad_geometry,
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_BAD_ARGUMENT);
+        let bad_id = display_manager_mapping_set(&[dm::DisplayMappingRequest {
+            display_id: 9,
+            mapping_id: 2,
+            width: 1280,
+            height: 720,
+            x: 0,
+            y: 0,
+            flags: 0,
+            scale_120ths: 120,
+        }]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::MAPPING_SET,
+            &[],
+            &bad_id,
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+        let state = io.display_manager(service_id).unwrap();
+        assert_eq!((state.mapping.x, state.mapping.y), (100, 200));
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_ENUMERATE,
+            &[],
+            &[],
+            dm::DISPLAY_WALL_ENUMERATE_SIZE as u32,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), dm::DISPLAY_WALL_ENUMERATE_SIZE);
+        assert_eq!(u32::from_le_bytes(inband[0..4].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(inband[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(inband[8..12].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(inband[12..16].try_into().unwrap()),
+            1
+        );
+        assert!(inband[16..].iter().all(|byte| *byte == 0));
+
+        let config = display_manager_wall_config((1, 1), &[1]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_VALIDATE_CONFIG,
+            &[],
+            &config,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        assert!(!io.display_manager(service_id).unwrap().wall_enabled);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_ENABLE,
+            &[],
+            &config,
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert!(state.wall_enabled);
+            let wall = state.wall_config.as_ref().expect("wall config");
+            assert_eq!((wall.grid_width, wall.grid_height), (1, 1));
+            assert_eq!(wall.display_ids, vec![1]);
+        }
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_STATUS,
+            &[1],
+            &[],
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_DISABLE,
+            &[1],
+            &[],
+            0,
+            0,
+        );
+        let _ = decode_method_reply(&reply);
+        {
+            let state = io.display_manager(service_id).unwrap();
+            assert!(!state.wall_enabled);
+            assert!(state.wall_config.is_none());
+        }
+
+        let bad_config = display_manager_wall_config((0, 0), &[]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_VALIDATE_CONFIG,
+            &[],
+            &bad_config,
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_BAD_ARGUMENT);
+        let bad_config = display_manager_wall_config((1, 1), &[9]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            dm::DISPLAY_WALL_ENABLE,
+            &[],
+            &bad_config,
+            0,
+            0,
         );
         assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
     }
