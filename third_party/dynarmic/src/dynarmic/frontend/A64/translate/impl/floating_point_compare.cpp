@@ -9,8 +9,22 @@ namespace Dynarmic::A64 {
 namespace {
 bool FPCompare(TranslatorVisitor& v, Imm<2> type, Vec Vm, Vec Vn, bool exc_on_qnan, bool cmp_with_zero) {
     const auto datasize = FPGetDataSize(type);
-    if (!datasize || *datasize == 16) {
+    if (!datasize) {
         return v.UnallocatedEncoding();
+    }
+
+    if (*datasize == 16) {
+        // AArch64 scalar FCMP/FCMPE support half-precision operands. Convert
+        // both halves to single precision (exact) so the existing 32-bit
+        // compare path handles NaN/zero/sign and NZCV semantics.
+        const IR::U16 operand1_h = v.V_scalar(16, Vn);
+        const IR::U16 operand2_h =
+            cmp_with_zero ? v.ir.Imm16(0) : IR::U16(v.V_scalar(16, Vm));
+        const IR::U32 operand1 = v.ir.FPHalfToSingle(operand1_h, FP::RoundingMode::ToNearest_TieEven);
+        const IR::U32 operand2 = v.ir.FPHalfToSingle(operand2_h, FP::RoundingMode::ToNearest_TieEven);
+        const auto nzcv = v.ir.FPCompare(operand1, operand2, exc_on_qnan);
+        v.ir.SetNZCV(nzcv);
+        return true;
     }
 
     const IR::U32U64 operand1 = v.V_scalar(*datasize, Vn);
