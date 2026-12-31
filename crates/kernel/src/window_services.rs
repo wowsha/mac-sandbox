@@ -434,10 +434,17 @@ pub fn service_xpc_reply_action_for_pid(
         }
         TIMESYNC_SYNTHETIC_NODE => {
             // NSXPC invocation envelopes carry "f", "proxynum", "root" and
-            // optionally "sequence". Reply with a valid NSXPC bplist16
-            // invocation whose single object argument is nil: Foundation's
-            // NSXPCDecoder otherwise raises "encoded data has been corrupted,
-            // there is no payload" and invalidates the connection.
+            // optionally "sequence". `getSyncEntityManagerWithReply:` is
+            // configured as a proxy-object reply (NSXPCInterface
+            // setInterface:...ofReply:YES), so a non-nil result must be a
+            // live NSXPC endpoint/proxy reference (an out-of-line XPC object
+            // referenced by a bplist17 `$class`/`$xpc` object), not a plain
+            // dictionary or array. No synthetic endpoint exists, so reply with
+            // a valid NSXPC bplist17 invocation whose single object argument is
+            // nil: Foundation's NSXPCDecoder otherwise raises "encoded data has
+            // been corrupted, there is no payload" and invalidates the
+            // connection. Fabricating a non-nil placeholder would also fail
+            // decoding or yield a dead proxy.
             for key in ["proxynum", "sequence"] {
                 if let Some(value) = request.get(key) {
                     reply.insert(key, value.clone());
@@ -477,7 +484,7 @@ pub fn service_xpc_reply_action_for_pid(
     }
 }
 
-/// Encodes an NSXPC bplist16 reply invocation with a nil result object:
+/// Encodes an NSXPC bplist17 reply invocation with a nil result object:
 /// `[null, reply-signature, [null]]`.
 fn nsxpc_nil_reply_root(signature: &str) -> Vec<u8> {
     fn push_int(out: &mut Vec<u8>, value: u64) {
@@ -584,10 +591,16 @@ mod tests {
         let value = decode_reply(&reply);
         assert_eq!(value.get("f").and_then(XpcValue::as_u64), Some(0));
         assert_eq!(value.get("proxynum").and_then(XpcValue::as_u64), Some(7));
-        assert!(matches!(
-            value.get("root"),
-            Some(XpcValue::Data(bytes)) if bytes.starts_with(b"bplist17")
-        ));
+        let Some(XpcValue::Data(default_root)) = value.get("root") else {
+            panic!("timesync reply root must be bplist17 data");
+        };
+        assert!(default_root.starts_with(b"bplist17"));
+        assert!(
+            default_root
+                .windows(b"v16@?0@\"<TSDSyncEntityManagerProtocol>\"8\0".len())
+                .any(|w| w == b"v16@?0@\"<TSDSyncEntityManagerProtocol>\"8\0"),
+            "default reply signature must match the observed reply block type"
+        );
 
         let mut hid = XpcValue::dictionary();
         hid.insert("Type", XpcValue::Uint64(6));
@@ -613,6 +626,49 @@ mod tests {
         let value = decode_reply(&reply);
         assert_eq!(value.get("result").and_then(XpcValue::as_i64), Some(0));
         assert!(service_xpc_reply(TIMESYNC_SYNTHETIC_NODE, &[0u8; 4]).is_none());
+    }
+
+    #[test]
+    fn service_xpc_reply_timesync_entity_manager_reply_is_schema_valid_nil() {
+        let replysig = "v16@?0@\"<TSDSyncEntityManagerProtocol>\"8";
+        let mut request = XpcValue::dictionary();
+        request.insert("f", XpcValue::Uint64(0x21));
+        request.insert("proxynum", XpcValue::Uint64(3));
+        request.insert("replysig", XpcValue::String(replysig.to_string()));
+        request.insert("sequence", XpcValue::Uint64(9));
+        // Placeholder bplist17 invocation root: the timesync reply path uses
+        // the correlation fields and replysig, not the request root bytes.
+        request.insert("root", XpcValue::Data(b"bplist17".to_vec()));
+        let reply = service_xpc_reply(TIMESYNC_SYNTHETIC_NODE, &xpc_message(&request))
+            .expect("timesync reply");
+        let value = decode_reply(&reply);
+        assert_eq!(value.get("f").and_then(XpcValue::as_u64), Some(0));
+        assert_eq!(value.get("proxynum").and_then(XpcValue::as_u64), Some(3));
+        assert_eq!(value.get("sequence").and_then(XpcValue::as_u64), Some(9));
+
+        let root = value
+            .get("root")
+            .and_then(XpcValue::as_data)
+            .expect("timesync reply root data");
+        assert_eq!(&root[..8], b"bplist17");
+        assert_eq!(root[8], 0xa0, "root is an invocation array");
+        let root_end = u64::from_le_bytes(root[9..17].try_into().unwrap());
+        assert_eq!(root_end, (root.len() - 1) as u64);
+        assert_eq!(root[17], 0xe0, "reply selector slot is nil");
+
+        // Long ASCII signature: 0x7f, 0x11, length, bytes including NUL.
+        assert_eq!(root[18], 0x7f);
+        assert_eq!(root[19], 0x11);
+        let sig_len = root[20] as usize;
+        assert_eq!(sig_len, replysig.len() + 1);
+        assert_eq!(&root[21..21 + sig_len], format!("{replysig}\0").as_bytes());
+
+        let args = 21 + sig_len;
+        assert_eq!(root[args], 0xa0, "arguments array marker");
+        let args_end = u64::from_le_bytes(root[args + 1..args + 9].try_into().unwrap());
+        assert_eq!(args_end, (root.len() - 1) as u64);
+        assert_eq!(root[args + 9], 0xe0, "single returned object argument is nil");
+        assert_eq!(args + 10, root.len());
     }
 
     #[test]
