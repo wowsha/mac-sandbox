@@ -664,3 +664,142 @@ fn data_overlay_exposes_plugin_bundle_roots_without_touching_base() {
         .unwrap_err();
     assert_eq!(fd.errno(), EROFS);
 }
+
+#[test]
+fn data_skeleton_has_windowserver_and_cfpreferences_directories() {
+    let fx = DataFixture::new();
+    let mut vfs = fx.vfs();
+
+    // Standard per-user folder layout plus root/system preference directories
+    // are materialized by the Data overlay skeleton.
+    let folder = "/private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000";
+    for sub in ["T", "C", "0"] {
+        let path = format!("{folder}/{sub}");
+        let st = vfs
+            .stat(&path)
+            .unwrap_or_else(|e| panic!("stat {path}: {e:?}"));
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "{path}");
+        assert!(
+            fx.data
+                .join("private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000")
+                .join(sub)
+                .is_dir()
+        );
+    }
+    assert!(
+        vfs.stat("/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0")
+            .is_ok()
+    );
+
+    for path in [
+        "/Library/GPUBundles",
+        "/Library/Preferences",
+        "/Library/Preferences/ByHost",
+        "/private/var/root/Library/Preferences",
+        "/private/var/root/Library/Preferences/ByHost",
+    ] {
+        let st = vfs
+            .stat(path)
+            .unwrap_or_else(|e| panic!("stat {path}: {e:?}"));
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "{path}");
+        assert_eq!(vfs.access(path, W_OK).unwrap(), (), "{path}");
+    }
+    assert_eq!(
+        vfs.stat("/var/root/Library/Preferences/ByHost")
+            .unwrap()
+            .st_ino,
+        inode_of("/private/var/root/Library/Preferences/ByHost")
+    );
+
+    // Synthetic Data-volume directories remain writable when a Data overlay
+    // can materialize children, including the dirhelper temp directory.
+    for path in [
+        "/private/var/tmp",
+        "/private/var/tmp/windowserver",
+        "/Library/Preferences/Logging",
+    ] {
+        let st = vfs
+            .stat(path)
+            .unwrap_or_else(|e| panic!("stat {path}: {e:?}"));
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "{path}");
+        assert_eq!(vfs.access(path, W_OK).unwrap(), (), "{path}");
+        assert_eq!(vfs.access_cred(path, W_OK, 0, 0).unwrap(), (), "{path}");
+    }
+    assert_eq!(
+        err_of(vfs.mkdir(AT_FDCWD, "/private/var/tmp/windowserver")),
+        EEXIST
+    );
+    let fd = vfs
+        .open(
+            "/private/var/tmp/windowserver/state",
+            O_WRONLY | O_CREAT | O_TRUNC,
+        )
+        .unwrap();
+    assert_eq!(vfs.write(fd, b"ws").unwrap(), 2);
+    vfs.close(fd).unwrap();
+    assert_eq!(
+        read_all(&mut vfs, "/private/var/tmp/windowserver/state"),
+        b"ws"
+    );
+    assert!(fx.data.join("private/var/tmp/windowserver/state").is_file());
+
+    // Virtual FeatureFlags files under /Library/Preferences stay visible
+    // alongside the materialized preferences directory.
+    let corefoundation = read_all(
+        &mut vfs,
+        "/Library/Preferences/FeatureFlags/Domain/CoreFoundation.plist",
+    );
+    assert!(
+        String::from_utf8(corefoundation)
+            .unwrap()
+            .contains("<key>CFPreferencesWorkloops</key>")
+    );
+    let dir = vfs
+        .open("/Library/Preferences", O_RDONLY | O_DIRECTORY)
+        .unwrap();
+    let mut buf = [0u8; 1024];
+    let de = vfs.getdirentries64(dir, &mut buf).unwrap();
+    let names: Vec<String> = parse_test_dirents(&buf[..de.bytes])
+        .into_iter()
+        .map(|(_, name, _)| name)
+        .collect();
+    vfs.close(dir).unwrap();
+    for want in ["ByHost", "FeatureFlags", "Logging"] {
+        assert!(
+            names.contains(&want.to_string()),
+            "missing {want} in {names:?}"
+        );
+    }
+}
+
+#[test]
+fn synthetic_data_directories_stay_read_only_without_overlay() {
+    let fx = DataFixture::new();
+    let mut vfs = Vfs::without_tmp(fx.base.clone());
+
+    // Synthetic directories still resolve from the static fallback tables,
+    // but without a Data overlay they do not advertise write access.
+    for path in [
+        "/private/var/tmp/windowserver",
+        "/Library/Preferences",
+        "/Library/Preferences/Logging",
+    ] {
+        let st = vfs
+            .stat(path)
+            .unwrap_or_else(|e| panic!("stat {path}: {e:?}"));
+        assert_eq!(st.st_mode & S_IFMT, S_IFDIR, "{path}");
+        assert_eq!(err_of(vfs.access(path, W_OK)), EACCES, "{path}");
+        assert_eq!(err_of(vfs.access_cred(path, W_OK, 0, 0)), EACCES, "{path}");
+    }
+    let corefoundation = read_all(
+        &mut vfs,
+        "/Library/Preferences/FeatureFlags/Domain/CoreFoundation.plist",
+    );
+    assert!(
+        String::from_utf8(corefoundation)
+            .unwrap()
+            .contains("CFPreferencesWorkloops")
+    );
+    // No host data tree was created for the read-only mount.
+    assert!(!fx.data.join("private/var/tmp/windowserver").exists());
+}

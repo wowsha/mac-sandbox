@@ -4491,6 +4491,23 @@ impl Vfs {
         Ok(())
     }
 
+    /// True when writes to `resolved` are accepted: synthetic devices,
+    /// writable Data-overlay objects, or synthetic directories that the Data
+    /// overlay can materialize on demand.
+    fn resolved_writable(&self, resolved: &Resolved) -> bool {
+        matches!(
+            resolved,
+            Resolved::Dev { .. }
+                | Resolved::DevPts { .. }
+                | Resolved::Socket { .. }
+                | Resolved::Host { overlay: true, .. }
+        ) || matches!(
+            resolved,
+            Resolved::VirtualDir { guest }
+                if self.data_root.is_some() && crate::volume::is_data_volume_guest(guest)
+        )
+    }
+
     fn check_access(&self, resolved: &Resolved, amode: i32) -> Result<(), VfsError> {
         if amode & !(R_OK | W_OK | X_OK) != 0 {
             return Err(err(EINVAL));
@@ -4502,15 +4519,10 @@ impl Vfs {
             return Self::check_mode_bits(st.st_mode, amode, true);
         }
         let st = self.stat_for_resolved(resolved);
-        // Host-backed objects live on the read-only tree; only synthetic
-        // devices and the writable Data overlay accept writes.
-        let writable = matches!(
-            resolved,
-            Resolved::Dev { .. }
-                | Resolved::DevPts { .. }
-                | Resolved::Socket { .. }
-                | Resolved::Host { overlay: true, .. }
-        );
+        // Host-backed objects live on the read-only tree; synthetic devices,
+        // the writable Data overlay and overlay-backed synthetic directories
+        // accept writes.
+        let writable = self.resolved_writable(resolved);
         Self::check_mode_bits(st.st_mode, amode, writable)
     }
 
@@ -4526,6 +4538,8 @@ impl Vfs {
 
     /// `access(path, amode)`: checks existence plus read/execute bits; write
     /// access is denied (`EACCES`) for read-only host-backed objects.
+    /// Synthetic Data-volume directories become writable when a Data overlay
+    /// is attached because writes materialize them there.
     pub fn access(&self, path: &str, amode: i32) -> Result<(), VfsError> {
         let base = Self::split_guest(&self.cwd);
         let resolved = self.resolve(&base, path, true, false)?;
@@ -4550,13 +4564,7 @@ impl Vfs {
         } else {
             self.stat_for_resolved(resolved)
         };
-        let writable = matches!(
-            resolved,
-            Resolved::Dev { .. }
-                | Resolved::DevPts { .. }
-                | Resolved::Socket { .. }
-                | Resolved::Host { overlay: true, .. }
-        );
+        let writable = self.resolved_writable(resolved);
         let mode = st.st_mode;
         if amode & W_OK != 0 && !writable {
             return Err(err(EACCES));
@@ -4870,13 +4878,20 @@ fn prepare_data_root(root: &Path) -> io::Result<()> {
         "private/var/db",
         "private/var/log",
         "private/var/root",
+        // Root's CFPreferences directories (direct-mode reads/writes and
+        // ByHost lookups) live under the root home on the Data volume.
+        "private/var/root/Library/Preferences",
+        "private/var/root/Library/Preferences/ByHost",
         "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000",
         "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T",
         "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/C",
+        "private/var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/0",
         "private/etc",
         "Applications",
         "Library",
         "Library/GPUBundles",
+        "Library/Preferences",
+        "Library/Preferences/ByHost",
         "Users",
         "cores",
         "mnt",
