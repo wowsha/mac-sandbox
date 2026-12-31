@@ -695,8 +695,10 @@ fn mk_timer_and_kevent_timers_block_and_wake_at_deadline() {
     let (_, st) = call_mach(&mut kernel, MACH_MK_TIMER_CREATE, &[]);
     let timer = st.x[0] as u32;
     let now = kernel.absolute_time_ns();
-    let deadline = now + 5_000_000; // 5 ms
-    let (_, st) = call_mach(&mut kernel, MACH_MK_TIMER_ARM, &[timer as u64, deadline]);
+    let now_ticks = kernel.absolute_time_ticks();
+    let deadline_ticks = now_ticks + timebase::ns_to_ticks(5_000_000); // 5 ms
+    let deadline = timebase::ticks_to_ns(deadline_ticks);
+    let (_, st) = call_mach(&mut kernel, MACH_MK_TIMER_ARM, &[timer as u64, deadline_ticks]);
     assert_eq!(st.x[0], KERN_SUCCESS);
     let rcv = scratch(&mut kernel, 0x100);
     let (outcome, mut blocked) = call_mach(
@@ -705,7 +707,11 @@ fn mk_timer_and_kevent_timers_block_and_wake_at_deadline() {
         &[rcv, MACH_RCV_MSG, 0, 0x100, timer as u64, 0, 0, 0],
     );
     assert_blocked(outcome, &kernel);
-    assert!(kernel.next_wakeup_ns().unwrap() <= deadline);
+    let next = kernel.next_wakeup_ns().expect("mk_timer wakeup");
+    assert_eq!(next, deadline);
+    assert!(next > now);
+    kernel.poll_waits_at(deadline - 1_000_000);
+    assert!(!kernel.has_ready_wait(1));
     kernel.poll_waits_at(deadline);
     assert!(kernel.has_ready_wait(1));
     kernel

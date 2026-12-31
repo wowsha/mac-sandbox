@@ -104,9 +104,9 @@ pub(crate) struct KeventWaitCtx {
     pub nevents: usize,
     pub data_out: u64,
     pub data_available: u64,
-    /// True for a workloop `NOTE_WL_SYNC_WAIT`/`NOTE_WL_SYNC_IPC` wait.
-    /// Waking one returns zero events (ownership was transferred in kernel).
-    pub sync_wait: bool,
+    /// When set, this wait is a workloop `NOTE_WL_SYNC_WAIT` registration for
+    /// `ident` and completes only when that waiter knote is woken.
+    pub sync_wait_ident: Option<u64>,
 }
 
 /// Parsed arguments needed to resume a blocking `mach_msg` receive.
@@ -250,6 +250,11 @@ impl WaitTable {
 
     pub fn get_mut(&mut self, tid: u64) -> Option<&mut WaitEntry> {
         self.entries.get_mut(&tid)
+    }
+
+    /// Snapshot iterator for diagnostics.
+    pub(crate) fn diagnostic_entries(&self) -> impl Iterator<Item = (u64, &WaitEntry)> {
+        self.entries.iter().map(|(&tid, entry)| (tid, entry))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -587,7 +592,9 @@ impl Kernel {
             .entries
             .iter_mut()
             .filter_map(|(&name, timer)| {
-                if timer.armed && timer.deadline <= now {
+                // Timers are armed with Mach absolute ticks; compare the
+                // converted nanosecond deadline against the nanosecond clock.
+                if timer.armed && timer.deadline_ns <= now {
                     timer.armed = false;
                     timer.total_fires = timer.total_fires.saturating_add(1);
                     Some(name)
@@ -743,13 +750,10 @@ impl Kernel {
                         .iter()
                         .any(|w| w.thread == tid && w.kind == *kind && w.woken)
                 }),
-            WaitContext::Kevent(kc) => {
-                if kc.sync_wait {
-                    self.kqueue_sync_wait_ready(kc.key, tid)
-                } else {
-                    self.kqueue_peek_ready(kc.key, now)
-                }
-            }
+            WaitContext::Kevent(kc) => match kc.sync_wait_ident {
+                Some(ident) => self.kqueue_sync_wait_ready(kc.key, ident),
+                None => self.kqueue_peek_ready(kc.key, now),
+            },
             WaitContext::MachMsg(m) => {
                 self.ports.queued_messages_for(m.rcv_name) > 0
                     || self.ports.receive_dead(m.rcv_name)
@@ -820,7 +824,9 @@ impl Kernel {
         if has_mach_receive {
             for timer in self.sync.timers.entries.values() {
                 if timer.armed {
-                    consider(timer.deadline);
+                    // `next_wakeup_ns` is consumed by a nanosecond scheduler;
+                    // convert the timer's Mach-tick deadline.
+                    consider(timer.deadline_ns);
                 }
             }
         }

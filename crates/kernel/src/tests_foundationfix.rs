@@ -904,3 +904,277 @@ fn workloop_sync_wait_blocks_wakes_and_discovers_port_owner() {
     let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
     assert_eq!(kq.borrow().workloop.as_ref().unwrap().owner, Some(tid2));
 }
+
+#[test]
+fn workloop_sync_wait_survives_combined_delete_wake_in_return_changes() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let wl_id = 0x5151_0102;
+    let waiter_port = u64::from(crate::ports::THREAD_SELF_PORT);
+    let wait_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wait = KeventQos {
+        ident: waiter_port,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: crate::threads::make_priority_from_qos(THREAD_QOS_LEGACY, 0, 0) as i32,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAIT,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wait_change, &wait.encode_qos());
+    let event = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let flags = KEVENT_FLAG_WORKLOOP
+        | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST
+        | KEVENT_FLAG_IMMEDIATE
+        | KEVENT_FLAG_ERROR_EVENTS;
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[wl_id, wait_change, 1, event, 1, 0, 0, u64::from(flags)],
+    );
+    let SyscallOutcome::Blocked(info) = outcome else {
+        panic!("SYNC_WAIT should block, got {outcome:?}");
+    };
+    assert_eq!(info.kind, crate::wait::WaitKind::Kevent {
+        key: crate::wait::KqueueKey::Workloop(wl_id),
+    });
+    assert!(kernel.is_thread_blocked(1));
+
+    // Worker return changelist combines delete and synchronisation wake.
+    let wake_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wake = KeventQos {
+        ident: waiter_port,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_DELETE,
+        qos: 0,
+        udata: 0,
+        fflags: NOTE_WL_SYNC_WAKE,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wake_change, &wake.encode_qos());
+    assert_eq!(kernel.apply_workloop_return_changes(wl_id, wake_change, 1), 1);
+
+    // EV_DELETE removed the knote, but the wake token must keep the waiter
+    // ready.
+    {
+        let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+        let kq = kq.borrow();
+        assert!(
+            kq.knotes
+                .iter()
+                .all(|kn| !(kn.filter == EVFILT_WORKLOOP && kn.ident == waiter_port)),
+            "combined delete must still remove the waiter knote"
+        );
+        assert_eq!(
+            kq.workloop
+                .as_ref()
+                .and_then(|wl| wl.sync_wakes.get(&waiter_port).copied()),
+            Some(1),
+            "wake token must survive waiter knote removal"
+        );
+    }
+    kernel.poll_waits_now();
+    assert!(kernel.has_ready_wait(1));
+    assert_eq!(
+        kernel.wait_wake_reason(1),
+        Some(crate::wait::WaitWake::Woken)
+    );
+
+    let mut resumed = state;
+    kernel
+        .resume_blocked_thread(1, &mut resumed)
+        .expect("resume sync waiter");
+    assert!(!kernel.is_thread_blocked(1));
+    assert!(!resumed.carry());
+    assert_eq!(resumed.x[0], 0, "woken sync wait returns zero events");
+    let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+    let kq = kq.borrow();
+    assert!(
+        kq.workloop.as_ref().unwrap().sync_wakes.is_empty(),
+        "resuming the waiter must clear the persistent wake token"
+    );
+    assert!(
+        kq.knotes
+            .iter()
+            .all(|kn| !(kn.filter == EVFILT_WORKLOOP && kn.ident == waiter_port)),
+        "waiter knote must be cleaned up on resume"
+    );
+}
+
+#[test]
+fn workloop_sync_wait_normal_wake_preserves_knote_for_cleanup() {
+    let mut kernel = Kernel::new();
+    kernel.enable_blocking_waits();
+    let wl_id = 0x5151_0103;
+    let waiter_port = u64::from(crate::ports::THREAD_SELF_PORT);
+    let wait_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wait = KeventQos {
+        ident: waiter_port,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: crate::threads::make_priority_from_qos(THREAD_QOS_LEGACY, 0, 0) as i32,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAIT,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wait_change, &wait.encode_qos());
+    let event = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let flags = KEVENT_FLAG_WORKLOOP
+        | KEVENT_FLAG_DYNAMIC_KQ_MUST_NOT_EXIST
+        | KEVENT_FLAG_IMMEDIATE
+        | KEVENT_FLAG_ERROR_EVENTS;
+    let (outcome, wait_state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[wl_id, wait_change, 1, event, 1, 0, 0, u64::from(flags)],
+    );
+    assert!(matches!(outcome, SyscallOutcome::Blocked(_)));
+    assert!(kernel.is_thread_blocked(1));
+
+    // Normal wake path from a second thread.
+    let port2 = kernel.ports.allocate_send_right(PortKind::Thread);
+    let tid2 = kernel
+        .threads
+        .insert(crate::threads::ThreadRecord::new_pthread(
+            kernel.pid, port2, 0x1000, 0, 0x100000, 0, 0, 0, false,
+        ))
+        .expect("thread 2");
+    assert!(kernel.switch_current_thread(tid2));
+    let wake_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let wake = KeventQos {
+        ident: waiter_port,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_ADD | EV_DISABLE,
+        qos: 0,
+        udata: wl_id,
+        fflags: NOTE_WL_SYNC_WAKE,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, wake_change, &wake.encode_qos());
+    let (outcome, state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[
+            wl_id,
+            wake_change,
+            1,
+            event,
+            1,
+            0,
+            0,
+            u64::from(
+                KEVENT_FLAG_WORKLOOP
+                    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+                    | KEVENT_FLAG_IMMEDIATE
+                    | KEVENT_FLAG_ERROR_EVENTS,
+            ),
+        ],
+    );
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!state.carry(), "normal wake failed: {state:?}");
+    {
+        let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+        let kq = kq.borrow();
+        assert!(
+            kq.knotes
+                .iter()
+                .any(|kn| kn.filter == EVFILT_WORKLOOP && kn.ident == waiter_port),
+            "normal wake must leave the woken waiter knote present"
+        );
+        assert!(
+            kq.workloop.as_ref().unwrap().sync_wakes.is_empty(),
+            "normal wake must not leave a persistent token while the knote remains"
+        );
+    }
+    assert!(kernel.kqueue_sync_wait_ready(
+        crate::wait::KqueueKey::Workloop(wl_id),
+        waiter_port
+    ));
+    kernel.poll_waits_now();
+    assert!(kernel.has_ready_wait(1));
+    assert_eq!(
+        kernel.wait_wake_reason(1),
+        Some(crate::wait::WaitWake::Woken)
+    );
+
+    assert!(kernel.switch_current_thread(1));
+    let mut resumed = wait_state;
+    kernel
+        .resume_blocked_thread(1, &mut resumed)
+        .expect("resume sync waiter");
+    assert!(!kernel.is_thread_blocked(1));
+    assert_eq!(resumed.x[0], 0, "woken sync wait returns zero events");
+    {
+        let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+        let kq = kq.borrow();
+        assert!(
+            kq.workloop.as_ref().unwrap().sync_wakes.is_empty(),
+            "resume must not leave a persistent token"
+        );
+        assert!(
+            kq.knotes
+                .iter()
+                .any(|kn| kn.filter == EVFILT_WORKLOOP && kn.ident == waiter_port),
+            "resume must not eagerly delete the knote libdispatch will clean up"
+        );
+    }
+
+    // libdispatch's wake-owner cleanup shape after a normal wake is
+    // EV_DELETE|EV_ENABLE with NOTE_WL_SYNC_WAKE|NOTE_WL_END_OWNERSHIP. It runs
+    // with ERROR_EVENTS and expects zero returned events, not an ENOENT
+    // EV_ERROR.
+    let cleanup_change = map_scratch(&mut kernel, KEVENT_QOS_SIZE);
+    let cleanup = KeventQos {
+        ident: waiter_port,
+        filter: EVFILT_WORKLOOP,
+        flags: EV_DELETE | EV_ENABLE,
+        qos: 0,
+        udata: 0,
+        fflags: NOTE_WL_SYNC_WAKE | NOTE_WL_END_OWNERSHIP,
+        xflags: 0,
+        data: 0,
+        ext: [0; 4],
+    };
+    write_bytes(&mut kernel, cleanup_change, &cleanup.encode_qos());
+    let (outcome, cleanup_state) = call_bsd(
+        &mut kernel,
+        SYS_KEVENT_ID,
+        &[
+            wl_id,
+            cleanup_change,
+            1,
+            event,
+            1,
+            0,
+            0,
+            u64::from(
+                KEVENT_FLAG_WORKLOOP
+                    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+                    | KEVENT_FLAG_IMMEDIATE
+                    | KEVENT_FLAG_ERROR_EVENTS,
+            ),
+        ],
+    );
+    assert_eq!(outcome, SyscallOutcome::Continue);
+    assert!(!cleanup_state.carry(), "cleanup change failed: {cleanup_state:?}");
+    assert_eq!(
+        cleanup_state.x[0], 0,
+        "libdispatch wake-owner cleanup must produce zero events, not an EV_ERROR"
+    );
+    let kq = kernel.sync.kqueues.workloops.get(&wl_id).expect("workloop");
+    assert!(
+        kq.borrow()
+            .knotes
+            .iter()
+            .all(|kn| !(kn.filter == EVFILT_WORKLOOP && kn.ident == waiter_port)),
+        "cleanup change must remove the waiter knote"
+    );
+}

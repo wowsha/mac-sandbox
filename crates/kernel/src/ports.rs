@@ -645,6 +645,8 @@ impl PortTable {
         object.guarded = true;
         object.strict_guard = strict;
         object.guard = guard;
+        // XNU's guarded-port context is the guard word clients read back
+        // through mach_port_get_context.
         object.context = guard;
         KERN_SUCCESS
     }
@@ -1269,7 +1271,18 @@ impl PortTable {
             return KERN_INVALID_ARGUMENT;
         }
         let object_id = entry.object;
-        self.entries.remove(&name);
+        // Keep the entry so send rights sharing this name survive as dead
+        // names; `destroy_object` converts them (and removes the name when
+        // only the receive right existed). `_srdelta` releases additional
+        // send refs before the receive right is destroyed.
+        if let Some(current) = self.entries.get_mut(&name) {
+            current.receive = false;
+            if _srdelta > 0 {
+                let delta = _srdelta as u32;
+                current.send = current.send.saturating_sub(delta);
+                current.send_once = current.send_once.saturating_sub(delta);
+            }
+        }
         if object_id != 0 {
             self.destroy_object(object_id);
         }
@@ -2421,6 +2434,88 @@ impl PortTable {
             object_id,
             metadata: MessageMetadata::default(),
         });
+    }
+
+    /// Human-readable diagnostic snapshot of queued messages and port
+    /// ownership (used by the runtime timeout state dump).
+    pub(crate) fn diagnostic_lines(&self) -> Vec<String> {
+        use std::fmt::Write as _;
+        let mut out = Vec::new();
+        out.push(format!(
+            "entries={} objects={} pending_dead_gids={}",
+            self.entries.len(),
+            self.objects.len(),
+            self.pending_dead_gids.len()
+        ));
+        let mut nonempty = 0usize;
+        let mut total_messages = 0usize;
+        for (&id, object) in &self.objects {
+            total_messages += object.messages.len();
+            if object.messages.is_empty() {
+                continue;
+            }
+            nonempty += 1;
+            let names: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.object == id && !entry.is_empty())
+                .map(|(&name, entry)| {
+                    format!(
+                        "{name:#x}(r={},s={},so={},ps={},dead={})",
+                        u8::from(entry.receive),
+                        entry.send,
+                        entry.send_once,
+                        u8::from(entry.port_set),
+                        entry.dead_name
+                    )
+                })
+                .collect();
+            let mut line = format!(
+                "object={id} gid={:#x} kind={:?} owner_node={} qlen={} qlimit={} seqno={} dead={} context={:#x}",
+                self.object_gid_by_id(id).unwrap_or(0),
+                object.kind,
+                object.owner_node,
+                object.messages.len(),
+                object.qlimit,
+                object.seqno,
+                object.dead,
+                object.context
+            );
+            if !names.is_empty() {
+                let _ = write!(line, " names=[{}]", names.join(","));
+            }
+            out.push(line);
+            for (index, message) in object.messages.iter().enumerate() {
+                let mut msg = format!("  msg[{index}] len={}", message.bytes.len());
+                if message.bytes.len() >= 24 {
+                    let bits = u32::from_le_bytes(message.bytes[0..4].try_into().unwrap());
+                    let size = u32::from_le_bytes(message.bytes[4..8].try_into().unwrap());
+                    let remote = u32::from_le_bytes(message.bytes[8..12].try_into().unwrap());
+                    let local = u32::from_le_bytes(message.bytes[12..16].try_into().unwrap());
+                    let id = i32::from_le_bytes(message.bytes[20..24].try_into().unwrap());
+                    let _ = write!(
+                        msg,
+                        " id={id:#x} bits={bits:#x} size={size} remote={remote:#x} local={local:#x}"
+                    );
+                }
+                let _ = write!(
+                    msg,
+                    " audit_pid={} audit_tid={} descs={} ool_mem={} ool_ports={} reply={}",
+                    message.metadata.audit_token[5],
+                    message.metadata.audit_token[7],
+                    message.metadata.descriptors.len(),
+                    message.metadata.ool_memory.len(),
+                    message.metadata.ool_ports.len(),
+                    u8::from(message.metadata.reply.is_some())
+                );
+                out.push(msg);
+            }
+        }
+        out.insert(
+            1,
+            format!("nonempty_objects={nonempty} total_queued_messages={total_messages}"),
+        );
+        out
     }
 
     /// Number of queued messages on an object (diagnostics/tests).

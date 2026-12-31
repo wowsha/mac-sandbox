@@ -960,6 +960,41 @@ fn mach_port_bookkeeping_traps() {
 }
 
 #[test]
+fn mach_port_destruct_preserves_send_ref_as_dead_name() {
+    let mut kernel = Kernel::new();
+    let cell = map_scratch(&mut kernel, 0x4000);
+    let task = TASK_SELF_PORT as u64;
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_ALLOCATE,
+        &[task, MACH_PORT_RIGHT_RECEIVE as u64, cell],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    let port = read_u32_guest(&kernel, cell);
+
+    let (_, state) = call_mach(
+        &mut kernel,
+        MACH_PORT_INSERT_RIGHT,
+        &[
+            task,
+            port as u64,
+            port as u64,
+            MACH_MSG_TYPE_MAKE_SEND as u64,
+        ],
+    );
+    assert_eq!(state.x[0], KERN_SUCCESS);
+
+    // Destroying the receive right while a send ref shares the name leaves a
+    // dead name that libxpc can still deallocate (as it does on real XNU).
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DESTRUCT, &[task, port as u64, 0, 0]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(kernel.ports.is_valid(port));
+    let (_, state) = call_mach(&mut kernel, MACH_PORT_DEALLOCATE, &[task, port as u64]);
+    assert_eq!(state.x[0], KERN_SUCCESS);
+    assert!(!kernel.ports.is_valid(port));
+}
+
+#[test]
 fn activity_id_pid_for_task_and_timers() {
     let mut kernel = Kernel::new();
     kernel.set_process(2345, 1, "/bin/ls");

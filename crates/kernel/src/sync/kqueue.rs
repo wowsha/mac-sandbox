@@ -784,6 +784,7 @@ impl Kernel {
         let now = self.absolute_time_ns();
         let mut outputs: Vec<KeventQos> = Vec::new();
         let mut change_error: Option<u64> = None;
+        let mut sync_wait_ident: Option<u64> = None;
 
         // Apply changes.
         for i in 0..nchanges {
@@ -820,6 +821,15 @@ impl Kernel {
             let res = self.process_change(&kq, kev, &ctx);
             match res {
                 Ok(()) => {
+                    if syscall == KeventSyscall::Qos
+                        && kev.filter == EVFILT_WORKLOOP
+                        && kev.flags & EV_DELETE == 0
+                    {
+                        let cmd = kev.fflags & NOTE_WL_COMMANDS_MASK;
+                        if matches!(cmd, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC) {
+                            sync_wait_ident = Some(kev.ident);
+                        }
+                    }
                     if receipt && outputs.len() < nevents {
                         outputs.push(KeventQos {
                             ident: kev.ident,
@@ -867,24 +877,14 @@ impl Kernel {
             return;
         }
 
-        // A workloop SYNC_WAIT/SYNC_IPC registration blocks the calling
-        // thread until another thread issues SYNC_WAKE for its thread port.
-        // XNU's filt_wlpost_register_wait does this even with
-        // KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS set, and the
-        // woken syscall returns zero events.
+        // A freshly registered workloop sync wait parks the calling thread
+        // until the current owner hands off queue ownership (NOTE_WL_SYNC_WAKE).
+        // This blocks even with KEVENT_FLAG_IMMEDIATE, which libdispatch pairs
+        // with KEVENT_FLAG_ERROR_EVENTS for the sync-wait registration.
         if self.blocking_enabled
-            && workloop_id.is_some()
             && outputs.is_empty()
-            && kq.borrow().knotes.iter().any(|kn| {
-                matches!(
-                    &kn.state,
-                    FilterState::Workloop(s)
-                        if matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
-                            && s.thread == self.thread.thread_id
-                            && s.waiting
-                            && !s.woken
-                )
-            })
+            && let Some(ident) = sync_wait_ident
+            && self.workloop_sync_wait_waiting(key, ident)
         {
             if super::deliverable_signal(&self.signals).is_some() {
                 err(state, EINTR);
@@ -898,7 +898,7 @@ impl Kernel {
                 nevents,
                 data_out,
                 data_available,
-                sync_wait: true,
+                sync_wait_ident: Some(ident),
             };
             if self.request_block(
                 WaitKind::Kevent { key },
@@ -940,7 +940,7 @@ impl Kernel {
                 nevents,
                 data_out,
                 data_available,
-                sync_wait: false,
+                sync_wait_ident: None,
             };
             if self.request_block(
                 WaitKind::Kevent { key },
@@ -1086,22 +1086,77 @@ impl Kernel {
         }
     }
 
-    /// Readiness for a blocked workloop sync wait: only the waiter's own
-    /// SYNC_WAIT/SYNC_IPC knote becoming woken may resume it (not arbitrary
-    /// other knotes attached to the same workloop).
-    pub(crate) fn kqueue_sync_wait_ready(&self, key: KqueueKey, tid: u64) -> bool {
+    /// Readiness predicate for a thread blocked on `NOTE_WL_SYNC_WAIT`: it
+    /// wakes when its waiter knote is signalled, or when a persistent per-ident
+    /// wake token survives removal of that knote (for example a worker return
+    /// changelist combining `NOTE_WL_SYNC_WAKE` with `EV_DELETE`).
+    pub(crate) fn kqueue_sync_wait_ready(&self, key: KqueueKey, ident: u64) -> bool {
         let Some(kq) = self.get_kqueue_by_key(key) else {
             return true;
         };
         let kq = kq.borrow();
+        if kq
+            .workloop
+            .as_ref()
+            .is_some_and(|wl| wl.sync_wakes.get(&ident).copied().unwrap_or(0) > 0)
+        {
+            return true;
+        }
         kq.knotes.iter().any(|kn| {
+            kn.filter == EVFILT_WORKLOOP
+                && kn.ident == ident
+                && matches!(&kn.state, FilterState::Workloop(s)
+                    if matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
+                        && s.woken)
+        })
+    }
+
+    /// Completes a blocked workloop sync wait on the waiter side: consumes the
+    /// persistent wake token created when a combined delete/wake removed the
+    /// waiter knote. The knote itself is left intact for libdispatch cleanup
+    /// changes (an eager kernel-side delete turns the later cleanup into an
+    /// unexpected `ENOENT` EV_ERROR).
+    fn finish_workloop_sync_wait(&mut self, key: KqueueKey, ident: u64) {
+        let Some(kq) = self.get_kqueue_by_key(key) else {
+            return;
+        };
+        let mut kq = kq.borrow_mut();
+        if let Some(wl) = kq.workloop.as_mut()
+            && let Some(count) = wl.sync_wakes.get_mut(&ident)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                wl.sync_wakes.remove(&ident);
+            }
+        }
+    }
+
+    /// Returns the tid of a thread blocked in a workloop sync wait on `wl_id`
+    /// for `ident`.
+    fn workloop_sync_wait_blocked(&self, wl_id: u64, ident: u64) -> Option<u64> {
+        self.waits.diagnostic_entries().find_map(|(tid, entry)| {
             matches!(
-                &kn.state,
-                FilterState::Workloop(s)
-                    if s.thread == tid
-                        && matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
-                        && s.woken
+                &entry.context,
+                WaitContext::Kevent(ctx)
+                    if ctx.sync_wait_ident == Some(ident)
+                        && ctx.key == KqueueKey::Workloop(wl_id)
             )
+            .then_some(tid)
+        })
+    }
+
+    fn workloop_sync_wait_waiting(&self, key: KqueueKey, ident: u64) -> bool {
+        let Some(kq) = self.get_kqueue_by_key(key) else {
+            return false;
+        };
+        let kq = kq.borrow();
+        kq.knotes.iter().any(|kn| {
+            kn.filter == EVFILT_WORKLOOP
+                && kn.ident == ident
+                && matches!(&kn.state, FilterState::Workloop(s)
+                    if matches!(s.command, NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_IPC)
+                        && s.waiting
+                        && !s.woken)
         })
     }
 
@@ -1184,9 +1239,8 @@ impl Kernel {
             super::super::syscalls::return_value(state, 0);
             return;
         }
-        if ctx.sync_wait {
-            // Ownership transfer and the SYNC_WAKE/SYNC_END bookkeeping were
-            // already recorded in the kqueue; the waiter returns zero events.
+        if let Some(ident) = ctx.sync_wait_ident {
+            self.finish_workloop_sync_wait(ctx.key, ident);
             super::super::syscalls::return_value(state, 0);
             return;
         }
@@ -1683,6 +1737,40 @@ impl Kernel {
         let _ = self.workq_request_workloop_worker(qos, wl.id);
     }
 
+    /// Preserves a wake for a blocked sync waiter when a combined
+    /// `EV_DELETE | NOTE_WL_SYNC_WAKE` change removes its waiter knote before
+    /// the waiter's wait scan. The persistent token is scoped to an actually
+    /// blocked waiter and is consumed by `finish_workloop_sync_wait`.
+    fn preserve_workloop_sync_wake(kq: &mut Kqueue, kev: &KeventQos, waiter_tid: u64) {
+        if let Some(kn) = kq.knotes.iter_mut().find(|kn| {
+            kn.filter == EVFILT_WORKLOOP
+                && kn.ident == kev.ident
+                && matches!(
+                    &kn.state,
+                    FilterState::Workloop(s)
+                        if (s.command == NOTE_WL_SYNC_WAIT
+                            || s.command == NOTE_WL_SYNC_IPC)
+                            && s.waiting
+                            && !s.woken
+                )
+        }) {
+            let FilterState::Workloop(s) = &mut kn.state else {
+                unreachable!()
+            };
+            s.woken = true;
+            s.waiting = false;
+            kn.pending = true;
+            if kev.fflags & NOTE_WL_UPDATE_QOS != 0 {
+                kn.qos = kev.qos;
+            }
+        }
+        let wl = kq.workloop.as_mut().unwrap();
+        wl.owner = Some(waiter_tid);
+        if wl.sync_wakes.get(&kev.ident).copied().unwrap_or(0) == 0 {
+            wl.sync_wakes.insert(kev.ident, 1);
+        }
+    }
+
     fn process_workloop_change(
         &mut self,
         kq: &mut Kqueue,
@@ -1777,6 +1865,17 @@ impl Kernel {
         );
 
         if delete {
+            let sync_wake = cmd == NOTE_WL_SYNC_WAKE && kev.ident != wl_id;
+            if sync_wake && let Some(waiter_tid) = self.workloop_sync_wait_blocked(wl_id, kev.ident)
+            {
+                // A returned workloop changelist can combine wake and delete
+                // for a parked waiter. Preserve the wake before removing the
+                // knote; the waiter consumes the token when it resumes.
+                Self::preserve_workloop_sync_wake(kq, &kev, waiter_tid);
+                if idx.is_none() {
+                    return Ok(());
+                }
+            }
             let Some(idx) = idx else {
                 // SYNC_WAKE knotes are tracked as per-ident wake tokens in
                 // this model (they do not allocate a waiting knote).  Dropping

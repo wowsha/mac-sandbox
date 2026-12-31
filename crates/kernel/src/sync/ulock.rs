@@ -95,6 +95,11 @@ impl UlockTable {
         self.entries.values_mut()
     }
 
+    /// Read-only iterator over all ulock entries (diagnostics).
+    pub(crate) fn diagnostic_entries(&self) -> impl Iterator<Item = (u64, &Ulock)> {
+        self.entries.iter().map(|(&addr, entry)| (addr, entry))
+    }
+
     /// Removes an entry once it has no waiters left.
     fn prune(&mut self, addr: u64) {
         if self
@@ -135,12 +140,20 @@ impl Kernel {
             return None;
         }
         // Userland stores a mach thread port name (low bits carry flags).
-        if value == THREAD_SELF_PORT || (value | 0x3) == THREAD_SELF_PORT {
-            return Some(self.thread.thread_id);
+        let token = (value & !0x3) | 0x3;
+        if let Some(tid) = self
+            .thread_id_for_port(value)
+            .or_else(|| self.thread_id_for_port(token))
+        {
+            return Some(tid);
         }
         if value == self.thread.thread_id as u32 {
             return Some(self.thread.thread_id);
         }
+        if self.threads.record(u64::from(value)).is_some() {
+            return Some(u64::from(value));
+        }
+        // Fallback for synthetic thread ports not in the thread table.
         if self.ports.kind(value) == Some(crate::ports::PortKind::Thread) {
             return Some(self.thread.thread_id);
         }
@@ -214,6 +227,11 @@ impl Kernel {
             Some(now.saturating_add(timeout_ns))
         };
         let tid = self.thread.thread_id;
+        let resolved_owner = if is_unfair(opcode) {
+            self.ulock_resolve_owner(value as u32)
+        } else {
+            None
+        };
 
         // Opcode compatibility check before mutating waiter state.
         if let Some(entry) = self.sync.ulocks.entries.get(&addr)
@@ -266,6 +284,7 @@ impl Kernel {
                 }
                 if is_unfair(opcode) {
                     entry.owner_hint = Some(value as u32);
+                    entry.owner_thread = resolved_owner;
                 }
                 entry.waiters.len()
             };
@@ -275,6 +294,11 @@ impl Kernel {
         }
 
         if let Some(idx) = existing_idx {
+            if is_unfair(opcode) {
+                let entry = self.sync.ulocks.entries.get_mut(&addr).expect("entry");
+                entry.owner_hint = Some(value as u32);
+                entry.owner_thread = resolved_owner;
+            }
             let waiter_deadline = self.sync.ulocks.entries[&addr].waiters[idx].deadline;
             match check_wait_gates(now, waiter_deadline.or(deadline), &self.signals) {
                 WaitStatus::WouldBlock => {
@@ -345,11 +369,6 @@ impl Kernel {
             finish_err(state, ENOMEM);
             return;
         }
-        let resolved_owner = if is_unfair(opcode) {
-            self.ulock_resolve_owner(value as u32)
-        } else {
-            None
-        };
         let entry = self
             .sync
             .ulocks
@@ -365,9 +384,7 @@ impl Kernel {
             });
         if is_unfair(opcode) {
             entry.owner_hint = Some(value as u32);
-            if entry.owner_thread.is_none() {
-                entry.owner_thread = resolved_owner;
-            }
+            entry.owner_thread = resolved_owner;
         }
         if !entry.waiters.iter().any(|w| w.thread == tid) {
             entry.waiters.push(UlockWaiter {
@@ -473,20 +490,34 @@ impl Kernel {
         let target_thread = if flags & ULF_WAKE_THREAD != 0 {
             let name = wake_value as u32;
             let current_tid = self.thread.thread_id;
-            if name == THREAD_SELF_PORT
-                || name == current_tid as u32
-                || self.ports.kind(name) == Some(crate::ports::PortKind::Thread)
-            {
+            let resolved = if name == THREAD_SELF_PORT || name == current_tid as u32 {
                 Some(current_tid)
             } else {
-                finish_err(state, ESRCH);
-                return;
+                self.thread_id_for_port(name)
+            };
+            match resolved {
+                Some(tid) => Some(tid),
+                None => {
+                    finish_err(state, ESRCH);
+                    return;
+                }
             }
         } else {
             None
         };
 
         let current_tid = self.thread.thread_id;
+        // Prefer the current user lock word over the speculative cached
+        // owner_thread: the latter is overwritten by wake-one handoff and
+        // resume. Unresolved or zero lock words fail open instead of
+        // dropping a potentially legitimate wake.
+        let authoritative_owner = if set_owner {
+            self.memory
+                .read_u32(addr)
+                .and_then(|word| self.ulock_resolve_owner(word))
+        } else {
+            None
+        };
         let Some(entry) = self.sync.ulocks.entries.get_mut(&addr) else {
             finish_err(state, ENOENT);
             return;
@@ -496,9 +527,9 @@ impl Kernel {
             return;
         }
         if set_owner
-            && let Some(owner) = entry.owner_thread
-            && owner != current_tid
             && !allow_non_owner
+            && let Some(owner) = authoritative_owner
+            && owner != current_tid
         {
             // Late wake from a thread that no longer owns the lock.
             crate::syscalls::return_value(state, 0);
@@ -595,6 +626,17 @@ mod tests {
         let mut kernel = Kernel::new();
         let addr = kernel.memory.map_anon(0x4000, 0).unwrap();
         (kernel, addr)
+    }
+
+    fn add_thread(kernel: &mut Kernel) -> (u64, u32) {
+        let port = kernel
+            .ports
+            .allocate_send_right(crate::ports::PortKind::Thread);
+        let record = crate::threads::ThreadRecord::new_pthread(
+            kernel.pid, port, 0, 0, 0, 0, 0, 0, false,
+        );
+        let tid = kernel.threads.insert(record).expect("thread slot");
+        (tid, port)
     }
 
     #[test]
@@ -867,15 +909,18 @@ mod tests {
         let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
         ok(&st, 0);
 
-        // Fabricate a foreign owner: a wake from another thread is a late
-        // no-op success unless ULF_WAKE_ALLOW_NON_OWNER.
+        // Make the user lock word name a real foreign owner: a wake from
+        // another thread is a late no-op success unless
+        // ULF_WAKE_ALLOW_NON_OWNER.
+        let (foreign_tid, foreign_port) = add_thread(&mut kernel);
+        assert!(kernel.memory.write_u32(addr, foreign_port));
         kernel
             .sync
             .ulocks
             .entries
             .get_mut(&addr)
             .unwrap()
-            .owner_thread = Some(42);
+            .owner_thread = Some(foreign_tid);
         kernel
             .sync
             .ulocks
@@ -906,6 +951,243 @@ mod tests {
         );
         ok(&st, 0);
         assert!(kernel.sync.ulocks.get(addr).unwrap().waiters[0].woken);
+    }
+
+    #[test]
+    fn wake_thread_targets_specific_thread_port() {
+        let (mut kernel, addr) = setup();
+        let (t2, t2_port) = add_thread(&mut kernel);
+        assert!(kernel.memory.write_u32(addr, 5));
+        let op = UL_COMPARE_AND_WAIT as u64;
+
+        // Main thread (tid 1) and T2 both wait on the same address.
+        let st = call(&mut kernel, SYS_ULOCK_WAIT, &[op, addr, 5, 0]);
+        err(&st, EAGAIN);
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(&mut kernel, SYS_ULOCK_WAIT, &[op, addr, 5, 0]);
+        err(&st, EAGAIN);
+
+        // From T1, ULF_WAKE_THREAD with T2's port must wake T2, not T1.
+        assert!(kernel.switch_current_thread(1));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAKE,
+            &[op | ULF_WAKE_THREAD as u64, addr, u64::from(t2_port)],
+        );
+        ok(&st, 0);
+        let entry = kernel.sync.ulocks.get(addr).unwrap();
+        assert!(entry.waiters.iter().any(|w| w.thread == t2 && w.woken));
+        assert!(!entry.waiters.iter().any(|w| w.thread == 1 && w.woken));
+        assert_eq!(entry.total_wakes, 1);
+
+        // THREAD_SELF_PORT still resolves to the calling thread.
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAKE,
+            &[op | ULF_WAKE_THREAD as u64, addr, THREAD_SELF_PORT as u64],
+        );
+        ok(&st, 0);
+        let entry = kernel.sync.ulocks.get(addr).unwrap();
+        assert!(entry.waiters.iter().any(|w| w.thread == 1 && w.woken));
+
+        // T2 is already marked woken: targeting it again is EALREADY.
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAKE,
+            &[op | ULF_WAKE_THREAD as u64, addr, u64::from(t2_port)],
+        );
+        err(&st, EALREADY);
+    }
+
+    #[test]
+    fn stale_handoff_owner_does_not_drop_owner_wake() {
+        let (mut kernel, addr) = setup();
+        let op = UL_UNFAIR_LOCK as u64;
+        let (t2, _) = add_thread(&mut kernel);
+        let (t4, _) = add_thread(&mut kernel);
+
+        // T1 owns the lock; T2 and T4 block behind it.
+        assert!(kernel.memory.write_u32(addr, THREAD_SELF_PORT));
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        err(&st, EAGAIN);
+        assert!(kernel.switch_current_thread(t4));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        err(&st, EAGAIN);
+
+        // T1 wakes one waiter (T2); the kernel speculatively records T2 as
+        // the handoff owner in entry.owner_thread.
+        assert!(kernel.switch_current_thread(1));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
+        ok(&st, 0);
+        assert_eq!(kernel.sync.ulocks.get(addr).unwrap().owner_thread, Some(t2));
+
+        // T2 consumes the wake while T4 stays queued; owner_thread remains T2.
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        ok(&st, 1);
+        assert_eq!(kernel.sync.ulocks.get(addr).unwrap().owner_thread, Some(t2));
+
+        // T1 is the real owner again per the lock word. Its wake must not be
+        // dropped just because the speculative owner_thread still says T2.
+        assert!(kernel.memory.write_u32(addr, THREAD_SELF_PORT));
+        assert!(kernel.switch_current_thread(1));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
+        ok(&st, 0);
+        let entry = kernel.sync.ulocks.get(addr).unwrap();
+        assert!(entry.waiters.iter().any(|w| w.thread == t4 && w.woken));
+        assert_eq!(entry.owner_thread, Some(t4));
+    }
+
+    #[test]
+    fn zero_or_unresolved_lock_word_fails_open_for_owner_wake() {
+        let (mut kernel, addr) = setup();
+        let op = UL_UNFAIR_LOCK as u64;
+        let (t2, _) = add_thread(&mut kernel);
+
+        // Zero lock word: owner is unresolved, stale bookkeeping names a
+        // foreign thread, and the wake must still proceed.
+        assert!(kernel.memory.write_u32(addr, 0));
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(&mut kernel, SYS_ULOCK_WAIT, &[op, addr, 0, 0]);
+        err(&st, EAGAIN);
+        kernel
+            .sync
+            .ulocks
+            .entries
+            .get_mut(&addr)
+            .unwrap()
+            .owner_thread = Some(42);
+        assert!(kernel.switch_current_thread(1));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
+        ok(&st, 0);
+        assert!(
+            kernel
+                .sync
+                .ulocks
+                .get(addr)
+                .unwrap()
+                .waiters
+                .iter()
+                .any(|w| w.thread == t2 && w.woken)
+        );
+
+        // Nonzero word naming neither a port nor a known tid also fails open.
+        let addr2 = kernel.memory.map_anon(0x4000, 0).unwrap();
+        assert!(kernel.memory.write_u32(addr2, 99));
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(&mut kernel, SYS_ULOCK_WAIT, &[op, addr2, 99, 0]);
+        err(&st, EAGAIN);
+        kernel
+            .sync
+            .ulocks
+            .entries
+            .get_mut(&addr2)
+            .unwrap()
+            .owner_thread = Some(42);
+        assert!(kernel.switch_current_thread(1));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr2, 0]);
+        ok(&st, 0);
+        assert!(
+            kernel
+                .sync
+                .ulocks
+                .get(addr2)
+                .unwrap()
+                .waiters
+                .iter()
+                .any(|w| w.thread == t2 && w.woken)
+        );
+    }
+
+    #[test]
+    fn stale_owner_is_refreshed_when_waiter_reblocks_after_barging() {
+        let (mut kernel, addr) = setup();
+        let op = UL_UNFAIR_LOCK as u64;
+
+        let (t2, _) = add_thread(&mut kernel);
+        let (t3, t3_port) = add_thread(&mut kernel);
+        let (t4, _) = add_thread(&mut kernel);
+
+        // T2 and T4 block behind main thread (T1, THREAD_SELF_PORT).
+        assert!(kernel.memory.write_u32(addr, THREAD_SELF_PORT));
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        err(&st, EAGAIN);
+        assert_eq!(kernel.sync.ulocks.get(addr).unwrap().owner_thread, Some(1));
+
+        assert!(kernel.switch_current_thread(t4));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        err(&st, EAGAIN);
+
+        // T1 wakes both. T2 consumes its wake while T4's woken record keeps
+        // the ulock entry alive, leaving owner_thread pointing at T2.
+        assert!(kernel.switch_current_thread(1));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAKE,
+            &[op | ULF_WAKE_ALL as u64, addr, 0],
+        );
+        ok(&st, 0);
+        assert!(kernel.switch_current_thread(t2));
+        let st = call(
+            &mut kernel,
+            SYS_ULOCK_WAIT,
+            &[op, addr, THREAD_SELF_PORT as u64, 0],
+        );
+        ok(&st, 1);
+        assert_eq!(kernel.sync.ulocks.get(addr).unwrap().owner_thread, Some(t2));
+
+        // T3 barges in and becomes the actual lock owner before T2 reacquires.
+        assert!(kernel.memory.write_u32(addr, t3_port));
+        let st = call(&mut kernel, SYS_ULOCK_WAIT, &[op, addr, t3_port as u64, 0]);
+        err(&st, EAGAIN);
+        let entry = kernel.sync.ulocks.get(addr).unwrap();
+        assert_eq!(entry.owner_hint, Some(t3_port));
+        assert_eq!(entry.owner_thread, Some(t3));
+
+        // A stale non-owner wake still does nothing...
+        assert!(kernel.switch_current_thread(1));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
+        ok(&st, 0);
+        assert!(
+            !kernel
+                .sync
+                .ulocks
+                .get(addr)
+                .unwrap()
+                .waiters
+                .iter()
+                .any(|w| w.thread == t2 && w.woken)
+        );
+
+        // ...but the real owner T3 wakes T2 instead of trusting stale owner T2.
+        assert!(kernel.switch_current_thread(t3));
+        let st = call(&mut kernel, SYS_ULOCK_WAKE, &[op, addr, 0]);
+        ok(&st, 0);
+        let entry = kernel.sync.ulocks.get(addr).unwrap();
+        assert!(entry.waiters.iter().any(|w| w.thread == t2 && w.woken));
+        assert_eq!(entry.owner_thread, Some(t2));
     }
 
     #[test]
