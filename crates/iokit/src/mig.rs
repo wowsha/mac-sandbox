@@ -1280,23 +1280,31 @@ impl Iokit {
         self.surfaces.values().flat_map(Surface::mappings).collect()
     }
 
-    /// Handles an `iokit_user_client_trap` fast-path call for an IOSurface
-    /// connection. Returns the surface seed for lock/unlock traps.
+    /// Handles an `iokit_user_client_trap` fast-path call for an IOSurface or
+    /// IOGPU device connection. IOSurface traps return the surface seed for
+    /// lock/unlock; IOGPU trap 0 records a single-command-buffer submission.
     pub fn handle_user_client_trap(
         &mut self,
         connection_port: u32,
         trap_index: u32,
         surface_id: u64,
-        _arg: u64,
+        arg: u64,
     ) -> Result<u32, u32> {
         let Some(Object::Connection(conn_id)) = self.ports.get(&connection_port).copied() else {
             return Err(KIORETURN_BAD_ARGUMENT);
         };
-        if self
-            .connections
-            .get(&conn_id)
-            .is_none_or(|conn| conn.client != UserClientKind::IoSurfaceRoot)
-        {
+        let Some(client) = self.connections.get(&conn_id).map(|conn| conn.client) else {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        };
+        if client == UserClientKind::IoGpuDevice {
+            return match trap_index {
+                // `IOConnectTrap4` fast path for one <=64-byte command
+                // buffer: surface_id carries the queue id and arg the size.
+                0 => self.iogpu.handle_user_trap(conn_id, surface_id as u32, arg),
+                _ => Err(KIORETURN_UNSUPPORTED),
+            };
+        }
+        if client != UserClientKind::IoSurfaceRoot {
             return Err(KIORETURN_BAD_ARGUMENT);
         }
         match trap_index {

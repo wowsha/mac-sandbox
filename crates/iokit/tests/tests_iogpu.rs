@@ -367,3 +367,227 @@ fn device_selectors_expose_shared_stamps_and_resources() {
     assert_eq!(done.fence_stamp_value, Some(2 * iogpu::STAMP_STEP));
     assert_eq!(io.iogpu().queues()[&1].completed, 1);
 }
+
+#[test]
+fn device_abi_selectors_cover_shmem_notifications_events_and_trap() {
+    let mut io = Iokit::new();
+    let service = match_service(
+        &mut io,
+        &[(
+            "IOProviderClass",
+            Value::String("IOAccelerator".to_string()),
+        )],
+    )
+    .unwrap();
+    let conn = open_device(&mut io, service, iogpu::DEVICE_USER_CLIENT_TYPE).unwrap();
+
+    let reply = device_call(&mut io, conn, selector::GET_CONFIG, &[], &[], 0x40, 0);
+    let (config, _, _) = decode_method_reply(&reply);
+    assert_eq!(
+        u64::from_le_bytes(config[0x20..0x28].try_into().unwrap()),
+        iogpu::DEVICE_SHARED_MEMORY_SIZE
+    );
+    assert_eq!(
+        u64::from_le_bytes(config[0x28..0x30].try_into().unwrap()),
+        iogpu::MAX_RESOURCE_BYTES
+    );
+    assert_eq!(config[1] & 0x2c, 0);
+
+    let reply = device_call(&mut io, conn, selector::GET_DEVICE_INFO, &[], &[], 0x20, 0);
+    let (info, _, _) = decode_method_reply(&reply);
+    assert_eq!(info.len(), iogpu::DEVICE_INFO_OUT_SIZE);
+    assert_ne!(u64::from_le_bytes(info[0..8].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(info[16..24].try_into().unwrap()), 0);
+
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::GET_NEXT_GLOBAL_TRACE_ID,
+        &[],
+        &[],
+        0x10,
+        0,
+    );
+    let (trace, _, _) = decode_method_reply(&reply);
+    assert_ne!(u64::from_le_bytes(trace[0..8].try_into().unwrap()), 0);
+
+    // Real command-queue creation returns a 16-byte (id, trace) record and
+    // binds a notification queue through selector 28.
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::NEW_COMMAND_QUEUE,
+        &[],
+        &[0u8; 0x408],
+        0x10,
+        0,
+    );
+    let (queue, _, _) = decode_method_reply(&reply);
+    assert_eq!(queue.len(), 0x10);
+    let queue_id = u64::from_le_bytes(queue[0..8].try_into().unwrap());
+    assert_eq!(queue_id, 1);
+    assert_ne!(u64::from_le_bytes(queue[8..16].try_into().unwrap()), 0);
+
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::CREATE_NOTIFICATION_QUEUE,
+        &[0x100, 0x28],
+        &[],
+        0x10,
+        0,
+    );
+    let (notification, _, _) = decode_method_reply(&reply);
+    let notification_id = u32::from_le_bytes(notification[8..12].try_into().unwrap());
+    assert_ne!(notification_id, 0);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::SET_COMMAND_QUEUE_NOTIFICATION_QUEUE,
+        &[queue_id, u64::from(notification_id)],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+    assert_eq!(
+        io.iogpu().queues()[&1].notification_id,
+        Some(notification_id)
+    );
+
+    // Real submit ABI: (queue id, flags, count, per-buffer args size).
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::SUBMIT_COMMAND_BUFFERS,
+        &[1, 0, 1, 0x20],
+        &[0u8; 0x20],
+        0,
+        1,
+    );
+    let (_, scalars, _) = decode_method_reply(&reply);
+    assert_eq!(scalars, vec![0]);
+    assert_eq!(io.iogpu().queues()[&1].submitted, 1);
+    assert_eq!(io.iogpu().queues()[&1].pending[0].input_bytes, 0x20);
+    // Fast trap index 0 records a single up-to-64-byte submission.
+    assert_eq!(io.handle_user_client_trap(conn, 0, 1, 0x40).unwrap(), 0);
+    assert_eq!(io.iogpu().queues()[&1].submitted, 2);
+    assert_eq!(io.iogpu().queues()[&1].pending[1].input_bytes, 0x40);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::SET_COMMAND_QUEUE_PRIORITY_BACKGROUND,
+        &[1],
+        &[7, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::SET_COMMAND_QUEUE_QOS,
+        &[1],
+        &[2, 0, 0, 0],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+
+    // Device shared-memory pool allocations become resources needing backing
+    // so the existing kernel/broker mapping path maps them at the returned VA.
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::CREATE_DEVICE_SHMEM,
+        &[0x3000, 1],
+        &[],
+        0x10,
+        0,
+    );
+    let (shmem, _, _) = decode_method_reply(&reply);
+    assert_eq!(shmem.len(), iogpu::DEVICE_SHMEM_OUT_SIZE);
+    let shmem_addr = u64::from_le_bytes(shmem[0..8].try_into().unwrap());
+    let shmem_id = u32::from_le_bytes(shmem[8..12].try_into().unwrap());
+    let shmem_size = u32::from_le_bytes(shmem[12..16].try_into().unwrap());
+    assert_ne!(shmem_addr, 0);
+    // The notification queue created above also owns a backing resource.
+    assert_eq!(shmem_id, 2);
+    assert_eq!(shmem_size, 0x4000);
+    assert!(io
+        .iogpu_resources_needing_backing()
+        .contains(&(shmem_id, 0x4000)));
+    assert!(io.set_iogpu_resource_backing(shmem_id, 0x60, 0x10000));
+    let mappings = io.take_iogpu_mappings();
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].address, shmem_addr);
+    assert_eq!(mappings[0].permission, iogpu::RESOURCE_PERMISSION);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::DESTROY_DEVICE_SHMEM,
+        &[u64::from(shmem_id)],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+
+    // Fences, MTLEvents and late-eval events are tracked per connection id.
+    let reply = device_call(&mut io, conn, selector::CREATE_FENCE, &[], &[], 4, 0);
+    let (fence, _, _) = decode_method_reply(&reply);
+    assert_eq!(fence, 1u32.to_le_bytes());
+    let reply = device_call(&mut io, conn, selector::DESTROY_FENCE, &[1], &[], 0, 0);
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+    let reply = device_call(&mut io, conn, selector::CREATE_EVENT, &[3], &[], 0x18, 0);
+    let (event, _, _) = decode_method_reply(&reply);
+    assert_eq!(event.len(), iogpu::EVENT_OUT_SIZE);
+    assert_ne!(u32::from_le_bytes(event[0..4].try_into().unwrap()), 0);
+    let reply = device_call(&mut io, conn, selector::DESTROY_EVENT, &[1], &[], 0, 0);
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::CREATE_LATE_EVAL_EVENT,
+        &[],
+        &[],
+        0,
+        2,
+    );
+    let (_, late, _) = decode_method_reply(&reply);
+    assert_eq!(late.len(), 2);
+    let late_id = late[0];
+    assert_ne!(late_id, 0);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::SET_LATE_EVAL_EVENT_VALUE,
+        &[late_id, 99],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::GET_LATE_EVAL_EVENT_VALUE,
+        &[late_id],
+        &[],
+        0,
+        2,
+    );
+    let (_, value, _) = decode_method_reply(&reply);
+    assert_eq!(value[0], 99);
+    let reply = device_call(
+        &mut io,
+        conn,
+        selector::DESTROY_LATE_EVAL_EVENT,
+        &[late_id],
+        &[],
+        0,
+        0,
+    );
+    assert_eq!(reply_retcode(&reply), KIORETURN_SUCCESS);
+}
