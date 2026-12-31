@@ -10,6 +10,14 @@
 //!
 //! * `0x64` (`launch_msg("CheckIn")`): acknowledges job check-in with a
 //!   `{"response": {...}}` dictionary.
+//! * `0xcb` (`bootstrap_create_service` style request, plus the newer
+//!   `bootstrap_parent` shape carrying a `"port"` descriptor): creates and
+//!   checks in a fresh service, returning `{"port": <mach receive right>,
+//!   "instance": <uuid>}`, or answers a parent lookup with
+//!   `{"parent": <mach send right>}`.
+//! * `0xcc` (`bootstrap_register2`): registers a caller-provided service port
+//!   under `"name"`, replying with an empty dictionary or
+//!   `{"error": <bootstrap_status>}`.
 //! * `0xce` (`bootstrap_check_in3`): allocates a receive right in the caller's
 //!   namespace, registers `name -> gid` in the broker, and returns
 //!   `{"port": <mach receive right>, "instance": <uuid>}`.
@@ -20,12 +28,14 @@
 //! so launchd control-plane work (`0x320`/`0x324`/...) is not pre-empted.
 
 use crate::abi::*;
-use crate::bootstrap::{BOOTSTRAP_SUCCESS, BootstrapScope};
+use crate::bootstrap::{
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NO_MEMORY, BOOTSTRAP_SUCCESS, BootstrapScope,
+};
 use crate::mach_bridge::{BootstrapOp, BootstrapRequest};
 use crate::xpc_wire::{
-    self, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
-    XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER, XPC_ROUTINE_DOMAIN_LOOKUP_FDS,
-    XPC_ROUTINE_EVENT_STREAM,
+    self, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP, XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER,
+    XPC_ROUTINE_BOOTSTRAP_REGISTER2, XPC_ROUTINE_DOMAIN_LOOKUP_FDS, XPC_ROUTINE_EVENT_STREAM,
     XPC_ROUTINE_EVENT_STREAM_SUBSCRIBE, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
     XPC_ROUTINE_VPROCMGR_DETACH, XpcValue,
 };
@@ -76,6 +86,37 @@ fn reply_empty() -> XpcValue {
     XpcValue::dictionary()
 }
 
+fn reply_error(status: u64) -> XpcValue {
+    // libxpc's domain/bootstrap pipe reads `error` back as a strict int64
+    // bootstrap status (see `_xpc_domain_routine`).
+    let mut reply = XpcValue::dictionary();
+    reply.insert("error", XpcValue::Int64(status as i64));
+    reply
+}
+
+fn request_port_name(request: &XpcValue, key: &str) -> Option<u32> {
+    match request.get(key)? {
+        XpcValue::MachSend(Some(name))
+        | XpcValue::MachRecv(Some(name))
+        | XpcValue::MachSendOnce(Some(name)) => {
+            if *name == MACH_PORT_NULL || *name == MACH_PORT_DEAD {
+                None
+            } else {
+                Some(*name)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn service_instance_uuid(kernel: &crate::Kernel, name: &str, gid: u64) -> [u8; 16] {
+    let mut seed = Vec::new();
+    seed.extend_from_slice(name.as_bytes());
+    seed.extend_from_slice(&gid.to_le_bytes());
+    seed.extend_from_slice(&(kernel.pid as u32).to_le_bytes());
+    deterministic_uuid(&seed)
+}
+
 /// Handles a bootstrap-port XPC pipe message.  Returns `None` when the message
 /// id is not one of the XPC bootstrap routines owned by this module (so the
 /// existing MIG/fallback paths can handle or reject it).
@@ -109,6 +150,8 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
     let handled = matches!(
         routine,
         XPC_ROUTINE_LAUNCH_MSG_CHECKIN
+            | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE
+            | XPC_ROUTINE_BOOTSTRAP_REGISTER2
             | XPC_ROUTINE_BOOTSTRAP_CHECKIN
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP
             | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER
@@ -161,6 +204,8 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
             reply.insert("response", XpcValue::dictionary());
             reply
         }
+        XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE => handle_create_service(kernel, &request),
+        XPC_ROUTINE_BOOTSTRAP_REGISTER2 => handle_register2(kernel, &request),
         XPC_ROUTINE_BOOTSTRAP_CHECKIN => handle_check_in(kernel, &request),
         XPC_ROUTINE_BOOTSTRAP_LOOKUP | XPC_ROUTINE_BOOTSTRAP_LOOKUP_PER_USER => {
             handle_lookup(kernel, &request)
@@ -278,28 +323,125 @@ fn consume_request_rights(
 
 fn handle_check_in(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {
     let Some(name) = request_name(request) else {
-        return reply_empty();
+        return reply_error(BOOTSTRAP_BAD_SERVICE);
     };
     let port = kernel.ports.allocate();
     if port == MACH_PORT_NULL {
-        return reply_empty();
+        return reply_error(BOOTSTRAP_NO_MEMORY);
     }
-    if kernel.bootstrap_check_in(&name, port) != BOOTSTRAP_SUCCESS {
+    let status = kernel.bootstrap_check_in(&name, port);
+    if status != BOOTSTRAP_SUCCESS {
         // Duplicate check-in: drop the freshly allocated receive right.  The
         // existing registration stays active.
         let _ = kernel.ports.deallocate(port);
-        return reply_empty();
+        return reply_error(status);
     }
     let gid = kernel.ports.object_gid(port).unwrap_or(0);
-    let mut seed = Vec::new();
-    seed.extend_from_slice(name.as_bytes());
-    seed.extend_from_slice(&gid.to_le_bytes());
-    seed.extend_from_slice(&(kernel.pid as u32).to_le_bytes());
-    let uuid = deterministic_uuid(&seed);
+    let uuid = service_instance_uuid(kernel, &name, gid);
     let mut reply = XpcValue::dictionary();
     reply.insert("port", XpcValue::MachRecv(Some(port)));
     reply.insert("instance", XpcValue::Uuid(uuid));
     reply
+}
+
+fn handle_create_service(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {
+    if let Some(name) = request_name(request) {
+        // A caller may supply the service port explicitly; otherwise allocate
+        // and register a fresh receive right just like bootstrap_check_in3.
+        if let Some(port) = request_port_name(request, "port") {
+            if !kernel.ports.is_valid(port)
+                || (kernel.has_mach_bridge() && kernel.ports.object_gid(port).is_none())
+            {
+                return reply_error(BOOTSTRAP_BAD_SERVICE);
+            }
+            let has_receive = kernel.ports.has_receive(port);
+            let status = if has_receive {
+                kernel.bootstrap_check_in(&name, port)
+            } else {
+                kernel.bootstrap_register(&name, port)
+            };
+            if status != BOOTSTRAP_SUCCESS {
+                return reply_error(status);
+            }
+            let gid = kernel.ports.object_gid(port).unwrap_or(0);
+            let mut reply = XpcValue::dictionary();
+            reply.insert(
+                "port",
+                if has_receive {
+                    XpcValue::MachRecv(Some(port))
+                } else {
+                    XpcValue::MachSend(Some(port))
+                },
+            );
+            reply.insert(
+                "instance",
+                XpcValue::Uuid(service_instance_uuid(kernel, &name, gid)),
+            );
+            return reply;
+        }
+        let port = kernel.ports.allocate();
+        if port == MACH_PORT_NULL {
+            return reply_error(BOOTSTRAP_NO_MEMORY);
+        }
+        let status = kernel.bootstrap_check_in(&name, port);
+        if status != BOOTSTRAP_SUCCESS {
+            let _ = kernel.ports.deallocate(port);
+            return reply_error(status);
+        }
+        let gid = kernel.ports.object_gid(port).unwrap_or(0);
+        let mut reply = XpcValue::dictionary();
+        reply.insert("port", XpcValue::MachRecv(Some(port)));
+        reply.insert(
+            "instance",
+            XpcValue::Uuid(service_instance_uuid(kernel, &name, gid)),
+        );
+        return reply;
+    }
+    if let Some(port) = request_port_name(request, "port") {
+        // Modern libxpc also uses routine 0xcb for `bootstrap_parent`: the
+        // request carries `"port"` (a send right for a domain/service port)
+        // and the reply carries `"parent"` as a send right.
+        let Some(gid) = kernel
+            .ports
+            .is_valid(port)
+            .then(|| kernel.ports.object_gid(port))
+            .flatten()
+        else {
+            return reply_error(BOOTSTRAP_BAD_SERVICE);
+        };
+        let parent_gid = kernel
+            .task_bootstrap_gid()
+            .filter(|gid| *gid != 0)
+            .unwrap_or(gid);
+        let Ok(parent) = kernel.ports.allocate_send_right_for_gid(parent_gid) else {
+            return reply_error(BOOTSTRAP_NO_MEMORY);
+        };
+        let mut reply = XpcValue::dictionary();
+        reply.insert("parent", XpcValue::MachSend(Some(parent)));
+        return reply;
+    }
+    reply_error(BOOTSTRAP_BAD_SERVICE)
+}
+
+fn handle_register2(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {
+    let Some(name) = request_name(request) else {
+        return reply_error(BOOTSTRAP_BAD_SERVICE);
+    };
+    let Some(port) = request_port_name(request, "port") else {
+        return reply_error(BOOTSTRAP_BAD_SERVICE);
+    };
+    if !kernel.ports.is_valid(port)
+        || (kernel.has_mach_bridge() && kernel.ports.object_gid(port).is_none())
+    {
+        return reply_error(BOOTSTRAP_BAD_SERVICE);
+    }
+    let status = kernel.bootstrap_register(&name, port);
+    if status != BOOTSTRAP_SUCCESS {
+        // Do not disturb an existing registration (including an active
+        // checked-in service); report the bootstrap status instead.
+        return reply_error(status);
+    }
+    reply_empty()
 }
 
 fn handle_lookup(kernel: &mut crate::Kernel, request: &XpcValue) -> XpcValue {

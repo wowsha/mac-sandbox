@@ -7,7 +7,8 @@ use macsandbox_arch::GuestState;
 
 use crate::abi::*;
 use crate::bootstrap::{
-    BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS, BOOTSTRAP_UNKNOWN_SERVICE,
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS,
+    BOOTSTRAP_UNKNOWN_SERVICE,
 };
 use crate::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeEvent, IncomingMessage, MachBridge,
@@ -15,8 +16,9 @@ use crate::mach_bridge::{
 };
 use crate::ports::PortKind;
 use crate::xpc_wire::{
-    self, XPC_REPLY_MSGH_ID, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_LOOKUP,
-    XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XPC_ROUTINE_VPROCMGR_DETACH, XpcValue, XpcWireError,
+    self, XPC_REPLY_MSGH_ID, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP, XPC_ROUTINE_BOOTSTRAP_REGISTER2, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
+    XPC_ROUTINE_VPROCMGR_DETACH, XpcValue, XpcWireError,
 };
 use crate::*;
 
@@ -920,6 +922,10 @@ fn xpc_checkin3_is_safe_for_duplicate_and_invalid_requests() {
     );
     assert!(duplicate.value.get("port").is_none());
     assert!(duplicate.ports.is_empty());
+    assert_eq!(
+        duplicate.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_SERVICE_ACTIVE as i64))
+    );
     // The duplicate check-in did not leak a receive port on the failed path.
     let bad = dict(vec![("name", XpcValue::String(String::new()))]);
     let reply = send_bootstrap_xpc(
@@ -928,7 +934,277 @@ fn xpc_checkin3_is_safe_for_duplicate_and_invalid_requests() {
         &bad,
     );
     assert!(reply.value.get("port").is_none());
+    assert_eq!(
+        reply.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_BAD_SERVICE as i64))
+    );
     assert_eq!(registry.lock().unwrap().services.len(), 1);
+}
+
+#[test]
+fn xpc_create_service_returns_port_instance_and_rejects_active_duplicate() {
+    let (mut kernel, registry) = new_test_kernel(7, 1000);
+    kernel.set_process_credentials(Some(0), Some(0));
+    let name = "com.example.created";
+    let request = dict(vec![("name", XpcValue::String(name.to_string()))]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+        &request,
+    );
+    assert_eq!(reply.ports.len(), 1, "create_service returns one port");
+    let service_port = reply.ports[0].name;
+    assert_eq!(
+        reply.ports[0].disposition,
+        u32::from(MACH_MSG_TYPE_MOVE_RECEIVE as u8)
+    );
+    assert!(kernel.ports.has_receive(service_port));
+    let service_gid = kernel.ports.object_gid(service_port).expect("service gid");
+    assert_eq!(service_gid >> 32, 7);
+    assert!(matches!(
+        reply.value.get("port"),
+        Some(XpcValue::MachRecv(Some(port))) if *port == service_port
+    ));
+    assert!(matches!(
+        reply.value.get("instance"),
+        Some(XpcValue::Uuid(_))
+    ));
+    assert!(reply.value.get("error").is_none());
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    // A duplicate active service is reported as an error and does not
+    // replace or tear down the existing receive port.
+    let duplicate = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+        &request,
+    );
+    assert!(duplicate.ports.is_empty());
+    assert!(duplicate.value.get("port").is_none());
+    assert_eq!(
+        duplicate.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_SERVICE_ACTIVE as i64))
+    );
+    assert!(kernel.ports.has_receive(service_port));
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    let invalid = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+        &dict(vec![("name", XpcValue::String(String::new()))]),
+    );
+    assert!(invalid.ports.is_empty());
+    assert_eq!(
+        invalid.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_BAD_SERVICE as i64))
+    );
+    assert_eq!(registry.lock().unwrap().services.len(), 1);
+}
+
+#[test]
+fn xpc_create_service_accepts_explicit_port_and_parent_lookup_schema() {
+    let (mut kernel, registry) = new_test_kernel(7, 1000);
+    kernel.set_process_credentials(Some(0), Some(0));
+    let name = "com.example.explicit";
+    let service_port = kernel.ports.allocate();
+    let _ = kernel
+        .ports
+        .insert_right(service_port, service_port, MACH_MSG_TYPE_MAKE_SEND);
+    let service_gid = kernel.ports.object_gid(service_port).expect("service gid");
+    let request = dict(vec![
+        ("name", XpcValue::String(name.to_string())),
+        ("port", XpcValue::MachSend(Some(service_port))),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+        &request,
+    );
+    assert_eq!(reply.ports.len(), 1);
+    assert!(kernel.ports.has_receive(service_port));
+    assert!(matches!(
+        reply.value.get("port"),
+        Some(XpcValue::MachRecv(Some(port))) if *port == service_port
+    ));
+    assert!(matches!(
+        reply.value.get("instance"),
+        Some(XpcValue::Uuid(_))
+    ));
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    // Real libxpc clients also send routine 0xcb as a parent-domain lookup:
+    // request {"port": <mach send>} -> reply {"parent": <mach send>}.
+    let bootstrap = kernel.registered_ports[0];
+    let parent_request = dict(vec![("port", XpcValue::MachSend(Some(bootstrap)))]);
+    let parent_reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
+        &parent_request,
+    );
+    assert_eq!(parent_reply.ports.len(), 1);
+    assert_eq!(
+        parent_reply.ports[0].disposition,
+        u32::from(MACH_MSG_TYPE_MOVE_SEND as u8)
+    );
+    let parent_port = parent_reply.ports[0].name;
+    assert!(matches!(
+        parent_reply.value.get("parent"),
+        Some(XpcValue::MachSend(Some(port))) if *port == parent_port
+    ));
+    assert!(kernel.ports.has_send(parent_port));
+    assert!(parent_reply.value.get("error").is_none());
+}
+
+#[test]
+fn xpc_register2_publishes_port_and_rejects_duplicate_or_invalid_requests() {
+    let (mut kernel_a, registry) = new_test_kernel(7, 1000);
+    kernel_a.set_process_credentials(Some(0), Some(0));
+    let name = "com.example.register2";
+    let service_port = kernel_a.ports.allocate();
+    let _ = kernel_a
+        .ports
+        .insert_right(service_port, service_port, MACH_MSG_TYPE_MAKE_SEND);
+    let service_gid = kernel_a
+        .ports
+        .object_gid(service_port)
+        .expect("service gid");
+    let request = dict(vec![
+        ("name", XpcValue::String(name.to_string())),
+        ("port", XpcValue::MachSend(Some(service_port))),
+        ("flags", XpcValue::Uint64(0)),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel_a,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_REGISTER2,
+        &request,
+    );
+    assert!(reply.ports.is_empty());
+    assert!(reply.value.get("error").is_none());
+    assert!(kernel_a.ports.has_receive(service_port));
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    // Another worker looks the registered service up and receives the same
+    // global port id.
+    let (mut kernel_b, _) = new_test_kernel_with_registry(9, 2000, Arc::clone(&registry));
+    let lookup = send_bootstrap_xpc(
+        &mut kernel_b,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+        &dict(vec![("name", XpcValue::String(name.to_string()))]),
+    );
+    assert_eq!(lookup.ports.len(), 1);
+    assert_eq!(
+        kernel_b.ports.object_gid(lookup.ports[0].name),
+        Some(service_gid)
+    );
+
+    // Duplicate register2 must not replace the existing registration or
+    // destroy the caller's port.
+    let duplicate_port = kernel_a.ports.allocate();
+    let _ = kernel_a
+        .ports
+        .insert_right(duplicate_port, duplicate_port, MACH_MSG_TYPE_MAKE_SEND);
+    let duplicate = send_bootstrap_xpc(
+        &mut kernel_a,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_REGISTER2,
+        &dict(vec![
+            ("name", XpcValue::String(name.to_string())),
+            ("port", XpcValue::MachSend(Some(duplicate_port))),
+        ]),
+    );
+    assert!(duplicate.ports.is_empty());
+    assert_eq!(
+        duplicate.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_NAME_IN_USE as i64))
+    );
+    assert!(kernel_a.ports.has_receive(duplicate_port));
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    let missing_port = send_bootstrap_xpc(
+        &mut kernel_a,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_REGISTER2,
+        &dict(vec![(
+            "name",
+            XpcValue::String("com.example.noport".to_string()),
+        )]),
+    );
+    assert_eq!(
+        missing_port.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_BAD_SERVICE as i64))
+    );
+    let missing_name = send_bootstrap_xpc(
+        &mut kernel_a,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_REGISTER2,
+        &dict(vec![("port", XpcValue::MachSend(Some(duplicate_port)))]),
+    );
+    assert_eq!(
+        missing_name.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_BAD_SERVICE as i64))
+    );
+    assert_eq!(registry.lock().unwrap().services.len(), 1);
+}
+
+#[test]
+fn xpc_checkin_receive_release_reports_service_death() {
+    // Diagnostic coverage for the WindowServer self-provided MachService
+    // check-in lifetime issue: IOKit's IOHIDEventSystemCreate calls
+    // mach_port_mod_refs(port, MACH_PORT_RIGHT_RECEIVE, -1) right after a
+    // successful bootstrap_check_in3, which destroys the sole receive right
+    // in our port table and makes the broker drop the registration.
+    let (mut kernel, registry) = new_test_kernel(7, 1000);
+    kernel.set_process_credentials(Some(0), Some(0));
+    let name = "com.apple.iohideventsystem";
+    let request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("flags", XpcValue::Uint64(8)),
+        ("name", XpcValue::String(name.to_string())),
+        ("type", XpcValue::Uint64(7)),
+    ]);
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &request,
+    );
+    assert_eq!(reply.ports.len(), 1);
+    let service_port = reply.ports[0].name;
+    let service_gid = kernel.ports.object_gid(service_port).expect("service gid");
+    assert_eq!(
+        registry.lock().unwrap().services.get(name),
+        Some(&(service_gid, 1000))
+    );
+
+    assert_eq!(
+        kernel
+            .ports
+            .mod_refs(service_port, MACH_PORT_RIGHT_RECEIVE, -1),
+        KERN_SUCCESS
+    );
+    kernel.poll_mach_bridge();
+    {
+        let reg = registry.lock().unwrap();
+        assert!(reg.port_died.contains(&service_gid));
+        assert!(!reg.services.contains_key(name));
+    }
+    let missed = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_LOOKUP,
+        &dict(vec![("name", XpcValue::String(name.to_string()))]),
+    );
+    assert!(missed.value.get("port").is_none());
 }
 
 fn send_mig_439(kernel: &mut Kernel, name: &str) -> Vec<u8> {
