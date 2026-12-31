@@ -1037,3 +1037,72 @@ fn memory_entry_flags_follow_xnu_semantics() {
     .expect_err("unaligned 4K_DATA_ADDR must fail");
     assert_eq!(err as u64, KERN_INVALID_ARGUMENT);
 }
+
+#[test]
+fn iosurface_real_client_state_maps_pixels_metadata_and_traps() {
+    let broker = MachBroker::start().expect("broker");
+    let mut a = new_worker(&broker, 31, 301);
+    let (conn, _) = open_iosurface_client(&mut a);
+    let buf = scratch(&mut a, 0x3000);
+    let mut dict = BTreeMap::new();
+    dict.insert("IOSurfaceWidth".to_string(), Value::Integer(4));
+    dict.insert("IOSurfaceHeight".to_string(), Value::Integer(3));
+    dict.insert("IOSurfaceBytesPerRow".to_string(), Value::Integer(16));
+    dict.insert(
+        "IOSurfacePixelFormat".to_string(),
+        Value::Integer(0x4247_5241),
+    );
+    let blob = plist::to_binary(&Value::Dictionary(dict));
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u32.to_le_bytes()); // selector CREATEClient
+    body.extend_from_slice(&1u32.to_le_bytes()); // scalar count
+    body.extend_from_slice(&0u64.to_le_bytes()); // parent id
+    body.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    body.extend_from_slice(&padded(blob));
+    body.extend_from_slice(&0u64.to_le_bytes()); // ool input
+    body.extend_from_slice(&0u64.to_le_bytes()); // ool input size
+    body.extend_from_slice(&0xc68u32.to_le_bytes()); // inband output cap
+    body.extend_from_slice(&0u32.to_le_bytes()); // scalar output cap
+    body.extend_from_slice(&0u64.to_le_bytes());
+    body.extend_from_slice(&0u64.to_le_bytes());
+    let rp = alloc_receive(&mut a);
+    let req = simple_request(2865, conn, rp, &body);
+    let (_, reply) = call_iokit(&mut a, buf, &req, 0x1000);
+    assert_eq!(reply_retcode(&reply), 0);
+    let inband_len = u32::from_le_bytes(reply[36..40].try_into().unwrap()) as usize;
+    assert_eq!(inband_len, 0xc68);
+    let state = &reply[40..40 + inband_len];
+    let base_va = read_u64_from(state, 0);
+    let meta_va = read_u64_from(state, 8);
+    assert_ne!(base_va, 0);
+    assert_ne!(meta_va, 0);
+    assert_eq!(
+        u32::from_le_bytes(state[0x18..0x1c].try_into().unwrap()),
+        1
+    );
+    // Pixel mapping is live in the guest; metadata page carries seed/in-use.
+    write_bytes(&mut a, base_va + 8, b"pixels!!");
+    assert_eq!(read_bytes(&a, base_va + 8, 8), b"pixels!!");
+    assert_ne!(read_u32(&a, meta_va + 0x0c), 0);
+    assert_ne!(read_u32(&a, meta_va + 0x18), 0);
+
+    // Fast trap lock writes the surface seed through the guest pointer.
+    let seed_ptr = scratch(&mut a, 0x40);
+    let st = call_mach(
+        &mut a,
+        MACH_IOKIT_USER_CLIENT,
+        &[u64::from(conn), 2, 1, 0, seed_ptr],
+    );
+    assert_eq!(st.x[0], 0);
+    assert_ne!(read_u32(&a, seed_ptr), 0);
+    let st = call_mach(
+        &mut a,
+        MACH_IOKIT_USER_CLIENT,
+        &[u64::from(conn), 0, 1, 0, 0],
+    );
+    assert_eq!(st.x[0], 0);
+}
+
+fn read_u64_from(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+}

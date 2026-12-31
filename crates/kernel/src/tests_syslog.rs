@@ -245,6 +245,42 @@ fn kernel_firehose_registration_slot_extraction_captures_os_log() {
 }
 
 #[test]
+fn kernel_firehose_positions_acknowledge_ring_heads() {
+    let root = temp_root("firehose-heads");
+    let mut kernel = Kernel::with_vfs(Vfs::new(root.clone()));
+    let buffer = kernel.memory.map_anon(0x2000, 0).expect("firehose buffer");
+    kernel.note_firehose_memory_entry(0x1010, buffer, 0x2000);
+
+    // Synthetic firehose registration with one descriptor for the
+    // memory-entry right (descriptor name at offset 28).
+    let mut registration = vec![0u8; 112];
+    registration[0..4].copy_from_slice(&0x8000_0013u32.to_le_bytes());
+    registration[4..8].copy_from_slice(&112u32.to_le_bytes());
+    registration[20..24].copy_from_slice(&11600i32.to_le_bytes());
+    registration[24..28].copy_from_slice(&1u32.to_le_bytes());
+    registration[28..32].copy_from_slice(&0x1010u32.to_le_bytes());
+    registration[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
+    kernel.note_firehose_registration(&registration);
+
+    // Producer heads at 0x140/0x180; monotonic acknowledged positions in the
+    // bank at 0x1d0/0x1e8.
+    assert!(kernel.memory.write_bytes(buffer + 0x140, &7u16.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x180, &3u16.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x1d0, &5u64.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x1e8, &1u64.to_le_bytes()));
+    assert_eq!(kernel.firehose_flushed_positions(), (7, 3));
+
+    // Wrapped 16-bit heads extend the 64-bit counters monotonically.
+    assert!(kernel.memory.write_bytes(buffer + 0x140, &2u16.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x180, &1u16.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x1d0, &0xfffeu64.to_le_bytes()));
+    assert!(kernel.memory.write_bytes(buffer + 0x1e8, &0xffffu64.to_le_bytes()));
+    assert_eq!(kernel.firehose_flushed_positions(), (0x10002, 0x10001));
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn kernel_syslog_socket_capture_works_without_broker() {
     let root = temp_root("sink");
     let mut kernel = Kernel::with_vfs(Vfs::new(root.clone()));

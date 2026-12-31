@@ -528,18 +528,44 @@ impl<'a> Decoder<'a> {
     }
 }
 
-/// Locates and parses the descriptor table preceding an XPC payload in a raw
-/// Mach message (header included at offset 0).  Returns the XPC payload slice
-/// and the inline port descriptors in encounter order.
-pub fn locate_message_body(
-    raw: &[u8],
-    is_complex: bool,
-) -> Result<(&[u8], Vec<XpcInlinePort>), XpcWireError> {
+/// Summary of a Mach message's descriptor area and inline payload header.
+///
+/// This is used to distinguish CPX@ XPC dictionaries from non-CPX
+/// BSService/BSXPC peer messages that carry out-of-line data descriptors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XpcMessageLayout {
+    /// Offset of the inline payload after the 24-byte header and descriptors.
+    pub payload_offset: usize,
+    /// Inline port/guarded-port descriptors in encounter order.
+    pub ports: Vec<XpcInlinePort>,
+    /// Number of inline port descriptors (including guarded ports).
+    pub port_descriptors: usize,
+    /// Number of out-of-line memory descriptors (`OOL`/`OOL_VOLATILE`).
+    pub ool_memory_descriptors: usize,
+    /// Sum of declared out-of-line memory payload sizes.
+    pub ool_memory_bytes: u64,
+    /// True when the inline payload starts with the CPX@ message magic.
+    pub has_cpx_magic: bool,
+}
+
+struct DescriptorArea {
+    payload_offset: usize,
+    ports: Vec<XpcInlinePort>,
+    ool_memory_descriptors: usize,
+    ool_memory_bytes: u64,
+}
+
+fn parse_descriptor_area(raw: &[u8], is_complex: bool) -> Result<DescriptorArea, XpcWireError> {
     if raw.len() < 24 {
         return Err(XpcWireError::Truncated);
     }
     if !is_complex {
-        return Ok((&raw[24..], Vec::new()));
+        return Ok(DescriptorArea {
+            payload_offset: 24,
+            ports: Vec::new(),
+            ool_memory_descriptors: 0,
+            ool_memory_bytes: 0,
+        });
     }
     if raw.len() < 28 {
         return Err(XpcWireError::Truncated);
@@ -547,6 +573,8 @@ pub fn locate_message_body(
     let desc_count = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
     let mut off = 28usize;
     let mut ports = Vec::new();
+    let mut ool_memory_descriptors = 0usize;
+    let mut ool_memory_bytes = 0u64;
     for _ in 0..desc_count {
         if off.checked_add(12).is_none_or(|end| end > raw.len()) {
             return Err(XpcWireError::Truncated);
@@ -566,6 +594,11 @@ pub fn locate_message_body(
             1..=3 => {
                 if off.checked_add(16).is_none_or(|end| end > raw.len()) {
                     return Err(XpcWireError::Truncated);
+                }
+                if matches!(type_byte, 1 | 3) {
+                    let size = u32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap());
+                    ool_memory_descriptors += 1;
+                    ool_memory_bytes = ool_memory_bytes.saturating_add(u64::from(size));
                 }
                 off += 16;
             }
@@ -588,7 +621,44 @@ pub fn locate_message_body(
     if off > raw.len() {
         return Err(XpcWireError::Truncated);
     }
-    Ok((&raw[off..], ports))
+    Ok(DescriptorArea {
+        payload_offset: off,
+        ports,
+        ool_memory_descriptors,
+        ool_memory_bytes,
+    })
+}
+
+/// Locates and parses the descriptor table preceding an XPC payload in a raw
+/// Mach message (header included at offset 0).  Returns the XPC payload slice
+/// and the inline port descriptors in encounter order.
+pub fn locate_message_body(
+    raw: &[u8],
+    is_complex: bool,
+) -> Result<(&[u8], Vec<XpcInlinePort>), XpcWireError> {
+    let area = parse_descriptor_area(raw, is_complex)?;
+    Ok((&raw[area.payload_offset..], area.ports))
+}
+
+/// Inspects the Mach descriptor table and inline payload header without
+/// requiring the payload to be a CPX@ XPC dictionary.
+pub fn inspect_message_layout(
+    raw: &[u8],
+    is_complex: bool,
+) -> Result<XpcMessageLayout, XpcWireError> {
+    let area = parse_descriptor_area(raw, is_complex)?;
+    let payload = &raw[area.payload_offset..];
+    let has_cpx_magic = payload.len() >= 4
+        && u32::from_le_bytes(payload[0..4].try_into().unwrap()) == XPC_MESSAGE_MAGIC;
+    let port_descriptors = area.ports.len();
+    Ok(XpcMessageLayout {
+        payload_offset: area.payload_offset,
+        ports: area.ports,
+        port_descriptors,
+        ool_memory_descriptors: area.ool_memory_descriptors,
+        ool_memory_bytes: area.ool_memory_bytes,
+        has_cpx_magic,
+    })
 }
 
 fn decode_with_magic(

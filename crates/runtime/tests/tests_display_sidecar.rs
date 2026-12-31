@@ -13,6 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use macsandbox_iokit::iomfb::{self, selector};
 use macsandbox_iokit::mig::iosurface;
 use macsandbox_iokit::plist::{self, Value};
 use macsandbox_kernel::mach_bridge::{IokitMigRequest, MachBridge};
@@ -413,4 +414,93 @@ fn broker_shared_surface_presents_through_sidecar_with_cursor_power_and_capture(
     let png = fs::read(png_dir.join("latest.png")).expect("latest png");
     assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
     assert_eq!(&png[12..16], b"IHDR");
+}
+#[test]
+fn broker_iomobile_framebuffer_swap_presents_and_captures_through_sidecar() {
+    let temp = TempDir::new("iomfb");
+    let capture_dir = temp.path.join("capture");
+    let broker = MachBroker::start_with_display_capture(
+        None,
+        Some(FrameOutput::new(&capture_dir, CaptureFormat::Ppm)),
+    )
+    .expect("start broker");
+    let mut client =
+        MachBridgeClient::connect(&broker.endpoint(), 62, 7002).expect("connect worker");
+
+    let surface_id = create_surface(&mut client, 4, 3);
+    let meta = broker.iokit_surface(surface_id).expect("surface metadata");
+    let mut pixels = MappedSection::open_read_write(meta.shm_id, meta.shm_size as usize)
+        .expect("map shared backing");
+    for pixel in 0..12u32 {
+        let off = pixel as usize * 4;
+        pixels.as_slice_mut()[off..off + 4].copy_from_slice(&[10, 20, 30, 255]);
+    }
+
+    let service = match_service(&mut client, "IOMobileFramebuffer");
+    let conn = open_service(&mut client, service);
+    let reply = connect_call(
+        &mut client,
+        conn,
+        2865,
+        selector::GET_DISPLAY_SIZE,
+        &[],
+        &[],
+        0,
+        2,
+    );
+    let (_, scalars) = decode_method_reply(&reply);
+    assert_eq!(scalars, vec![1280, 720]);
+
+    let reply = connect_call(
+        &mut client,
+        conn,
+        2865,
+        selector::SWAP_BEGIN,
+        &[],
+        &[],
+        0,
+        4,
+    );
+    let (_, scalars) = decode_method_reply(&reply);
+    let token = scalars[0] as u32;
+    assert_ne!(token, 0);
+
+    let mut record = vec![0u8; iomfb::SWAP_RECORD_SIZE];
+    record[iomfb::swap_record::ID..iomfb::swap_record::ID + 4]
+        .copy_from_slice(&token.to_le_bytes());
+    record[iomfb::swap_record::LAYER_SURFACES..iomfb::swap_record::LAYER_SURFACES + 4]
+        .copy_from_slice(&(surface_id as u32).to_le_bytes());
+    record[iomfb::swap_record::LAYERS_SET..iomfb::swap_record::LAYERS_SET + 4]
+        .copy_from_slice(&1u32.to_le_bytes());
+    let reply = connect_call(
+        &mut client,
+        conn,
+        2865,
+        selector::SWAP_END,
+        &[],
+        &record,
+        0,
+        0,
+    );
+    let _ = decode_method_reply(&reply);
+
+    // SwapEnd itself refreshes/presents so capture happens without SwapWait.
+    assert_eq!(broker.display_frame_sequence().expect("sequence"), 1);
+    let ppm = fs::read(capture_dir.join("latest.ppm")).expect("latest ppm");
+    assert_eq!(&ppm[..16], b"P6\n1280 720\n255\n");
+    assert_eq!(&ppm[16..19], &[30, 20, 10]);
+
+    // A later SwapWait for the already-completed token does not double-capture.
+    let reply = connect_call(
+        &mut client,
+        conn,
+        2865,
+        selector::SWAP_WAIT,
+        &[u64::from(token)],
+        &[],
+        0,
+        0,
+    );
+    let _ = decode_method_reply(&reply);
+    assert_eq!(broker.display_frame_sequence().expect("sequence"), 1);
 }

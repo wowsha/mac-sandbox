@@ -541,6 +541,11 @@ pub struct FirehoseBuffers {
 const FIREHOSE_SLOT_SIZE: usize = 0x1000;
 /// Offset of the first firehose log slot in the 256 KiB buffer.
 const FIREHOSE_RING_START: usize = 0x1000;
+/// Offsets of the firehose ring producer-head counters in the buffer header.
+const FIREHOSE_RING_MEM_HEAD_OFFSET: usize = 0x140;
+const FIREHOSE_RING_IO_HEAD_OFFSET: usize = 0x180;
+const FIREHOSE_BANK_MEM_FLUSHED_OFFSET: usize = 0x1d0;
+const FIREHOSE_BANK_IO_FLUSHED_OFFSET: usize = 0x1e8;
 /// Header dwords at the start of each slot.
 const FIREHOSE_SLOT_HEADER_MIN: usize = 0x20;
 const FIREHOSE_SLOT_HEADER_MAX: usize = 0x400;
@@ -680,6 +685,40 @@ impl crate::Kernel {
         for (address, size) in addresses {
             self.firehose.activate(address, size);
         }
+    }
+
+    /// Reads the current producer tail positions from the client firehose
+    /// ring so a synchronous push reply can acknowledge all enqueued chunks.
+    pub(crate) fn firehose_flushed_positions(&mut self) -> (u64, u64) {
+        self.flush_firehose();
+        let Some(address) = self.firehose.active.first().map(|a| a.address) else {
+            return (0, 0);
+        };
+        let load_u16 = |offset: usize| {
+            self.memory
+                .read_bytes(address + offset as u64, 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        };
+        let load_u64 = |offset: usize| {
+            self.memory
+                .read_bytes(address + offset as u64, 8)
+                .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8])))
+        };
+        let (Some(mem_head), Some(io_head), Some(old_mem), Some(old_io)) = (
+            load_u16(FIREHOSE_RING_MEM_HEAD_OFFSET),
+            load_u16(FIREHOSE_RING_IO_HEAD_OFFSET),
+            load_u64(FIREHOSE_BANK_MEM_FLUSHED_OFFSET),
+            load_u64(FIREHOSE_BANK_IO_FLUSHED_OFFSET),
+        ) else {
+            return (0, 0);
+        };
+        // The producer heads are 16-bit ring positions while the bank's
+        // acknowledged counters are monotonic 64-bit positions.
+        let mem_delta = mem_head.wrapping_sub(old_mem as u16);
+        let io_delta = io_head.wrapping_sub(old_io as u16);
+        let mem_flushed = old_mem.wrapping_add(u64::from(mem_delta));
+        let io_flushed = old_io.wrapping_add(u64::from(io_delta));
+        (mem_flushed, io_flushed)
     }
 
     /// Scans active firehose buffers for newly written slots and forwards each

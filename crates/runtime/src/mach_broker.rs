@@ -31,13 +31,14 @@ use macsandbox_kernel::configd::{CONFIGD_SERVICE_NAME, CONFIGD_SYNTHETIC_GID, CO
 use macsandbox_kernel::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeDescriptor, BridgeEvent,
     CfPrefsRpcRequest, CfPrefsRpcResponse, IncomingMessage, IokitMigReply, IokitMigRequest,
-    LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest, NotifyRpcResponse,
+    IokitTrapReply, IokitTrapRequest, LogRpcRequest, LogRpcResponse, MachBridge, NotifyRpcRequest,
+    NotifyRpcResponse,
     OolMemoryBlob, OolPortRef, OolPortsArray, OpenDirectoryRpcRequest, OpenDirectoryRpcResponse,
     OutgoingMessage, PortGid, SecurityServiceRpcRequest, SecurityServiceRpcResponse,
     SharedMemoryEntry, SharedMemoryOp, SharedMemoryRequest, SharedMemoryResponse, ShmemWrite,
 };
 use macsandbox_kernel::sharedmem::{
-    MAX_SHARED_OBJECT_SIZE, SharedMemError, SharedSection, section_size,
+    MAX_SHARED_OBJECT_SIZE, MappedSection, SharedMemError, SharedSection, section_size,
 };
 use macsandbox_kernel::notify::{
     self, ClientId, NOTIFY_SERVICE_NAME, NOTIFY_SYNTHETIC_GID, NOTIFY_SYNTHETIC_NODE,
@@ -79,6 +80,7 @@ const TAG_ROOT_BOOTSTRAP: u8 = 9;
 const TAG_OPENDIRECTORY: u8 = 10;
 const TAG_SECURITYSERVICE: u8 = 11;
 const TAG_SHMEM: u8 = 12;
+const TAG_IOKIT_TRAP: u8 = 13;
 
 const TAG_RESP: u8 = 0x80;
 const TAG_DELIVER: u8 = 0x81;
@@ -808,6 +810,40 @@ fn decode_iokit_reply(data: &[u8]) -> Option<IokitMigReply> {
     })
 }
 
+fn encode_iokit_trap_request(req: &IokitTrapRequest) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u32(req.connection_port);
+    out.u32(req.trap_index);
+    out.u64(req.surface_id);
+    out.u64(req.arg);
+    out.0
+}
+
+fn decode_iokit_trap_request(data: &[u8]) -> Option<IokitTrapRequest> {
+    let mut inp = WireIn::new(data);
+    Some(IokitTrapRequest {
+        connection_port: inp.u32()?,
+        trap_index: inp.u32()?,
+        surface_id: inp.u64()?,
+        arg: inp.u64()?,
+    })
+}
+
+fn encode_iokit_trap_reply(reply: &IokitTrapReply) -> Vec<u8> {
+    let mut out = WireOut::new();
+    out.u32(reply.status);
+    out.u32(reply.seed);
+    out.0
+}
+
+fn decode_iokit_trap_reply(data: &[u8]) -> Option<IokitTrapReply> {
+    let mut inp = WireIn::new(data);
+    Some(IokitTrapReply {
+        status: inp.u32()?,
+        seed: inp.u32()?,
+    })
+}
+
 fn encode_notify_request(req: &NotifyRpcRequest) -> Vec<u8> {
     let mut out = WireOut::new();
     out.i32(req.pid);
@@ -1408,9 +1444,12 @@ struct BrokerState {
     /// Broker-hosted cross-process shared memory objects and entry metadata.
     shared_memory: SharedMemoryBroker,
     /// STUB(display-sidecar): host display consumer/presenter state.
-    /// `STUB(windowserver)`'s synthetic display-pipe user client will forward
-    /// begin/submit/refresh through this sidecar once the IOKit wiring lands.
+    /// IOMobileFramebuffer user-client methods are mirrored into this sidecar
+    /// through [`Self::sync_framebuffer_events`].
     display: DisplaySidecar,
+    /// Sidecar display-pipe transaction opened by the mirrored IOMFB
+    /// `SwapBegin` and completed by `SwapEnd`.
+    framebuffer_transaction: Option<u32>,
 }
 
 impl BrokerState {
@@ -1484,7 +1523,9 @@ impl BrokerState {
         let missing = self.iokit.surfaces_needing_backing();
         for (surface_id, logical_size) in missing {
             let logical_size = logical_size.max(1);
-            let Ok((object_id, backing_size)) = self.shared_memory.allocate(logical_size, owner_node)
+            let alloc = logical_size
+                .saturating_add(macsandbox_iokit::mig::iosurface::SURFACE_BACKING_PADDING);
+            let Ok((object_id, backing_size)) = self.shared_memory.allocate(alloc, owner_node)
             else {
                 continue;
             };
@@ -1494,6 +1535,16 @@ impl BrokerState {
                 logical_size,
                 backing_size,
             );
+            if let Some(surface) = self.iokit.surfaces().get(&surface_id)
+                && let Ok(mut view) =
+                    MappedSection::open_read_write(object_id, backing_size as usize)
+            {
+                let off = surface.metadata_offset() as usize;
+                let bytes = surface.metadata_bytes();
+                if off + bytes.len() <= view.len() {
+                    view.as_slice_mut()[off..off + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
         }
         let entries = self.iokit.take_surface_memory_entries();
         for entry in entries {
@@ -1534,7 +1585,9 @@ impl BrokerState {
                 let _ = self.iokit.set_iogpu_stamps_backing(object_id, backing_size);
             }
         }
-        self.iokit.take_iogpu_mappings()
+        let mut mappings = self.iokit.surface_mappings();
+        mappings.extend(self.iokit.take_iogpu_mappings());
+        mappings
     }
 
     /// STUB(display-sidecar): feeds the live IOSurface metadata and
@@ -1543,6 +1596,41 @@ impl BrokerState {
         let surfaces: Vec<macsandbox_iokit::Surface> =
             self.iokit.surfaces().values().cloned().collect();
         self.display.replace_surfaces(surfaces)
+    }
+
+    /// Mirrors synthetic IOMobileFramebuffer user-client state changes into
+    /// the host display sidecar so mode, cursor, panel power, swap
+    /// transactions and refresh capture follow real guest calls.
+    fn sync_framebuffer_events(&mut self) {
+        use macsandbox_iokit::iomfb::FramebufferEvent;
+        let events = self.iokit.take_framebuffer_events();
+        for event in events {
+            match event {
+                FramebufferEvent::Mode(mode) => self.display.set_mode(mode),
+                FramebufferEvent::PanelPower(on) => self.display.set_panel_power(on),
+                FramebufferEvent::Scanout(scanout) => self.display.set_scanout(scanout),
+                FramebufferEvent::CursorImage(image) => {
+                    let _ = self.display.set_cursor_image(image);
+                }
+                FramebufferEvent::CursorMove { x, y, visible } => {
+                    self.display.move_cursor(x, y, visible);
+                }
+                FramebufferEvent::BeginTransaction => {
+                    self.framebuffer_transaction = Some(self.display.begin_transaction());
+                }
+                FramebufferEvent::SubmitTransaction { surface, cookie } => {
+                    let token = match self.framebuffer_transaction.take() {
+                        Some(token) => token,
+                        None => self.display.begin_transaction(),
+                    };
+                    let _ = self.display.submit_transaction(token, surface, cookie);
+                }
+                FramebufferEvent::Refresh => {
+                    self.sync_display_surfaces();
+                    let _ = self.display.refresh(None);
+                }
+            }
+        }
     }
 
     /// Releases shared-memory metadata owned by a dead worker.
@@ -1698,6 +1786,7 @@ impl MachBroker {
             security: crate::security_server::SecurityService::new(),
             shared_memory: SharedMemoryBroker::new(),
             display,
+            framebuffer_transaction: None,
         }));
         let accept_state = Arc::clone(&state);
         std::thread::Builder::new()
@@ -2386,6 +2475,7 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                         .handle_mig_with_ool(&rewritten, &request.ool_inputs);
                     let ool_blobs = state.iokit.take_ool_blobs();
                     let mappings = state.ensure_iokit_shared_state(sender_node);
+                    state.sync_framebuffer_events();
                     state.deliver_iokit_notifications();
                     (reply, ool_blobs, mappings)
                 };
@@ -2394,6 +2484,36 @@ fn broker_connection(stream: TcpStream, state: Arc<Mutex<BrokerState>>) {
                     ool_blobs,
                     mappings,
                 });
+                send_resp(&writer, req_id, 0, &encoded);
+            }
+            TAG_IOKIT_TRAP => {
+                let Some(_sender_node) = node else { break };
+                let mut inp = WireIn::new(&frame[1..]);
+                let Some(req_id) = inp.u32() else { break };
+                let payload = &inp.data[inp.pos..];
+                let Some(request) = decode_iokit_trap_request(payload) else {
+                    send_resp(&writer, req_id, 1, &[]);
+                    continue;
+                };
+                let reply = {
+                    let mut state = match state.lock() {
+                        Ok(s) => s,
+                        Err(_) => break,
+                    };
+                    match state.iokit.handle_user_client_trap(
+                        request.connection_port,
+                        request.trap_index,
+                        request.surface_id,
+                        request.arg,
+                    ) {
+                        Ok(seed) => IokitTrapReply {
+                            status: KERN_SUCCESS as u32,
+                            seed,
+                        },
+                        Err(status) => IokitTrapReply { status, seed: 0 },
+                    }
+                };
+                let encoded = encode_iokit_trap_reply(&reply);
                 send_resp(&writer, req_id, 0, &encoded);
             }
             TAG_NOTIFY => {
@@ -2786,7 +2906,47 @@ fn handle_bootstrap_inner(
         // STUB(windowserver): display timing/HID helper services resolve to
         // synthetic endpoints that answer connection setup and return safe
         // default dictionaries instead of launchd unknown-service errors.
+        // A real in-sandbox provider that checked in a service under one of
+        // these names (WindowServer itself checks in
+        // `com.apple.iohideventsystem` as an XPC listener) takes precedence so
+        // self-connections reach that listener.
         if let Some(gid) = macsandbox_kernel::window_services::service_gid_for_name(&request.name) {
+            let system = ServiceKey {
+                uid: 0,
+                session_id: 0,
+                name: request.name.clone(),
+            };
+            let real = state
+                .services
+                .get(&key)
+                .or_else(|| state.services.get(&system))
+                .filter(|entry| {
+                    entry.checked_in
+                        && macsandbox_kernel::window_services::service_node_for_gid(entry.gid)
+                            .is_none()
+                })
+                .cloned()
+                .or_else(|| {
+                    // A provider can check in under a differing audit scope
+                    // (for example after a temporary euid switch). The
+                    // well-known WindowServer MachService name is global, so
+                    // still prefer any real checked-in listener.
+                    state
+                        .services
+                        .iter()
+                        .find(|(key, entry)| {
+                            key.name == request.name
+                                && entry.checked_in
+                                && macsandbox_kernel::window_services::service_node_for_gid(
+                                    entry.gid,
+                                )
+                                .is_none()
+                        })
+                        .map(|(_, entry)| entry.clone())
+                });
+            if let Some(entry) = real {
+                return Some(entry);
+            }
             let node = macsandbox_kernel::window_services::service_node_for_gid(gid)
                 .unwrap_or(macsandbox_kernel::window_services::TIMESYNC_SYNTHETIC_NODE);
             return Some(ServiceEntry {
@@ -3112,6 +3272,15 @@ impl MachBridge for MachBridgeClient {
             return None;
         }
         decode_iokit_reply(&payload)
+    }
+
+    fn iokit_trap(&mut self, request: IokitTrapRequest) -> Option<IokitTrapReply> {
+        let body = encode_iokit_trap_request(&request);
+        let (status, payload) = self.request(TAG_IOKIT_TRAP, &body)?;
+        if status != 0 {
+            return None;
+        }
+        decode_iokit_trap_reply(&payload)
     }
 
     fn notify_call(&mut self, request: NotifyRpcRequest) -> NotifyRpcResponse {

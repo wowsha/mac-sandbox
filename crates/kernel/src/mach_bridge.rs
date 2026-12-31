@@ -324,6 +324,24 @@ pub struct IokitMigReply {
     pub mappings: Vec<macsandbox_iokit::IoGpuMapping>,
 }
 
+/// One `iokit_user_client_trap` fast-path request forwarded to the
+/// broker-hosted IOKit state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IokitTrapRequest {
+    pub connection_port: u32,
+    pub trap_index: u32,
+    pub surface_id: u64,
+    pub arg: u64,
+}
+
+/// Reply to an IOKit fast-path trap. `status` is KERN_SUCCESS or an error;
+/// `seed` carries the IOSurface seed for lock/unlock traps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IokitTrapReply {
+    pub status: u32,
+    pub seed: u32,
+}
+
 /// One notification-center RPC sent from a worker kernel to the shared
 /// synthetic `notifyd` hosted by the broker. `bytes` is the raw MIG request
 /// as received from the guest; `port_gid` carries the registered Mach port
@@ -479,6 +497,12 @@ pub trait MachBridge {
     /// Synchronous IOKit MIG call against the shared broker-hosted registry.
     /// Returning `None` falls back to this worker's local IOKit instance.
     fn iokit_call(&mut self, request: IokitMigRequest) -> Option<IokitMigReply> {
+        let _ = request;
+        None
+    }
+
+    /// Synchronous IOKit user-client fast-path trap against shared state.
+    fn iokit_trap(&mut self, request: IokitTrapRequest) -> Option<IokitTrapReply> {
         let _ = request;
         None
     }
@@ -811,6 +835,15 @@ impl crate::Kernel {
             .and_then(|bridge| bridge.iokit_call(request))
     }
 
+    pub(crate) fn bridge_iokit_trap(
+        &mut self,
+        request: IokitTrapRequest,
+    ) -> Option<IokitTrapReply> {
+        self.mach_bridge
+            .as_mut()
+            .and_then(|bridge| bridge.iokit_trap(request))
+    }
+
     pub(crate) fn bridge_notify(
         &mut self,
         request: crate::mach_bridge::NotifyRpcRequest,
@@ -954,12 +987,23 @@ impl crate::Kernel {
         let missing = self.iokit.surfaces_needing_backing();
         for (surface_id, logical) in missing {
             let logical = logical.max(1);
-            let Ok((object_id, backing_size)) = self.allocate_shared_object(logical) else {
+            let alloc = logical.saturating_add(macsandbox_iokit::mig::iosurface::SURFACE_BACKING_PADDING);
+            let Ok((object_id, backing_size)) = self.allocate_shared_object(alloc) else {
                 continue;
             };
             let _ = self
                 .iokit
                 .set_surface_backing(surface_id, object_id, logical, backing_size);
+            if let Some(surface) = self.iokit.surfaces().get(&surface_id)
+                && let Ok(mut view) =
+                    crate::sharedmem::MappedSection::open_read_write(object_id, backing_size as usize)
+            {
+                let off = surface.metadata_offset() as usize;
+                let bytes = surface.metadata_bytes();
+                if off + bytes.len() <= view.len() {
+                    view.as_slice_mut()[off..off + bytes.len()].copy_from_slice(&bytes);
+                }
+            }
         }
         let entries = self.iokit.take_surface_memory_entries();
         for entry in entries {

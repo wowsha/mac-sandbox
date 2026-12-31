@@ -188,24 +188,16 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
                 let mut reply = XpcValue::dictionary();
                 reply.insert("port", XpcValue::Array(Vec::new()));
                 reply
-            } else if let Some(name) = request_name(&request) {
-                // `xpc_connection_create_mach_service(... LISTENER)` asks
-                // launchd to check in the service and returns a Mach receive
-                // right in `port` (plus the non-launching flag).
-                let port = kernel.ports.allocate();
-                if port == MACH_PORT_NULL {
-                    reply_empty()
-                } else if kernel.bootstrap_check_in(&name, port)
-                    != crate::bootstrap::BOOTSTRAP_SUCCESS
-                {
-                    let _ = kernel.ports.deallocate(port);
-                    reply_empty()
-                } else {
-                    let mut reply = XpcValue::dictionary();
-                    reply.insert("port", XpcValue::MachRecv(Some(port)));
-                    reply.insert("non-launching", XpcValue::Bool(false));
-                    reply
-                }
+            } else if let Some(_name) = request_name(&request) {
+                // Experimental non-launching services are not offered; report
+                // the same bootstrap status launchd returns for an unknown
+                // service so libxpc takes its ordinary failed-lookup path.
+                let mut reply = XpcValue::dictionary();
+                reply.insert(
+                    "error",
+                    XpcValue::Int64(crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE as i64),
+                );
+                reply
             } else {
                 reply_empty()
             }

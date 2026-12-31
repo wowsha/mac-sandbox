@@ -278,7 +278,38 @@ impl Kernel {
                         KERN_INVALID_ARGUMENT,
                     );
                 }
-                return_mach(state, KERN_FAILURE);
+                let connection_port = state.x[0] as u32;
+                let trap_index = state.x[1] as u32;
+                let surface_id = state.x[2];
+                let arg = state.x[3];
+                let result = self.bridge_iokit_trap(crate::mach_bridge::IokitTrapRequest {
+                    connection_port,
+                    trap_index,
+                    surface_id,
+                    arg,
+                });
+                let (status, seed) = if let Some(reply) = result {
+                    (reply.status, reply.seed)
+                } else {
+                    match self.iokit.handle_user_client_trap(
+                        connection_port,
+                        trap_index,
+                        surface_id,
+                        arg,
+                    ) {
+                        Ok(seed) => (KERN_SUCCESS as u32, seed),
+                        Err(err) => (err, 0),
+                    }
+                };
+                if status == 0
+                    && matches!(trap_index, 2 | 3)
+                    && state.x[4] != 0
+                    && !self.memory.write_bytes(state.x[4], &seed.to_le_bytes())
+                {
+                    return_mach(state, KERN_INVALID_ADDRESS);
+                    return SyscallOutcome::Continue;
+                }
+                return_mach(state, u64::from(status));
             }
 
             // -- yield / PFZ --
@@ -816,6 +847,9 @@ impl Kernel {
             call.send_size = vec_send_size;
             call.rcv_size = vec_rcv_size;
             call.rcv_ptr = if vec_rcv != 0 { vec_rcv } else { vec_data };
+            // The real Mach message header lives in the vector's `msgv_data`,
+            // not in the packed register arguments used by non-vector sends.
+            call.packed_header = None;
         }
 
         let mut header = call.packed_header;
@@ -1784,14 +1818,17 @@ impl Kernel {
         };
         let reply: Vec<u8> = match h.id {
             FIREHOSE_PUSH_AND_WAIT_MIG_ID => {
-                // RetCode + firehose_push_reply_t (two u64s at positions 0) +
-                // quarantined boolean; zero flushed positions leave the client
-                // ring accounting unchanged.
+                // RetCode + firehose_push_reply_t (two u64s) + quarantined
+                // boolean. Acknowledge every chunk currently enqueued on the
+                // client's ring so it can recycle slots.
+                let (mem_flushed, io_flushed) = self.firehose_flushed_positions();
                 let mut reply = vec![0u8; 56];
                 reply[0..4].copy_from_slice(&0x12u32.to_le_bytes());
                 reply[4..8].copy_from_slice(&56u32.to_le_bytes());
                 reply[20..24].copy_from_slice(&(h.id + 100).to_le_bytes());
                 reply[24..32].copy_from_slice(&ndr);
+                reply[36..44].copy_from_slice(&mem_flushed.to_le_bytes());
+                reply[44..52].copy_from_slice(&io_flushed.to_le_bytes());
                 reply
             }
             FIREHOSE_SHOULD_SEND_STRINGS_MIG_ID => {
@@ -2168,6 +2205,7 @@ impl Kernel {
         dest_gid: u64,
         owner: u32,
     ) -> u64 {
+        use crate::window_services::WindowServiceXpcReply;
         let service_node = crate::window_services::service_node_for_gid(dest_gid)
             .or_else(|| {
                 crate::window_services::is_window_service_node(owner).then_some(owner)
@@ -2189,15 +2227,45 @@ impl Kernel {
                 h.local
             );
         }
+        let action = crate::window_services::service_xpc_reply_action_for_pid(
+            service_node,
+            self.pid,
+            bytes,
+        );
         if h.local == 0 || h.local == MACH_PORT_DEAD {
+            if let WindowServiceXpcReply::Reply(reply) = action
+                && let Some(reply_port) = self.synthetic_xpc_reply_port(service_node, h)
+            {
+                let deadline = self.absolute_time_ns().saturating_add(5_000_000);
+                self.deferred_synthetic_replies
+                    .push((deadline, reply_port, reply));
+            }
             return KERN_SUCCESS;
         }
-        if let Some(reply) = crate::window_services::default_xpc_reply(bytes) {
-            self.enqueue_synthetic_system_reply(h.local, reply);
-        } else {
-            let reply = crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes());
-            self.enqueue_synthetic_system_reply(h.local, reply);
-        }
+        let reply = match action {
+            WindowServiceXpcReply::Reply(reply) => reply,
+            WindowServiceXpcReply::NoReply => {
+                // One-way `async_*` request: accept without a reply even when
+                // the sender supplied a reply port.
+                return KERN_SUCCESS;
+            }
+            WindowServiceXpcReply::Unsupported => {
+                if std::env::var_os("MACSANDBOX_TRACE_SYNTHETIC").is_some() {
+                    let name = crate::window_services::service_name_for_node(service_node)
+                        .unwrap_or("?");
+                    eprintln!(
+                        "[window-service] {name} unsupported request id={:#x} size={} (legacy fallback reply)",
+                        h.id,
+                        bytes.len()
+                    );
+                }
+                crate::notify::build_simple_reply(h.id, &0u32.to_le_bytes())
+            }
+        };
+        let reply_port = self
+            .synthetic_xpc_reply_port(service_node, h)
+            .unwrap_or(h.local);
+        self.enqueue_synthetic_system_reply(reply_port, reply);
         KERN_SUCCESS
     }
 
@@ -2279,61 +2347,79 @@ impl Kernel {
             } else {
                 crate::window_services::service_gid_for_name(name)
             };
+            let lookup_scope_uid = request
+                .as_ref()
+                .and_then(|v| {
+                    v.get("uid")
+                        .and_then(crate::cfprefs::wire::Value::as_u64)
+                        .map(|uid| uid as u32)
+                        .or_else(|| {
+                            let is_user = v
+                                .get("type")
+                                .and_then(crate::cfprefs::wire::Value::as_u64)
+                                == Some(2);
+                            if is_user {
+                                v.get("handle")
+                                    .and_then(crate::cfprefs::wire::Value::as_u64)
+                                    .map(|handle| handle as u32)
+                            } else {
+                                None
+                            }
+                        })
+                })
+                .unwrap_or_else(|| self.bootstrap_scope().uid);
+            let lookup_flags = request
+                .as_ref()
+                .and_then(|v| v.get("flags"))
+                .and_then(crate::cfprefs::wire::Value::as_u64)
+                .unwrap_or(0);
+            let lookup_target_pid = request
+                .as_ref()
+                .and_then(|v| v.get("targetpid"))
+                .and_then(crate::cfprefs::wire::Value::as_i64)
+                .unwrap_or(0) as i32;
+            let broker_lookup_gid = |kernel: &mut Self| -> Option<u64> {
+                if !kernel.has_mach_bridge() || name.is_empty() {
+                    return None;
+                }
+                let lookup = BootstrapRequest {
+                    op: BootstrapOp::LookUp,
+                    scope_uid: lookup_scope_uid,
+                    session_id: 0,
+                    name: name.to_string(),
+                    gid: 0,
+                    caller_pid: kernel.pid,
+                    target_pid: lookup_target_pid,
+                    flags: lookup_flags,
+                };
+                match kernel.bridge_bootstrap(lookup) {
+                    Some(response)
+                        if response.status == crate::bootstrap::BOOTSTRAP_SUCCESS
+                            && response.gid != 0 =>
+                    {
+                        Some(response.gid)
+                    }
+                    _ => None,
+                }
+            };
             let lookup_port = if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE {
                 if let Some(gid) = synthetic_gid {
-                    self.ports.allocate_send_right_for_gid(gid).ok()
-                } else if !name.is_empty() {
-                    let scope_uid = request
-                        .as_ref()
-                        .and_then(|v| {
-                            v.get("uid")
-                                .and_then(crate::cfprefs::wire::Value::as_u64)
-                                .map(|uid| uid as u32)
-                                .or_else(|| {
-                                    let is_user = v
-                                        .get("type")
-                                        .and_then(crate::cfprefs::wire::Value::as_u64)
-                                        == Some(2);
-                                    if is_user {
-                                        v.get("handle")
-                                            .and_then(crate::cfprefs::wire::Value::as_u64)
-                                            .map(|handle| handle as u32)
-                                    } else {
-                                        None
-                                    }
-                                })
-                        })
-                        .unwrap_or_else(|| self.bootstrap_scope().uid);
-                    let flags = request
-                        .as_ref()
-                        .and_then(|v| v.get("flags"))
-                        .and_then(crate::cfprefs::wire::Value::as_u64)
-                        .unwrap_or(0);
-                    let target_pid = request
-                        .as_ref()
-                        .and_then(|v| v.get("targetpid"))
-                        .and_then(crate::cfprefs::wire::Value::as_i64)
-                        .unwrap_or(0) as i32;
-                    if self.has_mach_bridge() {
-                        let lookup = BootstrapRequest {
-                            op: BootstrapOp::LookUp,
-                            scope_uid,
-                            session_id: 0,
-                            name: name.to_string(),
-                            gid: 0,
-                            caller_pid: self.pid,
-                            target_pid,
-                            flags,
-                        };
-                        match self.bridge_bootstrap(lookup) {
-                            Some(response) if response.status == crate::bootstrap::BOOTSTRAP_SUCCESS && response.gid != 0 => self
-                                .ports
-                                .allocate_send_right_for_gid(response.gid)
-                                .ok(),
-                            _ => None,
-                        }
+                    // Window helper names normally resolve to broker-hosted
+                    // synthetic endpoints, but a real in-sandbox provider
+                    // (e.g. runningboardd launched under launchd) must take
+                    // precedence once it has checked in.
+                    let resolved_gid = if crate::window_services::is_window_service(name) {
+                        broker_lookup_gid(self).unwrap_or(gid)
                     } else {
-                        let scope = crate::bootstrap::BootstrapScope::new(scope_uid, 0);
+                        gid
+                    };
+                    self.ports.allocate_send_right_for_gid(resolved_gid).ok()
+                } else if !name.is_empty() {
+                    if self.has_mach_bridge() {
+                        broker_lookup_gid(self)
+                            .and_then(|gid| self.ports.allocate_send_right_for_gid(gid).ok())
+                    } else {
+                        let scope = crate::bootstrap::BootstrapScope::new(lookup_scope_uid, 0);
                         self.bootstrap.look_up(scope, name, &mut self.ports).ok()
                     }
                 } else {
@@ -2365,11 +2451,14 @@ impl Kernel {
             } else {
                 if routine == crate::cfprefs::XPC_ROUTINE_LOOKUP_HANDLE {
                     // launchd's XPC lookup reply reports unknown services via
-                    // an "error" key matching BOOTSTRAP_UNKNOWN_SERVICE.
+                    // an `"error"` key matching BOOTSTRAP_UNKNOWN_SERVICE.
+                    // libxpc fetches it with a strict int64 type check, so an
+                    // unsigned value is silently ignored and callers would
+                    // treat the lookup as successful with a null port.
                     entries.push((
                         "error".to_string(),
-                        crate::cfprefs::wire::Value::UInt64(
-                            crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
+                        crate::cfprefs::wire::Value::Int64(
+                            crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE as i64,
                         ),
                     ));
                 }
@@ -2408,13 +2497,32 @@ impl Kernel {
                 op: BootstrapOp::LookUp2,
                 scope_uid: scope.uid,
                 session_id: scope.session_id,
-                name,
+                name: name.clone(),
                 gid: 0,
                 caller_pid: self.pid,
                 target_pid: 0,
                 flags: 0,
             };
-            let response = self.bridge_bootstrap(request)?;
+            let response = match self.bridge_bootstrap(request) {
+                Some(response) => response,
+                None => {
+                    // Broker-less standalone runs still resolve the synthetic
+                    // helper names locally.
+                    if let Some(gid) = crate::window_services::service_gid_for_name(&name) {
+                        crate::mach_bridge::BootstrapResponse {
+                            status: crate::bootstrap::BOOTSTRAP_SUCCESS,
+                            gid,
+                            pid: 1,
+                        }
+                    } else {
+                        crate::mach_bridge::BootstrapResponse {
+                            status: crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
+                            gid: 0,
+                            pid: 0,
+                        }
+                    }
+                }
+            };
             let reply = if response.status == crate::bootstrap::BOOTSTRAP_SUCCESS {
                 match self.ports.allocate_send_right_for_gid(response.gid) {
                     Ok(port_name) => {
@@ -2561,13 +2669,28 @@ impl Kernel {
                 flags: 0,
             },
         };
-        let response = match self.bridge_bootstrap(request) {
+        let response = match self.bridge_bootstrap(request.clone()) {
             Some(response) => response,
-            None => crate::mach_bridge::BootstrapResponse {
-                status: crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
-                gid: 0,
-                pid: 0,
-            },
+            None => {
+                if matches!(
+                    op,
+                    BootstrapOp::LookUp | BootstrapOp::LookUp2 | BootstrapOp::GetPpid
+                ) && let Some(gid) =
+                    crate::window_services::service_gid_for_name(&request.name)
+                {
+                    crate::mach_bridge::BootstrapResponse {
+                        status: crate::bootstrap::BOOTSTRAP_SUCCESS,
+                        gid,
+                        pid: 1,
+                    }
+                } else {
+                    crate::mach_bridge::BootstrapResponse {
+                        status: crate::bootstrap::BOOTSTRAP_UNKNOWN_SERVICE,
+                        gid: 0,
+                        pid: 0,
+                    }
+                }
+            }
         };
         // Build the reply body.
         let mut reply = Vec::new();
@@ -5007,7 +5130,8 @@ impl Kernel {
             let reply = self.iokit.handle_mig_with_ool(&request, &ool_inputs);
             let blobs = self.iokit.take_ool_blobs();
             self.ensure_local_iokit_surface_backings();
-            let mappings = self.iokit.take_iogpu_mappings();
+            let mut mappings = self.iokit.surface_mappings();
+            mappings.extend(self.iokit.take_iogpu_mappings());
             (reply, blobs, mappings)
         };
         self.apply_iogpu_mappings(&mappings);
@@ -5096,6 +5220,36 @@ impl Kernel {
                         pos += 16;
                     }
                     _ => break,
+                }
+            }
+        }
+        // io_connect_method scalar outputs may carry synthetic IOKit port
+        // names (for example IOSurface CreateMachPort selector 35). Ensure
+        // those names exist in the local port namespace.
+        if request.len() >= 24
+            && i32::from_le_bytes(request[20..24].try_into().unwrap()) == 2865
+            && reply.len() >= 40
+            && u32::from_le_bytes(reply[0..4].try_into().unwrap()) & MACH_MSGH_BITS_COMPLEX == 0
+            && u32::from_le_bytes(reply[32..36].try_into().unwrap()) == 0
+        {
+            let inband_len =
+                u32::from_le_bytes(reply[36..40].try_into().unwrap()) as usize;
+            let mut pos = 40 + ((inband_len + 3) & !3);
+            if pos + 4 <= reply.len() {
+                let scalar_len =
+                    u32::from_le_bytes(reply[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                for _ in 0..scalar_len {
+                    if pos + 8 > reply.len() {
+                        break;
+                    }
+                    let value = u64::from_le_bytes(reply[pos..pos + 8].try_into().unwrap());
+                    let raw = value as u32;
+                    if u64::from(raw) == value && raw >= crate::ports::IOKIT_PORT_BASE {
+                        self.ports
+                            .ensure_iokit_port_name(raw, MACH_MSG_TYPE_COPY_SEND);
+                    }
+                    pos += 8;
                 }
             }
         }

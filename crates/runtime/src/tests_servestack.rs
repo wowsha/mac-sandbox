@@ -143,9 +143,10 @@ fn broker_bootstrap_registry_lookup_and_cleanup_lifecycle() {
 #[test]
 fn broker_resolves_windowserver_helper_services_to_synthetic_endpoints() {
     use macsandbox_kernel::window_services::{
-        BACKBOARD_HID_SERVICE_NAME, BACKBOARD_HID_SYNTHETIC_GID, HIDPREFS_SERVICE_NAME,
-        HIDPREFS_SYNTHETIC_GID, IOHID_EVENTS_SERVICE_NAME, IOHID_EVENTS_SYNTHETIC_GID,
-        TIMESYNC_SERVICE_NAME, TIMESYNC_SYNTHETIC_GID,
+        ANALYTICS_SERVICE_NAME, ANALYTICS_SYNTHETIC_GID, HIDPREFS_SERVICE_NAME,
+        HIDPREFS_SYNTHETIC_GID, RUNNINGBOARD_SERVICE_NAME, RUNNINGBOARD_SYNTHETIC_GID,
+        SYSTEMSTATUS_SERVICE_NAME, SYSTEMSTATUS_SYNTHETIC_GID, TIMESYNC_SERVICE_NAME,
+        TIMESYNC_SYNTHETIC_GID,
     };
     let broker = MachBroker::start().expect("start mach broker");
     let endpoint = broker.endpoint();
@@ -153,8 +154,9 @@ fn broker_resolves_windowserver_helper_services_to_synthetic_endpoints() {
     for (name, gid) in [
         (TIMESYNC_SERVICE_NAME, TIMESYNC_SYNTHETIC_GID),
         (HIDPREFS_SERVICE_NAME, HIDPREFS_SYNTHETIC_GID),
-        (IOHID_EVENTS_SERVICE_NAME, IOHID_EVENTS_SYNTHETIC_GID),
-        (BACKBOARD_HID_SERVICE_NAME, BACKBOARD_HID_SYNTHETIC_GID),
+        (ANALYTICS_SERVICE_NAME, ANALYTICS_SYNTHETIC_GID),
+        (SYSTEMSTATUS_SERVICE_NAME, SYSTEMSTATUS_SYNTHETIC_GID),
+        (RUNNINGBOARD_SERVICE_NAME, RUNNINGBOARD_SYNTHETIC_GID),
     ] {
         let response = client.bootstrap_call(bootstrap_request(
             BootstrapOp::LookUp,
@@ -165,4 +167,52 @@ fn broker_resolves_windowserver_helper_services_to_synthetic_endpoints() {
         assert_eq!(response.status, BOOTSTRAP_SUCCESS, "lookup {name}");
         assert_eq!(response.gid, gid, "gid for {name}");
     }
+}
+
+#[test]
+fn broker_prefers_windowserver_checked_in_mach_services_over_fallback() {
+    use macsandbox_kernel::window_services::{
+        IOHID_EVENTS_SERVICE_NAME, IOHID_EVENTS_SYNTHETIC_GID, TIMESYNC_SERVICE_NAME,
+        TIMESYNC_SYNTHETIC_GID,
+    };
+    let broker = MachBroker::start().expect("start mach broker");
+    let endpoint = broker.endpoint();
+    let mut client = MachBridgeClient::connect(&endpoint, 44, 1004).expect("connect");
+    // Standalone WindowServer looks this service up before its own listener
+    // is checked in, so the reserved synthetic fallback keeps startup moving.
+    let before = client.bootstrap_call(bootstrap_request(
+        BootstrapOp::LookUp,
+        IOHID_EVENTS_SERVICE_NAME,
+        0,
+        0,
+    ));
+    assert_eq!(before.status, BOOTSTRAP_SUCCESS);
+    assert_eq!(before.gid, IOHID_EVENTS_SYNTHETIC_GID);
+
+    // Once the in-sandbox provider checks in, lookups prefer the real port.
+    let real_gid = (44u64 << 32) | 0x77;
+    let checked_in = client.bootstrap_call(bootstrap_request(
+        BootstrapOp::CheckIn,
+        IOHID_EVENTS_SERVICE_NAME,
+        real_gid,
+        1004,
+    ));
+    assert_eq!(checked_in.status, BOOTSTRAP_SUCCESS);
+    let looked = client.bootstrap_call(bootstrap_request(
+        BootstrapOp::LookUp,
+        IOHID_EVENTS_SERVICE_NAME,
+        0,
+        0,
+    ));
+    assert_eq!(looked.status, BOOTSTRAP_SUCCESS);
+    assert_eq!(looked.gid, real_gid);
+
+    let timesync = client.bootstrap_call(bootstrap_request(
+        BootstrapOp::LookUp,
+        TIMESYNC_SERVICE_NAME,
+        0,
+        0,
+    ));
+    assert_eq!(timesync.status, BOOTSTRAP_SUCCESS);
+    assert_eq!(timesync.gid, TIMESYNC_SYNTHETIC_GID);
 }

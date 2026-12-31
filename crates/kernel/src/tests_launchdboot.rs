@@ -592,3 +592,94 @@ fn mach_port_get_attributes_trap_and_set_attributes_mig_3218() {
     assert_eq!(read_i32_guest(&kernel, buf + 32), 0);
     assert_eq!(kernel.ports.qlimit(port), Some(3));
 }
+
+#[test]
+fn mach_port_get_context_mig_3228_returns_stored_context() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/sbin/parent");
+    kernel.ports.set_node_id(1000);
+    let buf = map_scratch(&mut kernel, 0x400);
+    let port = kernel.ports.construct_port(
+        crate::abi::MPO_CONTEXT_AS_GUARD | crate::abi::MPO_QLIMIT,
+        0x40,
+        0x1234_5678_9abc_def0,
+    );
+    assert!(port != 0);
+
+    put(&mut kernel, buf, &[0u8; 0x100]);
+    put(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    put(&mut kernel, buf + 32, &port.to_le_bytes());
+    let state = kobject_call(
+        &mut kernel,
+        buf,
+        36,
+        52,
+        crate::ports::TASK_SELF_PORT,
+        3228,
+        false,
+        0,
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 44);
+    assert_eq!(read_i32_guest(&kernel, buf + 20), 3328);
+    assert_eq!(read_i32_guest(&kernel, buf + 32), 0);
+    assert_eq!(
+        u64::from_le_bytes(kernel.memory.read_bytes(buf + 36, 8).unwrap()[..].try_into().unwrap()),
+        0x1234_5678_9abc_def0
+    );
+
+    // An unknown port name reports KERN_INVALID_NAME in the MIG reply.
+    put(&mut kernel, buf + 32, &0xdead_beefu32.to_le_bytes());
+    let state = kobject_call(
+        &mut kernel,
+        buf,
+        36,
+        52,
+        crate::ports::TASK_SELF_PORT,
+        3228,
+        false,
+        0,
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, buf + 32), crate::abi::KERN_INVALID_NAME as i32);
+    assert!(!kernel.unimplemented_syscalls().contains_key("kobject_mig#3228"));
+}
+
+#[test]
+fn mach_port_guard_updates_get_context_reply() {
+    let mut kernel = Kernel::new();
+    kernel.set_process(1000, 1, "/sbin/parent");
+    kernel.ports.set_node_id(1000);
+    let buf = map_scratch(&mut kernel, 0x400);
+    let port = kernel.ports.allocate();
+    assert_eq!(
+        kernel.ports.guard_port(port, 0xDEAD_BEEF_CAFE_BABE, false),
+        KERN_SUCCESS
+    );
+
+    put(&mut kernel, buf, &[0u8; 0x100]);
+    put(&mut kernel, buf + 24, &[0, 0, 0, 0, 1, 0, 0, 0]);
+    put(&mut kernel, buf + 32, &port.to_le_bytes());
+    let state = kobject_call(
+        &mut kernel,
+        buf,
+        36,
+        52,
+        crate::ports::TASK_SELF_PORT,
+        3228,
+        false,
+        0,
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_i32_guest(&kernel, buf + 32), 0);
+    assert_eq!(
+        u64::from_le_bytes(kernel.memory.read_bytes(buf + 36, 8).unwrap()[..].try_into().unwrap()),
+        0xDEAD_BEEF_CAFE_BABE
+    );
+
+    assert_eq!(
+        kernel.ports.unguard_port(port, 0xDEAD_BEEF_CAFE_BABE),
+        KERN_SUCCESS
+    );
+    assert_eq!(kernel.ports.object_context(port), Some(0));
+}
