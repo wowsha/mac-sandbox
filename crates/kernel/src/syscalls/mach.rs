@@ -1113,7 +1113,26 @@ impl Kernel {
                         local_disp,
                     )
                 {
-                    return kr;
+                    if kr != KERN_SUCCESS {
+                        return kr;
+                    }
+                    if rcv {
+                        let rcv_ptr = if call.rcv_ptr != 0 {
+                            call.rcv_ptr
+                        } else {
+                            call.data
+                        };
+                        return self.receive_message(
+                            call.rcv_name,
+                            rcv_ptr,
+                            call.rcv_size,
+                            call.options,
+                            call.timeout,
+                            pending_signal,
+                            true,
+                        );
+                    }
+                    return KERN_SUCCESS;
                 }
                 // No launchd bootstrap server is running in the sandbox for
                 // other bootstrap wire protocols (e.g. legacy MIG service

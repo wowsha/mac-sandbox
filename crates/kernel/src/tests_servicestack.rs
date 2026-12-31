@@ -1345,6 +1345,67 @@ fn xpc_checkin_receive_release_keeps_provider_service_alive() {
 }
 
 #[test]
+fn xpc_unhandled_bootstrap_combined_send_receive_returns_error_reply() {
+    let (mut kernel, _registry) = new_test_kernel(7, 1000);
+    kernel.set_process_credentials(Some(0), Some(0));
+    let bootstrap = kernel.registered_ports[0];
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("type", XpcValue::Uint64(2)),
+    ]);
+    let (payload, out_ports) = xpc_wire::encode_message_body(&request).expect("encode request");
+    assert!(out_ports.is_empty());
+    let send_size = 24 + payload.len();
+    let bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8);
+    let msg_id = 0x4000_0000i32 | 0x777;
+    let buf = map_scratch(&mut kernel, 8192);
+    let mut outgoing = vec![0u8; send_size];
+    set_header(
+        &mut outgoing,
+        bits,
+        send_size as u32,
+        bootstrap,
+        reply_port,
+        msg_id,
+    );
+    outgoing[24..].copy_from_slice(&payload);
+    write(&mut kernel, buf, &outgoing);
+
+    // libxpc's `_xpc_pipe_try_receive` issues a combined send+receive
+    // mach_msg for two-way XPC pipe routines; the kernel must copy the
+    // synthetic error reply into the same buffer before returning success.
+    let st = call_mach(
+        &mut kernel,
+        MACH_MSG_TRAP,
+        &[
+            buf,
+            MACH_SEND_MSG | MACH_RCV_MSG,
+            send_size as u64,
+            4096,
+            reply_port as u64,
+            0,
+            0,
+        ],
+    );
+    assert_eq!(st.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(
+        i32::from_le_bytes(kernel.memory.read_bytes(buf + 20, 4).unwrap().try_into().unwrap()),
+        XPC_REPLY_MSGH_ID
+    );
+    let size = read_u32(&kernel, buf + 4) as usize;
+    assert!((24..=4096).contains(&size));
+    let raw = kernel.memory.read_bytes(buf, size).expect("reply bytes");
+    let (body, inline) =
+        xpc_wire::locate_message_body(raw, false).expect("locate error reply body");
+    let reply = xpc_wire::decode_message_body_with_ports(body, &inline).expect("decode reply");
+    assert_eq!(
+        reply.get("error").and_then(|v| v.as_i64()),
+        Some(BOOTSTRAP_NOT_SUPPORTED as i64)
+    );
+}
+
+#[test]
 fn xpc_unhandled_bootstrap_routine_replies_error_and_keeps_pipe_usable() {
     let (mut kernel, _registry) = new_test_kernel(7, 1000);
     kernel.set_process_credentials(Some(0), Some(0));

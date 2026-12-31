@@ -251,9 +251,37 @@ impl Kernel {
         }
     }
 
-    /// `madvise(75)`: `(addr, len, advice)`. Advice is a performance hint;
-    /// accept and return success (no reclaim/COW bookkeeping yet).
+    /// `madvise(75)`: `(addr, len, advice)`.
+    ///
+    /// Most advice values are performance hints and accepted as no-ops.
+    /// `MADV_ZERO` (11) zeroes the range without faulting in untouched pages
+    /// on Darwin; libsystem_malloc's xzone allocator uses it to clear recycled
+    /// chunks before handing them to `calloc`/zero-hint allocations. If the
+    /// range cannot be zeroed, report `ENOTSUP` so callers take their own
+    /// fallback (`bzero`).
     pub(crate) fn sys_madvise(&mut self, state: &mut GuestState) {
+        const MADV_ZERO: u64 = 11;
+        let addr = state.x[0];
+        let len = state.x[1];
+        let advice = state.x[2];
+        if advice == MADV_ZERO && len != 0 {
+            let start = addr & !(GUEST_PAGE_SIZE - 1);
+            let Some(end) = addr.checked_add(len) else {
+                return_error(state, EINVAL);
+                return;
+            };
+            let Some(size) = guest_align_up(end.saturating_sub(start))
+                .and_then(|size| usize::try_from(size).ok())
+            else {
+                return_error(state, ENOTSUP);
+                return;
+            };
+            let Some(bytes) = self.memory.read_bytes_mut(start, size) else {
+                return_error(state, ENOTSUP);
+                return;
+            };
+            bytes.fill(0);
+        }
         return_value(state, 0);
     }
 

@@ -1333,6 +1333,60 @@ fn bsd_mmap_anon_map_jit_fixed_protect_munmap_madvise() {
     );
 }
 
+#[test]
+fn bsd_madvise_zero_zeroes_pages() {
+    let mut kernel = Kernel::new();
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MMAP,
+        &[0, 0x8000, 3, MAP_ANON | MAP_PRIVATE, u64::MAX, 0],
+    );
+    assert_ok(&state, state.x[0]);
+    let addr = state.x[0];
+    let pattern = vec![0xA5u8; 0x8000];
+
+    // Non-zero advice remains a no-op.
+    write_guest(&mut kernel, addr, &pattern);
+    for advice in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+        let (_, state) = call_bsd(&mut kernel, SYS_MADVISE, &[addr, 0x4000, advice]);
+        assert_ok(&state, 0);
+        assert_eq!(
+            read_bytes_guest(&kernel, addr, 0x4000),
+            pattern[..0x4000].to_vec(),
+            "advice {advice} should preserve contents"
+        );
+    }
+
+    // MADV_ZERO (11) zeroes the requested range only; the xzone allocator
+    // uses it to clear recycled chunks before handing them to calloc.
+    write_guest(&mut kernel, addr, &pattern);
+    let (_, state) = call_bsd(&mut kernel, SYS_MADVISE, &[addr, 0x4000, 11]);
+    assert_ok(&state, 0);
+    assert_eq!(read_bytes_guest(&kernel, addr, 0x4000), vec![0u8; 0x4000]);
+    assert_eq!(
+        read_bytes_guest(&kernel, addr + 0x4000, 0x4000),
+        pattern[0x4000..].to_vec(),
+        "MADV_ZERO should only affect the requested range"
+    );
+
+    // Unwritable ranges report ENOTSUP so callers fall back to their own
+    // zeroing; overflowing ranges report EINVAL.
+    let (_, state) = call_bsd(&mut kernel, SYS_MPROTECT, &[addr, 0x4000, 1]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(&mut kernel, SYS_MADVISE, &[addr, 0x4000, 11]);
+    assert_err(&state, ENOTSUP);
+    let (_, state) = call_bsd(&mut kernel, SYS_MPROTECT, &[addr, 0x4000, 3]);
+    assert_ok(&state, 0);
+    let (_, state) = call_bsd(
+        &mut kernel,
+        SYS_MADVISE,
+        &[u64::MAX - 0x10, 0x4000, 11],
+    );
+    assert_err(&state, EINVAL);
+    let (_, state) = call_bsd(&mut kernel, SYS_MUNMAP, &[addr, 0x8000]);
+    assert_ok(&state, 0);
+}
+
 // ---------------------------------------------------------------------------
 // sysctl
 // ---------------------------------------------------------------------------
