@@ -17,8 +17,8 @@ use crate::mach_bridge::{
 use crate::ports::PortKind;
 use crate::xpc_wire::{
     self, XPC_REPLY_MSGH_ID, XPC_ROUTINE_BOOTSTRAP_CHECKIN, XPC_ROUTINE_BOOTSTRAP_CREATE_SERVICE,
-    XPC_ROUTINE_BOOTSTRAP_LOOKUP, XPC_ROUTINE_BOOTSTRAP_REGISTER2, XPC_ROUTINE_LAUNCH_MSG_CHECKIN,
-    XPC_ROUTINE_VPROCMGR_DETACH, XpcValue, XpcWireError,
+    XPC_ROUTINE_BOOTSTRAP_LOOKUP, XPC_ROUTINE_BOOTSTRAP_REGISTER2, XPC_ROUTINE_DOMAIN_LOOKUP_FDS,
+    XPC_ROUTINE_LAUNCH_MSG_CHECKIN, XPC_ROUTINE_VPROCMGR_DETACH, XpcValue, XpcWireError,
 };
 use crate::*;
 
@@ -761,6 +761,102 @@ fn xpc_checkin_is_forwarded_to_published_root_bootstrap() {
     assert_eq!(
         standalone.receive_message(reply_port, rcv_buf, 256, MACH_RCV_MSG, 0, false, false),
         MACH_MSG_SUCCESS
+    );
+}
+
+#[test]
+fn xpc_listener_checkin_is_forwarded_to_published_root_bootstrap() {
+    // XPC listener check-in from `xpc_connection_create_mach_service(...,
+    // XPC_CONNECTION_MACH_SERVICE_LISTENER)` as sent by runningboardd for
+    // its com.apple.runningboard* listeners.
+    let request = dict(vec![
+        ("handle", XpcValue::Uint64(0)),
+        ("flags", XpcValue::Uint64(0)),
+        (
+            "name",
+            XpcValue::String("com.apple.runningboard".to_string()),
+        ),
+        ("type", XpcValue::Uint64(6)),
+    ]);
+    let (payload, out_ports) =
+        xpc_wire::encode_message_body(&request).expect("encode listener check-in");
+    assert!(out_ports.is_empty());
+    let msg_id = 0x4000_0000i32 | XPC_ROUTINE_DOMAIN_LOOKUP_FDS;
+    let bits = MACH_MSG_TYPE_COPY_SEND | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8);
+
+    // With a published launchd root bootstrap, listener check-in must reach
+    // launchd instead of getting the standalone synthetic error reply.
+    let mut kernel = new_test_kernel_with_root_bootstrap(7, 1000);
+    let bootstrap = kernel.registered_ports[0];
+    let reply_port = kernel.ports.allocate_receive(PortKind::Generic);
+    let mut msg = vec![0u8; 24 + payload.len()];
+    let msg_len = msg.len() as u32;
+    set_header(&mut msg, bits, msg_len, bootstrap, reply_port, msg_id);
+    msg[24..].copy_from_slice(&payload);
+    let result = crate::xpc_service::try_synthetic_bootstrap_xpc_message(
+        &mut kernel,
+        msg_id,
+        bits,
+        bootstrap,
+        reply_port,
+        &msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE,
+    );
+    assert!(
+        result.is_none(),
+        "listener check-in with real launchd root bootstrap must not be synthesized"
+    );
+    let rcv_buf = map_scratch(&mut kernel, 256);
+    assert_eq!(
+        kernel.receive_message(
+            reply_port,
+            rcv_buf,
+            256,
+            MACH_RCV_MSG | MACH_RCV_TIMEOUT,
+            0,
+            false,
+            false,
+        ),
+        MACH_RCV_TIMED_OUT
+    );
+
+    // Standalone runs without launchd keep the synthetic unknown-service
+    // error reply (the listener port cannot be registered).
+    let (mut standalone, _registry) = new_test_kernel(7, 1000);
+    let bootstrap = standalone.registered_ports[0];
+    let reply_port = standalone.ports.allocate_receive(PortKind::Generic);
+    let mut msg = vec![0u8; 24 + payload.len()];
+    let msg_len = msg.len() as u32;
+    set_header(&mut msg, bits, msg_len, bootstrap, reply_port, msg_id);
+    msg[24..].copy_from_slice(&payload);
+    let result = crate::xpc_service::try_synthetic_bootstrap_xpc_message(
+        &mut standalone,
+        msg_id,
+        bits,
+        bootstrap,
+        reply_port,
+        &msg,
+        MACH_MSG_TYPE_COPY_SEND,
+        MACH_MSG_TYPE_MAKE_SEND_ONCE,
+    );
+    assert_eq!(result, Some(KERN_SUCCESS));
+    let rcv_buf = map_scratch(&mut standalone, 256);
+    assert_eq!(
+        standalone.receive_message(reply_port, rcv_buf, 256, MACH_RCV_MSG, 0, false, false),
+        MACH_MSG_SUCCESS
+    );
+    let size = read_u32(&standalone, rcv_buf + 4) as usize;
+    let raw = standalone
+        .memory
+        .read_bytes(rcv_buf, size)
+        .expect("reply bytes");
+    let (body, ports) =
+        xpc_wire::locate_message_body(&raw, false).expect("locate standalone reply body");
+    let reply = xpc_wire::decode_message_body_with_ports(body, &ports).expect("decode reply");
+    assert_eq!(
+        reply.get("error").and_then(|v| v.as_i64()),
+        Some(BOOTSTRAP_UNKNOWN_SERVICE as i64)
     );
 }
 

@@ -202,8 +202,16 @@ pub(crate) fn try_synthetic_bootstrap_xpc_message(
     // job-export dictionary (program, argv, environment, identity, ...).
     // The synthetic acknowledgment below is only for standalone daemons
     // with no launchd behind their bootstrap port.
-    if routine == XPC_ROUTINE_LAUNCH_MSG_CHECKIN
-        && kernel.has_mach_bridge()
+    //
+    // XPC listener check-in (routine 0x325 from
+    // `xpc_connection_create_mach_service(..., XPC_CONNECTION_MACH_SERVICE_LISTENER)`)
+    // must also reach launchd: only launchd knows the job's MachServices and
+    // owns the listener port/registration. Synthesizing an unknown-service
+    // reply here makes launchd jobs (e.g. runningboardd) fail listener setup.
+    if matches!(
+        routine,
+        XPC_ROUTINE_LAUNCH_MSG_CHECKIN | XPC_ROUTINE_DOMAIN_LOOKUP_FDS
+    ) && kernel.has_mach_bridge()
         && kernel.bridge_root_bootstrap_gid().is_some()
     {
         return None;
