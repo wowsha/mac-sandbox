@@ -29,7 +29,8 @@
 
 use crate::abi::*;
 use crate::bootstrap::{
-    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NO_MEMORY, BOOTSTRAP_SUCCESS, BootstrapScope,
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NO_MEMORY, BOOTSTRAP_NOT_SUPPORTED, BOOTSTRAP_SUCCESS,
+    BootstrapScope,
 };
 use crate::mach_bridge::{BootstrapOp, BootstrapRequest};
 use crate::xpc_wire::{
@@ -115,6 +116,66 @@ fn service_instance_uuid(kernel: &crate::Kernel, name: &str, gid: u64) -> [u8; 1
     seed.extend_from_slice(&gid.to_le_bytes());
     seed.extend_from_slice(&(kernel.pid as u32).to_le_bytes());
     deterministic_uuid(&seed)
+}
+
+/// Answers an otherwise unhandled XPC bootstrap pipe routine on a task-local
+/// synthetic bootstrap port.  libxpc's pipe interface treats
+/// `MACH_SEND_INVALID_DEST` from its shared bootstrap pipe as fatal and poisons
+/// the pipe state, making every later bootstrap call fail with error `0x20`.
+/// Replying with a normal XPC error dictionary keeps the pipe usable while the
+/// caller still observes an unsuccessful operation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reply_unsupported_bootstrap_xpc_routine(
+    kernel: &mut crate::Kernel,
+    msg_id: i32,
+    bits: u32,
+    remote: u32,
+    local: u32,
+    bytes: &[u8],
+    remote_disp: u32,
+    local_disp: u32,
+) -> Option<u64> {
+    if !xpc_wire::is_xpc_pipe_message_id(msg_id) {
+        return None;
+    }
+    if xpc_wire::is_async_xpc_pipe_message_id(msg_id) {
+        // One-way pipe routine: accept it silently and consume transferred
+        // rights, just like a real launchd that has no handler for it.
+        if let Ok((_, inline_ports)) =
+            xpc_wire::locate_message_body(bytes, bits & MACH_MSGH_BITS_COMPLEX != 0)
+        {
+            consume_request_rights(
+                kernel,
+                remote,
+                local,
+                remote_disp,
+                local_disp,
+                &inline_ports,
+            );
+        }
+        return Some(KERN_SUCCESS);
+    }
+    if local == 0 || local == MACH_PORT_DEAD {
+        return Some(MACH_SEND_INVALID_REPLY);
+    }
+    let is_complex = bits & MACH_MSGH_BITS_COMPLEX != 0;
+    let Ok((_, inline_ports)) = xpc_wire::locate_message_body(bytes, is_complex) else {
+        return Some(MACH_SEND_INVALID_HEADER);
+    };
+    let reply = reply_error(BOOTSTRAP_NOT_SUPPORTED);
+    let status = build_and_enqueue_reply(kernel, local, &reply);
+    if status != KERN_SUCCESS {
+        return Some(status);
+    }
+    consume_request_rights(
+        kernel,
+        remote,
+        local,
+        remote_disp,
+        local_disp,
+        &inline_ports,
+    );
+    Some(KERN_SUCCESS)
 }
 
 /// Handles a bootstrap-port XPC pipe message.  Returns `None` when the message

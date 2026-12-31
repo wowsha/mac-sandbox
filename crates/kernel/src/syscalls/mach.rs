@@ -1095,12 +1095,30 @@ impl Kernel {
                     }
                     return KERN_SUCCESS;
                 }
+                // For unhandled XPC bootstrap pipe routines on a task-local
+                // bootstrap port, answer with an error dictionary rather than
+                // failing the send: libxpc marks its shared bootstrap pipe
+                // dead on MACH_SEND_INVALID_DEST and then fails every later
+                // bootstrap call (including watchdog check-in) with 0x20.
+                if let Some(kr) =
+                    crate::xpc_service::reply_unsupported_bootstrap_xpc_routine(
+                        self,
+                        h.id,
+                        h.bits,
+                        h.remote,
+                        h.local,
+                        &raw,
+                        remote_disp,
+                        local_disp,
+                    )
+                {
+                    return kr;
+                }
                 // No launchd bootstrap server is running in the sandbox for
-                // other bootstrap wire protocols (e.g. the XPC-domain
-                // service-discovery messages used by newer libxpc). Fail
-                // the send instead of queueing an unanswerable message on
-                // the bootstrap port, which would fill the queue and wedge
-                // the client.
+                // other bootstrap wire protocols (e.g. legacy MIG service
+                // discovery). Fail the send instead of queueing an
+                // unanswerable message on the bootstrap port, which would
+                // fill the queue and wedge the client.
                 return MACH_SEND_INVALID_DEST;
             }
 
@@ -1548,9 +1566,25 @@ impl Kernel {
             // Fail unhandled bootstrap wire protocols immediately when the
             // bootstrap port is process-local (standalone run): queueing an
             // unanswerable message on our own port would wedge the client.
+            // Unhandled XPC pipe routines instead get a well-formed error
+            // reply so libxpc does not permanently poison its shared pipe.
             // When the bootstrap port is launchd's remote root port, forward
             // the message to its owner through the broker instead.
             if owner == self.mach_node_id as u32 {
+                if let Some(kr) =
+                    crate::xpc_service::reply_unsupported_bootstrap_xpc_routine(
+                        self,
+                        h.id,
+                        h.bits,
+                        h.remote,
+                        h.local,
+                        &bytes,
+                        remote_disp,
+                        local_disp,
+                    )
+                {
+                    return Some(kr);
+                }
                 return Some(MACH_SEND_INVALID_DEST);
             }
         }

@@ -7,8 +7,8 @@ use macsandbox_arch::GuestState;
 
 use crate::abi::*;
 use crate::bootstrap::{
-    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS,
-    BOOTSTRAP_UNKNOWN_SERVICE,
+    BOOTSTRAP_BAD_SERVICE, BOOTSTRAP_NAME_IN_USE, BOOTSTRAP_NOT_SUPPORTED,
+    BOOTSTRAP_SERVICE_ACTIVE, BOOTSTRAP_SUCCESS, BOOTSTRAP_UNKNOWN_SERVICE,
 };
 use crate::mach_bridge::{
     BootstrapOp, BootstrapRequest, BootstrapResponse, BridgeEvent, IncomingMessage, MachBridge,
@@ -1205,6 +1205,43 @@ fn xpc_checkin_receive_release_reports_service_death() {
         &dict(vec![("name", XpcValue::String(name.to_string()))]),
     );
     assert!(missed.value.get("port").is_none());
+}
+
+#[test]
+fn xpc_unhandled_bootstrap_routine_replies_error_and_keeps_pipe_usable() {
+    let (mut kernel, _registry) = new_test_kernel(7, 1000);
+    kernel.set_process_credentials(Some(0), Some(0));
+    // An unimplemented two-way XPC bootstrap routine must not fail the send
+    // with MACH_SEND_INVALID_DEST: libxpc treats that as a dead shared pipe
+    // and fails all later bootstrap calls with 0x20.
+    let unsupported = 0x4000_0000 | 0x777;
+    let reply = send_bootstrap_xpc(
+        &mut kernel,
+        unsupported,
+        &dict(vec![("name", XpcValue::String("com.example.unknown".into()))]),
+    );
+    assert_eq!(
+        reply.value.get("error"),
+        Some(&XpcValue::Int64(BOOTSTRAP_NOT_SUPPORTED as i64))
+    );
+    assert!(reply.ports.is_empty());
+
+    // A following routine on the same bootstrap port still receives its
+    // normal synthetic reply (as WatchdogClient's check-in requires).
+    let checkin = send_bootstrap_xpc(
+        &mut kernel,
+        0x4000_0000 | XPC_ROUTINE_BOOTSTRAP_CHECKIN,
+        &dict(vec![
+            ("name", XpcValue::String("com.example.after.unknown".into())),
+            ("flags", XpcValue::Uint64(0)),
+        ]),
+    );
+    assert_eq!(checkin.ports.len(), 1);
+    assert!(checkin.value.get("error").is_none());
+    assert!(matches!(
+        checkin.value.get("instance"),
+        Some(XpcValue::Uuid(_))
+    ));
 }
 
 fn send_mig_439(kernel: &mut Kernel, name: &str) -> Vec<u8> {
