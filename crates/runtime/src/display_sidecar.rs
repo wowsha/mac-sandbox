@@ -724,6 +724,9 @@ mod tests {
             shm_id: 0,
             shm_size: 0,
             shm_backing_size: 0,
+            element_width: 1,
+            element_height: 1,
+            protection_options: 0,
         }
     }
 

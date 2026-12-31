@@ -11,5 +11,6 @@ name = "macsandbox_gpu"
 path = "src/lib.rs"
 
 [dependencies]
+macsandbox-gpu-core = { workspace = true }
 macsandbox-iokit = { workspace = true }
 macsandbox-kernel = { workspace = true }

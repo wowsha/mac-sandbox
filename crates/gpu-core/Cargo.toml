@@ -1,0 +1,13 @@
+[package]
+name = "macsandbox-gpu-core"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+rust-version.workspace = true
+description = "Dependency-free display mode, surface, presenter and display-pipe state shared by macsandbox IOKit and GPU slices"
+
+[lib]
+name = "macsandbox_gpu_core"
+path = "src/lib.rs"
+
+[dependencies]

@@ -753,6 +753,131 @@ fn platform_registry_surface_for_early_daemons() {
     );
 }
 
+fn register_iomfb_notification_port(
+    io: &mut Iokit,
+    conn: u32,
+    notification_type: u32,
+    port: u32,
+    reference: u64,
+) {
+    let mut body = Vec::new();
+    put_u32(&mut body, notification_type);
+    put_u64(&mut body, reference);
+    let reply = io.handle_mig(&complex_request(
+        2867,
+        conn,
+        &[port_desc(port, 20)],
+        &body,
+    ));
+    assert_eq!(u32::from_le_bytes(reply[20..24].try_into().unwrap()), 2967);
+    assert_eq!(u32::from_le_bytes(reply[32..36].try_into().unwrap()), 0);
+}
+
+fn enable_iomfb_callback(
+    io: &mut Iokit,
+    conn: u32,
+    callback: u64,
+    refcon: u64,
+    notification_type: u32,
+) {
+    let (ret, _, _) = connect_call(
+        io,
+        conn,
+        72,
+        &[callback, refcon, u64::from(notification_type), 0],
+    );
+    assert_eq!(ret, 0);
+}
+
+#[test]
+fn iomobile_framebuffer_keeps_multiple_notifications_and_delivers_hotplug() {
+    let mut io = Iokit::new();
+    let fb = match_service(&mut io, &[("IOProviderClass", "IOMobileFramebuffer")]);
+    let fb_entry = io.entry_for_port(fb).unwrap();
+    let conn = open_service(&mut io, fb);
+
+    register_iomfb_notification_port(&mut io, conn, 0, 0x701, 0);
+    register_iomfb_notification_port(&mut io, conn, 7, 0x702, 0);
+    register_iomfb_notification_port(&mut io, conn, 9, 0x703, 0);
+    assert!(io.take_notifications().is_empty());
+
+    // Selector 72 registers callbacks per type; only enabling type 0 emits the
+    // synthetic display-connected notification.
+    enable_iomfb_callback(&mut io, conn, 0x1b61bfee8, 0x10000519170, 9);
+    enable_iomfb_callback(&mut io, conn, 0x1b61bfdb4, 0x10000519170, 7);
+    assert!(io.take_notifications().is_empty());
+    enable_iomfb_callback(&mut io, conn, 0x1b61bf8f0, 0x10000519170, 0);
+
+    let notes = io.take_notifications();
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0];
+    assert_eq!(note.wake_port, 0x701);
+    assert_eq!(note.message_type, 150);
+    assert_eq!(note.bytes.len(), 116);
+    assert_eq!(u32::from_le_bytes(note.bytes[0..4].try_into().unwrap()), 0x13);
+    assert_eq!(i32::from_le_bytes(note.bytes[20..24].try_into().unwrap()), 53);
+    assert_eq!(u32::from_le_bytes(note.bytes[24..28].try_into().unwrap()), 20);
+    assert_eq!(u32::from_le_bytes(note.bytes[28..32].try_into().unwrap()), 150);
+    assert_eq!(
+        u64::from_le_bytes(note.bytes[40..48].try_into().unwrap()),
+        0x1b61bf8f0
+    );
+    assert_eq!(
+        u64::from_le_bytes(note.bytes[48..56].try_into().unwrap()),
+        0x10000519170
+    );
+    assert_eq!(u32::from_le_bytes(note.bytes[96..100].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(note.bytes[100..108].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(note.bytes[108..116].try_into().unwrap()), 0);
+
+    // Other enabled types retain their own ports, callbacks, and argument layout.
+    assert_eq!(io.post_framebuffer_notification(fb_entry, 9, 0, &[]), 1);
+    let note = io.take_notifications().pop().unwrap();
+    assert_eq!(note.wake_port, 0x703);
+    assert_eq!(note.bytes.len(), 100);
+    assert_eq!(
+        u64::from_le_bytes(note.bytes[40..48].try_into().unwrap()),
+        0x1b61bfee8
+    );
+
+    assert_eq!(
+        io.post_framebuffer_notification(fb_entry, 7, 0, &[1, 2, 3, 4, 5]),
+        1
+    );
+    let note = io.take_notifications().pop().unwrap();
+    assert_eq!(note.wake_port, 0x702);
+    assert_eq!(note.bytes.len(), 140);
+    assert_eq!(
+        u64::from_le_bytes(note.bytes[40..48].try_into().unwrap()),
+        0x1b61bfdb4
+    );
+    assert_eq!(u64::from_le_bytes(note.bytes[132..140].try_into().unwrap()), 5);
+
+    // Disabling a callback stops that type without disturbing the others.
+    enable_iomfb_callback(&mut io, conn, 0, 0, 9);
+    assert_eq!(io.post_framebuffer_notification(fb_entry, 9, 0, &[]), 0);
+    assert_eq!(io.post_framebuffer_notification(fb_entry, 0, 0, &[1, 0]), 1);
+    assert_eq!(io.take_notifications().pop().unwrap().wake_port, 0x701);
+
+    // A callback registered before its port still receives the first event
+    // once the port arrives, while the already-notified client is not repeated.
+    let conn2 = open_service(&mut io, fb);
+    enable_iomfb_callback(&mut io, conn2, 0xabc0, 0xdef0, 0);
+    assert!(io.take_notifications().is_empty());
+    register_iomfb_notification_port(&mut io, conn2, 0, 0x705, 0);
+    let notes = io.take_notifications();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].wake_port, 0x705);
+    assert_eq!(
+        u64::from_le_bytes(notes[0].bytes[40..48].try_into().unwrap()),
+        0xabc0
+    );
+    assert_eq!(
+        u64::from_le_bytes(notes[0].bytes[48..56].try_into().unwrap()),
+        0xdef0
+    );
+}
+
 #[test]
 fn wake_port_death_and_periodic_tick_cleanup() {
     let mut io = Iokit::new();

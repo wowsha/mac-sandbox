@@ -88,7 +88,12 @@ impl SharedSurface {
         if surface.shm_id == 0 || surface.shm_size == 0 {
             return Err(SharedSurfaceError::NotReady);
         }
-        let geometry = SurfaceGeometry::from_iokit(surface);
+        let geometry = SurfaceGeometry::from_parts(
+            surface.width,
+            surface.height,
+            surface.bytes_per_row,
+            surface.pixel_format,
+        );
         let map_size = if surface.shm_size != 0 {
             surface.shm_size
         } else {
@@ -136,6 +141,9 @@ mod tests {
             shm_id,
             shm_size: SHARED_SECTION_GRANULARITY,
             shm_backing_size: SHARED_SECTION_GRANULARITY,
+            element_width: 1,
+            element_height: 1,
+            protection_options: 0,
         }
     }
 

@@ -14,6 +14,7 @@
 
 pub mod events;
 pub mod iogpu;
+pub mod iomfb;
 pub mod mig;
 pub mod plist;
 pub mod profile;

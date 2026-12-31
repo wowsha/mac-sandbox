@@ -15,6 +15,9 @@ pub const FIXED_MODE_WIDTH: u32 = 1280;
 /// Height of the fixed display mode.
 pub const FIXED_MODE_HEIGHT: u32 = 720;
 
+/// Row stride alignment used when sizing synthetic scanout surfaces.
+pub const SCANOUT_STRIDE_ALIGN: u32 = 256;
+
 /// Total byte span of one fixed 1280x720 BGRA8 frame.
 pub const SCANOUT_SPAN: u64 = FIXED_MODE_WIDTH as u64 * FIXED_MODE_HEIGHT as u64 * SCANOUT_BYTES_PER_PIXEL as u64;
 
@@ -39,6 +42,17 @@ pub struct Mode {
     pub refresh_mhz: u32,
     /// Scale in 120ths (1x = 120).
     pub scale_120ths: u32,
+}
+
+impl Mode {
+    /// Frame refresh period in nanoseconds (`0` when the rate is zero).
+    pub fn period_ns(&self) -> u64 {
+        if self.refresh_mhz == 0 {
+            0
+        } else {
+            1_000_000_000_000 / u64::from(self.refresh_mhz)
+        }
+    }
 }
 
 /// A BGRA8 scanout rectangle inside a larger scanout region.
@@ -118,6 +132,7 @@ mod tests {
         assert_eq!(FIXED_MODE_1280X720_BGRA.scale_120ths, 120);
         assert_eq!(SCANOUT_BYTES_PER_PIXEL, 4);
         assert_eq!(SCANOUT_SPAN, 1280 * 720 * 4);
+        assert_eq!(FIXED_MODE_1280X720_BGRA.period_ns(), 16_666_666);
     }
 
     #[test]

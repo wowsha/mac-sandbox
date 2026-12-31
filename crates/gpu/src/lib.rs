@@ -20,16 +20,16 @@
 //! - [`capture`]: bounded host frame ring plus dependency-free PPM/PNG
 //!   encoders for headless frame capture.
 //!
-//! The crate is deliberately independent of QEMU, Vulkan/Metal, and guest
-//! kernel extensions; it is a small in-process software display slice over the
-//! existing macsandbox shared memory.
+//! The display model itself lives in the dependency-free
+//! `macsandbox-gpu-core` crate so the synthetic IOMobileFramebuffer user client
+//! in `macsandbox-iokit` uses the same mode/pipe/presenter logic. The crate is
+//! deliberately independent of QEMU, Vulkan/Metal, and guest kernel
+//! extensions; it is a small software display slice over the existing
+//! macsandbox shared memory.
 
+pub use macsandbox_gpu_core::{display, pipe, presenter, surface};
 pub mod capture;
-pub mod display;
-pub mod pipe;
-pub mod presenter;
 pub mod shared;
-pub mod surface;
 
 pub use capture::{CaptureFormat, CapturedFrame, FrameRing, encode_frame, encode_png, encode_ppm};
 pub use display::{

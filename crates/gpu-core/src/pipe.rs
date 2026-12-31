@@ -102,6 +102,11 @@ impl DisplayPipe {
         Ok(())
     }
 
+    /// Discards the currently begun but unsubmitted transaction, if any.
+    pub fn cancel(&mut self) {
+        self.open = None;
+    }
+
     /// Transaction id begun and not yet submitted, if any.
     pub fn open_transaction(&self) -> Option<u32> {
         self.open

@@ -29,6 +29,9 @@ pub const KIOSERVICE_TERMINATED_NOTIFICATION_TYPE: u32 = 102;
 /// `kIOServiceMessageNotificationType` used by interest notifications.
 pub const KIOSERVICE_MESSAGE_NOTIFICATION_TYPE: u32 = 160;
 
+/// `kIOAsyncCompletionNotificationType` in `OSNotificationHeader64.type`.
+pub const KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE: u32 = 150;
+
 /// IOKit common message codes (`sys_iokit | sub_iokit_common | code`).
 pub const KIO_MESSAGE_SERVICE_IS_TERMINATED: u32 = 0xe000_0010;
 pub const KIO_MESSAGE_SERVICE_IS_SUSPENDED: u32 = 0xe000_0020;
@@ -222,6 +225,40 @@ pub fn build_matching_notification_message(notification_type: u32, reference: &[
     out
 }
 
+/// Encodes a `kOSNotificationMessageID` async completion notification.
+///
+/// `reference` is an `OSAsyncReference64`: reference[1] is the callout
+/// function and reference[2] is its refcon, matching IOKit's
+/// `setAsyncReference64` layout. The content is a packed
+/// `IOAsyncCompletionContent` (`IOReturn result`, immediately followed by
+/// the 64-bit arguments).
+pub fn build_async_completion_notification_message(
+    reference: &[u64],
+    result: u32,
+    args: &[u64],
+) -> Vec<u8> {
+    let size = 100 + args.len() * 8;
+    let mut out = vec![0u8; size];
+    put_u32(&mut out, 0, MACH_MSG_TYPE_COPY_SEND);
+    put_u32(&mut out, 4, size as u32);
+    put_u32(&mut out, 20, OS_NOTIFICATION_MESSAGE_ID as u32);
+    // OSNotificationHeader64.
+    put_u32(&mut out, 24, (4 + args.len() * 8) as u32);
+    put_u32(&mut out, 28, KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE);
+    for (index, value) in reference.iter().take(NOTIFICATION_REFERENCE_WORDS).enumerate() {
+        let offset = 32 + index * 8;
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    // IOAsyncCompletionContent: result then packed 64-bit arguments.
+    put_u32(&mut out, 96, result);
+    for (index, value) in args.iter().enumerate() {
+        let offset = 100 + index * 8;
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    debug_assert_eq!(out.len(), size);
+    out
+}
+
 /// Reads the `kIOMessage*` / notification type carried in a notification
 /// message. Works on both simple matching and complex interest messages.
 pub fn notification_message_type(message: &[u8]) -> Option<u32> {
@@ -316,5 +353,31 @@ mod tests {
         assert_eq!(i32::from_le_bytes(msg[20..24].try_into().unwrap()), 53);
         assert_eq!(matching_notification_type(&msg), Some(101));
         assert_eq!(u64::from_le_bytes(msg[32..40].try_into().unwrap()), 42);
+    }
+
+    #[test]
+    fn async_completion_message_layout() {
+        let mut reference = [0u64; NOTIFICATION_REFERENCE_WORDS];
+        reference[1] = 0x1b61bf8f0;
+        reference[2] = 0x10000519170;
+        let msg = build_async_completion_notification_message(&reference, 0, &[1, 0]);
+        assert_eq!(msg.len(), 116);
+        assert_eq!(u32::from_le_bytes(msg[0..4].try_into().unwrap()), 0x13);
+        assert_eq!(u32::from_le_bytes(msg[4..8].try_into().unwrap()), 116);
+        assert_eq!(i32::from_le_bytes(msg[20..24].try_into().unwrap()), 53);
+        assert_eq!(u32::from_le_bytes(msg[24..28].try_into().unwrap()), 20);
+        assert_eq!(
+            u32::from_le_bytes(msg[28..32].try_into().unwrap()),
+            KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE
+        );
+        assert_eq!(u64::from_le_bytes(msg[32..40].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(msg[40..48].try_into().unwrap()), 0x1b61bf8f0);
+        assert_eq!(
+            u64::from_le_bytes(msg[48..56].try_into().unwrap()),
+            0x10000519170
+        );
+        assert_eq!(u32::from_le_bytes(msg[96..100].try_into().unwrap()), 0);
+        assert_eq!(u64::from_le_bytes(msg[100..108].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(msg[108..116].try_into().unwrap()), 0);
     }
 }

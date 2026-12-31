@@ -31,6 +31,7 @@ pub enum UserClientKind {
     IoSurfaceRoot,
     IoHidSystem,
     IoGpuDevice,
+    IoMobileFramebuffer,
 }
 
 /// One registry entry (an IOKit service or registry node).
@@ -573,7 +574,9 @@ impl Registry {
             ("AppleKeyStore", "IOService"),
             ("AppleARMBacklight", "IOService"),
             ("IOReportHub", "IOService"),
+            ("AppleDisplayManager", "IOService"),
             ("IOMobileFramebuffer", "IOService"),
+            ("IOMobileFramebufferUserClient", "IOUserClient"),
             ("AppleCLCD", "IOService"),
             ("IOSurfaceRoot", "IOService"),
             ("IOHIDSystem", "IOService"),
@@ -965,6 +968,8 @@ impl Registry {
                 ("#address-cells", Value::Integer(2)),
                 ("#size-cells", Value::Integer(2)),
                 ("ranges", Value::Data(Vec::new())),
+                ("canvas-width", Value::Data(1280u32.to_le_bytes().to_vec())),
+                ("canvas-height", Value::Data(720u32.to_le_bytes().to_vec())),
                 (
                     "reg",
                     Value::Data({
@@ -1227,30 +1232,56 @@ impl Registry {
         self.link_service(keystore, arm_io);
         self.set_user_client(keystore, UserClientKind::AppleKeyStore);
 
+        let mut brightness_params = Dictionary::new();
+        brightness_params.insert("value".into(), Value::Integer(0x8000));
+        brightness_params.insert("min".into(), Value::Integer(0));
+        brightness_params.insert("max".into(), Value::Integer(0x1_0000));
+        let mut display_params = Dictionary::new();
+        display_params.insert("brightness".into(), Value::Dictionary(brightness_params));
         let backlight = self.add_entry(
             "AppleARMBacklight",
             "AppleARMBacklight",
             dict(&[
                 ("IOClass", Value::String("AppleARMBacklight".into())),
                 ("IODisplayBrightness", Value::Integer(100)),
+                ("backlight-control", Value::Bool(true)),
+                ("IODisplayParameters", Value::Dictionary(display_params)),
             ]),
         );
         self.link_service(backlight, arm_io);
         self.set_user_client(backlight, UserClientKind::Generic);
 
-        let framebuffer = self.add_entry(
-            "IOMobileFramebuffer",
-            "IOMobileFramebuffer",
+        // STUB(windowserver): synthetic IOMobileFramebuffer service with the
+        // property set and user-client personality used by IOMobileFramebuffer
+        // framework/WindowServer display enumeration and display-pipe setup.
+        let mut framebuffer_props =
+            crate::iomfb::FramebufferState::service_properties();
+        framebuffer_props.insert(
+            "IOClass".into(),
+            Value::String("IOMobileFramebuffer".into()),
+        );
+        framebuffer_props.insert(
+            "IOUserClientClass".into(),
+            Value::String("IOMobileFramebufferUserClient".into()),
+        );
+        let framebuffer =
+            self.add_entry("IOMobileFramebuffer", "IOMobileFramebuffer", framebuffer_props);
+        self.link_service(framebuffer, arm_io);
+        self.set_user_client(framebuffer, UserClientKind::IoMobileFramebuffer);
+
+        // STUB(windowserver): display manager service discovered by
+        // WindowServer's display bring-up before it opens IOMobileFramebuffer.
+        let display_manager = self.add_entry(
+            "AppleDisplayManager",
+            "AppleDisplayManager",
             dict(&[
-                ("IOClass", Value::String("IOMobileFramebuffer".into())),
-                (
-                    "IOUserClientClass",
-                    Value::String("IOMobileFramebufferUserClient".into()),
-                ),
+                ("IOClass", Value::String("AppleDisplayManager".into())),
+                ("name", Value::String("AppleDisplayManager".into())),
+                ("IOUserClientClass", Value::String("AppleDisplayManagerUserClient".into())),
             ]),
         );
-        self.link_service(framebuffer, arm_io);
-        self.set_user_client(framebuffer, UserClientKind::Generic);
+        self.link_service(display_manager, arm_io);
+        self.set_user_client(display_manager, UserClientKind::Generic);
 
         let clcd = self.add_entry(
             "AppleCLCD",
@@ -1410,6 +1441,9 @@ impl Registry {
                     Value::String("IOHIDSystemUserClient".into()),
                 ),
                 ("HIDIdleTime", Value::Integer(0)),
+                ("HIDParameters", Value::Dictionary(Dictionary::new())),
+                ("HIDClickTime", Value::Integer(500)),
+                ("HIDClickSpace", Value::Integer(1)),
             ]),
         );
         self.link_service(hid_system, resources);
@@ -1420,6 +1454,7 @@ impl Registry {
             "IOHIDEventService",
             dict(&[
                 ("IOClass", Value::String("IOHIDEventService".into())),
+                ("HIDServiceSupport", Value::Bool(true)),
                 ("HIDPrimaryUsagePage", Value::Integer(1)),
                 ("HIDPrimaryUsage", Value::Integer(0)),
             ]),
@@ -1434,6 +1469,7 @@ impl Registry {
                     "IOClass",
                     Value::String("AppleHIDKeyboardEventDriver".into()),
                 ),
+                ("HIDServiceSupport", Value::Bool(true)),
                 ("HIDPrimaryUsagePage", Value::Integer(1)),
                 ("HIDPrimaryUsage", Value::Integer(6)),
                 ("Product", Value::String("Virtual Keyboard".into())),
@@ -1447,6 +1483,7 @@ impl Registry {
             "AppleHIDMouseEventDriver",
             dict(&[
                 ("IOClass", Value::String("AppleHIDMouseEventDriver".into())),
+                ("HIDServiceSupport", Value::Bool(true)),
                 ("HIDPrimaryUsagePage", Value::Integer(1)),
                 ("HIDPrimaryUsage", Value::Integer(2)),
                 ("Product", Value::String("Virtual Trackpad".into())),

@@ -52,6 +52,9 @@ fn iosurface_shared_backing_presents_through_display_pipe() {
         shm_id: id,
         shm_size: SHARED_SECTION_GRANULARITY,
         shm_backing_size: SHARED_SECTION_GRANULARITY,
+            element_width: 1,
+            element_height: 1,
+            protection_options: 0,
     };
     let shared = SharedSurface::from_iokit(&surface).expect("map surface");
 

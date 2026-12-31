@@ -1637,13 +1637,21 @@ version = "0.0.1"
 name = "macsandbox-gpu"
 version = "0.0.1"
 dependencies = [
+ "macsandbox-gpu-core",
  "macsandbox-iokit",
  "macsandbox-kernel",
 ]
 
 [[package]]
+name = "macsandbox-gpu-core"
+version = "0.0.1"
+
+[[package]]
 name = "macsandbox-iokit"
 version = "0.0.1"
+dependencies = [
+ "macsandbox-gpu-core",
+]
 
 [[package]]
 name = "macsandbox-kernel"

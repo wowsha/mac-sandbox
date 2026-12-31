@@ -25,13 +25,15 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::events::{
-    KIO_MESSAGE_SERVICE_IS_TERMINATED, KIO_MESSAGE_SERVICE_PROPERTY_CHANGE,
-    KIOSERVICE_MATCHED_NOTIFICATION_TYPE, KIOSERVICE_PUBLISH_NOTIFICATION_TYPE,
-    KIOSERVICE_TERMINATED_NOTIFICATION_TYPE, PERIODIC_NOTIFICATION_INTERVAL_NS,
-    PendingNotification, PowerEvent, build_interest_notification_message,
+    KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE, KIO_MESSAGE_SERVICE_IS_TERMINATED,
+    KIO_MESSAGE_SERVICE_PROPERTY_CHANGE, KIOSERVICE_MATCHED_NOTIFICATION_TYPE,
+    KIOSERVICE_PUBLISH_NOTIFICATION_TYPE, KIOSERVICE_TERMINATED_NOTIFICATION_TYPE,
+    NOTIFICATION_REFERENCE_WORDS, PERIODIC_NOTIFICATION_INTERVAL_NS, PendingNotification,
+    PowerEvent, build_async_completion_notification_message, build_interest_notification_message,
     build_matching_notification_message,
 };
 use crate::iogpu::{self, IoGpuCall, IoGpuMapping, IoGpuState};
+use crate::iomfb::{self, FramebufferEvent, FramebufferState};
 use crate::plist::{self, Dictionary, Value};
 use crate::profile::PlatformIdentity;
 use crate::registry::{IODEVICETREE_PLANE, IOSERVICE_PLANE, Registry, UserClientKind};
@@ -117,6 +119,10 @@ pub mod iosurface {
     pub const GET_MEMORY_ENTRY: u32 = 9;
     /// Alias documenting the same operation as creating a surface Mach port.
     pub const CREATE_MACH_PORT: u32 = GET_MEMORY_ENTRY;
+    /// Framework/kext compatibility handshake (`_iosConnectInitialize`).
+    pub const GET_INFO_HEADER: u32 = 13;
+    /// Lookup serialized client state by surface id.
+    pub const LOOKUP_CLIENT: u32 = 34;
 
     /// Pixel format used when the caller does not supply one ('BGRA').
     pub const DEFAULT_PIXEL_FORMAT: u32 = 0x4247_5241;
@@ -124,6 +130,61 @@ pub mod iosurface {
     pub const INFO_SIZE: usize = 48;
     /// Page alignment used when sizing the surface backing object.
     pub const BACKING_ALIGN: u64 = 0x4000;
+    /// Size of the compatibility handshake reply.
+    pub const INFO_HEADER_SIZE: usize = 40;
+    /// Size of the serialized client-state lookup reply.
+    pub const CLIENT_STATE_SIZE: usize = 0xc68;
+    /// Local-table sentinel in the lookup reply.
+    pub const CLIENT_STATE_LOCAL_SENTINEL: u64 = u64::MAX;
+    /// Surface id offset within the serialized client state.
+    pub const CLIENT_STATE_ID_OFFSET: usize = 0x18;
+    /// Lookup serialized client state from a surface Mach port.
+    pub const LOOKUP_FROM_MACH_PORT: u32 = 34;
+    /// Create a surface Mach port (`scalar [surface_id, options] -> port`).
+    pub const CREATE_MACH_PORT_SELECTOR: u32 = 35;
+    /// Fixed guest VA arena for IOSurface pixel mappings (40 TiB).
+    pub const SURFACE_MAPPING_BASE: u64 = 0x0000_2800_0000_0000;
+    /// Stride between consecutive IOSurface pixel mappings (1 GiB).
+    pub const SURFACE_MAPPING_STRIDE: u64 = 0x4000_0000;
+    /// Fixed guest VA arena for IOSurface metadata pages (56 TiB).
+    pub const SURFACE_METADATA_BASE: u64 = 0x0000_3800_0000_0000;
+    /// Stride between consecutive IOSurface metadata pages (64 KiB).
+    pub const SURFACE_METADATA_STRIDE: u64 = 0x1_0000;
+    /// Guest page size used for surface mappings.
+    pub const SURFACE_PAGE_SIZE: u64 = 0x4000;
+    /// Host allocation granularity / metadata offset alignment.
+    pub const SURFACE_ALLOC_GRANULARITY: u64 = 0x1_0000;
+    /// Extra backing bytes reserved after the pixel data for the metadata page.
+    pub const SURFACE_BACKING_PADDING: u64 = 0x1_0000;
+    /// Metadata page seed offset.
+    pub const METADATA_SEED_OFFSET: usize = 0x0c;
+    /// Metadata page in-use count offset.
+    pub const METADATA_IN_USE_OFFSET: usize = 0x18;
+    /// Client-state layout offsets.
+    pub const CLIENT_STATE_BASE_VA_OFFSET: usize = 0x00;
+    pub const CLIENT_STATE_METADATA_VA_OFFSET: usize = 0x08;
+    pub const CLIENT_STATE_ALLOC_SIZE_OFFSET: usize = 0x20;
+    pub const CLIENT_STATE_WIDTH_OFFSET: usize = 0x28;
+    pub const CLIENT_STATE_HEIGHT_OFFSET: usize = 0x30;
+    pub const CLIENT_STATE_BPR_OFFSET: usize = 0x38;
+    pub const CLIENT_STATE_PLANE0_OFFSET: usize = 0x40;
+    pub const CLIENT_STATE_PIXEL_FORMAT_OFFSET: usize = 0x48;
+    pub const CLIENT_STATE_PLANE_COUNT_OFFSET: usize = 0x58;
+    pub const CLIENT_STATE_BPE_OFFSET: usize = 0x60;
+    pub const CLIENT_STATE_ELEMENT_WIDTH_OFFSET: usize = 0x62;
+    pub const CLIENT_STATE_ELEMENT_HEIGHT_OFFSET: usize = 0x63;
+    pub const CLIENT_STATE_LOCK_OFFSET: usize = 0x68;
+    pub const CLIENT_STATE_PROTECTION_OFFSET: usize = 0x80;
+    pub const CLIENT_STATE_PLANE0_RECORD_OFFSET: usize = 0x88;
+    pub const CLIENT_STATE_PLANE0_RECORD_SIZE: usize = 0x98;
+    pub const CLIENT_STATE_PLANE_RECORD_WIDTH_OFFSET: usize = 0x00;
+    pub const CLIENT_STATE_PLANE_RECORD_HEIGHT_OFFSET: usize = 0x08;
+    pub const CLIENT_STATE_PLANE_RECORD_OFFSET_OFFSET: usize = 0x18;
+    pub const CLIENT_STATE_PLANE_RECORD_BPR_OFFSET: usize = 0x20;
+    pub const CLIENT_STATE_PLANE_RECORD_BPE_OFFSET: usize = 0x30;
+    pub const CLIENT_STATE_PLANE_RECORD_ELEMENT_WIDTH_OFFSET: usize = 0x32;
+    pub const CLIENT_STATE_PLANE_RECORD_ELEMENT_HEIGHT_OFFSET: usize = 0x33;
+    pub const CLIENT_STATE_PLANE_RECORD_COMPRESSED_OFFSET: usize = 0x6c;
 }
 
 /// AppleSMC user-client selectors.
@@ -174,6 +235,8 @@ enum Object {
     Semaphore,
     /// Synthetic memory-entry port exposing a surface's shared backing.
     SurfaceMemoryEntry { surface_id: u64, permission: u32 },
+    /// Synthetic IOSurface Mach port resolved by LookupFromMachPort.
+    SurfacePort { surface_id: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -182,13 +245,29 @@ struct IteratorState {
     index: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ConnectionNotificationPort {
+    port: u32,
+    #[allow(dead_code)]
+    reference: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectionNotificationCallback {
+    callback: u64,
+    refcon: u64,
+}
+
 #[derive(Debug, Clone)]
 struct Connection {
     service_id: u64,
     client: UserClientKind,
-    notification_port: u32,
-    notification_type: u32,
-    notification_reference: u64,
+    /// Per-notification-type wake ports registered with
+    /// `io_connect_set_notification_port`.
+    notification_ports: BTreeMap<u32, ConnectionNotificationPort>,
+    /// Per-type async callbacks registered with selector 72.
+    notification_callbacks: BTreeMap<u32, ConnectionNotificationCallback>,
+    hotplug_notified: bool,
     properties: Dictionary,
 }
 
@@ -242,9 +321,128 @@ pub struct Surface {
     pub shm_size: u64,
     /// Host backing section size (extra allocation-granularity padding).
     pub shm_backing_size: u64,
+    pub element_width: u32,
+    pub element_height: u32,
+    pub protection_options: u64,
 }
 
 impl Surface {
+    /// Deterministic guest VA at which this surface's pixel backing is mapped.
+    pub fn pixel_va(&self) -> u64 {
+        surface_mapping_va(self.id)
+    }
+
+    /// Deterministic guest VA at which this surface's metadata page is mapped.
+    pub fn metadata_va(&self) -> u64 {
+        surface_metadata_va(self.id)
+    }
+
+    /// Offset of the metadata page inside the shared backing object.
+    pub fn metadata_offset(&self) -> u64 {
+        align_u64(self.backing_request_size(), iosurface::SURFACE_ALLOC_GRANULARITY)
+    }
+
+    /// Initial metadata page bytes (seed and in-use count).
+    pub fn metadata_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; iosurface::METADATA_IN_USE_OFFSET + 4];
+        out[iosurface::METADATA_SEED_OFFSET..iosurface::METADATA_SEED_OFFSET + 4]
+            .copy_from_slice(&self.seed.to_le_bytes());
+        out[iosurface::METADATA_IN_USE_OFFSET..iosurface::METADATA_IN_USE_OFFSET + 4]
+            .copy_from_slice(&self.use_count.to_le_bytes());
+        out
+    }
+
+    /// Serialized IOSurface client state (`0xc68` bytes) returned by the
+    /// real external create/lookup selectors.
+    pub fn client_state_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; iosurface::CLIENT_STATE_SIZE];
+        out[iosurface::CLIENT_STATE_BASE_VA_OFFSET..iosurface::CLIENT_STATE_BASE_VA_OFFSET + 8]
+            .copy_from_slice(&self.pixel_va().to_le_bytes());
+        out[iosurface::CLIENT_STATE_METADATA_VA_OFFSET
+            ..iosurface::CLIENT_STATE_METADATA_VA_OFFSET + 8]
+            .copy_from_slice(&self.metadata_va().to_le_bytes());
+        out[iosurface::CLIENT_STATE_ID_OFFSET..iosurface::CLIENT_STATE_ID_OFFSET + 4]
+            .copy_from_slice(&(self.id as u32).to_le_bytes());
+        out[iosurface::CLIENT_STATE_ALLOC_SIZE_OFFSET
+            ..iosurface::CLIENT_STATE_ALLOC_SIZE_OFFSET + 8]
+            .copy_from_slice(&self.alloc_size.to_le_bytes());
+        out[iosurface::CLIENT_STATE_WIDTH_OFFSET..iosurface::CLIENT_STATE_WIDTH_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.width).to_le_bytes());
+        out[iosurface::CLIENT_STATE_HEIGHT_OFFSET..iosurface::CLIENT_STATE_HEIGHT_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.height).to_le_bytes());
+        out[iosurface::CLIENT_STATE_BPR_OFFSET..iosurface::CLIENT_STATE_BPR_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.bytes_per_row).to_le_bytes());
+        out[iosurface::CLIENT_STATE_PLANE0_OFFSET..iosurface::CLIENT_STATE_PLANE0_OFFSET + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        out[iosurface::CLIENT_STATE_PIXEL_FORMAT_OFFSET
+            ..iosurface::CLIENT_STATE_PIXEL_FORMAT_OFFSET + 4]
+            .copy_from_slice(&self.pixel_format.to_le_bytes());
+        out[iosurface::CLIENT_STATE_PLANE_COUNT_OFFSET
+            ..iosurface::CLIENT_STATE_PLANE_COUNT_OFFSET + 4]
+            .copy_from_slice(&1u32.to_le_bytes());
+        out[iosurface::CLIENT_STATE_BPE_OFFSET..iosurface::CLIENT_STATE_BPE_OFFSET + 2]
+            .copy_from_slice(&(self.bytes_per_element.min(u32::from(u16::MAX)) as u16).to_le_bytes());
+        out[iosurface::CLIENT_STATE_ELEMENT_WIDTH_OFFSET] = self.element_width as u8;
+        out[iosurface::CLIENT_STATE_ELEMENT_HEIGHT_OFFSET] = self.element_height as u8;
+        out[iosurface::CLIENT_STATE_LOCK_OFFSET..iosurface::CLIENT_STATE_LOCK_OFFSET + 4]
+            .copy_from_slice(&self.lock_count.to_le_bytes());
+        out[iosurface::CLIENT_STATE_PROTECTION_OFFSET
+            ..iosurface::CLIENT_STATE_PROTECTION_OFFSET + 8]
+            .copy_from_slice(&self.protection_options.to_le_bytes());
+        let p = iosurface::CLIENT_STATE_PLANE0_RECORD_OFFSET;
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_WIDTH_OFFSET
+            ..p + iosurface::CLIENT_STATE_PLANE_RECORD_WIDTH_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.width).to_le_bytes());
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_HEIGHT_OFFSET
+            ..p + iosurface::CLIENT_STATE_PLANE_RECORD_HEIGHT_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.height).to_le_bytes());
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_OFFSET_OFFSET
+            ..p + iosurface::CLIENT_STATE_PLANE_RECORD_OFFSET_OFFSET + 8]
+            .copy_from_slice(&0u64.to_le_bytes());
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_BPR_OFFSET
+            ..p + iosurface::CLIENT_STATE_PLANE_RECORD_BPR_OFFSET + 8]
+            .copy_from_slice(&u64::from(self.bytes_per_row).to_le_bytes());
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_BPE_OFFSET
+            ..p + iosurface::CLIENT_STATE_PLANE_RECORD_BPE_OFFSET + 2]
+            .copy_from_slice(&(self.bytes_per_element.min(u32::from(u16::MAX)) as u16).to_le_bytes());
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_ELEMENT_WIDTH_OFFSET] =
+            self.element_width as u8;
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_ELEMENT_HEIGHT_OFFSET] =
+            self.element_height as u8;
+        out[p + iosurface::CLIENT_STATE_PLANE_RECORD_COMPRESSED_OFFSET] = 0;
+        debug_assert_eq!(out.len(), iosurface::CLIENT_STATE_SIZE);
+        out
+    }
+
+    /// Shared mappings needed to expose pixels and metadata to a guest.
+    pub fn mappings(&self) -> Vec<IoGpuMapping> {
+        if self.shm_id == 0 || self.shm_size == 0 || self.shm_backing_size == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![IoGpuMapping {
+            address: self.pixel_va(),
+            size: self.shm_size,
+            backing_size: self.shm_backing_size,
+            object_id: self.shm_id,
+            offset: 0,
+            permission: 3,
+        }];
+        let meta_offset = self.metadata_offset();
+        if meta_offset
+            .checked_add(iosurface::SURFACE_PAGE_SIZE)
+            .is_some_and(|end| end <= self.shm_backing_size)
+        {
+            out.push(IoGpuMapping {
+                address: self.metadata_va(),
+                size: iosurface::SURFACE_PAGE_SIZE,
+                backing_size: self.shm_backing_size,
+                object_id: self.shm_id,
+                offset: meta_offset,
+                permission: 3,
+            });
+        }
+        out
+    }
     /// Little-endian surface info blob (`GET_INFO`).
     pub fn info_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(iosurface::INFO_SIZE);
@@ -271,6 +469,34 @@ impl Surface {
             .map(|v| v & !(align - 1))
             .unwrap_or(!(align - 1))
     }
+}
+
+fn align_u64(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return value;
+    }
+    value
+        .checked_add(align - 1)
+        .map(|v| v & !(align - 1))
+        .unwrap_or(value)
+}
+
+/// Deterministic guest pixel mapping VA for a surface id.
+pub fn surface_mapping_va(surface_id: u64) -> u64 {
+    iosurface::SURFACE_MAPPING_BASE.saturating_add(
+        surface_id
+            .saturating_sub(1)
+            .saturating_mul(iosurface::SURFACE_MAPPING_STRIDE),
+    )
+}
+
+/// Deterministic guest metadata mapping VA for a surface id.
+pub fn surface_metadata_va(surface_id: u64) -> u64 {
+    iosurface::SURFACE_METADATA_BASE.saturating_add(
+        surface_id
+            .saturating_sub(1)
+            .saturating_mul(iosurface::SURFACE_METADATA_STRIDE),
+    )
 }
 
 /// One synthetic surface memory-entry port handed to the shared-memory broker
@@ -321,6 +547,11 @@ pub struct Iokit {
     connections: BTreeMap<u64, Connection>,
     notifications: BTreeMap<u64, NotificationState>,
     surfaces: BTreeMap<u64, Surface>,
+    /// STUB(windowserver): per-IOMobileFramebuffer-service display state.
+    framebuffers: BTreeMap<u64, FramebufferState>,
+    /// Side effects of synthetic IOMobileFramebuffer calls awaiting host
+    /// display-sidecar presentation/capture.
+    framebuffer_events: Vec<FramebufferEvent>,
     next_iterator_id: u64,
     next_connection_id: u64,
     next_notification_id: u64,
@@ -364,6 +595,8 @@ impl Iokit {
             connections: BTreeMap::new(),
             notifications: BTreeMap::new(),
             surfaces: BTreeMap::new(),
+            framebuffers: BTreeMap::new(),
+            framebuffer_events: Vec::new(),
             next_iterator_id: 1,
             next_connection_id: 1,
             next_notification_id: 1,
@@ -482,6 +715,68 @@ impl Iokit {
         self.iogpu.take_mappings()
     }
 
+    /// Mappings for every backed synthetic IOSurface (pixels + metadata page).
+    pub fn surface_mappings(&self) -> Vec<IoGpuMapping> {
+        self.surfaces.values().flat_map(Surface::mappings).collect()
+    }
+
+    /// Handles an `iokit_user_client_trap` fast-path call for an IOSurface
+    /// connection. Returns the surface seed for lock/unlock traps.
+    pub fn handle_user_client_trap(
+        &mut self,
+        connection_port: u32,
+        trap_index: u32,
+        surface_id: u64,
+        _arg: u64,
+    ) -> Result<u32, u32> {
+        let Some(Object::Connection(conn_id)) = self.ports.get(&connection_port).copied() else {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        };
+        if self
+            .connections
+            .get(&conn_id)
+            .is_none_or(|conn| conn.client != UserClientKind::IoSurfaceRoot)
+        {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        match trap_index {
+            0 => {
+                let surface = self
+                    .surfaces
+                    .get_mut(&surface_id)
+                    .ok_or(KIORETURN_NOT_FOUND)?;
+                surface.use_count = surface.use_count.saturating_add(1);
+                Ok(surface.seed)
+            }
+            1 => {
+                let surface = self
+                    .surfaces
+                    .get_mut(&surface_id)
+                    .ok_or(KIORETURN_NOT_FOUND)?;
+                surface.use_count = surface.use_count.saturating_sub(1);
+                Ok(surface.seed)
+            }
+            2 => {
+                let surface = self
+                    .surfaces
+                    .get_mut(&surface_id)
+                    .ok_or(KIORETURN_NOT_FOUND)?;
+                surface.lock_count = surface.lock_count.saturating_add(1);
+                Ok(surface.seed)
+            }
+            3 => {
+                let surface = self
+                    .surfaces
+                    .get_mut(&surface_id)
+                    .ok_or(KIORETURN_NOT_FOUND)?;
+                surface.lock_count = surface.lock_count.saturating_sub(1);
+                Ok(surface.seed)
+            }
+            4 | 5 | 8 | 9 => Ok(0),
+            _ => Err(KIORETURN_UNSUPPORTED),
+        }
+    }
+
     /// Advances an IOGPU stamp slot and returns the metadata needed to write
     /// the shared stamp page.
     pub fn signal_iogpu_stamp(&mut self, index: u32) -> Option<iogpu::IoGpuStampUpdate> {
@@ -496,6 +791,29 @@ impl Iokit {
     /// Connection count (diagnostics).
     pub fn connection_count(&self) -> usize {
         self.connections.len()
+    }
+
+    /// STUB(windowserver): synthetic display state for an IOMobileFramebuffer
+    /// registry entry, if any user client has touched it.
+    pub fn framebuffer(&self, service_id: u64) -> Option<&FramebufferState> {
+        self.framebuffers.get(&service_id)
+    }
+
+    /// All synthetic framebuffer states (for a host presenter or tests).
+    pub fn framebuffers(&self) -> &BTreeMap<u64, FramebufferState> {
+        &self.framebuffers
+    }
+
+    pub fn framebuffer_mut(&mut self, service_id: u64) -> &mut FramebufferState {
+        self.framebuffers
+            .entry(service_id)
+            .or_default()
+    }
+
+    /// Drains IOMobileFramebuffer side effects in request order so the broker
+    /// can mirror them into the host display sidecar.
+    pub fn take_framebuffer_events(&mut self) -> Vec<FramebufferEvent> {
+        std::mem::take(&mut self.framebuffer_events)
     }
 
     /// Number of live notification registrations (diagnostics).
@@ -513,6 +831,43 @@ impl Iokit {
         self.pending_notifications.len()
     }
 
+    /// Queues an IOMobileFramebuffer async-completion notification for every
+    /// client of `service_id` with both a notification port and a selector-72
+    /// callback registered for `notification_type`.
+    pub fn post_framebuffer_notification(
+        &mut self,
+        service_id: u64,
+        notification_type: u32,
+        result: u32,
+        args: &[u64],
+    ) -> usize {
+        let targets: Vec<u64> = self
+            .connections
+            .iter()
+            .filter_map(|(id, conn)| {
+                (conn.client == UserClientKind::IoMobileFramebuffer
+                    && conn.service_id == service_id
+                    && conn.notification_ports.contains_key(&notification_type)
+                    && conn
+                        .notification_callbacks
+                        .contains_key(&notification_type))
+                    .then_some(*id)
+            })
+            .collect();
+        let mut queued = 0;
+        for conn_id in targets {
+            if self.queue_framebuffer_async_notification(
+                conn_id,
+                notification_type,
+                result,
+                args,
+            ) {
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// Removes every notification registration bound to `wake_port`.
     pub fn release_wake_port(&mut self, wake_port: u32) -> usize {
         if wake_port == 0 {
@@ -521,6 +876,10 @@ impl Iokit {
         let before = self.notifications.len();
         self.notifications
             .retain(|_, notif| notif.wake_port != wake_port);
+        for conn in self.connections.values_mut() {
+            conn.notification_ports
+                .retain(|_, registration| registration.port != wake_port);
+        }
         before.saturating_sub(self.notifications.len())
     }
 
@@ -811,6 +1170,7 @@ impl Iokit {
             UserClientKind::IoSurfaceRoot => "IOSurfaceRootUserClient",
             UserClientKind::IoHidSystem => "IOHIDSystemUserClient",
             UserClientKind::IoGpuDevice => iogpu::USER_CLIENT_CLASS,
+            UserClientKind::IoMobileFramebuffer => "IOMobileFramebufferUserClient",
         }
     }
 
@@ -825,6 +1185,7 @@ impl Iokit {
             Object::Notification(_) => Some("IONotifier".to_string()),
             Object::Semaphore => Some("IOSemaphore".to_string()),
             Object::SurfaceMemoryEntry { .. } => Some("IOSurfaceMemoryEntry".to_string()),
+            Object::SurfacePort { .. } => Some("IOSurface".to_string()),
         }
     }
 
@@ -838,7 +1199,8 @@ impl Iokit {
             | Object::Connection(_)
             | Object::Notification(_)
             | Object::Semaphore
-            | Object::SurfaceMemoryEntry { .. } => Some(1),
+            | Object::SurfaceMemoryEntry { .. }
+            | Object::SurfacePort { .. } => Some(1),
         }
     }
 
@@ -864,6 +1226,80 @@ impl Iokit {
     }
 
     // -- synthetic notification/event helpers --------------------------------
+
+    /// Queues one `IOUserClient` async-completion notification for a
+    /// registered IOMobileFramebuffer connection/type.
+    fn queue_framebuffer_async_notification(
+        &mut self,
+        conn_id: u64,
+        notification_type: u32,
+        result: u32,
+        args: &[u64],
+    ) -> bool {
+        let Some(conn) = self.connections.get(&conn_id) else {
+            return false;
+        };
+        let Some(callback) = conn.notification_callbacks.get(&notification_type).copied() else {
+            return false;
+        };
+        let Some(port) = conn.notification_ports.get(&notification_type).copied() else {
+            return false;
+        };
+        if port.port == 0 {
+            return false;
+        }
+        let mut reference = [0u64; NOTIFICATION_REFERENCE_WORDS];
+        reference[1] = callback.callback;
+        reference[2] = callback.refcon;
+        let bytes = build_async_completion_notification_message(&reference, result, args);
+        self.pending_notifications.push_back(PendingNotification {
+            notification_id: conn_id,
+            wake_port: port.port,
+            notification_type: format!("IOMobileFramebuffer:{notification_type}"),
+            message_type: KIO_ASYNC_COMPLETION_NOTIFICATION_TYPE,
+            message_argument: args.first().copied().unwrap_or(0),
+            reference: reference.to_vec(),
+            provider_port: None,
+            bytes,
+        });
+        true
+    }
+
+    /// Emits the initial hotplug/display-connected event once each client
+    /// has both a type-0 notification port and selector-72 callback.
+    fn maybe_queue_framebuffer_hotplug(&mut self, service_id: u64) -> usize {
+        let targets: Vec<u64> = self
+            .connections
+            .iter()
+            .filter_map(|(id, conn)| {
+                (conn.client == UserClientKind::IoMobileFramebuffer
+                    && conn.service_id == service_id
+                    && !conn.hotplug_notified
+                    && conn
+                        .notification_ports
+                        .contains_key(&iomfb::notify::HOTPLUG_DETECT)
+                    && conn
+                        .notification_callbacks
+                        .contains_key(&iomfb::notify::HOTPLUG_DETECT))
+                    .then_some(*id)
+            })
+            .collect();
+        let mut queued = 0;
+        for conn_id in targets {
+            if self.queue_framebuffer_async_notification(
+                conn_id,
+                iomfb::notify::HOTPLUG_DETECT,
+                0,
+                &[1, 0],
+            ) {
+                if let Some(conn) = self.connections.get_mut(&conn_id) {
+                    conn.hotplug_notified = true;
+                }
+                queued += 1;
+            }
+        }
+        queued
+    }
 
     fn pm_root_entry(&self) -> Option<u64> {
         self.registry
@@ -2298,9 +2734,9 @@ impl Iokit {
             Connection {
                 service_id,
                 client: kind,
-                notification_port: 0,
-                notification_type: 0,
-                notification_reference: 0,
+                notification_ports: BTreeMap::new(),
+                notification_callbacks: BTreeMap::new(),
+                hotplug_notified: false,
                 properties: Dictionary::new(),
             },
         );
@@ -2353,10 +2789,25 @@ impl Iokit {
             .port_descriptor(0)
             .map(|(name, _disp)| name)
             .unwrap_or(0);
+        let mut framebuffer_service = None;
         if let Some(conn) = self.connections.get_mut(&conn_id) {
-            conn.notification_port = port_name;
-            conn.notification_type = notification_type;
-            conn.notification_reference = reference;
+            if port_name == 0 {
+                conn.notification_ports.remove(&notification_type);
+            } else {
+                conn.notification_ports.insert(
+                    notification_type,
+                    ConnectionNotificationPort {
+                        port: port_name,
+                        reference,
+                    },
+                );
+            }
+            if conn.client == UserClientKind::IoMobileFramebuffer {
+                framebuffer_service = Some(conn.service_id);
+            }
+        }
+        if let Some(service_id) = framebuffer_service {
+            self.maybe_queue_framebuffer_hotplug(service_id);
         }
         simple_ok(id, &[])
     }
@@ -2980,6 +3431,25 @@ impl Iokit {
                         self.dispatch_battery(service_id, call)
                     }
                     "AppleARMBacklight" => self.dispatch_backlight(service_id, call),
+                    "AppleDisplayManager" => {
+                        // WindowServer issues selector 0x0e with a 4-byte in-band
+                        // output before its display enumeration. Return a non-zero
+                        // display-present result so the display pipeline proceeds
+                        // to open IOMobileFramebuffer.
+                        let mut inband = Vec::new();
+                        if call.inband_output_capacity >= 4 {
+                            if call.selector == 0x0e {
+                                inband.extend_from_slice(&1u32.to_le_bytes());
+                            } else {
+                                inband.resize(4, 0);
+                            }
+                        }
+                        Ok(MethodOutput {
+                            scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                            inband,
+                            ..Default::default()
+                        })
+                    }
                     "AppleARMIODevice"
                     | "IOPlatformControl"
                     | "AppleARMCPU"
@@ -3009,6 +3479,594 @@ impl Iokit {
             UserClientKind::AppleSmc => self.dispatch_smc(call),
             UserClientKind::IoSurfaceRoot => self.dispatch_iosurface(call),
             UserClientKind::IoGpuDevice => self.dispatch_iogpu(conn_id, call),
+            UserClientKind::IoMobileFramebuffer => {
+                self.dispatch_framebuffer(service_id, conn_id, call)
+            }
+        }
+    }
+
+    /// Allocates a synthetic memory-entry port for a surface's shared backing.
+    fn surface_memory_entry_port(&mut self, surface_id: u64, requested: u32) -> Result<u32, u32> {
+        if requested & !7 != 0 {
+            return Err(KIORETURN_BAD_ARGUMENT);
+        }
+        let permission = if requested == 0 { 3 } else { requested };
+        let Some(surface) = self.surfaces.get(&surface_id) else {
+            return Err(KIORETURN_NOT_FOUND);
+        };
+        if surface.shm_id == 0 || surface.shm_size == 0 || surface.shm_backing_size == 0 {
+            return Err(KIORETURN_NOT_READY);
+        }
+        let object_id = surface.shm_id;
+        let size = surface.shm_size;
+        let backing_size = surface.shm_backing_size;
+        let port = self.alloc_port(Object::SurfaceMemoryEntry {
+            surface_id,
+            permission,
+        });
+        self.pending_surface_memory_entries.push(SurfaceMemoryEntry {
+            port,
+            object_id,
+            offset: 0,
+            size,
+            backing_size,
+            permission,
+        });
+        Ok(port)
+    }
+
+    fn ensure_framebuffer_surface(&mut self, service_id: u64) -> Result<u64, u32> {
+        let (width, height, existing) = {
+            let fb = self
+                .framebuffers
+                .entry(service_id)
+                .or_default();
+            let mode = fb.display().mode();
+            (mode.width, mode.height, fb.scanout_surface_id())
+        };
+        if let Some(id) = existing
+            && self.surfaces.contains_key(&id)
+        {
+            return Ok(id);
+        }
+        let stride = width
+            .saturating_mul(4)
+            .next_multiple_of(iomfb::SCANOUT_STRIDE_ALIGN);
+        let alloc_size = u64::from(stride).saturating_mul(u64::from(height));
+        let id = self.next_surface_id;
+        self.next_surface_id += 1;
+        let surface = Surface {
+            id,
+            width,
+            height,
+            bytes_per_row: stride,
+            bytes_per_element: 4,
+            pixel_format: iosurface::DEFAULT_PIXEL_FORMAT,
+            alloc_size,
+            seed: (id as u32).wrapping_mul(0x9e37_79b9).wrapping_add(1),
+            lock_count: 0,
+            use_count: 1,
+            values: BTreeMap::new(),
+            shm_id: 0,
+            shm_size: 0,
+            shm_backing_size: 0,
+            element_width: 1,
+            element_height: 1,
+            protection_options: 0,
+        };
+        self.surfaces.insert(id, surface);
+        if let Some(fb) = self.framebuffers.get_mut(&service_id) {
+            fb.set_scanout_surface_id(id);
+        }
+        Ok(id)
+    }
+
+    fn encode_completions(completions: &[macsandbox_gpu_core::Completion]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(completions.len() * 40);
+        for completion in completions {
+            put_u32(&mut out, completion.transaction);
+            put_u32(&mut out, 0);
+            put_u64(&mut out, completion.surface.unwrap_or(0));
+            put_u64(&mut out, completion.shown_surface.unwrap_or(0));
+            put_u64(&mut out, completion.cookie);
+            put_u64(&mut out, completion.refresh);
+        }
+        out
+    }
+
+    /// STUB(windowserver): synthetic IOMobileFramebuffer display-pipe user
+    /// client. Modes/timings/swap/cursor/brightness state lives in the shared
+    /// IOKit namespace so workers observe one display; the underlying policy
+    /// and pipe queue come from `macsandbox-gpu-core` (also used by
+    /// `crates/gpu`).
+    fn dispatch_framebuffer(
+        &mut self,
+        service_id: u64,
+        conn_id: u64,
+        call: &MethodCall,
+    ) -> Result<MethodOutput, u32> {
+        use crate::iomfb::selector;
+        self.framebuffers
+            .entry(service_id)
+            .or_default();
+        let scalar = |index: usize| call.scalar_input.get(index).copied();
+        match call.selector {
+            selector::OPEN_BY_NAME => Ok(MethodOutput::default()),
+            selector::SET_DISPLAY_DEVICE => {
+                let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                fb.set_display_device(scalar(0).unwrap_or(0) as u32);
+                Ok(MethodOutput::default())
+            }
+            selector::GET_DISPLAY_SIZE => {
+                let mode = self.framebuffers.get(&service_id).unwrap().display().mode();
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(mode.width), u64::from(mode.height)],
+                    ..Default::default()
+                })
+            }
+            selector::SET_DIGITAL_OUT_MODE => {
+                let first = scalar(0).unwrap_or(0) as u32;
+                let second = scalar(1).unwrap_or(0) as u32;
+                let mode = {
+                    let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                    fb.set_digital_out_mode(first, second)?;
+                    fb.display().mode()
+                };
+                self.framebuffer_events.push(FramebufferEvent::Mode(mode));
+                Ok(MethodOutput::default())
+            }
+            selector::GET_DIGITAL_OUT_STATE => Ok(MethodOutput {
+                scalar: vec![1],
+                ..Default::default()
+            }),
+            selector::GET_ID => Ok(MethodOutput {
+                scalar: vec![1],
+                ..Default::default()
+            }),
+            selector::GET_LAYER_DEFAULT_SURFACE | selector::DISPLAYED_FB_SURFACE => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                Ok(MethodOutput {
+                    scalar: vec![fb.scanout_surface_id().unwrap_or(0)],
+                    ..Default::default()
+                })
+            }
+            selector::SET_DEBUG_FLAGS => Ok(MethodOutput {
+                scalar: vec![0],
+                ..Default::default()
+            }),
+            selector::REQUEST_POWER_CHANGE => {
+                let on = scalar(0).unwrap_or(1) != 0;
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .set_panel_power(on);
+                self.framebuffer_events
+                    .push(FramebufferEvent::PanelPower(on));
+                Ok(MethodOutput::default())
+            }
+            selector::ENABLE_DISABLE_VIDEO_POWER_SAVINGS => {
+                let enabled = scalar(0).unwrap_or(0) != 0;
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .set_power_savings(enabled);
+                self.framebuffer_events
+                    .push(FramebufferEvent::PanelPower(!enabled));
+                Ok(MethodOutput::default())
+            }
+            selector::GET_DOT_PITCH => Ok(MethodOutput {
+                scalar: vec![0, 0],
+                ..Default::default()
+            }),
+            selector::GET_DISPLAY_AREA => {
+                let mode = self.framebuffers.get(&service_id).unwrap().display().mode();
+                let mut inband = Vec::with_capacity(8);
+                put_u32(&mut inband, mode.width);
+                put_u32(&mut inband, mode.height);
+                Ok(MethodOutput {
+                    inband,
+                    ..Default::default()
+                })
+            }
+            selector::GET_COLOR_REMAP_MODE => Ok(MethodOutput {
+                scalar: vec![6],
+                ..Default::default()
+            }),
+            selector::SET_CANVAS_SIZE => {
+                let width = scalar(0).unwrap_or(0) as u32;
+                let height = scalar(1).unwrap_or(0) as u32;
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .set_canvas_size(width, height);
+                Ok(MethodOutput::default())
+            }
+            selector::NOTIFICATIONS => {
+                if call.scalar_input.len() < 3 {
+                    return Err(KIORETURN_BAD_ARGUMENT);
+                }
+                let callback = scalar(0).unwrap_or(0);
+                let refcon = scalar(1).unwrap_or(0);
+                let notification_type = scalar(2).unwrap_or(0) as u32;
+                if let Some(conn) = self.connections.get_mut(&conn_id) {
+                    if callback == 0 {
+                        conn.notification_callbacks.remove(&notification_type);
+                    } else {
+                        conn.notification_callbacks.insert(
+                            notification_type,
+                            ConnectionNotificationCallback { callback, refcon },
+                        );
+                    }
+                }
+                if callback != 0 && notification_type == iomfb::notify::HOTPLUG_DETECT {
+                    self.maybe_queue_framebuffer_hotplug(service_id);
+                }
+                Ok(MethodOutput::default())
+            }
+            selector::CHANGE_FRAME_INFO
+            | selector::SET_BLOCK
+            | selector::SET_BRIGHTNESS_CORRECTION => Ok(MethodOutput::default()),
+            selector::SUPPORTED_FRAME_INFO => {
+                let index = scalar(0).unwrap_or(0);
+                if index != 0 {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                let mut key = [0u8; 64];
+                let name = b"Issued_time";
+                key[..name.len()].copy_from_slice(name);
+                Ok(MethodOutput {
+                    scalar: vec![1, 0],
+                    inband: key.to_vec(),
+                    ..Default::default()
+                })
+            }
+            selector::GET_CURRENT_ABSOLUTE_TIME => {
+                let now = self.framebuffers.get(&service_id).unwrap().clock_ns();
+                Ok(MethodOutput {
+                    scalar: vec![now],
+                    ..Default::default()
+                })
+            }
+            selector::GET_BLOCK_SIZE => {
+                let block = scalar(0).unwrap_or(0);
+                if block == iomfb::BLOCK_DIGITAL_OUT_MODE
+                    || block == iomfb::BLOCK_DIGITAL_OUT_MODE_LEGACY
+                {
+                    Ok(MethodOutput {
+                        scalar: vec![iomfb::DIGITAL_OUT_MODE_BLOCK_SIZE as u64],
+                        ..Default::default()
+                    })
+                } else {
+                    Err(KIORETURN_UNSUPPORTED)
+                }
+            }
+            selector::GET_BLOCK => {
+                let block = scalar(0).unwrap_or(0);
+                if block != iomfb::BLOCK_DIGITAL_OUT_MODE
+                    && block != iomfb::BLOCK_DIGITAL_OUT_MODE_LEGACY
+                {
+                    return Err(KIORETURN_UNSUPPORTED);
+                }
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                let mut inband = vec![0u8; iomfb::DIGITAL_OUT_MODE_BLOCK_SIZE];
+                inband[4..8].copy_from_slice(&fb.current_color_id().to_le_bytes());
+                inband[8..12].copy_from_slice(&fb.current_timing_id().to_le_bytes());
+                Ok(MethodOutput {
+                    inband,
+                    ..Default::default()
+                })
+            }
+            selector::SURFACE_IS_REPLACEABLE => Ok(MethodOutput {
+                scalar: vec![1],
+                ..Default::default()
+            }),
+            selector::SET_COLOR_REMAP_MODE => Ok(MethodOutput::default()),
+            selector::GET_PROTECTION_OPTIONS => Ok(MethodOutput {
+                scalar: vec![0],
+                ..Default::default()
+            }),
+            selector::GAIN_ENCODER_FINISH => Ok(MethodOutput {
+                scalar: vec![0],
+                ..Default::default()
+            }),
+            selector::SWAP_BEGIN => {
+                let token = self
+                    .framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .swap_begin();
+                self.framebuffer_events
+                    .push(FramebufferEvent::BeginTransaction);
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(token)],
+                    ..Default::default()
+                })
+            }
+            selector::SWAP_END => {
+                let parsed = iomfb::parse_swap_record(&call.inband_input)?;
+                let had_open = self
+                    .framebuffers
+                    .get(&service_id)
+                    .unwrap()
+                    .pipe()
+                    .open_transaction()
+                    .is_some();
+                let applied = {
+                    let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                    fb.swap_end(&call.inband_input)?
+                };
+                if !had_open {
+                    self.framebuffer_events
+                        .push(FramebufferEvent::BeginTransaction);
+                }
+                let cursor_layer = 1usize;
+                if parsed.layers & (1 << cursor_layer) != 0
+                    || parsed.layers_cleared & (1 << cursor_layer) != 0
+                {
+                    let rect = parsed.dst_rects[cursor_layer];
+                    self.framebuffer_events.push(FramebufferEvent::CursorMove {
+                        x: rect.x,
+                        y: rect.y,
+                        visible: parsed.layer_present(cursor_layer),
+                    });
+                }
+                self.framebuffer_events
+                    .push(FramebufferEvent::SubmitTransaction {
+                        surface: applied.surface,
+                        cookie: u64::from(parsed.swap_id),
+                    });
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .refresh();
+                self.framebuffer_events
+                    .push(FramebufferEvent::Refresh);
+                Ok(MethodOutput::default())
+            }
+            selector::SWAP_WAIT => {
+                let token = scalar(0).unwrap_or(0) as u32;
+                let refreshed = self
+                    .framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .swap_wait(token)?;
+                if refreshed {
+                    self.framebuffer_events
+                        .push(FramebufferEvent::Refresh);
+                }
+                Ok(MethodOutput::default())
+            }
+            selector::SWAP_SIGNAL => {
+                let token = scalar(0).unwrap_or(0) as u32;
+                let refreshed = self
+                    .framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .swap_wait(token)?;
+                if refreshed {
+                    self.framebuffer_events
+                        .push(FramebufferEvent::Refresh);
+                }
+                Ok(MethodOutput::default())
+            }
+            selector::SWAP_GET_CURRENT => {
+                let id = self.framebuffers.get(&service_id).unwrap().last_swap_id();
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(id)],
+                    ..Default::default()
+                })
+            }
+            selector::SWAP_CANCEL_ALL_GET_CURRENT => {
+                let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                fb.swap_cancel();
+                let id = fb.last_swap_id();
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(id)],
+                    ..Default::default()
+                })
+            }
+            selector::SWAP_CANCEL | selector::SWAP_CANCEL_ALL => {
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .swap_cancel();
+                Ok(MethodOutput::default())
+            }
+            selector::SET_PARAMETER => {
+                let name = scalar(0).unwrap_or(u64::MAX);
+                let value = if call.inband_input.len() >= 8 {
+                    u64::from_le_bytes(call.inband_input[0..8].try_into().unwrap())
+                } else if call.inband_input.len() >= 4 {
+                    u64::from(u32::from_le_bytes(
+                        call.inband_input[0..4].try_into().unwrap(),
+                    ))
+                } else {
+                    scalar(1).unwrap_or(0)
+                };
+                let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                fb.set_parameter(name, value)?;
+                Ok(MethodOutput::default())
+            }
+            selector::SET_CONTRAST => Err(KIORETURN_UNSUPPORTED),
+            selector::SYNTHETIC_GET_MODES => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                let mut inband = Vec::with_capacity(fb.modes().len() * 16);
+                for mode in fb.modes() {
+                    put_u32(&mut inband, mode.width);
+                    put_u32(&mut inband, mode.height);
+                    put_u32(&mut inband, mode.refresh_mhz);
+                    put_u32(&mut inband, mode.scale_120ths);
+                }
+                Ok(MethodOutput {
+                    scalar: vec![fb.modes().len() as u64],
+                    inband,
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_GET_TIMING => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                let mode = fb.display().mode();
+                Ok(MethodOutput {
+                    scalar: vec![
+                        u64::from(mode.width),
+                        u64::from(mode.height),
+                        u64::from(mode.refresh_mhz),
+                        u64::from(mode.scale_120ths),
+                        mode.period_ns(),
+                        u64::from(fb.current_color_id()),
+                        u64::from(fb.current_timing_id()),
+                    ],
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_SET_SCANOUT => {
+                if call.scalar_input.len() == 1 {
+                    let surface_id = scalar(0).unwrap_or(0);
+                    let Some(surface) = self.surfaces.get(&surface_id) else {
+                        return Err(KIORETURN_NOT_FOUND);
+                    };
+                    let (width, height, stride) =
+                        (surface.width, surface.height, surface.bytes_per_row);
+                    self.framebuffers
+                        .get_mut(&service_id)
+                        .unwrap()
+                        .set_scanout(width, height, stride, 0);
+                } else {
+                    let width = scalar(0).unwrap_or(0) as u32;
+                    let height = scalar(1).unwrap_or(0) as u32;
+                    let stride = scalar(2).unwrap_or(0) as u32;
+                    let offset = scalar(3).unwrap_or(0);
+                    if width == 0
+                        || height == 0
+                        || stride < width.saturating_mul(iomfb::BYTES_PER_PIXEL)
+                    {
+                        return Err(KIORETURN_BAD_ARGUMENT);
+                    }
+                    self.framebuffers
+                        .get_mut(&service_id)
+                        .unwrap()
+                        .set_scanout(width, height, stride, offset);
+                }
+                let scanout = self
+                    .framebuffers
+                    .get(&service_id)
+                    .unwrap()
+                    .display()
+                    .scanout();
+                self.framebuffer_events
+                    .push(FramebufferEvent::Scanout(scanout));
+                Ok(MethodOutput::default())
+            }
+            selector::SYNTHETIC_GET_SCANOUT => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                let mut inband = Vec::with_capacity(24);
+                match fb.display().scanout() {
+                    Some(scanout) => {
+                        put_u32(&mut inband, scanout.width);
+                        put_u32(&mut inband, scanout.height);
+                        put_u32(&mut inband, scanout.stride);
+                        put_u32(&mut inband, 0);
+                        put_u64(&mut inband, scanout.offset);
+                    }
+                    None => {
+                        put_u32(&mut inband, 0);
+                        put_u32(&mut inband, 0);
+                        put_u32(&mut inband, 0);
+                        put_u32(&mut inband, 0);
+                        put_u64(&mut inband, 0);
+                    }
+                }
+                Ok(MethodOutput {
+                    inband,
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_SET_CURSOR_IMAGE => {
+                let width = scalar(0).unwrap_or(0) as u32;
+                let height = scalar(1).unwrap_or(0) as u32;
+                let hot_x = scalar(2).unwrap_or(0) as u32;
+                let hot_y = scalar(3).unwrap_or(0) as u32;
+                let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                fb.set_cursor_image(width, height, hot_x, hot_y, &call.inband_input)?;
+                let image = macsandbox_gpu_core::CursorImage {
+                    width,
+                    height,
+                    hot_spot: (hot_x, hot_y),
+                    rgba: macsandbox_gpu_core::straight_rgba(&call.inband_input),
+                };
+                self.framebuffer_events
+                    .push(FramebufferEvent::CursorImage(Some(image)));
+                Ok(MethodOutput::default())
+            }
+            selector::SYNTHETIC_MOVE_CURSOR => {
+                let x = scalar(0).unwrap_or(0) as i32;
+                let y = scalar(1).unwrap_or(0) as i32;
+                let visible = scalar(2).unwrap_or(1) != 0;
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .move_cursor(x, y, visible);
+                self.framebuffer_events
+                    .push(FramebufferEvent::CursorMove { x, y, visible });
+                Ok(MethodOutput::default())
+            }
+            selector::SYNTHETIC_SET_BRIGHTNESS => {
+                let level = scalar(0).unwrap_or(0) as u32;
+                self.framebuffers
+                    .get_mut(&service_id)
+                    .unwrap()
+                    .set_brightness(level);
+                Ok(MethodOutput::default())
+            }
+            selector::SYNTHETIC_GET_BRIGHTNESS => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(fb.brightness()), fb.brightness_nits().to_bits()],
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_REFRESH => {
+                let fb = self.framebuffers.get_mut(&service_id).unwrap();
+                let done = fb.refresh();
+                let now = fb.clock_ns();
+                self.framebuffer_events
+                    .push(FramebufferEvent::Refresh);
+                Ok(MethodOutput {
+                    scalar: vec![done.len() as u64, now],
+                    inband: Self::encode_completions(&done),
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_GET_COMPLETIONS => {
+                let fb = self.framebuffers.get(&service_id).unwrap();
+                Ok(MethodOutput {
+                    scalar: vec![fb.completions().len() as u64, fb.clock_ns()],
+                    inband: Self::encode_completions(fb.completions()),
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_GET_FRAMEBUFFER_MEMORY_ENTRY => {
+                let surface_id = self.ensure_framebuffer_surface(service_id)?;
+                let requested = scalar(0).unwrap_or(3) as u32;
+                let port = self.surface_memory_entry_port(surface_id, requested)?;
+                Ok(MethodOutput {
+                    ports: vec![port],
+                    ..Default::default()
+                })
+            }
+            selector::SYNTHETIC_GET_SURFACE_MEMORY_ENTRY => {
+                let surface_id = scalar(0).unwrap_or(0);
+                let requested = scalar(1).unwrap_or(0) as u32;
+                let port = self.surface_memory_entry_port(surface_id, requested)?;
+                Ok(MethodOutput {
+                    ports: vec![port],
+                    ..Default::default()
+                })
+            }
+            _ => Ok(MethodOutput {
+                scalar: vec![0; (call.scalar_output_capacity as usize).min(16)],
+                ..Default::default()
+            }),
         }
     }
 
@@ -3293,15 +4351,24 @@ impl Iokit {
     fn dispatch_iosurface(&mut self, call: &MethodCall) -> Result<MethodOutput, u32> {
         match call.selector {
             iosurface::CREATE => {
+                let real_client = call.scalar_input.len() <= 1 && !call.inband_input.is_empty();
                 let id = self.next_surface_id;
                 self.next_surface_id += 1;
                 let surface = self.parse_surface_create(id, call);
                 let surface_id = surface.id;
+                let state = surface.client_state_bytes();
                 self.surfaces.insert(surface_id, surface);
-                Ok(MethodOutput {
-                    scalar: vec![surface_id],
-                    ..Default::default()
-                })
+                if real_client {
+                    Ok(MethodOutput {
+                        inband: state,
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(MethodOutput {
+                        scalar: vec![surface_id],
+                        ..Default::default()
+                    })
+                }
             }
             iosurface::LOOKUP => {
                 let id = call.scalar_input.first().copied().unwrap_or(0);
@@ -3333,6 +4400,18 @@ impl Iokit {
                 })
             }
             iosurface::SET_VALUE => {
+                // Shape-based dispatch: real selector 4 is LOOKUP by id with a
+                // single scalar and a 0xc68 client-state output struct. The
+                // legacy synthetic selector 4 is SET_VALUE with >=2 scalars
+                // and/or in-band value bytes.
+                if call.scalar_input.len() == 1 && call.inband_input.is_empty() {
+                    let id = call.scalar_input[0];
+                    let surface = self.surfaces.get(&id).ok_or(KIORETURN_NOT_FOUND)?;
+                    return Ok(MethodOutput {
+                        inband: surface.client_state_bytes(),
+                        ..Default::default()
+                    });
+                }
                 let id = call.scalar_input.first().copied().unwrap_or(0);
                 let key = call.scalar_input.get(1).copied().unwrap_or(0);
                 let value = if !call.inband_input.is_empty() {
@@ -3387,36 +4466,49 @@ impl Iokit {
                 })
             }
             iosurface::GET_MEMORY_ENTRY => {
+                // Shape-based dispatch: real selector 9 is SetValue with no
+                // scalars and >=12 bytes of header+plist in-band. Legacy
+                // selector 9 is GET_MEMORY_ENTRY with surface id in scalar 0.
+                if call.scalar_input.is_empty() && call.inband_input.len() >= 12 {
+                    return self.iosurface_set_value(call);
+                }
                 let id = call.scalar_input.first().copied().unwrap_or(0);
                 let requested = call.scalar_input.get(1).copied().unwrap_or(0) as u32;
-                if requested & !7 != 0 {
-                    return Err(KIORETURN_BAD_ARGUMENT);
-                }
-                let permission = if requested == 0 { 3 } else { requested };
-                let Some(surface) = self.surfaces.get(&id) else {
-                    return Err(KIORETURN_NOT_FOUND);
-                };
-                if surface.shm_id == 0 || surface.shm_size == 0 || surface.shm_backing_size == 0 {
-                    return Err(KIORETURN_NOT_READY);
-                }
-                let object_id = surface.shm_id;
-                let size = surface.shm_size;
-                let backing_size = surface.shm_backing_size;
-                let port = self.alloc_port(Object::SurfaceMemoryEntry {
-                    surface_id: id,
-                    permission,
-                });
-                self.pending_surface_memory_entries.push(SurfaceMemoryEntry {
-                    port,
-                    object_id,
-                    offset: 0,
-                    size,
-                    backing_size,
-                    // VM_PROT bits match shared-memory entry permission bits.
-                    permission,
-                });
+                let port = self.surface_memory_entry_port(id, requested)?;
                 Ok(MethodOutput {
                     ports: vec![port],
+                    ..Default::default()
+                })
+            }
+            iosurface::GET_INFO_HEADER => {
+                let mut info = vec![0u8; iosurface::INFO_HEADER_SIZE];
+                info[0x22..0x24].copy_from_slice(&1u16.to_le_bytes());
+                Ok(MethodOutput {
+                    inband: info,
+                    ..Default::default()
+                })
+            }
+            iosurface::LOOKUP_CLIENT => {
+                let arg = call.scalar_input.first().copied().unwrap_or(0);
+                let id = self.resolve_surface_lookup_arg(arg)?;
+                let surface = self.surfaces.get(&id).ok_or(KIORETURN_NOT_FOUND)?;
+                let mut state = surface.client_state_bytes();
+                state[0..8].copy_from_slice(
+                    &iosurface::CLIENT_STATE_LOCAL_SENTINEL.to_le_bytes(),
+                );
+                Ok(MethodOutput {
+                    inband: state,
+                    ..Default::default()
+                })
+            }
+            iosurface::CREATE_MACH_PORT_SELECTOR => {
+                let id = call.scalar_input.first().copied().ok_or(KIORETURN_BAD_ARGUMENT)?;
+                if !self.surfaces.contains_key(&id) {
+                    return Err(KIORETURN_NOT_FOUND);
+                }
+                let port = self.alloc_port(Object::SurfacePort { surface_id: id });
+                Ok(MethodOutput {
+                    scalar: vec![u64::from(port)],
                     ..Default::default()
                 })
             }
@@ -3424,6 +4516,77 @@ impl Iokit {
         }
     }
 
+    fn resolve_surface_lookup_arg(&self, arg: u64) -> Result<u64, u32> {
+        let raw = arg as u32;
+        if let Some(Object::SurfacePort { surface_id })
+        | Some(Object::SurfaceMemoryEntry { surface_id, .. }) = self.ports.get(&raw)
+        {
+            return Ok(*surface_id);
+        }
+        if self.surfaces.contains_key(&arg) {
+            return Ok(arg);
+        }
+        Err(KIORETURN_NOT_FOUND)
+    }
+
+    fn iosurface_set_value(&mut self, call: &MethodCall) -> Result<MethodOutput, u32> {
+        let dict = extract_plist_dict(&call.inband_input);
+        let header = &call.inband_input[..call.inband_input.len().min(12)];
+        let mut id = None;
+        for off in [0usize, 4, 8] {
+            if off + 4 <= header.len() {
+                let candidate = u32::from_le_bytes(header[off..off + 4].try_into().unwrap()) as u64;
+                if self.surfaces.contains_key(&candidate) {
+                    id = Some(candidate);
+                    break;
+                }
+            }
+        }
+        if id.is_none()
+            && let Some(d) = dict.as_ref()
+        {
+            for key in ["IOSurfaceID", "IOSurfaceSurfaceID", "SurfaceID", "ID", "id"] {
+                if let Some(v) = d.get(key).and_then(Value::as_u64)
+                    && self.surfaces.contains_key(&v)
+                {
+                    id = Some(v);
+                    break;
+                }
+            }
+        }
+        let id = match id {
+            Some(id) => id,
+            None if self.surfaces.len() == 1 => *self.surfaces.keys().next().unwrap(),
+            None => return Err(KIORETURN_NOT_FOUND),
+        };
+        if let Some(d) = dict {
+            let key = ["IOSurfaceKey", "Key", "key"]
+                .iter()
+                .find_map(|k| d.get(*k).and_then(Value::as_u64))
+                .unwrap_or(0);
+            let value = ["IOSurfaceValue", "Value", "value"]
+                .iter()
+                .find_map(|k| d.get(*k))
+                .map(|v| match v {
+                    Value::Data(bytes) => bytes.clone(),
+                    Value::String(s) => s.as_bytes().to_vec(),
+                    Value::Integer(n) => (*n as u64).to_le_bytes().to_vec(),
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default();
+            if let Some(surface) = self.surfaces.get_mut(&id) {
+                surface.values.insert(key, value);
+            }
+        }
+        let mut out = vec![0u8; 4];
+        if call.inband_output_capacity == 0 {
+            out.clear();
+        }
+        Ok(MethodOutput {
+            inband: out,
+            ..Default::default()
+        })
+    }
     fn parse_surface_create(&self, id: u64, call: &MethodCall) -> Surface {
         let mut width = call.scalar_input.first().copied().unwrap_or(0) as u32;
         let mut height = call.scalar_input.get(1).copied().unwrap_or(0) as u32;
@@ -3431,17 +4594,87 @@ impl Iokit {
         let mut pixel_format = call.scalar_input.get(3).copied().unwrap_or(0) as u32;
         let mut bpe = call.scalar_input.get(4).copied().unwrap_or(0) as u32;
         let mut alloc_size = call.scalar_input.get(5).copied().unwrap_or(0);
+        let mut element_width = 1u32;
+        let mut element_height = 1u32;
+        let mut protection_options = 0u64;
         let mut name: Option<String> = None;
 
         if !call.inband_input.is_empty() {
-            let mut parsed = None;
-            if (call.inband_input.starts_with(b"bplist00")
-                || call.inband_input.trim_ascii_start().starts_with(b"<"))
-                && let Ok(Value::Dictionary(dict)) = plist::parse(&call.inband_input)
-            {
-                parsed = Some(dict);
-            }
-            if parsed.is_none() && call.inband_input.len() >= 16 {
+            let direct = extract_plist_dict(&call.inband_input);
+            if let Some(mut dict) = direct {
+                // Real framework create dictionaries may wrap the surface
+                // properties in CreationProperties.
+                for key in ["CreationProperties", "IOSurfaceCreationProperties"] {
+                    if let Some(nested) = dict.get(key).and_then(Value::as_dict).cloned() {
+                        for (k, v) in nested {
+                            dict.entry(k).or_insert(v);
+                        }
+                    }
+                }
+                let mut plane_dict: Option<Dictionary> = None;
+                if let Some(v) = dict.get("PlaneInfo").and_then(Value::as_array)
+                    && let Some(first) = v.first().and_then(Value::as_dict)
+                {
+                    plane_dict = Some(first.clone());
+                } else if let Some(d) = dict.get("PlaneInfo").and_then(Value::as_dict) {
+                    plane_dict = Some(d.clone());
+                }
+                if let Some(plane) = plane_dict {
+                    if let Some(v) = first_u64(&plane, &["IOSurfacePlaneWidth", "Width", "width"]) {
+                        width = v as u32;
+                    }
+                    if let Some(v) = first_u64(&plane, &["IOSurfacePlaneHeight", "Height", "height"]) {
+                        height = v as u32;
+                    }
+                    if let Some(v) = first_u64(&plane, &["IOSurfacePlaneBytesPerRow", "BytesPerRow", "bytesPerRow"]) {
+                        bpr = v as u32;
+                    }
+                    if let Some(v) = first_u64(&plane, &["IOSurfacePlaneBytesPerElement", "BytesPerElement", "bytesPerElement"]) {
+                        bpe = v as u32;
+                    }
+                    if let Some(v) = first_u64(&plane, &["ElementWidth", "elementWidth"]) {
+                        element_width = v as u32;
+                    }
+                    if let Some(v) = first_u64(&plane, &["ElementHeight", "elementHeight"]) {
+                        element_height = v as u32;
+                    }
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceWidth", "Width"]) {
+                    width = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceHeight", "Height"]) {
+                    height = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceBytesPerRow", "BytesPerRow"]) {
+                    bpr = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfacePixelFormat", "PixelFormat"]) {
+                    pixel_format = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceBytesPerElement", "BytesPerElement"]) {
+                    bpe = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceElementWidth", "ElementWidth"]) {
+                    element_width = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceElementHeight", "ElementHeight"]) {
+                    element_height = v as u32;
+                }
+                if let Some(v) = first_u64(&dict, &["IOSurfaceAllocSize", "AllocSize"]) {
+                    alloc_size = v;
+                }
+                if let Some(v) = first_u64(
+                    &dict,
+                    &["IOSurfaceProtectionOptions", "ProtectionOptions"],
+                ) {
+                    protection_options = v;
+                }
+                name = ["IOSurfaceName", "Name"]
+                    .iter()
+                    .find_map(|k| dict.get(*k).and_then(Value::as_str))
+                    .map(str::to_string);
+            } else if call.inband_input.len() >= 16 {
+                // Legacy synthetic packed geometry fallback.
                 width = u32::from_le_bytes(call.inband_input[0..4].try_into().unwrap());
                 height = u32::from_le_bytes(call.inband_input[4..8].try_into().unwrap());
                 bpr = u32::from_le_bytes(call.inband_input[8..12].try_into().unwrap());
@@ -3449,30 +4682,6 @@ impl Iokit {
                 if call.inband_input.len() >= 20 {
                     bpe = u32::from_le_bytes(call.inband_input[16..20].try_into().unwrap());
                 }
-            }
-            if let Some(dict) = parsed {
-                if let Some(v) = dict.get("IOSurfaceWidth").and_then(Value::as_u64) {
-                    width = v as u32;
-                }
-                if let Some(v) = dict.get("IOSurfaceHeight").and_then(Value::as_u64) {
-                    height = v as u32;
-                }
-                if let Some(v) = dict.get("IOSurfaceBytesPerRow").and_then(Value::as_u64) {
-                    bpr = v as u32;
-                }
-                if let Some(v) = dict.get("IOSurfacePixelFormat").and_then(Value::as_u64) {
-                    pixel_format = v as u32;
-                }
-                if let Some(v) = dict.get("IOSurfaceBytesPerElement").and_then(Value::as_u64) {
-                    bpe = v as u32;
-                }
-                if let Some(v) = dict.get("IOSurfaceAllocSize").and_then(Value::as_u64) {
-                    alloc_size = v;
-                }
-                name = dict
-                    .get("IOSurfaceName")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
             }
         }
 
@@ -3487,6 +4696,12 @@ impl Iokit {
         }
         if bpe == 0 {
             bpe = pixel_format_bytes_per_element(pixel_format);
+        }
+        if element_width == 0 {
+            element_width = 1;
+        }
+        if element_height == 0 {
+            element_height = 1;
         }
         if bpr == 0 {
             bpr = width.saturating_mul(bpe);
@@ -3513,10 +4728,12 @@ impl Iokit {
             shm_id: 0,
             shm_size: 0,
             shm_backing_size: 0,
+            element_width,
+            element_height,
+            protection_options,
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Wire helpers
 // ---------------------------------------------------------------------------
@@ -3876,6 +5093,40 @@ fn complex_ok(id: u32, descs: &[OutDesc], u_data: Option<&[u8]>) -> Vec<u8> {
         out.extend_from_slice(u_data);
     }
     out
+}
+
+fn first_u64(dict: &Dictionary, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|key| dict.get(*key).and_then(Value::as_u64))
+}
+
+/// Extracts a plist dictionary from an in-band buffer that may carry a small
+/// binary header before the serialized IOKit (`d3`) or CF (`bplist00`) form.
+fn extract_plist_dict(bytes: &[u8]) -> Option<Dictionary> {
+    let mut offsets = vec![0usize];
+    for i in 0..bytes.len().min(256) {
+        let rest = &bytes[i..];
+        if i != 0
+            && (rest.starts_with(b"bplist00")
+                || rest.starts_with(&[0xd3, 0, 0, 0])
+                || rest.starts_with(b"<"))
+        {
+            offsets.push(i);
+        }
+    }
+    for off in offsets {
+        let slice = &bytes[off..];
+        if let Ok(Value::Dictionary(dict)) = plist::parse(slice) {
+            return Some(dict);
+        }
+        let trimmed_len = slice.iter().rposition(|b| *b != 0).map(|i| i + 1).unwrap_or(0);
+        if trimmed_len > 0
+            && trimmed_len < slice.len()
+            && let Ok(Value::Dictionary(dict)) = plist::parse(&slice[..trimmed_len])
+        {
+            return Some(dict);
+        }
+    }
+    None
 }
 
 fn parse_matching(bytes: &[u8]) -> Result<Dictionary, u32> {
@@ -4816,6 +6067,560 @@ mod tests {
         assert_eq!(cstring_arg(&class_reply[36..]), "IONotifier");
     }
 
+    fn open_framebuffer(io: &mut Iokit) -> (u64, u32) {
+        let service = match_service(
+            io,
+            &matching_bin(&[(
+                "IOProviderClass",
+                Value::String("IOMobileFramebuffer".into()),
+            )]),
+        );
+        let service_id = io.entry_for_port(service).expect("framebuffer entry");
+        let conn = open_service(io, service);
+        (service_id, conn)
+    }
+
+    fn swap_record(token: u32, layers: u32, surface: u32) -> Vec<u8> {
+        let mut record = vec![0u8; iomfb::SWAP_RECORD_SIZE];
+        record[iomfb::swap_record::ID..iomfb::swap_record::ID + 4]
+            .copy_from_slice(&token.to_le_bytes());
+        let surfaces = iomfb::swap_record::LAYER_SURFACES;
+        record[surfaces..surfaces + 4].copy_from_slice(&surface.to_le_bytes());
+        record[iomfb::swap_record::LAYERS_SET..iomfb::swap_record::LAYERS_SET + 4]
+            .copy_from_slice(&layers.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn iomobile_framebuffer_properties_modes_and_timings() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_framebuffer(&mut io);
+        let entry = io.registry.entry(service_id).expect("entry");
+        assert_eq!(entry.class, "IOMobileFramebuffer");
+        assert_eq!(
+            entry.properties.get("CursorPlane"),
+            Some(&Value::Integer(1))
+        );
+        assert_eq!(entry.properties.get("external"), Some(&Value::Bool(false)));
+        assert_eq!(
+            entry.user_client,
+            Some(UserClientKind::IoMobileFramebuffer)
+        );
+
+        let class_reply = io.handle_mig(&no_arg_request(2800, conn));
+        assert_eq!(cstring_arg(&class_reply[36..]), "IOMobileFramebufferUserClient");
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::GET_DISPLAY_SIZE,
+            &[],
+            &[],
+            0,
+            2,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(scalars, vec![1280, 720]);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_MODES,
+            &[],
+            &[],
+            4096,
+            1,
+        );
+        let (inband, scalars, _) = decode_method_reply(&reply);
+        let count = scalars[0] as usize;
+        assert_eq!(count, 1);
+        assert_eq!(inband.len(), count * 16);
+        assert_eq!(u32::from_le_bytes(inband[0..4].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(inband[4..8].try_into().unwrap()), 720);
+        assert_eq!(u32::from_le_bytes(inband[8..12].try_into().unwrap()), 60_000);
+
+        // Published color/timing pair selects the fixed mode.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SET_DIGITAL_OUT_MODE,
+            &[100, 1000],
+            &[],
+            0,
+            0,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        assert!(scalars.is_empty());
+        let mode = io
+            .framebuffer(service_id)
+            .unwrap()
+            .display()
+            .mode();
+        assert_eq!(mode, io.framebuffer(service_id).unwrap().modes()[0]);
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_TIMING,
+            &[],
+            &[],
+            0,
+            7,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(scalars[0], u64::from(mode.width));
+        assert_eq!(scalars[1], u64::from(mode.height));
+        assert_eq!(scalars[2], u64::from(mode.refresh_mhz));
+        assert_eq!(scalars[4], mode.period_ns());
+        assert_eq!(scalars[5], 100);
+        assert_eq!(scalars[6], 1000);
+
+        // GET_BLOCK(0x40) reports the active color/timing pair at +4/+8.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::GET_BLOCK,
+            &[0x40],
+            &[],
+            64,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), 0x2c);
+        assert_eq!(u32::from_le_bytes(inband[4..8].try_into().unwrap()), 100);
+        assert_eq!(u32::from_le_bytes(inband[8..12].try_into().unwrap()), 1000);
+
+        // Invalid digital-out pair is rejected with kIOReturnNotFound.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SET_DIGITAL_OUT_MODE,
+            &[100, 1001],
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+
+        // GET_COLOR_REMAP_MODE and DISPLAYED_FB_SURFACE return scalar values.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::GET_COLOR_REMAP_MODE,
+            &[],
+            &[],
+            0,
+            1,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(scalars, vec![6]);
+    }
+
+    #[test]
+    fn iomobile_framebuffer_swap_cursor_brightness_and_completions() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_framebuffer(&mut io);
+
+        // Start and submit a swap with a layer-0 surface and swap nits.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SWAP_BEGIN,
+            &[],
+            &[],
+            0,
+            1,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        let token = scalars[0] as u32;
+        assert_eq!(token, 1);
+        let mut record = swap_record(token, 1, 42);
+        record[iomfb::swap_record::BRIGHTNESS_PRESENT] = 1;
+        record[iomfb::swap_record::BRIGHTNESS_NITS
+            ..iomfb::swap_record::BRIGHTNESS_NITS + 8]
+            .copy_from_slice(&123.5f64.to_le_bytes());
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SWAP_END,
+            &[],
+            &record,
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        {
+            let fb = io.framebuffer(service_id).unwrap();
+            assert_eq!(fb.pipe().pending_count(), 0);
+            assert_eq!(fb.pipe().refresh_count(), 1);
+            assert_eq!(fb.pipe().presented_surface(), Some(42));
+            assert_eq!(fb.completions().len(), 1);
+            let completion = fb.completions()[0];
+            assert_eq!(completion.transaction, token);
+            assert_eq!(completion.surface, Some(42));
+            assert_eq!(completion.shown_surface, Some(42));
+            assert_eq!(completion.refresh, 1);
+            assert_eq!(fb.clock_ns(), 16_666_666);
+            assert!((fb.brightness_nits() - 123.5).abs() < 0.01);
+        }
+
+        // SwapWait on an already-completed token does not refresh again.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SWAP_WAIT,
+            &[u64::from(token)],
+            &[],
+            0,
+            1,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        {
+            let fb = io.framebuffer(service_id).unwrap();
+            assert_eq!(fb.pipe().pending_count(), 0);
+            assert_eq!(fb.pipe().refresh_count(), 1);
+            assert_eq!(fb.clock_ns(), 16_666_666);
+        }
+
+        // Cursor image conversion and movement.
+        let pixels = [0u8, 0, 255, 255, 128, 128, 128, 128];
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_SET_CURSOR_IMAGE,
+            &[2, 1, 0, 0],
+            &pixels,
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_MOVE_CURSOR,
+            &[5, 6, 1],
+            &[],
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        {
+            let cursor = io
+                .framebuffer(service_id)
+                .unwrap()
+                .display()
+                .cursor()
+                .expect("cursor visible");
+            assert_eq!(cursor.x, 5);
+            assert_eq!(cursor.y, 6);
+            assert_eq!(&cursor.image.rgba[0..4], &[255, 0, 0, 255]);
+            assert_eq!(cursor.image.rgba.get(4..8), Some(&[255u8, 255, 255, 128][..]));
+        }
+
+        // Cursor-only layer swap moves the cursor and keeps the presented
+        // surface; brightness from SetParameter.
+        let token = {
+            let reply = connect_call(
+                &mut io,
+                conn,
+                2865,
+                iomfb::selector::SWAP_BEGIN,
+                &[],
+                &[],
+                0,
+                1,
+            );
+            let (_, scalars, _) = decode_method_reply(&reply);
+            scalars[0] as u32
+        };
+        let mut record = swap_record(token, 2, 0);
+        let surfaces = iomfb::swap_record::LAYER_SURFACES;
+        record[surfaces + 4..surfaces + 8].copy_from_slice(&55u32.to_le_bytes());
+        let dst = iomfb::swap_record::DST_RECTS + 16;
+        record[dst..dst + 4].copy_from_slice(&10i32.to_le_bytes());
+        record[dst + 4..dst + 8].copy_from_slice(&20i32.to_le_bytes());
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SWAP_END,
+            &[],
+            &record,
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SWAP_WAIT,
+            &[u64::from(token)],
+            &[],
+            0,
+            1,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        {
+            let fb = io.framebuffer(service_id).unwrap();
+            assert_eq!(fb.cursor_surface(), Some(55));
+            assert_eq!(fb.pipe().presented_surface(), Some(42));
+            let cursor = fb.display().cursor().expect("cursor");
+            assert_eq!((cursor.x, cursor.y), (10, 20));
+        }
+
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_SET_BRIGHTNESS,
+            &[32_768],
+            &[],
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_BRIGHTNESS,
+            &[],
+            &[],
+            0,
+            2,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(scalars[0], 32_768);
+        assert_eq!(f64::from_bits(scalars[1]), 250.0);
+
+        // SetParameter name 1 carries 16.16 nits.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SET_PARAMETER,
+            &[1, 64 << 16],
+            &[],
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        assert!((io.framebuffer(service_id).unwrap().brightness_nits() - 64.0).abs() < 0.01);
+
+        // Consecutive swaps each complete at the implicit SwapEnd refresh,
+        // so they never accumulate outstanding transactions.
+        let before_refreshes = io.framebuffer(service_id).unwrap().pipe().refresh_count();
+        for surface in [7u32, 8u32] {
+            let reply = connect_call(
+                &mut io,
+                conn,
+                2865,
+                iomfb::selector::SWAP_BEGIN,
+                &[],
+                &[],
+                0,
+                1,
+            );
+            let (_, scalars, _) = decode_method_reply(&reply);
+            let record = swap_record(scalars[0] as u32, 1, surface);
+            let reply = connect_call(
+                &mut io,
+                conn,
+                2865,
+                iomfb::selector::SWAP_END,
+                &[],
+                &record,
+                0,
+                0,
+            );
+            let (_, _, _) = decode_method_reply(&reply);
+        }
+        {
+            let fb = io.framebuffer(service_id).unwrap();
+            assert_eq!(fb.pipe().pending_count(), 0);
+            assert_eq!(fb.pipe().refresh_count(), before_refreshes + 2);
+            assert_eq!(fb.pipe().presented_surface(), Some(8));
+        }
+
+        // Explicit refresh on an empty pipe succeeds without completions.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_REFRESH,
+            &[],
+            &[],
+            128,
+            2,
+        );
+        let (inband, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(scalars[0], 0);
+        assert!(inband.is_empty());
+    }
+
+    #[test]
+    fn iomobile_framebuffer_surface_memory_entries_and_scanout() {
+        let mut io = Iokit::new();
+        let (service_id, conn) = open_framebuffer(&mut io);
+
+        // First request creates the synthetic framebuffer surface; it reports
+        // not-ready until shared backing is attached.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_FRAMEBUFFER_MEMORY_ENTRY,
+            &[3],
+            &[],
+            0,
+            0,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_READY);
+        let surface_id = io
+            .framebuffer(service_id)
+            .unwrap()
+            .scanout_surface_id()
+            .expect("framebuffer surface created");
+        let surface = io.surfaces().get(&surface_id).expect("surface").clone();
+        assert_eq!(surface.width, 1280);
+        assert_eq!(surface.height, 720);
+        assert_eq!(surface.bytes_per_row, 1280 * 4);
+        assert_eq!(surface.alloc_size, u64::from(surface.bytes_per_row) * 720);
+
+        let logical = surface.backing_request_size();
+        assert!(io.set_surface_backing(surface_id, 0x1122_3344, logical, 0x20_0000));
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_FRAMEBUFFER_MEMORY_ENTRY,
+            &[3],
+            &[],
+            0,
+            128,
+        );
+        let port = decode_single_port_reply(&reply);
+        let entries = io.take_surface_memory_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].port, port);
+        assert_eq!(entries[0].object_id, 0x1122_3344);
+        assert_eq!(entries[0].size, logical);
+        assert_eq!(entries[0].permission, 3);
+
+        // Map an existing IOSurface's backing through the framebuffer client.
+        let surface_root = match_service(
+            &mut io,
+            &matching_bin(&[("IOProviderClass", Value::String("IOSurfaceRoot".into()))]),
+        );
+        let surface_conn = open_service(&mut io, surface_root);
+        let reply = connect_call(
+            &mut io,
+            surface_conn,
+            2865,
+            iosurface::CREATE,
+            &[64, 32, 256, u64::from(iosurface::DEFAULT_PIXEL_FORMAT), 4, 0],
+            &[],
+            0,
+            1,
+        );
+        let (_, scalars, _) = decode_method_reply(&reply);
+        let other = scalars[0];
+        assert!(io.set_surface_backing(other, 0x5566_7788, 0x4000, 0x1_0000));
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_SURFACE_MEMORY_ENTRY,
+            &[other, 1],
+            &[],
+            0,
+            128,
+        );
+        let port = decode_single_port_reply(&reply);
+        let entries = io.take_surface_memory_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].port, port);
+        assert_eq!(entries[0].object_id, 0x5566_7788);
+        assert_eq!(entries[0].size, 0x4000);
+        assert_eq!(entries[0].permission, 1);
+
+        // Synthetic scanout setup/query uses the shared scanout descriptor.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_SET_SCANOUT,
+            &[surface_id],
+            &[],
+            0,
+            0,
+        );
+        let (_, _, _) = decode_method_reply(&reply);
+        let scanout = io
+            .framebuffer(service_id)
+            .unwrap()
+            .display()
+            .scanout()
+            .expect("scanout");
+        assert_eq!(scanout.width, 1280);
+        assert_eq!(scanout.height, 720);
+        assert_eq!(scanout.stride, 5120);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SYNTHETIC_GET_SCANOUT,
+            &[],
+            &[],
+            64,
+            0,
+        );
+        let (inband, _, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), 24);
+        assert_eq!(u32::from_le_bytes(inband[0..4].try_into().unwrap()), 1280);
+        assert_eq!(u32::from_le_bytes(inband[8..12].try_into().unwrap()), 5120);
+
+        // SUPPORTED_FRAME_INFO returns one key string and count/version scalars.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SUPPORTED_FRAME_INFO,
+            &[0],
+            &[],
+            64,
+            2,
+        );
+        let (inband, scalars, _) = decode_method_reply(&reply);
+        assert_eq!(inband.len(), 64);
+        assert_eq!(&inband[..12], b"Issued_time\0");
+        assert_eq!(scalars, vec![1, 0]);
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iomfb::selector::SUPPORTED_FRAME_INFO,
+            &[1],
+            &[],
+            64,
+            2,
+        );
+        assert_eq!(reply_retcode(&reply), KIORETURN_NOT_FOUND);
+    }
+
     #[test]
     fn unknown_routine_and_malformed_input() {
         let mut io = Iokit::new();
@@ -4834,5 +6639,135 @@ mod tests {
         let reply = io.handle_mig(&truncated);
         assert_eq!(reply_id(&reply), 2980);
         assert_eq!(reply_retcode(&reply), KERN_FAILURE);
+    }
+
+    #[test]
+    fn iosurface_real_client_state_mach_port_and_traps() {
+        let mut io = Iokit::new();
+        let service = match_service(
+            &mut io,
+            &matching_bin(&[("IOProviderClass", Value::String("IOSurfaceRoot".into()))]),
+        );
+        let conn = open_service(&mut io, service);
+        let mut props = Dictionary::new();
+        props.insert("IOSurfaceWidth".into(), Value::Integer(4));
+        props.insert("IOSurfaceHeight".into(), Value::Integer(3));
+        props.insert("IOSurfaceBytesPerRow".into(), Value::Integer(16));
+        props.insert(
+            "IOSurfacePixelFormat".into(),
+            Value::Integer(u64::from(iosurface::DEFAULT_PIXEL_FORMAT) as i64),
+        );
+        props.insert("IOSurfaceElementWidth".into(), Value::Integer(1));
+        props.insert("IOSurfaceElementHeight".into(), Value::Integer(1));
+        props.insert("IOSurfaceName".into(), Value::String("test".into()));
+        let blob = plist::to_binary(&Value::Dictionary(props));
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::CREATE,
+            &[0],
+            &blob,
+            iosurface::CLIENT_STATE_SIZE as u32,
+            0,
+        );
+        let (state, scalars, _) = decode_method_reply(&reply);
+        assert!(scalars.is_empty());
+        assert_eq!(state.len(), iosurface::CLIENT_STATE_SIZE);
+        let base_va = u64::from_le_bytes(state[0..8].try_into().unwrap());
+        let meta_va = u64::from_le_bytes(state[8..16].try_into().unwrap());
+        assert_eq!(base_va, surface_mapping_va(1));
+        assert_eq!(meta_va, surface_metadata_va(1));
+        assert_eq!(u32::from_le_bytes(state[0x18..0x1c].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(state[0x20..0x28].try_into().unwrap()), 48);
+        assert_eq!(u64::from_le_bytes(state[0x28..0x30].try_into().unwrap()), 4);
+        assert_eq!(u64::from_le_bytes(state[0x30..0x38].try_into().unwrap()), 3);
+        assert_eq!(u64::from_le_bytes(state[0x38..0x40].try_into().unwrap()), 16);
+        assert_eq!(u32::from_le_bytes(state[0x48..0x4c].try_into().unwrap()), iosurface::DEFAULT_PIXEL_FORMAT);
+        assert_eq!(u32::from_le_bytes(state[0x58..0x5c].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(state[0x60..0x62].try_into().unwrap()), 4);
+        assert_eq!(state[0x62], 1);
+        assert_eq!(state[0x63], 1);
+        assert_eq!(u32::from_le_bytes(state[0x88 + 0x6c..0x88 + 0x70].try_into().unwrap()), 0);
+
+        // Selector 4 lookup by id returns the same client state.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::SET_VALUE,
+            &[1],
+            &[],
+            iosurface::CLIENT_STATE_SIZE as u32,
+            0,
+        );
+        let (lookup, _, _) = decode_method_reply(&reply);
+        assert_eq!(lookup, state);
+
+        // Selector 35 creates a Mach port; selector 34 resolves it and also
+        // accepts a direct surface id.
+        let reply = connect_call(
+            &mut io,
+            conn,
+            2865,
+            iosurface::CREATE_MACH_PORT_SELECTOR,
+            &[1, 0],
+            &[],
+            0,
+            1,
+        );
+        let (_, port_scalars, _) = decode_method_reply(&reply);
+        let port = port_scalars[0] as u32;
+        assert!(port >= IOKIT_PORT_BASE);
+        for arg in [u64::from(port), 1] {
+            let reply = connect_call(
+                &mut io,
+                conn,
+                2865,
+                iosurface::LOOKUP_FROM_MACH_PORT,
+                &[arg],
+                &[],
+                iosurface::CLIENT_STATE_SIZE as u32,
+                0,
+            );
+            let (sentinel, _, _) = decode_method_reply(&reply);
+            assert_eq!(sentinel.len(), iosurface::CLIENT_STATE_SIZE);
+            assert_eq!(
+                u64::from_le_bytes(sentinel[0..8].try_into().unwrap()),
+                iosurface::CLIENT_STATE_LOCAL_SENTINEL
+            );
+            assert_eq!(u32::from_le_bytes(sentinel[0x18..0x1c].try_into().unwrap()), 1);
+        }
+
+        // Backing yields pixel+metadata mappings with metadata seed/in-use.
+        assert!(io.set_surface_backing(1, 0x1234, 0x4000, 0x20000));
+        let maps = io.surface_mappings();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0].address, base_va);
+        assert_eq!(maps[0].offset, 0);
+        assert_eq!(maps[1].address, meta_va);
+        assert_eq!(maps[1].offset, 0x10000);
+        let surf = io.surfaces().get(&1).unwrap();
+        let meta = surf.metadata_bytes();
+        assert_ne!(u32::from_le_bytes(meta[0x0c..0x10].try_into().unwrap()), 0);
+        assert_ne!(u32::from_le_bytes(meta[0x18..0x1c].try_into().unwrap()), 0);
+
+        // Real selector 9 SetValue (no scalars, 12-byte header + plist).
+        let mut inband = vec![0u8; 12];
+        inband[0..4].copy_from_slice(&1u32.to_le_bytes());
+        inband.extend_from_slice(&blob);
+        let reply = connect_call(&mut io, conn, 2865, 9, &[], &inband, 4, 0);
+        let (out, _, _) = decode_method_reply(&reply);
+        assert_eq!(out.len(), 4);
+
+        // Fast-path traps update lock/use counts and expose the seed.
+        let seed = io.handle_user_client_trap(conn, 2, 1, 0).unwrap();
+        assert_ne!(seed, 0);
+        assert_eq!(io.surfaces().get(&1).unwrap().lock_count, 1);
+        assert_eq!(io.handle_user_client_trap(conn, 3, 1, 0).unwrap(), seed);
+        assert_eq!(io.surfaces().get(&1).unwrap().lock_count, 0);
+        assert!(io.handle_user_client_trap(conn, 0, 1, 0).is_ok());
+        assert_eq!(io.surfaces().get(&1).unwrap().use_count, 2);
+        assert!(io.handle_user_client_trap(conn, 8, 1, 0).is_ok());
     }
 }

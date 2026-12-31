@@ -9,8 +9,6 @@
 
 use std::fmt;
 
-use macsandbox_iokit::mig::Surface;
-
 /// `IOSurface`/`CoreVideo` 32-bit BGRA pixel format (`'BGRA'`).
 pub const IOSURFACE_PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
 
@@ -88,13 +86,18 @@ impl SurfaceGeometry {
         }
     }
 
-    /// Reads geometry from a synthetic IOKit surface's public metadata.
-    pub fn from_iokit(surface: &Surface) -> Self {
+    /// Builds geometry from the public IOSurface metadata fields.
+    pub fn from_parts(
+        width: u32,
+        height: u32,
+        bytes_per_row: u32,
+        pixel_format: u32,
+    ) -> Self {
         Self {
-            width: surface.width,
-            height: surface.height,
-            bytes_per_row: surface.bytes_per_row,
-            pixel_format: surface.pixel_format,
+            width,
+            height,
+            bytes_per_row,
+            pixel_format,
         }
     }
 
@@ -274,24 +277,9 @@ mod tests {
     }
 
     #[test]
-    fn iokit_surface_metadata_converts_to_geometry() {
-        let surface = Surface {
-            id: 7,
-            width: 64,
-            height: 32,
-            bytes_per_row: 256,
-            bytes_per_element: 4,
-            pixel_format: IOSURFACE_PIXEL_FORMAT_BGRA,
-            alloc_size: 8192,
-            seed: 1,
-            lock_count: 0,
-            use_count: 1,
-            values: Default::default(),
-            shm_id: 3,
-            shm_size: 8192,
-            shm_backing_size: 65536,
-        };
-        let geometry = SurfaceGeometry::from_iokit(&surface);
+    fn surface_metadata_converts_to_geometry() {
+        let geometry =
+            SurfaceGeometry::from_parts(64, 32, 256, IOSURFACE_PIXEL_FORMAT_BGRA);
         assert_eq!(geometry, SurfaceGeometry::bgra8(64, 32));
     }
 }
