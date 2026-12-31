@@ -1735,22 +1735,692 @@ pub fn plugin_bundle_layout(
     })
 }
 
+/// Minimal clean-room Metal plugin bundle fixture.
+///
+/// Builds an ad-hoc signed arm64e `MH_BUNDLE` whose initializer creates an
+/// Objective-C class `MacSandboxMTLDevice` at runtime as a subclass of
+/// `IOGPUMetalDevice` (from IOGPU.framework), with `-featureProfile` returning
+/// the same profile value as a real GPU family (10) and `-conformsToProtocol:`
+/// returning true. The class is created via the Objective-C runtime's public
+/// API in a `__mod_init_func` initializer; no Apple binary content is used.
+pub fn metal_plugin_bundle() -> Result<Vec<u8>, FixtureError> {
+    const IDENTIFIER: &str = "org.macsandbox.plugin.MacSandboxMetal";
+    let text_off = 0x800usize;
+    let feature_off = text_off + 0x100;
+    let conforms_off = text_off + 0x110;
+    let class_name_off = 0xa00usize;
+    let feature_sel_off = 0xa40usize;
+    let conforms_sel_off = 0xa60usize;
+    let types_q_off = 0xaa0usize;
+    let types_c_off = 0xac0usize;
+    let data_vm = PAGE_SIZE;
+    let link_vm = PAGE_SIZE * 2;
+    let link_off = PAGE_SIZE as usize * 2;
+    let pc = |idx: usize| text_off as i64 + (idx as i64) * 4;
+
+    enum Fix {
+        Adrp { idx: usize, rd: u32, target: u64 },
+        Adr { idx: usize, rd: u32, target: u64 },
+        Cbz { idx: usize, rt: u32, label: &'static str },
+    }
+    let mut code: Vec<u32> = Vec::new();
+    let mut fixes: Vec<Fix> = Vec::new();
+    let mut labels: std::collections::HashMap<&'static str, usize> =
+        std::collections::HashMap::new();
+    let push = |word: u32, code: &mut Vec<u32>| {
+        code.push(word);
+        code.len() - 1
+    };
+    let push_fix = |fix: Fix, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        code.push(0);
+        fixes.push(fix);
+    };
+    let load_slot = |slot: u32, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        push_fix(
+            Fix::Adrp {
+                idx,
+                rd: 9,
+                target: data_vm,
+            },
+            code,
+            fixes,
+        );
+        push(ldr_x(9, 9, slot * 8), code);
+    };
+    let push_adr = |rd: u32, target: u64, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        push_fix(Fix::Adr { idx, rd, target }, code, fixes);
+    };
+
+    // Preserve callee-saved x19 and the link register over runtime calls.
+    push(0xD100_03FF | (0x20 << 10), &mut code); // sub sp, sp, #0x20
+    push(0xF900_03FE, &mut code); // str x30, [sp]
+    push(0xF900_07F3, &mut code); // str x19, [sp, #8]
+    // x0 = _OBJC_CLASS_$_IOGPUMetalDevice (data slot 0)
+    load_slot(0, &mut code, &mut fixes);
+    push(orr_mov(0, 9), &mut code);
+    push_adr(1, class_name_off as u64, &mut code, &mut fixes);
+    push(movz_w(2, 0), &mut code);
+    load_slot(1, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz {
+            idx,
+            rt: 0,
+            label: "done",
+        },
+        &mut code,
+        &mut fixes,
+    );
+    push(orr_mov(19, 0), &mut code); // x19 = new class
+    // SEL featureProfile; class_addMethod(cls, sel, imp_feature, "Q16@0:8")
+    push_adr(0, feature_sel_off as u64, &mut code, &mut fixes);
+    load_slot(2, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    push(orr_mov(1, 0), &mut code);
+    push(orr_mov(0, 19), &mut code);
+    push_adr(2, feature_off as u64, &mut code, &mut fixes);
+    push_adr(3, types_q_off as u64, &mut code, &mut fixes);
+    load_slot(3, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    // SEL conformsToProtocol:; class_addMethod(cls, sel, imp_conforms, "c@:@")
+    push_adr(0, conforms_sel_off as u64, &mut code, &mut fixes);
+    load_slot(2, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    push(orr_mov(1, 0), &mut code);
+    push(orr_mov(0, 19), &mut code);
+    push_adr(2, conforms_off as u64, &mut code, &mut fixes);
+    push_adr(3, types_c_off as u64, &mut code, &mut fixes);
+    load_slot(3, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    // objc_registerClassPair(cls)
+    push(orr_mov(0, 19), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    labels.insert("done", code.len());
+    push(ldr_x(19, 31, 8), &mut code);
+    push(ldr_x(30, 31, 0), &mut code);
+    push(0x9100_03FF | (0x20 << 10), &mut code); // add sp, sp, #0x20
+    push(0xD65F_03C0, &mut code); // ret
+    let init_code_len = code.len() * 4;
+    assert!(text_off + init_code_len <= feature_off);
+    for fix in &fixes {
+        match *fix {
+            Fix::Adrp { idx, rd, target } => code[idx] = adrp_at(rd, pc(idx) as u64, target),
+            Fix::Adr { idx, rd, target } => {
+                let rel = (target as i64 - pc(idx)) as i32;
+                code[idx] = adr(rd, rel);
+            }
+            Fix::Cbz { idx, rt, label } => {
+                let target = labels[label] as i32;
+                code[idx] = cbz_x(rt, target - idx as i32);
+            }
+        }
+    }
+
+    // Fixed-symbol chained imports: IOGPU class pointer plus libobjc APIs.
+    let imports: [(&str, u8); 5] = [
+        ("_OBJC_CLASS_$_IOGPUMetalDevice", 2),
+        ("_objc_allocateClassPair", 1),
+        ("_sel_registerName", 1),
+        ("_class_addMethod", 1),
+        ("_objc_registerClassPair", 1),
+    ];
+    let mut symbols = Vec::new();
+    let mut name_offsets = Vec::new();
+    for (name, _) in &imports {
+        name_offsets.push(symbols.len() as u32);
+        symbols.extend_from_slice(name.as_bytes());
+        symbols.push(0);
+    }
+    let pointer_format = 12u16;
+    let seg_count = 3u32;
+    let starts_offset = 28u32;
+    let blob = chained_starts_one_page(pointer_format, PAGE_SIZE);
+    let starts_len = 4 + 4 * seg_count + blob.len() as u32;
+    let imports_offset = starts_offset + starts_len;
+    let symbols_offset = imports_offset + imports.len() as u32 * 4;
+    let mut fixups = Vec::new();
+    for value in [
+        0u32,
+        starts_offset,
+        imports_offset,
+        symbols_offset,
+        imports.len() as u32,
+        1, // DYLD_CHAINED_IMPORT
+        0,
+    ] {
+        push_u32(&mut fixups, value);
+    }
+    push_u32(&mut fixups, seg_count);
+    push_u32(&mut fixups, 0);
+    push_u32(&mut fixups, 4 + 4 * seg_count);
+    push_u32(&mut fixups, 0);
+    fixups.extend_from_slice(&blob);
+    for (i, (_, lib_ordinal)) in imports.iter().enumerate() {
+        push_u32(
+            &mut fixups,
+            encode_chained_import(u32::from(*lib_ordinal), name_offsets[i]),
+        );
+    }
+    fixups.extend_from_slice(&symbols);
+
+    let mut text = vec![0u8; PAGE_SIZE as usize];
+    let mut code_bytes = Vec::new();
+    for word in &code {
+        code_bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    text[text_off..text_off + code_bytes.len()].copy_from_slice(&code_bytes);
+    let feature_words = [movz_w(0, 10), 0xD65F_03C0];
+    let conforms_words = [movz_w(0, 1), 0xD65F_03C0];
+    for (off, words) in [
+        (feature_off, &feature_words),
+        (conforms_off, &conforms_words),
+    ] {
+        let mut bytes = Vec::new();
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        text[off..off + bytes.len()].copy_from_slice(&bytes);
+    }
+    for (off, bytes) in [
+        (class_name_off, b"MacSandboxMTLDevice\0".as_slice()),
+        (feature_sel_off, b"featureProfile\0".as_slice()),
+        (conforms_sel_off, b"conformsToProtocol:\0".as_slice()),
+        (types_q_off, b"Q16@0:8\0".as_slice()),
+        (types_c_off, b"c24@0:8@16\0".as_slice()),
+    ] {
+        assert!(off + bytes.len() <= PAGE_SIZE as usize);
+        text[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    let mut data = vec![0u8; PAGE_SIZE as usize];
+    for i in 0..5usize {
+        let slot = arm64e_bind24(i as u32, 0, 1);
+        data[i * 8..i * 8 + 8].copy_from_slice(&slot.to_le_bytes());
+    }
+    // Slot 5 (data offset 0x28) is the __mod_init_func pointer, a rebase to
+    // the initializer in __TEXT (format 12 stores image-relative targets).
+    let init_slot = text_off as u64;
+    data[5 * 8..5 * 8 + 8].copy_from_slice(&init_slot.to_le_bytes());
+
+    let payload = fixups;
+    let fixups_off = link_off;
+    let code_sig_off = align_up(link_off + payload.len(), 16);
+    let header_len = 88usize;
+    let hash_off = align_up(header_len + IDENTIFIER.len() + 1, 4);
+    let n_slots = code_sig_off.div_ceil(0x1000);
+    let sig_len = 20 + hash_off + n_slots * 32;
+    let linkedit_size = (code_sig_off - link_off) + sig_len;
+    let linkedit_vmsize = align_up_u64(linkedit_size as u64, PAGE_SIZE);
+    let total = code_sig_off + sig_len;
+    let code_text_size = (conforms_off + 8 - text_off) as u64;
+    let cmds = vec![
+        segment_command(
+            "__TEXT",
+            0,
+            PAGE_SIZE,
+            0,
+            PAGE_SIZE,
+            7,
+            5,
+            &[
+                (
+                    "__text",
+                    text_off as u64,
+                    code_text_size,
+                    text_off as u32,
+                    0x8000_0400,
+                ),
+                (
+                    "__cstring",
+                    class_name_off as u64,
+                    (types_c_off + 0x20 - class_name_off) as u64,
+                    class_name_off as u32,
+                    0x2,
+                ),
+            ],
+        ),
+        segment_command(
+            "__DATA",
+            data_vm,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            3,
+            3,
+            &[(
+                "__mod_init_func",
+                data_vm + 5 * 8,
+                8,
+                (PAGE_SIZE + 5 * 8) as u32,
+                0x9,
+            )],
+        ),
+        segment_command(
+            "__LINKEDIT",
+            link_vm,
+            linkedit_vmsize,
+            link_off as u64,
+            linkedit_size as u64,
+            1,
+            1,
+            &[],
+        ),
+        build_version_command(),
+        dylib_command(LC_LOAD_DYLIB, "/usr/lib/libobjc.A.dylib"),
+        dylib_command(
+            LC_LOAD_DYLIB,
+            "/System/Library/PrivateFrameworks/IOGPU.framework/Versions/A/IOGPU",
+        ),
+        linkedit_data_command(
+            LC_DYLD_CHAINED_FIXUPS,
+            fixups_off as u32,
+            payload.len() as u32,
+        ),
+        linkedit_data_command(LC_CODE_SIGNATURE, code_sig_off as u32, sig_len as u32),
+    ];
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    push_u32(&mut out, MH_MAGIC_64);
+    push_u32(&mut out, CPU_TYPE_ARM64);
+    push_u32(&mut out, CPU_SUBTYPE_ARM64E_PTRAUTH);
+    push_u32(&mut out, MH_BUNDLE);
+    push_u32(&mut out, cmds.len() as u32);
+    push_u32(&mut out, sizeofcmds as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for cmd in &cmds {
+        out.extend_from_slice(cmd);
+    }
+    assert!(out.len() <= text_off);
+    out.resize(PAGE_SIZE as usize, 0);
+    out[text_off..].copy_from_slice(&text[text_off..]);
+    assert_eq!(out.len(), PAGE_SIZE as usize);
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), link_off);
+    out.extend_from_slice(&payload);
+    out.resize(code_sig_off, 0);
+    let sig = adhoc_code_signature(&out[..code_sig_off], code_sig_off, IDENTIFIER)?;
+    assert_eq!(sig.len(), sig_len);
+    out.extend_from_slice(&sig);
+    assert_eq!(out.len(), total);
+    Ok(out)
+}
+
 /// Builds the clean-room arm64e `MacSandboxMetal.bundle` fixture layout
 /// matching the synthetic accelerator's `MetalPluginName`/`MetalPluginClassName`
 /// contract (`MacSandboxMetal` / `MacSandboxMTLDevice`).
 ///
-/// This is only a neutral `MH_BUNDLE` plus `Info.plist` for layout, trust and
-/// path-resolution tests. A real Metal plug-in still needs an Objective-C
-/// `NSPrincipalClass` implementation of the Metal device SPI, Objective-C
-/// runtime metadata, arm64e signing/entitlements and linked system frameworks.
+/// The bundle contains an arm64e `MH_BUNDLE` whose initializer registers a
+/// minimal Objective-C `MacSandboxMTLDevice` subclass of `IOGPUMetalDevice`.
 pub fn metal_plugin_bundle_layout() -> Result<PluginBundleLayout, FixtureError> {
-    plugin_bundle_layout(
-        "MacSandboxMetal",
-        "MacSandboxMetal",
-        true,
+    let bundle_name = "MacSandboxMetal";
+    let executable = metal_plugin_bundle()?;
+    let bundle_rel_dir = format!("Library/GPUBundles/{bundle_name}.bundle");
+    let executable_rel = format!("{bundle_rel_dir}/Contents/MacOS/{bundle_name}");
+    let info_plist_rel = format!("{bundle_rel_dir}/Contents/Info.plist");
+    let info_plist = plugin_info_plist(
         "org.macsandbox.plugin.MacSandboxMetal",
+        bundle_name,
         Some("MacSandboxMTLDevice"),
-    )
+    );
+    Ok(PluginBundleLayout {
+        bundle_rel_dir,
+        executable_rel,
+        info_plist_rel,
+        executable,
+        info_plist,
+    })
+}
+
+/// Builds an arm64e executable that `dlopen`s `argv[1]`, looks up
+/// `MacSandboxMTLDevice` and `IOGPUMetalDevice` through the Objective-C
+/// runtime, verifies the superclass link and the two selector responses, and
+/// exits 0 on success. Exit codes: 2 dlopen failed, 3 class missing,
+/// 4 superclass mismatch, 5 selector missing, 6 bad arguments.
+pub fn metal_plugin_loader() -> Result<Vec<u8>, FixtureError> {
+    let base = GUEST_BASE;
+    let text_off = 0x800usize;
+    let data_vm = base + PAGE_SIZE;
+    let link_vm = base + PAGE_SIZE * 2;
+    let link_off = PAGE_SIZE as usize * 2;
+    let class_off = 0xa00usize;
+    let super_off = 0xa40usize;
+    let feature_off = 0xa80usize;
+    let conforms_off = 0xac0usize;
+    let pc = |idx: usize| base + text_off as u64 + idx as u64 * 4;
+    enum Fix {
+        Adrp { idx: usize, rd: u32, target: u64 },
+        Adr { idx: usize, rd: u32, target: u64 },
+        Cbz { idx: usize, rt: u32, label: &'static str },
+        Cond(usize),
+        B { idx: usize, label: &'static str },
+    }
+    let mut code: Vec<u32> = Vec::new();
+    let mut fixes: Vec<Fix> = Vec::new();
+    let mut labels: std::collections::HashMap<&'static str, usize> =
+        std::collections::HashMap::new();
+    let push = |word: u32, code: &mut Vec<u32>| {
+        code.push(word);
+        code.len() - 1
+    };
+    let push_fix = |fix: Fix, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        code.push(0);
+        fixes.push(fix);
+    };
+    let load_slot = |slot: u32, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        push_fix(
+            Fix::Adrp {
+                idx,
+                rd: 9,
+                target: data_vm,
+            },
+            code,
+            fixes,
+        );
+        push(ldr_x(9, 9, slot * 8), code);
+    };
+    let push_adr = |rd: u32, target: u64, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        let idx = code.len();
+        push_fix(Fix::Adr { idx, rd, target }, code, fixes);
+    };
+    push(cmp_w_imm(0, 2), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "usage" },
+        &mut code,
+        &mut fixes,
+    );
+    push(ldr_x(19, 1, 8), &mut code); // x19 = argv[1]
+    push(0xD100_03FF | (0x30 << 10), &mut code); // sub sp, sp, #0x30
+    push(0xF900_03FE, &mut code); // str x30, [sp]
+    push(0xF900_07F3, &mut code); // str x19, [sp, #8]
+    push(0xF900_0BF4, &mut code); // str x20, [sp, #16]
+    push(0xF900_0FF5, &mut code); // str x21, [sp, #24]
+    // dlopen(argv[1], RTLD_NOW)
+    push(orr_mov(0, 19), &mut code);
+    push(movz_w(1, 2), &mut code);
+    load_slot(0, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "dlopen_failed" },
+        &mut code,
+        &mut fixes,
+    );
+    // objc_getClass("MacSandboxMTLDevice")
+    push_adr(0, base + class_off as u64, &mut code, &mut fixes);
+    load_slot(1, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "class_missing" },
+        &mut code,
+        &mut fixes,
+    );
+    push(orr_mov(20, 0), &mut code);
+    // objc_getClass("IOGPUMetalDevice")
+    push_adr(0, base + super_off as u64, &mut code, &mut fixes);
+    load_slot(1, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "class_missing" },
+        &mut code,
+        &mut fixes,
+    );
+    push(orr_mov(21, 0), &mut code);
+    // [class_getSuperclass(cls) isEqual: super]
+    push(orr_mov(0, 20), &mut code);
+    load_slot(2, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    push(0xEB15_001F, &mut code); // cmp x0, x21
+    let idx = code.len();
+    push_fix(Fix::Cond(idx), &mut code, &mut fixes);
+    // featureProfile
+    push_adr(0, base + feature_off as u64, &mut code, &mut fixes);
+    load_slot(3, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    push(orr_mov(1, 0), &mut code);
+    push(orr_mov(0, 20), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "selector_missing" },
+        &mut code,
+        &mut fixes,
+    );
+    // conformsToProtocol:
+    push_adr(0, base + conforms_off as u64, &mut code, &mut fixes);
+    load_slot(3, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    push(orr_mov(1, 0), &mut code);
+    push(orr_mov(0, 20), &mut code);
+    load_slot(4, &mut code, &mut fixes);
+    push(blr(9), &mut code);
+    let idx = code.len();
+    push_fix(
+        Fix::Cbz { idx, rt: 0, label: "selector_missing" },
+        &mut code,
+        &mut fixes,
+    );
+    push(movz_w(0, 0), &mut code);
+    let idx = code.len();
+    push_fix(Fix::B { idx, label: "exit" }, &mut code, &mut fixes);
+    let mut add_exit = |label: &'static str, value: u16, code: &mut Vec<u32>, fixes: &mut Vec<Fix>| {
+        labels.insert(label, code.len());
+        code.push(movz_w(0, value));
+        let idx = code.len();
+        code.push(0);
+        fixes.push(Fix::B { idx, label: "exit" });
+    };
+    add_exit("usage", 6, &mut code, &mut fixes);
+    add_exit("dlopen_failed", 2, &mut code, &mut fixes);
+    add_exit("class_missing", 3, &mut code, &mut fixes);
+    add_exit("selector_missing", 5, &mut code, &mut fixes);
+    labels.insert("superclass_mismatch", code.len());
+    code.push(movz_w(0, 4));
+    let idx = code.len();
+    code.push(0);
+    fixes.push(Fix::B { idx, label: "exit" });
+    labels.insert("exit", code.len());
+    code.push(movz(16, 1, 0));
+    code.push(svc(0x80));
+    // Fix the superclass compare branch placeholder: replace with explicit
+    // b.ne superclass_mismatch (condition 1) retroactively.
+    for fix in &mut fixes {
+        if let Fix::Cond(idx) = *fix {
+            let target = labels["superclass_mismatch"] as i32;
+            code[idx] = b_cond(1, target - idx as i32);
+        }
+    }
+    for fix in &fixes {
+        match *fix {
+            Fix::Adrp { idx, rd, target } => code[idx] = adrp_at(rd, pc(idx), target),
+            Fix::Adr { idx, rd, target } => {
+                let rel = (target as i64 - pc(idx) as i64) as i32;
+                code[idx] = adr(rd, rel);
+            }
+            Fix::Cbz { idx, rt, label } => {
+                let target = labels[label] as i32;
+                code[idx] = cbz_x(rt, target - idx as i32);
+            }
+            Fix::Cond(_) => {}
+            Fix::B { idx, label } => {
+                let target = labels[label] as i32;
+                code[idx] = b_uncond(target - idx as i32);
+            }
+        }
+    }
+    let code_len = code.len() * 4;
+    assert!(text_off + code_len <= class_off);
+    let imports = [
+        ("_dlopen", 1u8),
+        ("_objc_getClass", 2),
+        ("_class_getSuperclass", 2),
+        ("_sel_registerName", 2),
+        ("_class_respondsToSelector", 2),
+    ];
+    let mut symbols = Vec::new();
+    let mut name_offsets = Vec::new();
+    for (name, _) in &imports {
+        name_offsets.push(symbols.len() as u32);
+        symbols.extend_from_slice(name.as_bytes());
+        symbols.push(0);
+    }
+    let seg_count = 3u32;
+    let starts_offset = 28u32;
+    let blob = chained_starts_one_page(12, PAGE_SIZE);
+    let starts_len = 4 + 4 * seg_count + blob.len() as u32;
+    let imports_offset = starts_offset + starts_len;
+    let symbols_offset = imports_offset + imports.len() as u32 * 4;
+    let mut fixups = Vec::new();
+    for value in [
+        0u32,
+        starts_offset,
+        imports_offset,
+        symbols_offset,
+        imports.len() as u32,
+        1,
+        0,
+    ] {
+        push_u32(&mut fixups, value);
+    }
+    push_u32(&mut fixups, seg_count);
+    push_u32(&mut fixups, 0);
+    push_u32(&mut fixups, 4 + 4 * seg_count);
+    push_u32(&mut fixups, 0);
+    fixups.extend_from_slice(&blob);
+    for (i, (_, lib_ordinal)) in imports.iter().enumerate() {
+        push_u32(
+            &mut fixups,
+            encode_chained_import(u32::from(*lib_ordinal), name_offsets[i]),
+        );
+    }
+    fixups.extend_from_slice(&symbols);
+    let mut strtab = vec![0u8];
+    strtab.extend_from_slice(b"_main\0");
+    let mut symtab = Vec::new();
+    push_u32(&mut symtab, 1);
+    symtab.push(0x0F);
+    symtab.push(1);
+    symtab.extend_from_slice(&0u16.to_le_bytes());
+    push_u64(&mut symtab, base + text_off as u64);
+    let trie = single_export_trie("_main", text_off as u64);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&trie);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let fixups_off = link_off + payload.len();
+    payload.extend_from_slice(&fixups);
+    while payload.len() % 8 != 0 {
+        payload.push(0);
+    }
+    let symoff = link_off + payload.len();
+    payload.extend_from_slice(&symtab);
+    let stroff = link_off + payload.len();
+    payload.extend_from_slice(&strtab);
+    let payload_len = payload.len();
+    let linkedit_vmsize = align_up_u64(payload_len as u64, PAGE_SIZE);
+    let total = link_off + payload_len;
+    let cmds = vec![
+        segment_command(
+            "__TEXT",
+            base,
+            PAGE_SIZE,
+            0,
+            PAGE_SIZE,
+            7,
+            5,
+            &[
+                (
+                    "__text",
+                    base + text_off as u64,
+                    code_len as u64,
+                    text_off as u32,
+                    0x8000_0400,
+                ),
+                (
+                    "__cstring",
+                    base + class_off as u64,
+                    0x100,
+                    class_off as u32,
+                    0x2,
+                ),
+            ],
+        ),
+        segment_command(
+            "__DATA",
+            data_vm,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            PAGE_SIZE,
+            3,
+            3,
+            &[],
+        ),
+        segment_command(
+            "__LINKEDIT",
+            link_vm,
+            linkedit_vmsize,
+            link_off as u64,
+            payload_len as u64,
+            1,
+            1,
+            &[],
+        ),
+        main_command(text_off as u64),
+        build_version_command(),
+        dylib_command(LC_LOAD_DYLIB, "/usr/lib/libSystem.B.dylib"),
+        dylib_command(LC_LOAD_DYLIB, "/usr/lib/libobjc.A.dylib"),
+        linkedit_data_command(LC_DYLD_EXPORTS_TRIE, link_off as u32, trie.len() as u32),
+        linkedit_data_command(LC_DYLD_CHAINED_FIXUPS, fixups_off as u32, fixups.len() as u32),
+        symtab_command(symoff as u32, 1, stroff as u32, strtab.len() as u32),
+    ];
+    let sizeofcmds: usize = cmds.iter().map(Vec::len).sum();
+    let mut out = Vec::new();
+    push_u32(&mut out, MH_MAGIC_64);
+    push_u32(&mut out, CPU_TYPE_ARM64);
+    push_u32(&mut out, arm64e_subtype(true));
+    push_u32(&mut out, MH_EXECUTE);
+    push_u32(&mut out, cmds.len() as u32);
+    push_u32(&mut out, sizeofcmds as u32);
+    push_u32(&mut out, 0);
+    push_u32(&mut out, 0);
+    for cmd in &cmds {
+        out.extend_from_slice(cmd);
+    }
+    assert!(out.len() <= text_off);
+    out.resize(text_off, 0);
+    for word in &code {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.resize(PAGE_SIZE as usize, 0);
+    out[class_off..class_off + b"MacSandboxMTLDevice\0".len()]
+        .copy_from_slice(b"MacSandboxMTLDevice\0");
+    out[super_off..super_off + b"IOGPUMetalDevice\0".len()]
+        .copy_from_slice(b"IOGPUMetalDevice\0");
+    out[feature_off..feature_off + b"featureProfile\0".len()]
+        .copy_from_slice(b"featureProfile\0");
+    out[conforms_off..conforms_off + b"conformsToProtocol:\0".len()]
+        .copy_from_slice(b"conformsToProtocol:\0");
+    let mut data = vec![0u8; PAGE_SIZE as usize];
+    for i in 0..imports.len() {
+        let next = if i + 1 < imports.len() { 1 } else { 0 };
+        let slot = arm64e_bind24(i as u32, 0, next);
+        data[i * 8..i * 8 + 8].copy_from_slice(&slot.to_le_bytes());
+    }
+    out.extend_from_slice(&data);
+    assert_eq!(out.len(), link_off);
+    out.extend_from_slice(&payload);
+    assert_eq!(out.len(), total);
+    Ok(out)
 }
 
 /// Builds an arm64/arm64e dynamic executable that calls

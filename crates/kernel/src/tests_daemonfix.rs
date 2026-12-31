@@ -478,6 +478,47 @@ fn mach_port_get_context_mig_3228_returns_receive_context_and_validates_rights()
 }
 
 #[test]
+fn kobject_semaphore_destroy_consumes_send_right() {
+    let mut kernel = Kernel::new();
+    let sem = kernel.ports.allocate_send_right(PortKind::Semaphore);
+    kernel.sync.semaphores.create(sem, 0);
+    let buf = map_scratch(&mut kernel, 0x1000);
+    write_guest(&mut kernel, buf, &[0u8; 64]);
+    // Complex request body after the 24-byte header: one port descriptor
+    // carrying the semaphore right (MOVE_SEND, PORT).
+    write_u32_guest(&mut kernel, buf + 24, 1);
+    write_u32_guest(&mut kernel, buf + 28, sem);
+    write_u32_guest(&mut kernel, buf + 32, 0);
+    write_u32_guest(&mut kernel, buf + 36, 0x0011_0000);
+
+    let bits = MACH_MSG_TYPE_COPY_SEND
+        | (MACH_MSG_TYPE_MAKE_SEND_ONCE << 8)
+        | MACH_MSGH_BITS_COMPLEX;
+    let state = call_mach(
+        &mut kernel,
+        MACH_MSG2_TRAP,
+        &[
+            buf,
+            MACH_SEND_MSG | MACH_RCV_MSG | MACH64_SEND_KOBJECT_CALL,
+            (40u64 << 32) | u64::from(bits),
+            u64::from(TASK_SELF_PORT),
+            3419u64 << 32,
+            1,
+            36,
+            0,
+        ],
+    );
+    assert_eq!(state.x[0], MACH_MSG_SUCCESS);
+    assert_eq!(read_u32_guest(&kernel, buf), 0x12);
+    assert_eq!(read_u32_guest(&kernel, buf + 4), 36);
+    assert_eq!(read_u32_guest(&kernel, buf + 20), 3519);
+    assert_eq!(read_u32_guest(&kernel, buf + 32), KERN_SUCCESS as u32);
+    assert!(kernel.sync.semaphores.get(sem).is_none());
+    assert!(!kernel.ports.is_valid(sem));
+    assert_eq!(kernel.unimplemented_total(), 0);
+}
+
+#[test]
 fn kobject_mach_port_context_get_and_set_replies() {
     let mut kernel = Kernel::new();
     let port = kernel.ports.allocate_receive(PortKind::Generic);

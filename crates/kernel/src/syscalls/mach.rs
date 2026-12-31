@@ -140,6 +140,7 @@ fn is_kobject_id(id: i32) -> bool {
             | 3410
             | 3413
             | 3418
+            | 3419
             | 3420
             | 3613
             | 4811
@@ -3383,6 +3384,7 @@ impl Kernel {
                 3403 => self.complete_task_ports_register(data, send_size, rcv_size),
                 3404 => self.complete_task_ports_lookup(data, send_size, rcv_size),
                 3418 => self.complete_semaphore_create(data, send_size, rcv_size),
+                3419 => self.complete_semaphore_destroy(data, send_size, rcv_size),
                 3420 => self.complete_task_policy_set(data, send_size, rcv_size),
                 3409 => self.complete_task_get_special_port(data, send_size, rcv_size),
                 3405 => match self.complete_task_info_appcompat(data, send_size, rcv_size) {
@@ -5105,6 +5107,23 @@ impl Kernel {
         reply[28..32].copy_from_slice(&port_name.to_le_bytes());
         reply[36..40].copy_from_slice(&(17u32 << 16).to_le_bytes());
         self.memory.write_bytes(data, &reply)
+    }
+
+    /// Destroys a Mach semaphore (task subsystem id 3419). libplatform sends
+    /// the semaphore as a complex `MOVE_SEND` port descriptor; consuming that
+    /// right and dropping the semaphore state matches XNU's lifetime.
+    fn complete_semaphore_destroy(&mut self, data: u64, send_size: u32, rcv_size: u32) -> bool {
+        if data == 0 || send_size < 40 || rcv_size < 36 {
+            return false;
+        }
+        let desc_count = self.memory.read_u32(data + 24).unwrap_or(0);
+        let name = self.memory.read_u32(data + 28).unwrap_or(0);
+        if desc_count == 0 || self.ports.kind(name) != Some(PortKind::Semaphore) {
+            return self.mig_simple_reply(data, rcv_size, 3419, KERN_INVALID_RIGHT);
+        }
+        self.sync.semaphores.destroy(name);
+        let _ = self.ports.deallocate(name);
+        self.mig_simple_reply(data, rcv_size, 3419, KERN_SUCCESS)
     }
 
     /// Dispatches an IOKit MIG request (ids 2800-2890) through

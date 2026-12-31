@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use macsandbox_fixture::{dlopen_loader, signed_plugin_bundle, signed_plugin_dylib};
+use macsandbox_fixture::{
+    dlopen_loader, metal_plugin_bundle_layout, metal_plugin_loader, signed_plugin_bundle,
+    signed_plugin_dylib,
+};
 
 const PROBE_ROOT: &str = r"D:\macos\storage\work\launchd-probe\root";
 const CACHE_DIR: &str =
@@ -114,6 +117,32 @@ fn guest_dyld_loads_arm64e_signed_bundle_from_library_gpubundles() {
         out.status.success(),
         "dlopen of signed arm64e dylib failed (status {:?}):\n{}",
         out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn guest_dyld_loads_metal_plugin_bundle_class() {
+    if !probe_available() {
+        eprintln!("skipping: probe userland/dyld cache not available");
+        return;
+    }
+    let root = temp_root("metal-class");
+    let data = root.join("data");
+    let layout = metal_plugin_bundle_layout().expect("metal bundle layout");
+    layout
+        .write_to_data_root(&data)
+        .expect("write metal bundle to data root");
+    let loader = root.join("metal_plugin_loader");
+    fs::write(&loader, metal_plugin_loader().expect("metal loader fixture")).expect("write loader");
+
+    let out = run_guest(&loader, &data, &layout.guest_executable_path());
+    assert!(
+        out.status.success(),
+        "metal plugin class probe failed (status {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = fs::remove_dir_all(&root);
