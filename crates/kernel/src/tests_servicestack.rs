@@ -852,7 +852,7 @@ fn xpc_listener_checkin_is_forwarded_to_published_root_bootstrap() {
         .read_bytes(rcv_buf, size)
         .expect("reply bytes");
     let (body, ports) =
-        xpc_wire::locate_message_body(&raw, false).expect("locate standalone reply body");
+        xpc_wire::locate_message_body(raw, false).expect("locate standalone reply body");
     let reply = xpc_wire::decode_message_body_with_ports(body, &ports).expect("decode reply");
     assert_eq!(
         reply.get("error").and_then(|v| v.as_i64()),
